@@ -71,6 +71,24 @@ contextBridge.exposeInMainWorld('hermitDesktop', {
   reportAppearance: (appearance: unknown) => ipcRenderer.send('hermit:report-appearance', appearance),
   /** Whether a streamed turn needs this window to keep its timer cadence. */
   setBackgroundBusy: (busy: unknown) => ipcRenderer.send('hermit:background-busy', busy),
+  /** Whether the connection layer needs an external clock while this window is hidden. */
+  setConnectionKeepalive: (active: unknown) => ipcRenderer.send('hermit:connection-keepalive', active),
+  /** External clock ticks from main; only windows that declared keepalive receive them. */
+  onKeepaliveTick: (listener: (now: number) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, now: unknown) => {
+      listener(typeof now === 'number' ? now : Date.now());
+    };
+    ipcRenderer.on('hermit:keepalive-tick', handler);
+    return () => ipcRenderer.removeListener('hermit:keepalive-tick', handler);
+  },
+  /** The machine resumed, unlocked, or the window was restored/shown/focused. */
+  onResume: (listener: (reason?: string) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, reason: unknown) => {
+      listener(typeof reason === 'string' ? reason : undefined);
+    };
+    ipcRenderer.on('hermit:desktop-resume', handler);
+    return () => ipcRenderer.removeListener('hermit:desktop-resume', handler);
+  },
   setBadge: (count: unknown) => ipcRenderer.invoke('hermit:set-badge', count),
   setTitleBarOverlay: (options: unknown) => ipcRenderer.invoke('hermit:set-titlebar-overlay', options),
   /** Native folder chooser; resolves the absolute path, or null if cancelled. */

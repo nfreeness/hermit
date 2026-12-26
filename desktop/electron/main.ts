@@ -170,6 +170,14 @@ let startupCache: StartupCache | null = null;
 const deferredLoads = new DeferredLoads();
 /** Windows the user closed or hid since they were last shown. */
 const hiddenWindows = new Set<number>();
+/**
+ * Windows whose renderer asked for the connection keepalive clock. Hidden
+ * windows get throttled timers, so main drives connection deadlines and
+ * backoff ticks for them; windows that never declare it receive nothing.
+ */
+const keepaliveWindows = new Set<number>();
+const KEEPALIVE_TICK_MS = 10_000;
+let keepaliveTimer: NodeJS.Timeout | null = null;
 /** Bounded retry timers for deferred loads that failed once. */
 const deferredRetryTimers = new Map<number, NodeJS.Timeout>();
 /** Commands waiting for a deferred window to finish loading. */
@@ -522,15 +530,23 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
   win.on('show', () => {
     hiddenWindows.delete(win.id);
     deferredLoads.markShown(win.id);
+    notifyWindowResume(win, 'window-show');
+  });
+
+  win.on('restore', () => {
+    notifyWindowResume(win, 'window-restore');
   });
 
   win.on('focus', () => {
     lastFocusedWindow = win;
     win.flashFrame(false);
+    notifyWindowResume(win, 'window-focus');
   });
 
   win.on('closed', () => {
     windows.delete(win);
+    keepaliveWindows.delete(win.id);
+    syncKeepaliveTimer();
     if (primaryWindow === win) primaryWindow = null;
     if (lastFocusedWindow === win) lastFocusedWindow = null;
     windowSessions.delete(win.id);
@@ -581,12 +597,16 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
   win.webContents.on('did-start-navigation', (details) => {
     if (!replacesDocument(details)) return;
     readyWindows.delete(win.id);
+    keepaliveWindows.delete(win.id);
+    syncKeepaliveTimer();
   });
   // A dead renderer leaves a blank window. The page keeps no state the shell
   // owns, so the recovery is another load with a fresh token; the guard keeps
   // a page that dies on every load from turning into a reload loop.
   win.webContents.on('render-process-gone', (_event, details) => {
     readyWindows.delete(win.id);
+    keepaliveWindows.delete(win.id);
+    syncKeepaliveTimer();
     void recoverCrashedRenderer(win, details.reason, details.exitCode);
   });
 
@@ -1956,6 +1976,37 @@ function setupNotifications(): void {
   });
 }
 
+/** Main's single external clock for renderers whose own timers are throttled. */
+function syncKeepaliveTimer(): void {
+  if (keepaliveWindows.size === 0) {
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+    return;
+  }
+  if (keepaliveTimer) return;
+  keepaliveTimer = setInterval(() => {
+    const now = Date.now();
+    for (const win of windows) {
+      if (!keepaliveWindows.has(win.id)) continue;
+      if (win.isDestroyed() || win.webContents.isDestroyed()) continue;
+      win.webContents.send('hermit:keepalive-tick', now);
+    }
+  }, KEEPALIVE_TICK_MS);
+  keepaliveTimer.unref?.();
+}
+
+function notifyWindowResume(win: BrowserWindow, reason: string): void {
+  if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+  win.webContents.send('hermit:desktop-resume', reason);
+}
+
+/** Tell every live renderer that the machine or window just came back. */
+function notifyDesktopResume(reason: string): void {
+  for (const win of windows) notifyWindowResume(win, reason);
+}
+
 /**
  * Window-scoped IPC: the renderer reports when it is ready for commands and
  * which conversation it shows, and asks for another window. The URL is still
@@ -2008,6 +2059,15 @@ function setupRendererBridge(): void {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
     win.webContents.setBackgroundThrottling(raw !== true);
+  });
+
+  ipcMain.on('hermit:connection-keepalive', (event, raw: unknown) => {
+    if (!trustedSender(event)) return;
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+    if (raw === true) keepaliveWindows.add(win.id);
+    else keepaliveWindows.delete(win.id);
+    syncKeepaliveTimer();
   });
 
   ipcMain.handle('hermit:open-window', (event, raw: unknown) => {
@@ -2310,8 +2370,14 @@ if (!gotLock) {
     // a minute, so a window that is still booting is not sampled mid-load.
     setInterval(() => void sampleRendererMemory(), memorySampleIntervalMs());
 
-    powerMonitor.on('resume', () => updater?.noteActivity());
-    powerMonitor.on('unlock-screen', () => updater?.noteActivity());
+    powerMonitor.on('resume', () => {
+      updater?.noteActivity();
+      notifyDesktopResume('power-resume');
+    });
+    powerMonitor.on('unlock-screen', () => {
+      updater?.noteActivity();
+      notifyDesktopResume('unlock-screen');
+    });
 
     session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => {
       // `clipboard-sanitized-write` backs `navigator.clipboard.writeText()`;
