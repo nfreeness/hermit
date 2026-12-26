@@ -73,6 +73,7 @@ import { getSessionState } from '../state/app-state.js';
 import { resolveCodexTitleForSession, CODEX_TITLE_OVERRIDE_TTL_MS } from '../codex/rollout/display-title.js';
 import { codexIndexPath, codexTitleMemoryFor } from '../codex/rollout/names.js';
 import {
+  clearAllTitleTtlTimers,
   clearCodexTitleOverride,
   clearSessionTitleState,
   clearTranscriptTitleOverride,
@@ -83,10 +84,12 @@ import {
   nextTitleToken,
   parseFileKey,
   resetTitleOverrideStateForTests,
+  scheduleTitleTtlTimer,
   setCodexTitleOverride,
   setTranscriptTitleOverride,
   setTranscriptTitleWatermark,
   type FileKey,
+  type TitleDomain,
 } from './title-overrides.js';
 
 function detailVersions() {
@@ -427,8 +430,6 @@ const firstPassWaiters: Array<() => void> = [];
 let configWatcher: FSWatcher | null = null;
 let configTimer: NodeJS.Timeout | null = null;
 let onConfigExternalChange: (() => void) | null = null;
-/** TTL timers are keyed by title domain (`transcript` or `codex`) and session. */
-const titleTtlTimers = new Map<string, NodeJS.Timeout>();
 let titleOverrideTtlMs = CODEX_TITLE_OVERRIDE_TTL_MS;
 
 function yieldToLoop(): Promise<void> {
@@ -514,37 +515,6 @@ function collectDiscoveredPaths(): string[] {
 
 function fileKey(mtimeMs: number, size: number): string {
   return `${mtimeMs}:${size}`;
-}
-
-type TitleDomain = 'transcript' | 'codex';
-
-function titleTimerKey(domain: TitleDomain, id: string): string {
-  return `${domain}\u0000${id}`;
-}
-
-function clearTitleTtlTimer(domain: TitleDomain, id: string): void {
-  const key = titleTimerKey(domain, id);
-  const timer = titleTtlTimers.get(key);
-  if (timer) {
-    clearTimeout(timer);
-    titleTtlTimers.delete(key);
-  }
-}
-
-function clearAllTitleTtlTimers(): void {
-  for (const timer of titleTtlTimers.values()) clearTimeout(timer);
-  titleTtlTimers.clear();
-}
-
-function scheduleTitleTtlTimer(id: string, domain: TitleDomain, token: number): void {
-  clearTitleTtlTimer(domain, id);
-  const key = titleTimerKey(domain, id);
-  const timer = setTimeout(() => {
-    titleTtlTimers.delete(key);
-    expireTitleOverride(id, domain, token);
-  }, titleOverrideTtlMs);
-  timer.unref?.();
-  titleTtlTimers.set(key, timer);
 }
 
 function expireTitleOverride(id: string, domain: TitleDomain, token: number): void {
@@ -1022,8 +992,6 @@ async function fallbackToLegacyJson(code: string, error: unknown): Promise<void>
 
 function removeSession(id: string): boolean {
   clearSessionTitleState(id);
-  clearTitleTtlTimer('transcript', id);
-  clearTitleTtlTimer('codex', id);
   pendingText.delete(id);
   pendingTail.delete(id);
   tailAttempted.delete(id);
@@ -1950,7 +1918,6 @@ async function indexFile(
   if (!titleDecision.accept) return deferIgnoredParse(entry, titleDecision.reason);
   if (titleDecision.clearOverrideToken !== undefined) {
     clearTranscriptTitleOverride(entry.id, titleDecision.clearOverrideToken);
-    clearTitleTtlTimer('transcript', entry.id);
     logger.info('title_override_cleared', {
       sessionId: entry.id,
       backend: entry.backend,
@@ -2788,7 +2755,6 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
 
 function resetLoadedProjectionState(): void {
   resetSnapshot();
-  clearAllTitleTtlTimers();
   projectionUnitChars = 0;
   projectionUnitCount = 0;
   ignored.clear();
@@ -3005,7 +2971,6 @@ export function startReadModel(options: {
   if (started) return;
   started = true;
   resetSnapshot();
-  clearAllTitleTtlTimers();
   notifySessions = options.notifySessionsChanged;
   onConfigExternalChange = options.onConfigExternalChange ?? null;
   onLayoutRebuilt(() => {
@@ -3108,7 +3073,7 @@ export function applySessionTitle(id: string, title: string, backend: AgentBacke
         writeKey: null,
         appliedAt,
       });
-      scheduleTitleTtlTimer(id, 'codex', token);
+      scheduleTitleTtlTimer(id, 'codex', token, titleOverrideTtlMs, expireTitleOverride);
       logger.info('session_title_applied', { sessionId: id, backend, result: 'override' });
       return { token, backend, file: codexIndexPath() };
     }
@@ -3141,7 +3106,7 @@ export function applySessionTitle(id: string, title: string, backend: AgentBacke
       clearRetry(id);
       scheduleDirtyFlush();
     }
-    scheduleTitleTtlTimer(id, 'transcript', token);
+    scheduleTitleTtlTimer(id, 'transcript', token, titleOverrideTtlMs, expireTitleOverride);
     logger.info('session_title_applied', { sessionId: id, backend, result: 'write-through' });
     return { token, backend, file: session.file };
   } catch (error) {
@@ -3676,7 +3641,6 @@ export async function shutdownReadModel(): Promise<void> {
 /** Test hook: replace the projection without touching disk. */
 export function __setReadModelForTests(sessions: ReadModelSession[]): void {
   resetSnapshot();
-  clearAllTitleTtlTimers();
   projectionUnitChars = 0;
   projectionUnitCount = 0;
   for (const session of sessions) {
@@ -3696,7 +3660,6 @@ export function __setProjectionUnitBudgetForTests(budget: { chars: number; units
 /** Test hook: clear module state so a new corpus can be scanned in-process. */
 export function __resetReadModelForTests(): void {
   resetSnapshot();
-  clearAllTitleTtlTimers();
   resetTitleOverrideStateForTests();
   titleOverrideTtlMs = CODEX_TITLE_OVERRIDE_TTL_MS;
   projectionUnitBudget = { chars: MAX_PROJECTION_UNIT_CHARS, units: MAX_PROJECTION_UNITS };

@@ -47,6 +47,57 @@ const transcriptOverrides = new Map<string, TitleOverride>();
 const transcriptWatermarks = new Map<string, TitleWatermark>();
 const codexOverrides = new Map<string, TitleOverride>();
 let nextToken = 1;
+export type TitleDomain = 'transcript' | 'codex';
+
+/** TTL timers are keyed by title domain (`transcript` or `codex`) and session. */
+const titleTtlTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function titleTimerKey(domain: TitleDomain, id: string): string {
+  return `${domain}\u0000${id}`;
+}
+
+function clearTitleTtlTimer(domain: TitleDomain, id: string): void {
+  const key = titleTimerKey(domain, id);
+  const timer = titleTtlTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    titleTtlTimers.delete(key);
+  }
+}
+
+export function clearAllTitleTtlTimers(): void {
+  for (const timer of titleTtlTimers.values()) clearTimeout(timer);
+  titleTtlTimers.clear();
+}
+
+export function scheduleTitleTtlTimer(
+  id: string,
+  domain: TitleDomain,
+  token: number,
+  ttlMs: number,
+  onExpire: (id: string, domain: TitleDomain, token: number) => void,
+): void {
+  clearTitleTtlTimer(domain, id);
+  const key = titleTimerKey(domain, id);
+  const timer = setTimeout(() => {
+    titleTtlTimers.delete(key);
+    onExpire(id, domain, token);
+  }, ttlMs);
+  timer.unref?.();
+  titleTtlTimers.set(key, timer);
+}
+
+/** Test hook: active TTL timer count, optionally scoped to one domain/session. */
+export function __titleTtlTimerCountForTests(domain?: TitleDomain, id?: string): number {
+  if (!domain) return titleTtlTimers.size;
+  if (id === undefined) {
+    let count = 0;
+    const prefix = `${domain}\u0000`;
+    for (const key of titleTtlTimers.keys()) if (key.startsWith(prefix)) count += 1;
+    return count;
+  }
+  return titleTtlTimers.has(titleTimerKey(domain, id)) ? 1 : 0;
+}
 
 export function nextTitleToken(): number {
   const token = nextToken;
@@ -68,6 +119,7 @@ export function clearTranscriptTitleOverride(id: string, token?: number): boolea
   if (!current) return false;
   if (token !== undefined && current.token !== token) return false;
   transcriptOverrides.delete(id);
+  clearTitleTtlTimer('transcript', id);
   return true;
 }
 
@@ -92,6 +144,7 @@ export function clearCodexTitleOverride(id: string, token?: number): boolean {
   if (!current) return false;
   if (token !== undefined && current.token !== token) return false;
   codexOverrides.delete(id);
+  clearTitleTtlTimer('codex', id);
   return true;
 }
 
@@ -100,6 +153,8 @@ export function clearSessionTitleState(id: string): void {
   transcriptOverrides.delete(id);
   transcriptWatermarks.delete(id);
   codexOverrides.delete(id);
+  clearTitleTtlTimer('transcript', id);
+  clearTitleTtlTimer('codex', id);
 }
 
 /** Clear records on a production projection reset; tokens stay monotonic. */
@@ -107,6 +162,7 @@ export function clearAllTitleOverrides(): void {
   transcriptOverrides.clear();
   transcriptWatermarks.clear();
   codexOverrides.clear();
+  clearAllTitleTtlTimers();
 }
 
 export function resetTitleOverrideStateForTests(): void {

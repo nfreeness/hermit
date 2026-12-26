@@ -15,11 +15,13 @@ const { CODEX_TITLE_OVERRIDE_TTL_MS, resolveCodexDisplayTitle, resolveCodexTitle
   './display-title.js'
 );
 const {
+  __titleTtlTimerCountForTests,
   clearAllTitleOverrides,
   clearCodexTitleOverride,
   compareFileKeys,
   getCodexTitleOverride,
   parseFileKey,
+  scheduleTitleTtlTimer,
   setCodexTitleOverride,
 } = await import('../../read-model/title-overrides.js');
 
@@ -194,4 +196,54 @@ test('the read-boundary wrapper clears only the resolved override and leaves oth
   assert.equal(clearCodexTitleOverride('session-b', 7), false);
   assert.equal(getCodexTitleOverride('session-b')?.token, 8);
   assert.equal(clearCodexTitleOverride('session-b', 8), true);
+});
+
+test('read-boundary clears cancel their own TTL timer without touching a newer override timer', async () => {
+  fs.writeFileSync(index, `${JSON.stringify({ id: 'other', thread_name: '别的会话' })}\n`);
+  await refreshCodexNames({ force: true });
+  let indexKey = codexNamesSnapshot().key;
+  assert.ok(indexKey);
+  const fired: string[] = [];
+  const schedule = (id: string, token: number, ttlMs: number) => {
+    scheduleTitleTtlTimer(id, 'codex', token, ttlMs, (sid, _domain, firedToken) => {
+      fired.push(`${sid}:${firedToken}`);
+      clearCodexTitleOverride(sid, firedToken);
+    });
+  };
+
+  // Name match: the resolved override clears and cancels its timer.
+  fs.appendFileSync(index, `${JSON.stringify({ id: 'session-c', thread_name: '覆盖标题' })}\n`);
+  await refreshCodexNames({ force: true });
+  indexKey = codexNamesSnapshot().key;
+  setCodexTitleOverride('session-c', override({ token: 9, title: '覆盖标题', baseKey: indexKey, writeKey: indexKey }));
+  schedule('session-c', 9, 20);
+  assert.equal(__titleTtlTimerCountForTests('codex', 'session-c'), 1);
+  const byName = resolveCodexTitleForSession('session-c', '基准标题', NOW);
+  assert.deepEqual(byName, { title: '覆盖标题', cleared: true });
+  assert.equal(getCodexTitleOverride('session-c'), undefined);
+  assert.equal(__titleTtlTimerCountForTests('codex', 'session-c'), 0);
+
+  // External update: the resolved override clears and cancels its timer.
+  setCodexTitleOverride('session-a', override({ token: 7, baseKey: indexKey, writeKey: indexKey }));
+  schedule('session-a', 7, 20);
+  assert.equal(__titleTtlTimerCountForTests('codex', 'session-a'), 1);
+  fs.appendFileSync(index, `${JSON.stringify({ id: 'session-a', thread_name: '外部改名' })}\n`);
+  await refreshCodexNames({ force: true });
+  indexKey = codexNamesSnapshot().key;
+  const byIndex = resolveCodexTitleForSession('session-a', '基准标题', NOW);
+  assert.deepEqual(byIndex, { title: '外部改名', cleared: true });
+  assert.equal(getCodexTitleOverride('session-a'), undefined);
+  assert.equal(__titleTtlTimerCountForTests('codex', 'session-a'), 0);
+
+  // A newer override on the same session keeps its own timer; stale-token
+  // clears leave it alone, and the cancelled older timer never fires.
+  setCodexTitleOverride('session-a', override({ token: 10, title: '新覆盖', baseKey: indexKey, writeKey: indexKey }));
+  schedule('session-a', 10, 10_000);
+  assert.equal(__titleTtlTimerCountForTests('codex', 'session-a'), 1);
+  assert.equal(clearCodexTitleOverride('session-a', 7), false);
+  assert.equal(__titleTtlTimerCountForTests('codex', 'session-a'), 1);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(fired, []);
+  assert.equal(getCodexTitleOverride('session-a')?.token, 10);
+  assert.equal(__titleTtlTimerCountForTests('codex', 'session-a'), 1);
 });

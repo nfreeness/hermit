@@ -47,6 +47,7 @@ const { READ_MODEL_DB_FILE, loadStoredReadModelSync } = await import('./store.js
 const { codexRead } = await import('../codex/rollout/transcript.js');
 const { __resetCodexNamesForTests, codexNamesSnapshot, refreshCodexNames } = await import('../codex/rollout/names.js');
 const {
+  __titleTtlTimerCountForTests,
   clearAllTitleOverrides,
   getCodexTitleOverride,
   getTranscriptTitleOverride,
@@ -574,6 +575,7 @@ test('Codex read boundary overlays, clears externally, and expires through the T
   const applied = applySessionTitle(id, overrideTitle, 'codex');
   assert.ok(applied);
   assert.equal(applied.file, codexIndexPath());
+  assert.equal(__titleTtlTimerCountForTests('codex', id), 1);
   // The rollout snapshot itself is never rewritten by the overlay.
   assert.equal(getSnapshot().sessions.get(id)?.summary.title, baseTitle);
   assert.equal(codexRead.transcript.listSessions().find((row) => row.id === id)?.title, overrideTitle);
@@ -590,24 +592,30 @@ test('Codex read boundary overlays, clears externally, and expires through the T
   await refreshCodexNames({ force: true });
   assert.equal(readModelTail(id)?.summary.title, overrideTitle);
   assert.equal(getCodexTitleOverride(id), undefined);
+  assert.equal(__titleTtlTimerCountForTests('codex', id), 0);
   assert.equal(codexRead.transcript.listSessions().find((row) => row.id === id)?.title, overrideTitle);
 
   // A later external rename wins over a fresh Hermit override.
   const second = applySessionTitle(id, '第二次覆盖', 'codex');
   assert.ok(second);
+  assert.equal(__titleTtlTimerCountForTests('codex', id), 1);
   fs.appendFileSync(index, `${JSON.stringify({ id, thread_name: '外部新标题' })}\n`);
   await refreshCodexNames({ force: true });
   assert.equal(readModelTail(id)?.summary.title, '外部新标题');
   assert.equal(getCodexTitleOverride(id), undefined);
+  assert.equal(__titleTtlTimerCountForTests('codex', id), 0);
   assert.equal(codexRead.transcript.listSessions().find((row) => row.id === id)?.title, '外部新标题');
 
-  // Without confirming evidence the TTL clears the override and broadcasts.
+  // Without confirming evidence the TTL clears the override and broadcasts once.
   __setTitleOverrideTtlForTests(120);
   notifications.length = 0;
   const third = applySessionTitle(id, '临时覆盖', 'codex');
   assert.ok(third);
+  assert.equal(__titleTtlTimerCountForTests('codex', id), 1);
   assert.equal(readModelTail(id)?.summary.title, '临时覆盖');
   await waitFor(() => getCodexTitleOverride(id) === undefined, 2_000);
+  assert.equal(__titleTtlTimerCountForTests('codex', id), 0);
   assert.equal(readModelTail(id)?.summary.title, '外部新标题');
   await waitFor(() => notifications.some((ids) => ids.includes(id)), 2_000);
+  assert.equal(notifications.filter((ids) => ids.includes(id)).length, 1);
 });
