@@ -23,11 +23,13 @@ test('display preferences default to the standard timeline when absent', () => {
     timeline: 'standard',
     foldedReplies: 'final',
     showInternalEvents: false,
+    sidebarRuntimeIcons: true,
   });
   assert.deepEqual(normalizeDisplay({}), {
     timeline: 'standard',
     foldedReplies: 'final',
     showInternalEvents: false,
+    sidebarRuntimeIcons: true,
   });
 });
 
@@ -65,6 +67,14 @@ test('internal events are off unless explicitly enabled', () => {
   assert.equal(normalizeDisplay({}).showInternalEvents, false);
   assert.equal(normalizeDisplay({ showInternalEvents: true }).showInternalEvents, true);
   assert.equal(normalizeDisplay({ showInternalEvents: 'yes' }).showInternalEvents, false);
+});
+
+test('sidebar runtime icons default to on and keep an explicit choice', () => {
+  assert.equal(normalizeDisplay({}).sidebarRuntimeIcons, true);
+  assert.equal(normalizeDisplay({ sidebarRuntimeIcons: false }).sidebarRuntimeIcons, false);
+  assert.equal(normalizeDisplay({ sidebarRuntimeIcons: true }).sidebarRuntimeIcons, true);
+  assert.equal(normalizeDisplay({ sidebarRuntimeIcons: 'no' }).sidebarRuntimeIcons, true);
+  assert.equal(normalizeDisplay(null).sidebarRuntimeIcons, true);
 });
 
 test('old notification preferences gain the new switches instead of losing them', () => {

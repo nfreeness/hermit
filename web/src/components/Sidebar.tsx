@@ -380,6 +380,8 @@ interface Props {
   /** Phone root page: a large title instead of the wordmark, long-press opens
       the session action sheet, and the hover pin/archive buttons stay hidden. */
   page?: boolean;
+  /** Show the runtime mark before each session title; off collapses the icon column. */
+  showRuntimeIcons?: boolean;
   /** Opens the global conversation search palette. */
   onOpenSearch: () => void;
   onSelectSession: (session: SessionSummary) => void;
@@ -474,6 +476,7 @@ export function Sidebar({
   onPointerEnter,
   onPointerLeave,
   page = false,
+  showRuntimeIcons = true,
   onOpenSearch,
   onSelectSession,
   onNewChat,
@@ -1948,7 +1951,7 @@ export function Sidebar({
       (session.running === true || (session.held === true && session.heldBy === 'hermit'));
     const externalActivity = externalLive && session.activity ? sessionActivityText(session.activity) : null;
     const subText = runActivity ?? externalActivity ?? preview;
-    const engineMark = <SessionEngineMark backend={session.backend} running={running} />;
+    const engineMark = showRuntimeIcons ? <SessionEngineMark backend={session.backend} running={running} /> : null;
     const draftMark = hasDraft ? (
       <PencilLineIcon size={12} className="session-draft-icon" role="img" aria-label={t`有未发送草稿`} />
     ) : null;
@@ -1991,6 +1994,7 @@ export function Sidebar({
     const cardContent = (
       <SessionHoverCard
         title={title}
+        backend={session.backend}
         projectName={projectName}
         updatedAt={session.updatedAt}
         preview={session.preview}
@@ -2033,15 +2037,16 @@ export function Sidebar({
       if (page) {
         return (
           <div key={session.id} className="session-row-wrap renaming">
-            <span className="session-mark session-mark-engine">{engineMark}</span>
+            {engineMark && <span className="session-mark session-mark-engine">{engineMark}</span>}
             <span className="session-main">
               <span className="session-title">{renameField}</span>
               <time className="session-time" dateTime={session.updatedAt}>
                 {timeLabel}
               </time>
             </span>
-            {draftMark && <span className="session-mark session-mark-draft">{draftMark}</span>}
+            {showRuntimeIcons && draftMark && <span className="session-mark session-mark-draft">{draftMark}</span>}
             <span className="session-sub">
+              {!showRuntimeIcons && draftMark}
               <span className="session-preview">{subText}</span>
               {statusSlot}
             </span>
@@ -2051,7 +2056,7 @@ export function Sidebar({
       if (activity) {
         return (
           <div key={session.id} className="session-row-wrap renaming activity">
-            <SessionEngineMark backend={session.backend} running={running} />
+            {engineMark}
             {renameField}
             {statusSlot}
           </div>
@@ -2059,7 +2064,7 @@ export function Sidebar({
       }
       return (
         <div key={session.id} className="session-row-wrap renaming">
-          <SessionEngineMark backend={session.backend} running={running} />
+          {engineMark}
           {renameField}
         </div>
       );
@@ -2102,16 +2107,19 @@ export function Sidebar({
           <>
             {/* The phone row is a two-line grid with one icon column: the
                 runtime mark on the title line, the draft mark on the preview
-                line. Both lines then start at the same left edge. */}
-            <span className="session-mark session-mark-engine">{engineMark}</span>
+                line. Both lines then start at the same left edge. Without the
+                runtime icon the grid falls away and the draft mark sits inline
+                on the preview line, so both lines stay flush left. */}
+            {engineMark && <span className="session-mark session-mark-engine">{engineMark}</span>}
             <span className="session-main">
               <span className="session-title">{titleText}</span>
               <time className="session-time" dateTime={session.updatedAt}>
                 {timeLabel}
               </time>
             </span>
-            {draftMark && <span className="session-mark session-mark-draft">{draftMark}</span>}
+            {showRuntimeIcons && draftMark && <span className="session-mark session-mark-draft">{draftMark}</span>}
             <span className="session-sub">
+              {!showRuntimeIcons && draftMark}
               <span className="session-preview">{subText}</span>
               {statusSlot}
             </span>

@@ -10029,6 +10029,7 @@ export default function App() {
       unreadSessionIds={unreadSessionIds}
       renameRequest={sidebarRenameRequest}
       page={isMobile}
+      showRuntimeIcons={displayPreferences.sidebarRuntimeIcons}
       open={!isMobile && leftFloating}
       onClose={() => {
         setSidebarPeek(false);

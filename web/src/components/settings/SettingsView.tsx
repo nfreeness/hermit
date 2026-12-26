@@ -273,6 +273,7 @@ export function SettingsView({
     <>
       {activeTab === 'general' && (
         <GeneralSection
+          mobile={mobile}
           display={display}
           onChange={onDisplay}
           projectVisibility={projectVisibility}

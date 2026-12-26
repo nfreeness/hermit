@@ -40,6 +40,8 @@ i18n.on('change', () => {
 });
 
 interface Props {
+  /** Phone settings: the sidebar surface reads as the session list. */
+  mobile?: boolean;
   display: DisplayPreferences;
   onChange: (patch: Partial<DisplayPreferences>) => void;
   projectVisibility: ProjectVisibility;
@@ -50,6 +52,7 @@ interface Props {
 }
 
 export function GeneralSection({
+  mobile = false,
   display,
   onChange,
   projectVisibility,
@@ -152,6 +155,16 @@ export function GeneralSection({
           label={t`内部事件`}
           description={t`显示队列、模式切换、文件历史和附件。`}
           onChange={(next) => onChange({ showInternalEvents: next })}
+        />
+      </div>
+
+      <h3 className="settings-subhead">{mobile ? t`会话列表` : t`主侧栏`}</h3>
+      <div className="settings-card">
+        <SettingSwitch
+          checked={display.sidebarRuntimeIcons}
+          label={t`显示运行时图标`}
+          description={mobile ? t`关闭后收起图标列。` : t`关闭后隐藏会话行图标。`}
+          onChange={(next) => onChange({ sidebarRuntimeIcons: next })}
         />
       </div>
 

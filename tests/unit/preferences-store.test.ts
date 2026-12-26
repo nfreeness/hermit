@@ -43,7 +43,12 @@ test('migrates legacy appearance and locale into the device store', async () => 
 test('adopts server defaults once per field and never over a local edit', async () => {
   install();
   const store = await loadStore();
-  store.setDisplay({ timeline: 'concise', foldedReplies: 'final', showInternalEvents: false });
+  store.setDisplay({
+    timeline: 'concise',
+    foldedReplies: 'final',
+    showInternalEvents: false,
+    sidebarRuntimeIcons: true,
+  });
   store.adoptServerDefaults({
     appearance: {
       themeFamily: 'clay',
@@ -51,7 +56,7 @@ test('adopts server defaults once per field and never over a local edit', async 
       uiFontSize: 16,
       codeFontSize: 20,
     },
-    display: { timeline: 'detailed', foldedReplies: 'final', showInternalEvents: true },
+    display: { timeline: 'detailed', foldedReplies: 'final', showInternalEvents: true, sidebarRuntimeIcons: true },
     notifications: {
       sound: false,
       system: false,
@@ -94,7 +99,12 @@ test('a write keeps a field another window stored after this one loaded', async 
   const store = await loadStore();
   // The other window knows only the locale; this one has not heard yet.
   storage.setItem(store.DEVICE_PREFS_KEY, JSON.stringify({ version: 1, values: { locale: 'en' } }));
-  store.setDisplay({ timeline: 'detailed', foldedReplies: 'final', showInternalEvents: false });
+  store.setDisplay({
+    timeline: 'detailed',
+    foldedReplies: 'final',
+    showInternalEvents: false,
+    sidebarRuntimeIcons: true,
+  });
 
   const written = JSON.parse(storage.getItem(store.DEVICE_PREFS_KEY) ?? '{}') as {
     values: Record<string, unknown>;
@@ -104,6 +114,7 @@ test('a write keeps a field another window stored after this one loaded', async 
     timeline: 'detailed',
     foldedReplies: 'final',
     showInternalEvents: false,
+    sidebarRuntimeIcons: true,
   });
   assert.equal(store.getDevicePrefsSnapshot().values.locale, 'en');
 });
@@ -139,14 +150,21 @@ test('keeps working in memory when localStorage writes fail', async () => {
 
   // Only fields this window actually holds are protected. A field it never
   // touched still inherits the server default for this session.
-  store.adoptServerDefaults({ display: { timeline: 'detailed', foldedReplies: 'final', showInternalEvents: true } });
+  store.adoptServerDefaults({
+    display: { timeline: 'detailed', foldedReplies: 'final', showInternalEvents: true, sidebarRuntimeIcons: true },
+  });
   assert.equal(store.getDevicePrefsSnapshot().values.display?.timeline, 'detailed');
 });
 
 test('display readiness is true once a display value exists', async () => {
   install();
   const store = await loadStore();
-  store.setDisplay({ timeline: 'detailed', foldedReplies: 'final', showInternalEvents: false });
+  store.setDisplay({
+    timeline: 'detailed',
+    foldedReplies: 'final',
+    showInternalEvents: false,
+    sidebarRuntimeIcons: true,
+  });
   assert.equal(store.isDeviceDisplayReady(), true);
 });
 

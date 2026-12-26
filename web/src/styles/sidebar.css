@@ -1255,10 +1255,21 @@ img.brand-mark {
 .session-card-title {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: var(--text-md);
   font-weight: 500;
   line-height: var(--sidebar-text-line);
+}
+
+.session-card-title .engine-mark {
+  flex: 0 0 auto;
+}
+
+.session-card-title-text {
+  min-width: 0;
+  overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }

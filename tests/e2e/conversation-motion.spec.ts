@@ -746,7 +746,7 @@ async function seedDevice(page: Page, values: Record<string, unknown>): Promise<
 
 async function seedTimeline(page: Page, timeline: 'concise' | 'standard' | 'detailed'): Promise<void> {
   await seedDevice(page, {
-    display: { timeline, foldedReplies: 'final', showInternalEvents: false },
+    display: { timeline, foldedReplies: 'final', showInternalEvents: false, sidebarRuntimeIcons: true },
   });
 }
 
@@ -2526,7 +2526,7 @@ test.describe('waiting feedback screenshots (zh-CN light)', () => {
     await seedDevice(page, {
       locale: 'zh-CN',
       appearance: { themeFamily: 'graphite', themeMode: 'light', uiFontSize: 14, codeFontSize: 12 },
-      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false },
+      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false, sidebarRuntimeIcons: true },
     });
     await installSocket(page, [
       liveSnapshot({
@@ -2552,7 +2552,7 @@ test.describe('waiting feedback screenshots (en dark narrow)', () => {
     await seedDevice(page, {
       locale: 'en',
       appearance: { themeFamily: 'graphite', themeMode: 'dark', uiFontSize: 14, codeFontSize: 12 },
-      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false },
+      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false, sidebarRuntimeIcons: true },
     });
     await installSocket(page, [liveSnapshot({ stage: 'preparing', events: [userEvent()] })]);
     await openSession(page);
@@ -2571,7 +2571,7 @@ test.describe('waiting feedback screenshots (zh-TW light)', () => {
     await seedDevice(page, {
       locale: 'zh-TW',
       appearance: { themeFamily: 'graphite', themeMode: 'light', uiFontSize: 14, codeFontSize: 12 },
-      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false },
+      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false, sidebarRuntimeIcons: true },
     });
     await installSocket(page, [liveSnapshot({ stage: 'starting', events: [userEvent()] })]);
     await openSession(page);

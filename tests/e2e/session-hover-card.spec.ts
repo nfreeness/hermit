@@ -161,10 +161,12 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await pausedRow.hover();
   await expect(card).toBeVisible();
   await expect(card).toHaveAttribute('role', 'tooltip');
-  await expect(card.locator('.session-card-title')).toHaveText(TITLES.group);
-  await expect(card.locator('.session-card-title')).toHaveCSS('white-space', 'nowrap');
-  await expect(card.locator('.session-card-title')).toHaveCSS('text-overflow', 'ellipsis');
-  await expect(card.locator('.session-card-title')).toHaveCSS('overflow', 'hidden');
+  await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.group);
+  await expect(card.locator('.session-card-title .engine-mark')).toBeVisible();
+  await expect(card.locator('.session-card-title .engine-mark path')).toHaveAttribute('fill', '#D97757');
+  await expect(card.locator('.session-card-title-text')).toHaveCSS('white-space', 'nowrap');
+  await expect(card.locator('.session-card-title-text')).toHaveCSS('text-overflow', 'ellipsis');
+  await expect(card.locator('.session-card-title-text')).toHaveCSS('overflow', 'hidden');
   await expect(card.locator('.session-card-project')).toHaveText('Hermit');
   await expect(card.locator('.session-card-project')).not.toContainText('/');
   await expect(card.locator('.session-card-time')).not.toBeEmpty();
@@ -201,16 +203,16 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await page.screenshot({ path: path.join(artifacts, 'session-card-light.png') });
 
   await activeRow.hover();
-  await expect(card.locator('.session-card-title')).toHaveText(TITLES.noTool);
+  await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.noTool);
   await expect(card.locator('.session-card-status')).toHaveText('运行中 · 另有 1 个后台任务');
 
   await idleRow.hover();
-  await expect(card.locator('.session-card-title')).toHaveText(TITLES.short);
+  await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.short);
   await expect(card.locator('.session-card-body')).toHaveText('这是一条很短的回答。');
   await expect(card.locator('.session-card-status')).toHaveText('空闲');
 
   await endedRow.hover();
-  await expect(card.locator('.session-card-title')).toHaveText(TITLES.duplicate);
+  await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.duplicate);
   await expect(card.locator('.session-card-status')).toHaveText('运行中 · 等待 1 个后台任务');
 
   // The keeper's terminal settles: the ended run drops back to idle.
@@ -300,7 +302,7 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await expect(page.locator('.ui-hover-card .session-card-status')).toHaveText(
     'Running · waiting on 1 background task',
   );
-  await expect(page.locator('.ui-hover-card .session-card-title')).toHaveText(TITLES.group);
+  await expect(page.locator('.ui-hover-card .session-card-title-text')).toHaveText(TITLES.group);
 
   // Right-clicking the row opens its menu and dismisses the card immediately;
   // closing the menu must not reopen it while the pointer stays over the row.
@@ -314,6 +316,64 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await expect(page.locator('.ui-hover-card')).toHaveCount(0);
 
   expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+});
+
+test('hiding sidebar runtime icons collapses the row and keeps the brand mark in the hover card', async ({ page }) => {
+  await page.goto(`/?token=${encodeURIComponent(token)}`);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await setDevicePrefs(page, {
+    display: {
+      timeline: 'standard',
+      foldedReplies: 'final',
+      showInternalEvents: false,
+      sidebarRuntimeIcons: false,
+    },
+  });
+  await page.reload();
+  await revealTargets(page);
+
+  const target = row(page, SESSION_IDS.group);
+  await expect(target.locator('.session-engine-slot')).toHaveCount(0);
+  await target.hover();
+  const card = page.locator('.ui-hover-card');
+  await expect(card).toBeVisible();
+  await expect(card.locator('.session-card-title .engine-mark')).toBeVisible();
+  await expect(card.locator('.session-card-title .engine-mark path')).toHaveAttribute('fill', '#D97757');
+  await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.group);
+  await page.screenshot({ path: path.join(artifacts, 'session-card-brand-mark.png') });
+});
+
+test('general settings switch hides sidebar runtime icons', async ({ page }) => {
+  await page.goto(`/?token=${encodeURIComponent(token)}`);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.settings-nav-item').filter({ hasText: '通用' }).click();
+  await expect(page.locator('.settings-subhead').filter({ hasText: '主侧栏' })).toBeVisible();
+
+  const toggle = page.getByRole('switch', { name: '显示运行时图标' });
+  await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  await page.screenshot({ path: path.join(artifacts, 'settings-sidebar-runtime-icons.png') });
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-checked', 'false');
+  await expect
+    .poll(() =>
+      page.evaluate((key) => {
+        try {
+          const parsed = JSON.parse(localStorage.getItem(key) ?? 'null') as {
+            values?: { display?: { sidebarRuntimeIcons?: boolean } };
+          } | null;
+          return parsed?.values?.display?.sidebarRuntimeIcons;
+        } catch {
+          return undefined;
+        }
+      }, DEVICE_PREFS_KEY),
+    )
+    .toBe(false);
+
+  await page.locator('.app-rail button[aria-label="会话"]').click();
+  await revealTargets(page);
+  await expect(row(page, SESSION_IDS.group).locator('.session-engine-slot')).toHaveCount(0);
+  await page.screenshot({ path: path.join(artifacts, 'sidebar-runtime-icons-hidden.png') });
 });
 
 test('phone rows show the running signal without a hover card', async () => {

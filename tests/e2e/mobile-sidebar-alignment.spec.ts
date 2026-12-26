@@ -1,5 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { test, expect, type Locator, type Page } from '@playwright/test';
 import { readToken } from './token';
+
+const artifacts = path.join(process.cwd(), 'artifacts');
+fs.mkdirSync(artifacts, { recursive: true });
 
 /**
  * A phone can report `(hover: hover)` while its primary pointer is still
@@ -47,6 +52,58 @@ function css(locator: Locator, property: string) {
 function right(locator: Locator) {
   return locator.evaluate((element) => element.getBoundingClientRect().right);
 }
+
+test('hiding runtime icons collapses the phone icon column', async ({ page }) => {
+  await openApp(page);
+  await page.evaluate(() => {
+    localStorage.setItem(
+      'hermit.prefs.v1',
+      JSON.stringify({
+        version: 1,
+        revision: Date.now(),
+        source: 'e2e',
+        values: {
+          display: {
+            timeline: 'standard',
+            foldedReplies: 'final',
+            showInternalEvents: false,
+            sidebarRuntimeIcons: false,
+          },
+        },
+      }),
+    );
+  });
+  await page.reload();
+  await expandProjects(page);
+
+  const row = page.locator('.project-sessions .session-row').first();
+  await expect(row.locator('.session-mark')).toHaveCount(0);
+  const measure = await row.evaluate((element) => {
+    const title = element.querySelector('.session-title-text')?.getBoundingClientRect();
+    const preview = element.querySelector('.session-preview')?.getBoundingClientRect();
+    if (!title || !preview) return null;
+    const style = getComputedStyle(element);
+    return {
+      titleLeft: title.left,
+      previewLeft: preview.left,
+      contentLeft:
+        element.getBoundingClientRect().left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth),
+    };
+  });
+  if (!measure) throw new Error('phone row has no title or preview');
+  expect(Math.abs(measure.titleLeft - measure.previewLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(measure.titleLeft - measure.contentLeft)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: path.join(artifacts, 'mobile-session-list-icons-hidden.png') });
+});
+
+test('phone settings names the icon switch under the session list', async ({ page }) => {
+  await openApp(page);
+  await page.locator('.mobile-tab').filter({ hasText: '设置' }).click();
+  await page.locator('.mobile-settings-row').filter({ hasText: '通用' }).click();
+  await expect(page.locator('.settings-subhead').filter({ hasText: '会话列表' })).toBeVisible();
+  await expect(page.getByRole('switch', { name: '显示运行时图标' })).toHaveAttribute('aria-checked', 'true');
+  await page.screenshot({ path: path.join(artifacts, 'mobile-settings-session-list.png') });
+});
 
 test('hovering a phone row keeps the desktop action strip out of the layout', async ({ page }) => {
   await openApp(page);

@@ -1695,12 +1695,19 @@ export interface DisplayPreferences {
    * Off by default: they are not part of the conversation.
    */
   showInternalEvents: boolean;
+  /**
+   * Show each runtime's mark before session titles in the sidebar / phone
+   * session list. Off collapses the icon column; the hover card still shows
+   * the brand mark.
+   */
+  sidebarRuntimeIcons: boolean;
 }
 
 export const DEFAULT_DISPLAY: DisplayPreferences = {
   timeline: 'standard',
   foldedReplies: 'final',
   showInternalEvents: false,
+  sidebarRuntimeIcons: true,
 };
 
 export interface NotificationPreferences {
@@ -1772,6 +1779,8 @@ export function normalizeDisplay(value: unknown): DisplayPreferences {
     foldedReplies: raw.foldedReplies === 'all' ? 'all' : DEFAULT_DISPLAY.foldedReplies,
     showInternalEvents:
       typeof raw.showInternalEvents === 'boolean' ? raw.showInternalEvents : DEFAULT_DISPLAY.showInternalEvents,
+    sidebarRuntimeIcons:
+      typeof raw.sidebarRuntimeIcons === 'boolean' ? raw.sidebarRuntimeIcons : DEFAULT_DISPLAY.sidebarRuntimeIcons,
   };
 }
 

@@ -1535,6 +1535,7 @@ msgstr "中間內容未保留"
 msgid "临时诊断模式：剩余 {0}"
 msgstr "臨時診斷模式：剩餘 {0}"
 
+#: src/components/settings/GeneralSection.tsx
 #: src/shortcuts/registry.ts
 msgid "主侧栏"
 msgstr "主側邊欄"
@@ -1850,6 +1851,10 @@ msgstr "工作階段內容會保留，完成後就能在這裡繼續輸入。"
 #: src/i18n/server-errors.ts
 msgid "会话内容正在写入，请重试"
 msgstr "工作階段內容正在寫入，請重試"
+
+#: src/components/settings/GeneralSection.tsx
+msgid "会话列表"
+msgstr "工作階段清單"
 
 #: src/components/ModelSelector.tsx
 msgid "会话创建时未记录提示词，后续按内置默认运行"
@@ -2507,6 +2512,10 @@ msgstr "關閉後只顯示手動新增的專案。"
 msgid "关闭后支持自适应思考的模型不再自动思考"
 msgstr "關閉後，支援自適應思考的模型不再自動思考"
 
+#: src/components/settings/GeneralSection.tsx
+msgid "关闭后收起图标列。"
+msgstr "關閉後收起圖示欄。"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "关闭后终端标签保持自动生成的标题"
 msgstr "關閉後終端機分頁保持自動產生的標題"
@@ -2514,6 +2523,10 @@ msgstr "關閉後終端機分頁保持自動產生的標題"
 #: src/components/settings/claude-code/schema.ts
 msgid "关闭后长对话不再在空闲时自动压缩"
 msgstr "關閉後長對話不再於閒置時自動壓縮"
+
+#: src/components/settings/GeneralSection.tsx
+msgid "关闭后隐藏会话行图标。"
+msgstr "關閉後隱藏工作階段列圖示。"
 
 #: src/components/message/blocks.tsx
 msgid "关闭小结"
@@ -6161,6 +6174,10 @@ msgstr "顯示自動發現的專案"
 #: src/components/settings/claude-code/schema.ts
 msgid "显示轮次耗时"
 msgstr "顯示輪次耗時"
+
+#: src/components/settings/GeneralSection.tsx
+msgid "显示运行时图标"
+msgstr "顯示執行階段圖示"
 
 #: src/components/settings/GeneralSection.tsx
 msgid "显示队列、模式切换、文件历史和附件。"

@@ -13,6 +13,7 @@ interface DisplayPreferences {
   timeline: 'concise' | 'standard' | 'detailed';
   foldedReplies: 'all' | 'final';
   showInternalEvents: boolean;
+  sidebarRuntimeIcons: boolean;
 }
 
 /** Merges the display field into whatever this page already holds. */
@@ -21,6 +22,7 @@ async function seedDisplay(page: Page, compact: boolean): Promise<void> {
     timeline: compact ? 'standard' : 'detailed',
     foldedReplies: 'final',
     showInternalEvents: false,
+    sidebarRuntimeIcons: true,
   };
   await page.addInitScript(
     ({ key, display }) => {
@@ -62,6 +64,7 @@ export async function setCompact(page: Page, compact: boolean): Promise<void> {
     timeline: compact ? 'standard' : 'detailed',
     foldedReplies: 'final',
     showInternalEvents: false,
+    sidebarRuntimeIcons: true,
   };
   await page.evaluate(
     ({ key, display }) => {

@@ -1,10 +1,12 @@
-import type { SessionActivity } from '@hermit/protocol';
+import type { AgentBackend, SessionActivity } from '@hermit/protocol';
 import { FolderIcon } from '../Icons';
+import { EngineMark } from '../EngineMark';
 import { formatRelativeTime } from '../../utils/time';
 import { sessionCardBody, type SessionCardStatus } from './sessionCard';
 
 interface Props {
   title: string;
+  backend?: AgentBackend | null;
   projectName: string;
   updatedAt: string;
   status: SessionCardStatus;
@@ -18,12 +20,15 @@ interface Props {
  * reply/step, then the project name only (never the path) and the current
  * status. The row itself stays one line; the card carries the detail.
  */
-export function SessionHoverCard({ title, projectName, updatedAt, status, preview, activity }: Props) {
+export function SessionHoverCard({ title, backend, projectName, updatedAt, status, preview, activity }: Props) {
   const body = sessionCardBody({ preview, activity });
   return (
     <div className="session-card">
       <div className="session-card-head">
-        <div className="session-card-title">{title}</div>
+        <div className="session-card-title">
+          <EngineMark backend={backend} size={14} variant="brand" />
+          <span className="session-card-title-text">{title}</span>
+        </div>
         <div className="session-card-time">{formatRelativeTime(updatedAt)}</div>
       </div>
       {body ? <div className={`session-card-body${body.live ? ' live' : ''}`}>{body.text}</div> : null}
