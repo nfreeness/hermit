@@ -1376,6 +1376,10 @@ test('T26: tail diagnostics expose the hard budgets and new counters', () => {
 
 test('a bounded projection failure does not trigger a full-parse fallback', async () => {
   await freshCorpus();
+  // A recent config write is replayed by the macOS watcher after the watch
+  // starts; keep any visibility refresh from queuing background passes that
+  // would parse the file behind this measurement.
+  __setTailPassPausedForTests(true);
   writeConfig();
   startReadModel({ notifySessionsChanged: () => {} });
   await waitReady();
@@ -1448,6 +1452,8 @@ test('a bounded projection failure does not trigger a full-parse fallback', asyn
         parserVersion: parserVersionFor('claude-code'),
         summary: summary(id),
         substantive: true,
+        // Fresh units keep a replayed config refresh from queuing a text pass.
+        units: [],
       },
     ]);
     const before = readModelTailDiagnostics().metrics;
@@ -1460,6 +1466,7 @@ test('a bounded projection failure does not trigger a full-parse fallback', asyn
     assert.equal(after.boundedFallbacks, before.boundedFallbacks);
     assert.equal(getSnapshot().sessions.get(id)?.tail, undefined);
   } finally {
+    __setTailPassPausedForTests(false);
     await shutdownReadModel();
   }
 });
