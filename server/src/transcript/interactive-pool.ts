@@ -154,6 +154,7 @@ interface JobRequest {
   emptyBase?: ParsedDetailBase | null;
   includeSubagents?: boolean;
   turnDurations?: RecordedTurnDurations;
+  displayTitle?: string;
   etag?: string;
   line?: number;
   agentId?: string;
@@ -1203,6 +1204,7 @@ export class InteractivePool {
     emptyBase?: ParsedDetailBase | null;
     includeSubagents?: boolean;
     turnDurations?: RecordedTurnDurations;
+    displayTitle?: string;
     /**
      * Request-start file/subagent evidence. Production callers capture this
      * asynchronously and pass it so the main thread never stats synchronously
@@ -1228,6 +1230,7 @@ export class InteractivePool {
       subagentsDigest,
       snapshot: input.snapshot,
       turnDurations: turnDurationsDigest(input.turnDurations),
+      displayTitle: input.displayTitle ?? null,
     });
     return this.request<DetailPipelineResponse | null>(
       {
@@ -1240,6 +1243,7 @@ export class InteractivePool {
         emptyBase: input.emptyBase,
         includeSubagents: input.includeSubagents === true,
         ...(input.turnDurations ? { turnDurations: input.turnDurations } : {}),
+        ...(input.displayTitle !== undefined ? { displayTitle: input.displayTitle } : {}),
       },
       { dedupeKey, signal: input.signal },
     );
@@ -1429,6 +1433,7 @@ export class InteractivePool {
       emptyBase?: ParsedDetailBase | null;
       includeSubagents?: boolean;
       turnDurations?: RecordedTurnDurations;
+      displayTitle?: string;
       etag?: string;
       signal?: AbortSignal;
     },
@@ -1449,6 +1454,7 @@ export class InteractivePool {
           emptyBase: input.emptyBase,
           includeSubagents: input.includeSubagents === true,
           ...(input.turnDurations ? { turnDurations: input.turnDurations } : {}),
+          ...(input.displayTitle !== undefined ? { displayTitle: input.displayTitle } : {}),
           ...(input.etag !== undefined ? { etag: input.etag } : {}),
         },
         { signal: input.signal, stream: handlers },

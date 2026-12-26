@@ -26,6 +26,8 @@ export interface DetailEtagInput {
   includeSubagents?: boolean;
   /** Hermit-recorded worked time overlaid on the turns; part of the projection version. */
   turnDurations?: RecordedTurnDurations;
+  /** Codex display title overlay applied by the worker (part of the body). */
+  displayTitle?: string;
 }
 
 /** File/directory evidence captured at one point in time. */
@@ -141,6 +143,7 @@ export function detailEtagFromSnapshot(input: DetailEtagInput, snapshot: DetailE
     input.includeSubagents === true,
     snapshot.subagentsVersion,
     turnDurationsDigest(input.turnDurations),
+    input.displayTitle ?? null,
   ]);
   return `W/"${createHash('sha1').update(fingerprint).digest('base64url')}"`;
 }

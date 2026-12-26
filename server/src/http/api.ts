@@ -179,6 +179,8 @@ import { costsRouter } from '../costs/router.js';
 import { usageRouter } from '../usage/router.js';
 import { searchSessions } from '../search/session-index.js';
 import {
+  applySessionTitle,
+  attachSessionTitleKey,
   captureSessionContentOrder,
   clearModelTail,
   indexHeader,
@@ -188,6 +190,8 @@ import {
   readModelStatus,
   storeModelTailMeta,
 } from '../read-model/index.js';
+import { resolveCodexTitleForSession } from '../codex/rollout/display-title.js';
+import { refreshCodexNames } from '../codex/rollout/names.js';
 import { projectGroupPathsAsync } from '../read-model/model.js';
 import { currentDetailEpoch, fetchSessionTail } from '../transcript/tail-service.js';
 import { normalizeTailWindowRequest } from '../transcript/tail-window.js';
@@ -689,6 +693,52 @@ export function apiRouter(deps: ApiDeps): Router {
       return false;
     }
     return true;
+  };
+
+  const notifySessionMetadataChanged = (ids: string[]): void => {
+    try {
+      deps.notifySessionsChanged(ids, { reparse: false });
+    } catch (error) {
+      diagnosticsLog.warn('session_metadata_notify_failed', {
+        sessionIds: ids,
+        error: errorMessage(error),
+      });
+    }
+  };
+
+  /** Per-session FIFO for native rename write-through and its follow-up work. */
+  const sessionRenameQueues = new Map<string, Promise<void>>();
+  const enqueueSessionRename = <T>(sessionId: string, task: () => Promise<T>): Promise<T> => {
+    const previous = sessionRenameQueues.get(sessionId) ?? Promise.resolve();
+    const run = previous.then(task);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    sessionRenameQueues.set(sessionId, tail);
+    void tail.then(() => {
+      if (sessionRenameQueues.get(sessionId) === tail) sessionRenameQueues.delete(sessionId);
+    });
+    return run;
+  };
+
+  /**
+   * Display title for a Codex pool detail request. The worker already carries
+   * the rollout fallback, so return undefined when there is no override/name;
+   * clearing an override broadcasts metadata without scheduling a reparse.
+   */
+  const codexPoolDisplayTitle = (sessionId: string): string | undefined => {
+    try {
+      const resolved = resolveCodexTitleForSession(sessionId, '');
+      if (resolved.cleared) notifySessionMetadataChanged([sessionId]);
+      return resolved.title || undefined;
+    } catch (error) {
+      diagnosticsLog.warn('session_title_resolve_failed', {
+        sessionId,
+        error: errorMessage(error),
+      });
+      return undefined;
+    }
   };
 
   const ACTION_ERROR_STATUS: Partial<Record<ServerErrorCode, number>> = {
@@ -3045,6 +3095,7 @@ export function apiRouter(deps: ApiDeps): Router {
         const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
         const turnDurations = readTurnDurations(id);
         const includeSubagents = backend === 'claude-code';
+        const displayTitle = backend === 'codex' ? codexPoolDisplayTitle(id) : undefined;
         const versionInputs = await captureDetailEtagSnapshotAsync({
           sessionId: id,
           file,
@@ -3059,6 +3110,7 @@ export function apiRouter(deps: ApiDeps): Router {
           query: {},
           includeSubagents,
           turnDurations,
+          ...(displayTitle !== undefined ? { displayTitle } : {}),
           versionInputs: {
             fileIdentity: versionInputs.fileVersion,
             subagentsDigest: versionInputs.subagentsVersion,
@@ -3279,6 +3331,7 @@ export function apiRouter(deps: ApiDeps): Router {
       // One authoritative read for this request: the pre-parse ETag check and
       // the worker payload (and its final ETag) share this same map.
       const turnDurations = readTurnDurations(id);
+      const displayTitle = backend === 'codex' ? codexPoolDisplayTitle(id) : undefined;
       const explicitTailFallback = req.query.tail === '1';
       const query = {
         after: typeof req.query.after === 'string' && req.query.after ? req.query.after : null,
@@ -3313,6 +3366,7 @@ export function apiRouter(deps: ApiDeps): Router {
         emptyBase: originNotListed ? { summary: origin, items: [], turns: [] } : undefined,
         includeSubagents: !originNotListed && backend === 'claude-code',
         turnDurations,
+        ...(displayTitle !== undefined ? { displayTitle } : {}),
         signal: abort.signal,
       };
       try {
@@ -4028,24 +4082,99 @@ export function apiRouter(deps: ApiDeps): Router {
     }),
   );
 
-  router.patch('/sessions/:id', async (req, res) => {
+  router.patch('/sessions/:id', (req, res) => {
+    const id = req.params.id;
     const title = typeof req.body?.title === 'string' ? req.body.title : '';
     if (!title.trim()) return sendError(res, 400, 'session_title_required', '标题不能为空');
-    if (!(await guardWritable(res, req.params.id))) return;
-    try {
-      const result = await renameSessionAction(req.params.id, title, actionDepsFor(req, res));
-      deps.notifySessionsChanged([req.params.id]);
-      res.json({
-        ok: true,
-        sessionId: result.sessionId,
-        projectPath: result.projectPath,
-        title: title.trim(),
+    const task = enqueueSessionRename(id, async () => {
+      if (!(await guardWritable(res, id))) return;
+      try {
+        const result = await renameSessionAction(id, title, actionDepsFor(req, res));
+        const applied = applySessionTitle(id, result.title, result.backend);
+        if (applied) notifySessionMetadataChanged([id]);
+        else {
+          try {
+            deps.notifySessionsChanged([id]);
+          } catch (error) {
+            diagnosticsLog.warn('session_rename_notify_failed', {
+              sessionId: id,
+              backend: result.backend,
+              error: errorMessage(error),
+            });
+          }
+        }
+        if (applied) {
+          try {
+            if (applied.file) {
+              const info = await stat(applied.file);
+              if (!attachSessionTitleKey(id, applied.token, { mtimeMs: info.mtimeMs, size: info.size })) {
+                diagnosticsLog.info('session_rename_stat_stale', {
+                  sessionId: id,
+                  backend: result.backend,
+                  result: 'stale_token',
+                });
+              }
+            } else {
+              diagnosticsLog.warn('session_rename_stat_target_missing', {
+                sessionId: id,
+                backend: result.backend,
+                result: 'missing_target',
+              });
+            }
+          } catch (error) {
+            diagnosticsLog.warn('session_rename_stat_failed', {
+              sessionId: id,
+              backend: result.backend,
+              result: 'stat_failed',
+              error: errorMessage(error),
+            });
+          }
+        }
+        if (result.backend === 'codex') {
+          try {
+            await refreshCodexNames({ force: true });
+          } catch (error) {
+            diagnosticsLog.warn('session_rename_codex_refresh_failed', {
+              sessionId: id,
+              backend: result.backend,
+              result: 'refresh_failed',
+              error: errorMessage(error),
+            });
+          }
+        }
+        diagnosticsLog.info('session_rename', {
+          sessionId: id,
+          backend: result.backend,
+          result: 'ok',
+          applied: applied !== null,
+        });
+        res.json({
+          ok: true,
+          sessionId: result.sessionId,
+          projectPath: result.projectPath,
+          title: result.title,
+        });
+      } catch (error) {
+        diagnosticsLog.warn('session_rename', {
+          sessionId: id,
+          backend: backendOfSession(id) ?? 'unknown',
+          result: 'failed',
+          ...(error instanceof CodedError ? { code: error.code } : {}),
+        });
+        if (await sendSessionActionError(res, error, id)) return;
+        if (sendInteractiveError(res, error)) return;
+        sendError(res, 400, error instanceof CodedError ? error.code : 'session_rename_failed', errorMessage(error));
+      }
+    });
+    void task.catch((error: unknown) => {
+      if (res.headersSent || res.writableEnded) return;
+      diagnosticsLog.warn('session_rename', {
+        sessionId: id,
+        backend: backendOfSession(id) ?? 'unknown',
+        result: 'failed',
       });
-    } catch (error) {
-      if (await sendSessionActionError(res, error, req.params.id)) return;
-      if (sendInteractiveError(res, error)) return;
-      sendError(res, 400, error instanceof CodedError ? error.code : 'session_rename_failed', errorMessage(error));
-    }
+      sendError(res, 500, 'session_rename_failed', errorMessage(error));
+    });
   });
 
   router.delete(

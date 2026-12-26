@@ -86,6 +86,11 @@ export interface InteractiveJobMessage {
   includeSubagents?: boolean;
   /** Hermit-recorded worked time, read once on the main thread. */
   turnDurations?: RecordedTurnDurations;
+  /**
+   * Display title computed on the main thread from the Codex name overlay;
+   * written into the response summary without changing items/turns.
+   */
+  displayTitle?: string;
   /** Precomputed conditional-request ETag from the request path. */
   etag?: string;
   line?: number;
@@ -393,6 +398,11 @@ function resumedTimesFor(
   return needsResumes && message.file ? withFile(message.file, () => sessionResumeTimes(message.sessionId)) : undefined;
 }
 
+function withDisplayTitle(base: ParsedDetailBase, displayTitle: string | undefined): ParsedDetailBase {
+  if (displayTitle === undefined) return base;
+  return { ...base, summary: { ...base.summary, title: displayTitle } };
+}
+
 /** Build the detail payload; compact indexes never materialize the full list. */
 async function buildDetailPayload(
   message: InteractiveJobMessage,
@@ -405,7 +415,8 @@ async function buildDetailPayload(
     return turns === base.turns ? base : { ...base, turns };
   };
   if (message.emptyBase) {
-    return buildDetailResponse(overlay(message.emptyBase), message.snapshot ?? emptySnapshot(), message.query ?? {});
+    const base = withDisplayTitle(message.emptyBase, message.displayTitle);
+    return buildDetailResponse(overlay(base), message.snapshot ?? emptySnapshot(), message.query ?? {});
   }
   const file = message.file;
   if (!file) return null;
@@ -413,7 +424,7 @@ async function buildDetailPayload(
     const base = parseCodexBase(file, message.sessionId);
     if (!base) return null;
     if (token.canceled) throw new CooperativeParseCanceledError();
-    const enriched = overlay(applySubagentEnrichment(message, base));
+    const enriched = withDisplayTitle(overlay(applySubagentEnrichment(message, base)), message.displayTitle);
     return buildDetailResponse(
       enriched,
       message.snapshot ?? emptySnapshot(),
@@ -760,6 +771,7 @@ async function buildDetailWithSnapshot(
     emptyBase: message.emptyBase,
     includeSubagents: message.includeSubagents,
     turnDurations: message.turnDurations,
+    displayTitle: message.displayTitle,
   };
   for (let attempt = 0; attempt < DETAIL_SNAPSHOT_ATTEMPTS; attempt += 1) {
     const before = captureDetailEtagSnapshot(etagInput);

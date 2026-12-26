@@ -124,6 +124,8 @@ test('Codex 改名走 thread/name/set，删除走 thread/delete', async () => {
 
   const renamed = await renameSessionAction('codex-session', '  新标题  ', { codexRequest });
   assert.equal(renamed.projectPath, '/work/codex');
+  assert.equal(renamed.title, '新标题');
+  assert.equal(renamed.backend, 'codex');
   assert.deepEqual(calls[0], {
     method: 'thread/name/set',
     params: { threadId: 'codex-session', name: '新标题' },
@@ -137,6 +139,19 @@ test('Codex 改名走 thread/name/set，删除走 thread/delete', async () => {
     params: { threadId: 'codex-session' },
     cwd: '/work/codex',
   });
+});
+
+test('rename returns the trimmed and bounded title actually written', async () => {
+  const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
+  const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {
+    calls.push(request);
+  };
+  const long = '标'.repeat(240);
+  const renamed = await renameSessionAction('codex-session', `   ${long}   `, { codexRequest });
+  assert.equal(renamed.title, '标'.repeat(200));
+  assert.equal(renamed.backend, 'codex');
+  assert.equal(calls[0]?.method, 'thread/name/set');
+  assert.equal(calls[0]?.params.name, '标'.repeat(200));
 });
 
 test('删除无法解析的会话时用起点记录里的目录走原生删除', async () => {

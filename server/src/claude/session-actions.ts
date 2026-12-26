@@ -24,6 +24,11 @@ interface SessionMutationResult {
   systemPromptWarning?: 'binding_write_failed';
 }
 
+export interface SessionRenameResult extends SessionMutationResult {
+  title: string;
+  backend: AgentBackend;
+}
+
 /** 会话操作的注入点；生产路径省略，测试传入假的 app-server 请求。 */
 export interface SessionActionDeps {
   codexRequest?: CodexOneShotRunner;
@@ -79,7 +84,7 @@ export async function renameSessionAction(
   sessionId: string,
   title: string,
   deps: SessionActionDeps = {},
-): Promise<SessionMutationResult> {
+): Promise<SessionRenameResult> {
   const { summary, backend } = await resolveSession(sessionId, 'rename', deps);
   const trimmed = title.trim().slice(0, 200);
   if (!trimmed) throw new Error('标题不能为空');
@@ -95,7 +100,7 @@ export async function renameSessionAction(
     await renameSession(sessionId, trimmed, { dir: summary.projectPath });
   }
   invalidateSession(sessionId);
-  return { ok: true, sessionId, projectPath: summary.projectPath };
+  return { ok: true, sessionId, projectPath: summary.projectPath, title: trimmed, backend };
 }
 
 const FORK_TITLE_PREFIX = '[Fork] ';

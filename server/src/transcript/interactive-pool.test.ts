@@ -437,6 +437,7 @@ parentPort.on('message', (m) => {
       file: m.file ?? null,
       backend: m.backend ?? null,
       snapshotPinned: m.snapshot?.state?.pinnedAt ?? null,
+      displayTitle: m.displayTitle ?? null,
       count,
       summary: {
         id: m.sessionId,
@@ -631,6 +632,45 @@ test('detail dedupe keys include the recorded duration digest', async () => {
       (emptyRecord as unknown as { count: number }).count,
       (nonEmptyRecord as unknown as { count: number }).count,
       'empty and non-empty records never share a job',
+    );
+  } finally {
+    await pool.close();
+  }
+});
+
+test('detail dedupe keys include displayTitle and forward it to the worker', async () => {
+  const pool = new InteractivePool({ workerCount: 1, route: () => 0, workerModule: fakeWorkerModule('title-worker') });
+  try {
+    const base = {
+      sessionId: 'meta-title',
+      file: '/title.jsonl',
+      backend: 'codex',
+      snapshot: snapshot(),
+    };
+    const [first, second] = await Promise.all([
+      pool.detail({ ...base, displayTitle: '覆盖标题一' }),
+      pool.detail({ ...base, displayTitle: '覆盖标题二' }),
+    ]);
+    const firstValue = first as unknown as { count: number; displayTitle: string | null };
+    const secondValue = second as unknown as { count: number; displayTitle: string | null };
+    assert.equal(firstValue.displayTitle, '覆盖标题一');
+    assert.equal(secondValue.displayTitle, '覆盖标题二');
+    assert.notEqual(firstValue.count, secondValue.count, 'a different displayTitle never shares one job');
+
+    const [sameA, sameB] = await Promise.all([
+      pool.detail({ ...base, displayTitle: '同名标题' }),
+      pool.detail({ ...base, displayTitle: '同名标题' }),
+    ]);
+    assert.equal((sameA as unknown as { count: number }).count, (sameB as unknown as { count: number }).count);
+
+    const [absent, explicitUndefined] = await Promise.all([
+      pool.detail(base),
+      pool.detail({ ...base, displayTitle: undefined }),
+    ]);
+    assert.equal(
+      (absent as unknown as { count: number }).count,
+      (explicitUndefined as unknown as { count: number }).count,
+      'an omitted and an undefined displayTitle are the same projection',
     );
   } finally {
     await pool.close();

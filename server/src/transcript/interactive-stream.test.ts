@@ -61,6 +61,73 @@ function writeSession(id: string, turns: number): string {
   return file;
 }
 
+function writeCodexSession(id: string, text: string): string {
+  const file = path.join(root, `${id}.jsonl`);
+  const t0 = '2026-01-02T03:04:05.000Z';
+  const t1 = '2026-01-02T03:04:06.000Z';
+  const t2 = '2026-01-02T03:04:07.000Z';
+  const t3 = '2026-01-02T03:04:08.000Z';
+  const rows = [
+    {
+      timestamp: t0,
+      type: 'session_meta',
+      payload: {
+        id,
+        cwd: '/work/codex-stream',
+        timestamp: t0,
+        cli_version: '0.172.0',
+        originator: 'cli',
+        model_provider: 'provider',
+        base_instructions: { text: 'be helpful' },
+      },
+    },
+    {
+      timestamp: t1,
+      type: 'turn_context',
+      payload: {
+        turn_id: 'turn-1',
+        cwd: '/work/codex-stream',
+        model: 'gpt-test',
+        approval_policy: 'on-request',
+        sandbox_policy: { mode: 'workspace-write' },
+        collaboration_mode: { settings: { reasoning_effort: 'medium' } },
+      },
+    },
+    {
+      timestamp: t1,
+      type: 'event_msg',
+      payload: { type: 'task_started', turn_id: 'turn-1', started_at: 1767323046, model_context_window: 200_000 },
+    },
+    {
+      timestamp: t2,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: id,
+        turn_id: 'turn-1',
+        item: { type: 'UserMessage', id: 'item-user', content: [{ type: 'text', text }] },
+      },
+    },
+    {
+      timestamp: t3,
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        thread_id: id,
+        turn_id: 'turn-1',
+        item: { type: 'AgentMessage', id: 'item-agent', text: '好的' },
+      },
+    },
+    {
+      timestamp: t3,
+      type: 'event_msg',
+      payload: { type: 'task_complete', turn_id: 'turn-1', last_agent_message: '好的', duration_ms: 10 },
+    },
+  ];
+  writeFileSync(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  return file;
+}
+
 async function withBudget<T>(bytes: string, run: () => Promise<T>): Promise<T> {
   const previous = process.env.DETAIL_CACHE_BYTES;
   const prevWorkers = process.env.HERMIT_INTERACTIVE_WORKERS;
@@ -177,6 +244,68 @@ test('recorded durations overlay both compact and full paths and stream with a m
   } finally {
     await fullPool.close();
     await compactPool.close();
+  }
+});
+
+test('Codex detail and streams apply displayTitle without touching items or turns', async () => {
+  const id = 'codex-display-title';
+  const file = writeCodexSession(id, 'codex base title');
+  const pool = await withBudget(
+    String(64 * 1024 * 1024),
+    async () => new InteractivePool({ workerCount: 1, idleMs: 1000 }),
+  );
+  try {
+    const base = { sessionId: id, file, backend: 'codex', snapshot: snapshot() };
+    const plain = (await pool.detail({ ...base, query: {} })) as SessionDetail;
+    assert.equal(plain.summary.title, 'codex base title');
+    const titledInput = { ...base, displayTitle: '覆盖后的标题' };
+    const overridden = (await pool.detail({ ...titledInput, query: {} })) as SessionDetail;
+    assert.equal(overridden.summary.title, '覆盖后的标题');
+    assert.deepEqual(overridden.items, plain.items);
+    assert.deepEqual(overridden.turns, plain.turns);
+    assert.notEqual(detailEtagFor(titledInput), detailEtagFor(base));
+
+    let meta: { etag: string } | null = null;
+    const chunks: Buffer[] = [];
+    await pool.detailStream(titledInput, {
+      onMeta: async (value) => {
+        meta = value;
+        return { gzip: false };
+      },
+      onChunk: async (chunk) => {
+        chunks.push(Buffer.from(chunk));
+      },
+    });
+    assert.ok(meta);
+    assert.equal((meta! as { etag: string }).etag, detailEtagFor(titledInput));
+    const streamed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as SessionDetail;
+    assert.equal(streamed.summary.title, '覆盖后的标题');
+    assert.deepEqual(streamed.items, plain.items);
+
+    const gzipChunks: Buffer[] = [];
+    await pool.detailStream(titledInput, {
+      onMeta: async () => ({ gzip: true }),
+      onChunk: async (chunk) => {
+        gzipChunks.push(Buffer.from(chunk));
+      },
+    });
+    const gzipped = JSON.parse(gunzipSync(Buffer.concat(gzipChunks)).toString('utf8')) as SessionDetail;
+    assert.equal(gzipped.summary.title, '覆盖后的标题');
+
+    const emptyBase = { summary: { ...plain.summary, title: 'origin title' }, items: [], turns: [] };
+    const empty = (await pool.detail({
+      sessionId: 'codex-empty',
+      file: null,
+      backend: 'codex',
+      snapshot: snapshot(),
+      query: {},
+      emptyBase,
+      displayTitle: '空基覆盖',
+    })) as SessionDetail;
+    assert.equal(empty.summary.title, '空基覆盖');
+    assert.deepEqual(empty.items, []);
+  } finally {
+    await pool.close();
   }
 });
 

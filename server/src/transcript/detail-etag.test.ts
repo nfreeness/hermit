@@ -63,6 +63,10 @@ test('detail ETag is stable for identical inputs and changes with every response
   );
   assert.notEqual(detailEtagFor({ ...base, query: { limit: '10' } }), etag, 'query changes move the ETag');
   assert.notEqual(detailEtagFor({ ...base, backend: 'codex' }), etag, 'backend changes move the ETag');
+  const titled = detailEtagFor({ ...base, displayTitle: '新标题' });
+  assert.notEqual(titled, etag, 'displayTitle changes move the ETag');
+  assert.equal(detailEtagFor({ ...base, displayTitle: '新标题' }), titled);
+  assert.notEqual(detailEtagFor({ ...base, displayTitle: '另一个标题' }), titled);
 
   fs.writeFileSync(file, '{"row":1}\n{"row":2}\n');
   const fileChanged = detailEtagFor(base);
