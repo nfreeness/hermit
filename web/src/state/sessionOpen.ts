@@ -18,15 +18,35 @@ export type SessionOpenPhase =
   | 'failed'
   | 'offline';
 
+/** What the reader can already see for the open session. */
+export type SessionOpenContent = 'none' | 'transcript' | 'live';
+
+/** A background refresh failed while confirmed transcript content stays on screen. */
+export interface SessionOpenDegraded {
+  kind: 'failed' | 'offline';
+  code?: string;
+  retryable: boolean;
+}
+
 export interface SessionOpenState {
   sessionId: string | null;
   mode: SessionOpenMode;
   phase: SessionOpenPhase;
+  /**
+   * Visible content that must stay on screen when the open request fails.
+   * `transcript` is a loaded/remembered/cached transcript window; `live` is a
+   * live run's rows for this session when no transcript window exists.
+   */
+  content: SessionOpenContent;
+  /** Failed/offline refresh behind painted transcript; never changes phase. */
+  degraded?: SessionOpenDegraded;
   error?: string;
   retryable: boolean;
   cacheSeq: number;
   /** Content shown before current-connection confirmation (never marks read). */
   unconfirmed?: boolean;
+  /** A confirmed 404 must not let still-running live rows repaint content. */
+  suppressLive?: boolean;
 }
 
 export type SessionOpenEvent =
@@ -48,7 +68,16 @@ export type SessionOpenEvent =
       unconfirmed?: boolean;
       emptySession?: boolean;
     }
-  | { type: 'missing'; sessionId: string }
+  | { type: 'live-content'; sessionId: string }
+  | { type: 'live-content-cleared'; sessionId: string }
+  | {
+      type: 'degraded';
+      sessionId: string;
+      kind: 'failed' | 'offline';
+      code?: string;
+      retryable?: boolean;
+    }
+  | { type: 'missing'; sessionId: string; clearContent?: boolean }
   | { type: 'failed'; sessionId: string; error: string; retryable?: boolean }
   | { type: 'offline'; sessionId: string }
   | { type: 'online'; sessionId: string }
@@ -59,6 +88,7 @@ export const INITIAL_SESSION_OPEN: SessionOpenState = {
   sessionId: null,
   mode: 'legacy',
   phase: 'new-chat',
+  content: 'none',
   retryable: false,
   cacheSeq: 0,
 };
@@ -66,14 +96,17 @@ export const INITIAL_SESSION_OPEN: SessionOpenState = {
 function withPhase(
   state: SessionOpenState,
   phase: SessionOpenPhase,
-  patch: Partial<Pick<SessionOpenState, 'error' | 'retryable' | 'unconfirmed'>> = {},
+  patch: Partial<Pick<SessionOpenState, 'error' | 'retryable' | 'unconfirmed' | 'content' | 'suppressLive'>> = {},
 ): SessionOpenState {
   return {
     ...state,
     phase,
+    degraded: undefined,
     ...(patch.error !== undefined ? { error: patch.error } : { error: undefined }),
     retryable: patch.retryable ?? false,
     ...(patch.unconfirmed !== undefined ? { unconfirmed: patch.unconfirmed } : { unconfirmed: undefined }),
+    ...(patch.content !== undefined ? { content: patch.content } : {}),
+    ...(patch.suppressLive !== undefined ? { suppressLive: patch.suppressLive } : { suppressLive: undefined }),
   };
 }
 
@@ -89,6 +122,7 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
         sessionId: null,
         mode: event.mode,
         phase: 'new-chat',
+        content: 'none',
         retryable: false,
         cacheSeq,
       };
@@ -98,6 +132,7 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
         sessionId: event.sessionId,
         mode: event.mode,
         phase: 'paintable',
+        content: 'transcript',
         retryable: false,
         cacheSeq,
         unconfirmed: true,
@@ -110,6 +145,7 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
       sessionId: event.sessionId,
       mode: event.mode,
       phase: 'reading-cache',
+      content: 'none',
       retryable: false,
       cacheSeq,
     };
@@ -118,8 +154,12 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
 
   switch (event.type) {
     case 'connection': {
-      if (state.mode === event.mode && !(event.online && state.phase === 'offline')) return state;
+      const wasOffline = state.phase === 'offline' || state.degraded?.kind === 'offline';
+      if (state.mode === event.mode && !(event.online && wasOffline)) return state;
       if (isSettled(state.phase) || state.phase === 'missing') {
+        if (event.online && state.degraded?.kind === 'offline') {
+          return { ...state, mode: event.mode, degraded: undefined };
+        }
         return state.mode === event.mode ? state : { ...state, mode: event.mode };
       }
       if (event.online && state.phase === 'offline') {
@@ -129,7 +169,10 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
     }
     case 'cache-hit': {
       if (state.phase !== 'reading-cache' && state.phase !== 'waiting') return state;
-      return withPhase(state, 'paintable', { unconfirmed: true });
+      return withPhase(state, 'paintable', {
+        unconfirmed: true,
+        content: state.content === 'none' ? 'transcript' : state.content,
+      });
     }
     case 'cache-miss': {
       if (state.phase !== 'reading-cache') return state;
@@ -141,12 +184,42 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
     }
     case 'content': {
       if (event.emptySession) {
-        return withPhase(state, 'empty-session', { unconfirmed: false });
+        return withPhase(state, 'empty-session', {
+          unconfirmed: false,
+          content: state.content === 'live' ? 'live' : 'none',
+        });
       }
       const unconfirmed = event.unconfirmed ?? (event.source === 'cache' || event.source === 'memory');
-      return withPhase(state, 'paintable', { unconfirmed });
+      return withPhase(state, 'paintable', { unconfirmed, content: 'transcript' });
+    }
+    case 'live-content': {
+      if (state.suppressLive || state.content !== 'none') return state;
+      return { ...state, content: 'live' };
+    }
+    case 'live-content-cleared': {
+      if (state.content !== 'live') return state;
+      return { ...state, content: 'none' };
+    }
+    case 'degraded': {
+      if (state.content !== 'transcript' || !isSettled(state.phase)) return state;
+      const degraded: SessionOpenDegraded = {
+        kind: event.kind,
+        ...(event.code !== undefined ? { code: event.code } : {}),
+        retryable: event.retryable ?? true,
+      };
+      if (
+        state.degraded?.kind === degraded.kind &&
+        state.degraded.code === degraded.code &&
+        state.degraded.retryable === degraded.retryable
+      ) {
+        return state;
+      }
+      return { ...state, degraded };
     }
     case 'missing': {
+      if (event.clearContent) {
+        return withPhase(state, 'missing', { content: 'none', suppressLive: true });
+      }
       if (isSettled(state.phase)) return state;
       return withPhase(state, 'missing');
     }
@@ -162,10 +235,12 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
       return withPhase(state, 'offline');
     }
     case 'online': {
-      if (state.phase !== 'offline') return state;
-      return withPhase(state, 'waiting');
+      if (state.phase === 'offline') return withPhase(state, 'waiting');
+      if (state.degraded?.kind === 'offline') return { ...state, degraded: undefined };
+      return state;
     }
     case 'retry': {
+      if (state.degraded) return { ...state, degraded: undefined };
       if (state.phase !== 'failed' && state.phase !== 'offline' && state.phase !== 'missing') return state;
       if (state.phase === 'failed' && !state.retryable) return state;
       return withPhase(state, 'waiting');
@@ -211,4 +286,9 @@ export function canAutoReadOpen(state: SessionOpenState): boolean {
 /** Whether an open view should render the transcript rows. */
 export function isPaintableOpen(state: SessionOpenState): boolean {
   return state.phase === 'paintable' || state.phase === 'empty-session';
+}
+
+/** Whether the reader already sees content that a failure must not cover. */
+export function hasVisibleOpenContent(state: SessionOpenState): boolean {
+  return state.content !== 'none';
 }

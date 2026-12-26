@@ -325,6 +325,17 @@ export class SessionTailRuntime {
     this.helloSeen = false;
   }
 
+  /** Drop one session's cached tail after the server confirms it is gone. */
+  forget(id: string): void {
+    this.records.delete(id);
+    this.confirmations.delete(id);
+    this.releases.delete(id);
+    this.gateSeen.delete(id);
+    this.versionFloors.delete(id);
+    this.observations.delete(id);
+    this.clearFallback(id);
+  }
+
   /** Load a persisted record for offline/history paint; runtimes keep the newest. */
   loadRecord(record: CachedTailRecord): void {
     const existing = this.records.get(record.sessionId);

@@ -1920,6 +1920,10 @@ msgid "会话暂时无法加载，请稍后重试"
 msgstr "Can't load the session right now. Try again later."
 
 #: src/App.tsx
+msgid "会话更新失败，已显示的内容仍可阅读"
+msgstr "Session update failed. The displayed content is still readable."
+
+#: src/App.tsx
 #: src/i18n/server-errors.ts
 msgid "会话正在被占用，暂时不能在这里继续。"
 msgstr "The session is in use and can't continue here right now."
@@ -4940,6 +4944,10 @@ msgid "当前视图无法填入输入框"
 msgstr "Can't fill the input in the current view"
 
 #: src/App.tsx
+msgid "当前离线，已显示的内容仍可阅读"
+msgstr "You're offline. The displayed content is still readable."
+
+#: src/App.tsx
 msgid "当前离线，无法加载会话"
 msgstr "You are offline and cannot load this session"
 
@@ -6351,6 +6359,10 @@ msgstr "No project data"
 #: src/utils/sessionControl.ts
 msgid "暂时不能在这里续聊"
 msgstr "Can't continue here right now"
+
+#: src/App.tsx
+msgid "暂时无法确认会话更新，已显示的内容仍可阅读"
+msgstr "Can't confirm the session update right now. The displayed content is still readable."
 
 #: src/i18n/server-errors.ts
 msgid "暂时无法确认会话状态，请稍后再试。"

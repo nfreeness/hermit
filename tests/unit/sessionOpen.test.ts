@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   INITIAL_SESSION_OPEN,
   canAutoReadOpen,
+  hasVisibleOpenContent,
   isPaintableOpen,
   reduceSessionOpen,
   type SessionOpenEvent,
@@ -165,6 +166,8 @@ test('T19/T20: legacy open and missing/failure/offline terminal states', () => {
 
 test('unconfirmed cache stays paintable while background refresh fails; online restores waiting', () => {
   const cache = reduceSessionOpen(open('s1'), { type: 'cache-hit', sessionId: 's1' });
+  assert.equal(cache.content, 'transcript');
+  assert.equal(hasVisibleOpenContent(cache), true);
   assert.equal(
     reduceSessionOpen(cache, { type: 'failed', sessionId: 's1', error: 'http_503' }),
     cache,
@@ -176,4 +179,145 @@ test('unconfirmed cache stays paintable while background refresh fails; online r
     reduceSessionOpen(offline, { type: 'connection', sessionId: 's1', mode: 'legacy', online: true }).phase,
     'waiting',
   );
+});
+
+test('remembered opens and content events mark transcript content; live rows become visible only without transcript', () => {
+  const remembered = reduceSessionOpen(INITIAL_SESSION_OPEN, {
+    type: 'select',
+    sessionId: 's1',
+    mode: 'tail',
+    remembered: true,
+  });
+  assert.equal(remembered.phase, 'paintable');
+  assert.equal(remembered.content, 'transcript');
+  assert.equal(remembered.unconfirmed, true);
+  assert.equal(hasVisibleOpenContent(remembered), true);
+
+  const waiting = open('s1');
+  assert.equal(waiting.content, 'none');
+  assert.equal(hasVisibleOpenContent(waiting), false);
+  const live = reduceSessionOpen(waiting, { type: 'live-content', sessionId: 's1' });
+  assert.equal(live.phase, 'reading-cache');
+  assert.equal(live.content, 'live');
+  assert.equal(hasVisibleOpenContent(live), true);
+
+  const transcript = reduceSessionOpen(live, {
+    type: 'content',
+    sessionId: 's1',
+    source: 'http',
+    unconfirmed: false,
+  });
+  assert.equal(transcript.phase, 'paintable');
+  assert.equal(transcript.content, 'transcript');
+  // A later live-row notification must not overwrite transcript content.
+  assert.equal(reduceSessionOpen(transcript, { type: 'live-content', sessionId: 's1' }), transcript);
+  // Clearing live rows only clears live content, never a transcript window.
+  assert.equal(reduceSessionOpen(transcript, { type: 'live-content-cleared', sessionId: 's1' }), transcript);
+  const cleared = reduceSessionOpen(live, { type: 'live-content-cleared', sessionId: 's1' });
+  assert.equal(cleared.content, 'none');
+  assert.equal(cleared.phase, 'reading-cache');
+});
+
+test('background failure behind transcript becomes degraded without changing phase or clearing unread gates', () => {
+  const painted = run([
+    { type: 'select', sessionId: 's1', mode: 'tail', remembered: true },
+    { type: 'content', sessionId: 's1', source: 'http', unconfirmed: true },
+  ]);
+  const degraded = reduceSessionOpen(painted, {
+    type: 'degraded',
+    sessionId: 's1',
+    kind: 'failed',
+    code: 'timeout',
+    retryable: true,
+  });
+  assert.equal(degraded.phase, 'paintable');
+  assert.equal(degraded.content, 'transcript');
+  assert.deepEqual(degraded.degraded, { kind: 'failed', code: 'timeout', retryable: true });
+  assert.equal(degraded.unconfirmed, true);
+  assert.equal(canAutoReadOpen(degraded), false);
+  // Same degradation is a no-op rather than a new render.
+  assert.equal(
+    reduceSessionOpen(degraded, {
+      type: 'degraded',
+      sessionId: 's1',
+      kind: 'failed',
+      code: 'timeout',
+      retryable: true,
+    }),
+    degraded,
+  );
+
+  const retried = reduceSessionOpen(degraded, { type: 'retry', sessionId: 's1' });
+  assert.equal(retried.phase, 'paintable');
+  assert.equal(retried.degraded, undefined);
+  assert.equal(retried.unconfirmed, true);
+
+  const recovered = reduceSessionOpen(degraded, {
+    type: 'content',
+    sessionId: 's1',
+    source: 'http',
+    unconfirmed: false,
+  });
+  assert.equal(recovered.degraded, undefined);
+  assert.equal(recovered.unconfirmed, false);
+  assert.equal(canAutoReadOpen(recovered), true);
+
+  // A direct failed event still cannot replace settled transcript content.
+  assert.equal(reduceSessionOpen(painted, { type: 'failed', sessionId: 's1', error: 'timeout' }), painted);
+});
+
+test('offline keeps transcript or live content and clears the offline status on reconnect', () => {
+  const painted = run([
+    { type: 'select', sessionId: 's1', mode: 'tail', remembered: true },
+    { type: 'content', sessionId: 's1', source: 'http', unconfirmed: false },
+  ]);
+  const offline = reduceSessionOpen(painted, { type: 'degraded', sessionId: 's1', kind: 'offline' });
+  assert.equal(offline.phase, 'paintable');
+  assert.deepEqual(offline.degraded, { kind: 'offline', retryable: true });
+  const online = reduceSessionOpen(offline, { type: 'online', sessionId: 's1' });
+  assert.equal(online.phase, 'paintable');
+  assert.equal(online.degraded, undefined);
+  const viaConnection = reduceSessionOpen(offline, {
+    type: 'connection',
+    sessionId: 's1',
+    mode: 'tail',
+    online: true,
+  });
+  assert.equal(viaConnection.degraded, undefined);
+
+  const live = reduceSessionOpen(open('s1'), { type: 'live-content', sessionId: 's1' });
+  const liveOffline = reduceSessionOpen(live, { type: 'offline', sessionId: 's1' });
+  assert.equal(liveOffline.phase, 'offline');
+  assert.equal(liveOffline.content, 'live');
+  assert.equal(reduceSessionOpen(liveOffline, { type: 'online', sessionId: 's1' }).phase, 'waiting');
+});
+
+test('404 clears persisted transcript content but keeps live-only content until it disappears', () => {
+  const painted = run([
+    { type: 'select', sessionId: 's1', mode: 'tail', remembered: true },
+    { type: 'content', sessionId: 's1', source: 'http', unconfirmed: false },
+  ]);
+  const deleted = reduceSessionOpen(painted, { type: 'missing', sessionId: 's1', clearContent: true });
+  assert.equal(deleted.phase, 'missing');
+  assert.equal(deleted.content, 'none');
+  assert.equal(deleted.suppressLive, true);
+  assert.equal(hasVisibleOpenContent(deleted), false);
+  // Still-running live rows must not repaint a confirmed deletion.
+  assert.equal(reduceSessionOpen(deleted, { type: 'live-content', sessionId: 's1' }), deleted);
+
+  const live = reduceSessionOpen(open('s1'), { type: 'live-content', sessionId: 's1' });
+  const liveMissing = reduceSessionOpen(live, { type: 'missing', sessionId: 's1' });
+  assert.equal(liveMissing.phase, 'missing');
+  assert.equal(liveMissing.content, 'live');
+  assert.equal(hasVisibleOpenContent(liveMissing), true);
+  assert.equal(liveMissing.suppressLive, undefined);
+
+  // Retry keeps live content while waiting; once live rows disappear the full
+  // missing panel applies.
+  const retried = reduceSessionOpen(liveMissing, { type: 'retry', sessionId: 's1' });
+  assert.equal(retried.phase, 'waiting');
+  assert.equal(retried.content, 'live');
+  const gone = reduceSessionOpen(liveMissing, { type: 'live-content-cleared', sessionId: 's1' });
+  assert.equal(gone.phase, 'missing');
+  assert.equal(gone.content, 'none');
 });

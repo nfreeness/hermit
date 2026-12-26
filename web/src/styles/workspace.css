@@ -3313,3 +3313,39 @@ img.welcome-icon {
   background: var(--surface-elevated);
   color: var(--text-primary);
 }
+
+/* A failed background refresh keeps painted rows on screen and reports itself
+   here instead of covering them with a terminal panel. */
+.transcript-status {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 24px);
+  padding: 3px 6px 3px 10px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.transcript-status span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transcript-status .btn-ghost.small {
+  flex: none;
+}
+
+.transcript-status ~ .older-entry {
+  top: 38px;
+}

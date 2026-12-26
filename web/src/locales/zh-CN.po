@@ -1920,6 +1920,10 @@ msgid "会话暂时无法加载，请稍后重试"
 msgstr "会话暂时无法加载，请稍后重试"
 
 #: src/App.tsx
+msgid "会话更新失败，已显示的内容仍可阅读"
+msgstr "会话更新失败，已显示的内容仍可阅读"
+
+#: src/App.tsx
 #: src/i18n/server-errors.ts
 msgid "会话正在被占用，暂时不能在这里继续。"
 msgstr "会话正在被占用，暂时不能在这里继续。"
@@ -4940,6 +4944,10 @@ msgid "当前视图无法填入输入框"
 msgstr "当前视图无法填入输入框"
 
 #: src/App.tsx
+msgid "当前离线，已显示的内容仍可阅读"
+msgstr "当前离线，已显示的内容仍可阅读"
+
+#: src/App.tsx
 msgid "当前离线，无法加载会话"
 msgstr "当前离线，无法加载会话"
 
@@ -6351,6 +6359,10 @@ msgstr "暂无项目数据"
 #: src/utils/sessionControl.ts
 msgid "暂时不能在这里续聊"
 msgstr "暂时不能在这里续聊"
+
+#: src/App.tsx
+msgid "暂时无法确认会话更新，已显示的内容仍可阅读"
+msgstr "暂时无法确认会话更新，已显示的内容仍可阅读"
 
 #: src/i18n/server-errors.ts
 msgid "暂时无法确认会话状态，请稍后再试。"

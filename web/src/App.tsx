@@ -237,7 +237,7 @@ import {
 import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
 import { unreadClearTimestamp } from './state/unreadAck';
 import { BASE_CLIENT_CAPABILITIES, negotiatedClientCapabilities } from './state/sessionTail';
-import { canAutoReadOpen } from './state/sessionOpen';
+import { canAutoReadOpen, hasVisibleOpenContent } from './state/sessionOpen';
 import { isSessionWatchedNow, usePresence } from './state/presence';
 import { rightSidebarKey, useLayout } from './state/layout';
 import { START_FOCUSED } from './state/focusedWindow';
@@ -1842,6 +1842,7 @@ export default function App() {
     applyTailState,
     buildTailWatch,
     openState,
+    markLiveContent,
     retryOpen,
     isTailConfirmed,
     isTailActive,
@@ -4127,6 +4128,29 @@ export default function App() {
         !(row.desc.kind === 'user' && isNativeGoalControlCommand(backends, capabilitiesBackend, row.desc.text ?? '')),
     );
   }, [mergedRows, backends, capabilitiesBackend]);
+  // Live rows are visible content even before the transcript window lands;
+  // tell the open state so a failed detail refresh does not cover them.
+  const hasLiveRows = useMemo(() => {
+    // An ended run's rows linger as a tail until the transcript catches up;
+    // they are no longer an active live open for failure-degradation purposes.
+    if (!viewRun || viewRun.ended) return false;
+    const native = goalControlFor(backends, capabilitiesBackend) === 'native';
+    return liveRows.some((ref) => {
+      const desc = ref.desc;
+      if (desc.kind === 'internal') return false;
+      if (
+        native &&
+        desc.kind === 'user' &&
+        isNativeGoalControlCommand(backends, capabilitiesBackend, desc.text ?? '')
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [viewRun, liveRows, backends, capabilitiesBackend]);
+  useEffect(() => {
+    markLiveContent(activeSessionId, hasLiveRows);
+  }, [activeSessionId, hasLiveRows, markLiveContent]);
 
   const evaluateOlderRef = useRef<(gesture?: boolean) => void>(() => {});
 
@@ -5537,10 +5561,9 @@ export default function App() {
       clearMissing();
       return;
     }
-    // A cold open keeps the explicit missing state (retry/back). An open that
-    // already painted keeps the old cleanup: the loaded window is gone and the
-    // conversation must not strand the pane.
-    if (openStateRef.current.phase === 'missing') {
+    // A live-only open keeps visible rows while its missing retry runs; once
+    // those rows are gone the existing cleanup (toast / deselect) applies.
+    if (openStateRef.current.phase === 'missing' && hasVisibleOpenContent(openStateRef.current)) {
       clearMissing();
       return;
     }
@@ -10236,6 +10259,19 @@ export default function App() {
   // count label picks its own singular message instead of a plural form.
   const newContentText = newContentCount === 1 ? t`1 条新内容` : t`${newContentCount} 条新内容`;
   const bottomLabel = newContentCount > 0 ? t`回到底部，${newContentText}` : t`回到底部`;
+  const hasVisibleContent = hasVisibleOpenContent(openState);
+  const showOpenStatus =
+    hasVisibleContent &&
+    (openState.degraded !== undefined ||
+      openState.phase === 'failed' ||
+      openState.phase === 'offline' ||
+      openState.phase === 'missing');
+  const openStatusText =
+    openState.degraded?.kind === 'offline' || openState.phase === 'offline'
+      ? t`当前离线，已显示的内容仍可阅读`
+      : openState.phase === 'missing'
+        ? t`暂时无法确认会话更新，已显示的内容仍可阅读`
+        : t`会话更新失败，已显示的内容仍可阅读`;
   const chatPane = (
     <CommandCatalogProvider entries={commandEntries}>
       <ProseLinkProvider
@@ -10428,14 +10464,14 @@ export default function App() {
               evaluateOlder(upwardDrag);
             }}
           >
-            {loading ? null : openState.phase === 'reading-cache' ? (
+            {loading ? null : openState.phase === 'reading-cache' && !hasVisibleContent ? (
               <div className="center-hint" aria-hidden="true" />
-            ) : openState.phase === 'waiting' && rows.length === 0 ? (
+            ) : openState.phase === 'waiting' && rows.length === 0 && !hasVisibleContent ? (
               <div className="center-hint" role="status" aria-live="polite">
                 <LoaderCircleIcon size={14} className="focus-spinner" />
                 <span>{t`加载会话…`}</span>
               </div>
-            ) : openState.phase === 'missing' ? (
+            ) : openState.phase === 'missing' && !hasVisibleContent ? (
               <div className="center-hint is-error" role="alert">
                 <span>{t`会话不存在或已被删除`}</span>
                 {openState.retryable && (
@@ -10447,7 +10483,7 @@ export default function App() {
                   {t`返回`}
                 </button>
               </div>
-            ) : openState.phase === 'failed' ? (
+            ) : openState.phase === 'failed' && !hasVisibleContent ? (
               <div className="center-hint is-error" role="alert">
                 <span>{t`会话加载失败`}</span>
                 {openState.retryable && (
@@ -10456,7 +10492,7 @@ export default function App() {
                   </button>
                 )}
               </div>
-            ) : openState.phase === 'offline' ? (
+            ) : openState.phase === 'offline' && !hasVisibleContent ? (
               <div className="center-hint is-error" role="alert">
                 <span>{t`当前离线，无法加载会话`}</span>
                 <button className="btn-ghost small" onClick={retryOpen}>
@@ -10635,6 +10671,20 @@ export default function App() {
               </div>
             )}
           </ScrollArea>
+
+          {showOpenStatus && (
+            <div
+              className="transcript-status"
+              role="status"
+              aria-live="polite"
+              data-open-status={openState.degraded?.kind ?? openState.phase}
+            >
+              <span>{openStatusText}</span>
+              <button type="button" className="btn-ghost small" onClick={retryOpen}>
+                {t`重试`}
+              </button>
+            </div>
+          )}
 
           {/* The manual history entry replaces the old in-flow loading chip.
           It overlays the top of the pane, pointer events only on the button,

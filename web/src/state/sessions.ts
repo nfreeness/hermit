@@ -341,6 +341,8 @@ interface SessionsData {
   };
   /** Explicit open state for the active conversation. */
   openState: SessionOpenState;
+  /** Tell the open state whether this session currently renders live run rows. */
+  markLiveContent: (sessionId: string | null, present: boolean) => void;
   /** Retry the current failed/offline/missing open; no-op while it has content. */
   retryOpen: () => void;
   /** Whether a session's tail is confirmed current on this connection. */
@@ -445,6 +447,7 @@ export function useSessionsData(
   const [openState, setOpenState] = useState<SessionOpenState>(INITIAL_SESSION_OPEN);
   const openStateRef = useRef(openState);
   openStateRef.current = openState;
+  const detailRef = useRef<TranscriptMeta | null>(null);
   const openRetryTimerRef = useRef<number | null>(null);
   const openRetryAttemptsRef = useRef(0);
   const reloadDetailRef = useRef<((id?: string | null, force?: boolean) => Promise<unknown>) | null>(null);
@@ -485,6 +488,50 @@ export function useSessionsData(
     },
     [clearOpenRetry],
   );
+  const handleOpen404 = useCallback(
+    (id: string, fromDetailRefresh = false) => {
+      const current = openStateRef.current;
+      const stored = transcript.getMeta();
+      const persisted =
+        (current.sessionId === id && current.content === 'transcript') ||
+        memoryRef.current.has(id) ||
+        stored?.summary.id === id;
+      if (persisted) {
+        // A persisted window the server no longer serves is a confirmed
+        // deletion: clear it and its caches, and suppress still-running live
+        // rows so they cannot repaint a deleted conversation.
+        if (activeRef.current === id) {
+          transcript.replace(null);
+          detailRef.current = null;
+        }
+        if (fromDetailRefresh || activeRef.current === id) setMissingSessionId(id);
+        memoryRef.current.delete(id);
+        memoryRows.current.delete(id);
+        tailRuntimeRef.current?.forget(id);
+        void deleteCachedTranscript(id);
+        dispatchOpen({ type: 'missing', sessionId: id, clearContent: true });
+        return;
+      }
+      // Live-only (or cold) open: keep visible live rows and their non-blocking
+      // retry. Once no live rows remain, the next 404 (or retry exhaust) shows
+      // the full missing panel.
+      void deleteCachedTranscript(id);
+      if (fromDetailRefresh || (current.sessionId === id && current.content === 'live')) {
+        setMissingSessionId(id);
+      }
+      dispatchOpen({ type: 'missing', sessionId: id });
+      const next = openStateRef.current;
+      if (
+        next.sessionId === id &&
+        next.phase === 'missing' &&
+        next.content === 'live' &&
+        (current.phase !== 'missing' || current.sessionId !== id)
+      ) {
+        logClientEvent('warn', 'session_open_failed', { code: 'http_404', source: 'http' });
+      }
+    },
+    [dispatchOpen, transcript],
+  );
   const reportOpenFailure = useCallback(
     (id: string, error: unknown) => {
       // A request canceled by supersession, a layout teardown or a session
@@ -493,19 +540,57 @@ export function useSessionsData(
       if (error instanceof Error && error.name === 'AbortError') return;
       const previous = openStateRef.current;
       if (error instanceof ApiError && error.status === 404) {
-        dispatchOpen({ type: 'missing', sessionId: id });
+        handleOpen404(id);
         return;
       }
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
       if (offline) {
-        dispatchOpen({ type: 'offline', sessionId: id });
+        const paintedTranscript =
+          previous.sessionId === id &&
+          previous.content === 'transcript' &&
+          (previous.phase === 'paintable' || previous.phase === 'empty-session');
+        if (paintedTranscript) {
+          dispatchOpen({ type: 'degraded', sessionId: id, kind: 'offline' });
+          const next = openStateRef.current;
+          if (next.sessionId === id && next.degraded?.kind === 'offline' && previous.degraded?.kind !== 'offline') {
+            logClientEvent('warn', 'session_open_offline', { source: 'http' });
+          }
+        } else {
+          dispatchOpen({ type: 'offline', sessionId: id });
+          const next = openStateRef.current;
+          if (
+            next.sessionId === id &&
+            next.phase === 'offline' &&
+            (previous.phase !== 'offline' || previous.sessionId !== id)
+          ) {
+            logClientEvent('warn', 'session_open_offline', { source: 'http' });
+          }
+        }
+        return;
+      }
+      const code =
+        error instanceof RequestTimeoutError
+          ? 'timeout'
+          : error instanceof ApiError
+            ? `http_${error.status}`
+            : 'network';
+      const paintedTranscript =
+        previous.sessionId === id &&
+        previous.content === 'transcript' &&
+        (previous.phase === 'paintable' || previous.phase === 'empty-session');
+      if (paintedTranscript) {
+        // A background refresh failing behind confirmed content becomes a
+        // non-blocking degraded status; the transcript stays on screen and an
+        // unconfirmed window stays unconfirmed.
+        dispatchOpen({ type: 'degraded', sessionId: id, kind: 'failed', code, retryable: true });
         const next = openStateRef.current;
         if (
           next.sessionId === id &&
-          next.phase === 'offline' &&
-          (previous.phase !== 'offline' || previous.sessionId !== id)
+          next.degraded?.kind === 'failed' &&
+          next.degraded.code === code &&
+          (previous.degraded?.kind !== 'failed' || previous.degraded.code !== code)
         ) {
-          logClientEvent('warn', 'session_open_offline', { source: 'http' });
+          logClientEvent('warn', 'session_open_failed', { code, source: 'http' });
         }
         return;
       }
@@ -536,12 +621,6 @@ export function useSessionsData(
           return;
         }
       }
-      const code =
-        error instanceof RequestTimeoutError
-          ? 'timeout'
-          : error instanceof ApiError
-            ? `http_${error.status}`
-            : 'network';
       dispatchOpen({ type: 'failed', sessionId: id, error: code, retryable: true });
       const next = openStateRef.current;
       if (
@@ -552,7 +631,7 @@ export function useSessionsData(
         logClientEvent('warn', 'session_open_failed', { code, source: 'http' });
       }
     },
-    [clearOpenRetry, dispatchOpen],
+    [clearOpenRetry, dispatchOpen, handleOpen404],
   );
   const [tailStateVersion, setTailStateVersion] = useState(0);
   const queueRef = useRef<OptimisticSessionQueue | null>(null);
@@ -723,7 +802,6 @@ export function useSessionsData(
     tailRecordDetail,
     blockedByIncompleteDetail,
   ]);
-  const detailRef = useRef<TranscriptMeta | null>(shownDetail);
   detailRef.current = shownDetail;
 
   /** Full detail for a structural operation (prepend, trim, notice fold). */
@@ -1546,14 +1624,11 @@ export function useSessionsData(
               error.status === 404
             ) {
               detailReq.current += 1;
-              transcript.replace(null);
-              setMissingSessionId(target);
-              dispatchOpen({ type: 'missing', sessionId: target });
+              handleOpen404(target, true);
               // The bump above makes the finally skip its cleanup, but the page
               // loader is this request's; leaving it on would read as "loading"
               // forever next to the missing-session notice.
               setLoadingDetail(false);
-              void deleteCachedTranscript(target);
               return { value: null, rerunAllowed: false };
             }
             if (seq === detailReq.current && activeRef.current === target) {
@@ -1573,6 +1648,7 @@ export function useSessionsData(
       beginDetailRequest,
       dispatchOpen,
       goalDetail,
+      handleOpen404,
       reportOpenFailure,
       resetOlder,
       supersedeDetailFlights,
@@ -1757,12 +1833,8 @@ export function useSessionsData(
               error.status === 404
             ) {
               detailReq.current += 1;
-              transcript.replace(null);
-              detailRef.current = null;
-              setMissingSessionId(target);
-              dispatchOpen({ type: 'missing', sessionId: target });
+              handleOpen404(target, true);
               setLoadingDetail(false);
-              void deleteCachedTranscript(target);
               return { value: null, rerunAllowed: false };
             }
             if (seq === detailReq.current && activeRef.current === target) {
@@ -1780,6 +1852,7 @@ export function useSessionsData(
       beginDetailRequest,
       dispatchOpen,
       goalDetail,
+      handleOpen404,
       reloadDetail,
       liveRowIds,
       reportOpenFailure,
@@ -2527,14 +2600,24 @@ export function useSessionsData(
     const target = activeRef.current;
     if (!target) return;
     const current = openStateRef.current;
-    if (current.phase !== 'failed' && current.phase !== 'offline' && current.phase !== 'missing') return;
-    if (current.phase === 'failed' && !current.retryable) return;
+    if (!current.degraded && current.phase !== 'failed' && current.phase !== 'offline' && current.phase !== 'missing') {
+      return;
+    }
+    if (current.content === 'none' && current.phase === 'failed' && !current.retryable) return;
     clearOpenRetry();
     openRetryAttemptsRef.current = 0;
     dispatchOpen({ type: 'retry', sessionId: target });
     setMissingSessionId(null);
     void reloadDetail(target, true);
   }, [clearOpenRetry, dispatchOpen, reloadDetail]);
+
+  const markLiveContent = useCallback(
+    (sessionId: string | null, present: boolean) => {
+      if (!sessionId) return;
+      dispatchOpen(present ? { type: 'live-content', sessionId } : { type: 'live-content-cleared', sessionId });
+    },
+    [dispatchOpen],
+  );
 
   useEffect(() => {
     return () => clearOpenRetry();
@@ -2543,7 +2626,9 @@ export function useSessionsData(
   useEffect(() => {
     const onOnline = () => {
       const id = activeRef.current;
-      if (!id || openStateRef.current.phase !== 'offline') return;
+      if (!id) return;
+      const current = openStateRef.current;
+      if (current.phase !== 'offline' && current.degraded?.kind !== 'offline') return;
       dispatchOpen({ type: 'online', sessionId: id });
       void reloadDetail(id, true);
     };
@@ -2732,6 +2817,7 @@ export function useSessionsData(
     applyTailState,
     buildTailWatch,
     openState: effectiveOpenState,
+    markLiveContent,
     retryOpen,
     isTailConfirmed,
     isTailActive,

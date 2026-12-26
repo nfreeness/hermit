@@ -267,12 +267,19 @@
 
 ## 14. 会话打开与恢复（`sessionOpen`）
 
-状态：`new-chat | reading-cache | waiting | paintable | empty-session | failed | missing | offline`（`web/src/state/sessionOpen.ts`）。`select` 重置到 `reading-cache`（或记忆/历史缓存命中直接 `paintable` 且 `unconfirmed`）；`cache-hit`/`content` 进入 `paintable`（空会话为 `empty-session`），`content` 确认后清 `unconfirmed`；`missing`/`offline` 仅在未 settled 时生效；`online` 把 `offline` 转回 `waiting` 并触发重新加载。
+状态：`new-chat | reading-cache | waiting | paintable | empty-session | failed | missing | offline`（`web/src/state/sessionOpen.ts`），并携带与 phase 独立的 `content: none | transcript | live`、可选的 `degraded: { kind: failed | offline, code?, retryable }` 与 `suppressLive`。`select` 重置到 `reading-cache`（或记忆/历史缓存命中直接 `paintable` 且 `unconfirmed`，`content: 'transcript'`）；`cache-hit`/`content` 进入 `paintable`（空会话为 `empty-session`；空会话保留已有 `live` 内容，否则 `content: 'none'`），`content` 确认后清 `unconfirmed`、`degraded` 与 `suppressLive`；`live-content` 只在 `content === 'none'` 且未被 `suppressLive` 时置 `live`（不改 phase），`live-content-cleared` 只清 `live`；可见内容由 `hasVisibleOpenContent`（`content !== 'none'`）判定，`reading-cache`/`waiting` 加载占位与 `failed`/`offline`/`missing` 整页面板只在无可见内容时渲染。
+
+失败与 404：
+
+- `degraded` 只接受已 settled（`paintable`/`empty-session`）的 `transcript` 内容，记录后台刷新失败且不改 phase、`unconfirmed` 或 `error`；同值重复为 no-op；`retry` 清 `degraded`，`online` 清 `offline` 降级；界面显示非阻塞状态条与重试，内容保持可读。
+- `failed`/`offline` 仅在未 settled 且非 `missing` 时生效，`online` 把 `offline` 转回 `waiting`；`retry` 允许 `degraded`、`failed`（retryable）、`offline` 与有内容的 `missing`，共享同一手动重试入口；`degraded` 重试保持原 phase。
+- 404 分两支：持久化 transcript（当前内容为 `transcript`、memoryRef 命中或 transcript 缓存元数据属于该 id）清 transcript/memory/tail 缓存，置 `missing` + `content: 'none'` + `suppressLive: true`，仍运行的 live 行不能重画；live-only（无持久 transcript，仅活动 run 的可见 live 行）保留 `content: 'live'` 并进入非阻塞 `missing`，沿用有界 catch-up 重试，run 结束撤销 live 内容后整页 `missing` 生效。`content: 'none'` 的冷打开 404 仍显示整页 `missing`。
+- 活动 run 的 live 内容只取可见真实行（排除 `internal` 与原生 goal 控制命令），run 结束（`ended`）即不再算 live 内容；`missing` 带 `clearContent` 时绕过 settled 门控以清掉已删除会话的持久内容。
 
 恢复规则：
 
 - 详情 HTTP（`sessionPage`/`sessionTail`/`sessionDelta`/`sessionMetadataComplete`/`session`）默认截止 `DETAIL_REQUEST_TIMEOUT_MS`＝10s；截止后以 `RequestTimeoutError` 失败，调用方主动取消保持 `AbortError`，两者不混淆。
-- 冷打开期间（`waiting`/`reading-cache`）遇到瞬时失败（`RequestTimeoutError`、网络 `TypeError`、HTTP 502–504）时保持 `waiting`，按 `planOpenRetry` 在 `OPEN_AUTO_RETRY_DELAY_MS`＝2s 后自动重试一次（`OPEN_AUTO_RETRY_MAX`＝1）；同窗口内其它并发请求失败不重复消耗预算或提前进入 `failed`。重试仍失败或非瞬时失败才进入 `failed`（retryable 由用户手动重试），`missing`/`offline`/已 settled 不自动重试。
+- 冷打开期间（`waiting`/`reading-cache`）遇到瞬时失败（`RequestTimeoutError`、网络 `TypeError`、HTTP 502–504）时保持 `waiting`，按 `planOpenRetry` 在 `OPEN_AUTO_RETRY_DELAY_MS`＝2s 后自动重试一次（`OPEN_AUTO_RETRY_MAX`＝1）；同窗口内其它并发请求失败不重复消耗预算或提前进入 `failed`。无可见内容时重试仍失败或非瞬时失败才进入 `failed`（retryable 由用户手动重试），`missing`/`offline`/已 settled 不自动重试；已 settled 的 `transcript` 后台刷新失败改记 `degraded`，不进入 `failed` 面板。
 - 取消/被新请求取代/组件卸载的 `AbortError` 不报告为打开失败；收到内容、缓存命中、切换会话、用户手动重试或 `online` 会清掉待执行的自动重试并重置预算。
 - WS 断线重连（`setTailConnection` 换 epoch 清确认与 fallback 尝试）后重新 watch/tail 帧或重连触发的详情刷新继续推进同一会话，不需要用户切换会话；未确认缓存仍按既有规则不暴露未读，不因恢复流程提前标已读。
 
