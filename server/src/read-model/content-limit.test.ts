@@ -135,6 +135,9 @@ test('an existing session that grows past the limit is not retried by reconcile'
   const failuresBefore = poolStats().index.contentLimitFailures;
   notifySessionsChanged(['grow'], { reparse: true });
   await waitFor(() => poolStats().index.contentLimitFailures > failuresBefore);
+  // The content-limit catch captures metadata asynchronously before recording
+  // the abandoned key, while the failed job already left pending.
+  await waitFor(() => __abandonedForTests('grow') !== undefined);
   await waitFor(() => readModelStatus().pending === 0);
   assert.equal(__abandonedForTests('grow'), limitedKey);
 
