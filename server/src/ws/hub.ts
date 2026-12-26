@@ -81,6 +81,7 @@ import { parseClientMessage, WS_MAX_PAYLOAD_BYTES } from './parse-client-message
 import { registeredProjectPathAsync } from '../http/paths.js';
 import {
   CONNECTION_TIMEOUT_MS,
+  HIDDEN_CONNECTION_TIMEOUT_MS,
   closeConnection,
   isLiveConnection,
   openConnection,
@@ -2608,7 +2609,11 @@ export class Hub {
   private tick(): void {
     const now = Date.now();
     for (const [client, state] of this.clients) {
-      if (now - state.lastSeen > CLIENT_TIMEOUT_MS) {
+      const visible = state.record.visible;
+      const limitMs = visible ? CLIENT_TIMEOUT_MS : HIDDEN_CONNECTION_TIMEOUT_MS;
+      const idleMs = now - state.lastSeen;
+      if (idleMs > limitMs) {
+        this.wsLog(client).info('ws_timeout', { visible, idleMs, limitMs });
         this.dropClient(client, 'timeout');
         try {
           client.terminate();

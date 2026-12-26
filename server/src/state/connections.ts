@@ -58,10 +58,16 @@ export interface ConnectionRecord {
 const MAX_USER_AGENT = 160;
 const MAX_RECORDS = 200;
 /**
- * How long a silent socket may keep its record. The hub drops clients after
- * this long, so it must not count as a viewer during the same window.
+ * How long a silent visible socket may keep its record. The hub drops clients
+ * after this long, so it must not count as a viewer during the same window.
  */
 export const CONNECTION_TIMEOUT_MS = 70_000;
+/**
+ * Hidden pages get a bounded grace instead of the strict visible deadline: a
+ * backgrounded window's timers are throttled, while an unreachable phone still
+ * loses its record after this long.
+ */
+export const HIDDEN_CONNECTION_TIMEOUT_MS = 5 * 60_000;
 
 const records = new Map<string, ConnectionRecord>();
 
