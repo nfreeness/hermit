@@ -96,6 +96,99 @@ test('hiding runtime icons collapses the phone icon column', async ({ page }) =>
   await page.screenshot({ path: path.join(artifacts, 'mobile-session-list-icons-hidden.png') });
 });
 
+test('hiding runtime icons keeps a phone draft row aligned', async ({ page }) => {
+  await openApp(page);
+  await expandProjects(page);
+  const first = page.locator('.project-sessions .session-row').first();
+  const id = await first.getAttribute('data-session-id');
+  if (!id) throw new Error('phone row has no session id');
+  await first.click();
+  await expect(page.locator('.mobile-chat-page')).toBeVisible();
+  await page.locator('.composer-input').fill('未发送的草稿');
+  await page.getByRole('button', { name: '返回会话' }).click();
+  await expect(page.locator('.mobile-chat-page')).toHaveCount(0);
+
+  await page.evaluate(() => {
+    localStorage.setItem(
+      'hermit.prefs.v1',
+      JSON.stringify({
+        version: 1,
+        revision: Date.now(),
+        source: 'e2e',
+        values: {
+          display: {
+            timeline: 'standard',
+            foldedReplies: 'final',
+            showInternalEvents: false,
+            sidebarRuntimeIcons: false,
+          },
+        },
+      }),
+    );
+  });
+  await page.reload();
+  await expandProjects(page);
+
+  const row = page.locator(`.session-row[data-session-id="${id}"]`);
+  await expect(row.locator('.session-draft-icon')).toBeVisible();
+  const measure = await row.evaluate((element) => {
+    const title = element.querySelector('.session-title-text')?.getBoundingClientRect();
+    const preview = element.querySelector('.session-preview')?.getBoundingClientRect();
+    const draft = element.querySelector('.session-draft-icon')?.getBoundingClientRect();
+    if (!title || !preview || !draft) return null;
+    const style = getComputedStyle(element);
+    return {
+      titleLeft: title.left,
+      previewLeft: preview.left,
+      draftRight: draft.right,
+      contentLeft:
+        element.getBoundingClientRect().left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth),
+    };
+  });
+  if (!measure) throw new Error('phone draft row is missing its title, preview or mark');
+  expect(Math.abs(measure.titleLeft - measure.previewLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(measure.titleLeft - measure.contentLeft)).toBeLessThanOrEqual(1);
+  expect(measure.draftRight).toBeLessThanOrEqual(measure.contentLeft);
+  await page.screenshot({ path: path.join(artifacts, 'mobile-session-list-draft-hidden.png') });
+
+  const box = await row.boundingBox();
+  if (!box) throw new Error('phone draft row has no box');
+  const point = {
+    pointerId: 1,
+    pointerType: 'touch',
+    isPrimary: true,
+    button: 0,
+    clientX: box.x + box.width / 2,
+    clientY: box.y + box.height / 2,
+  };
+  await row.dispatchEvent('pointerdown', point);
+  await page.waitForTimeout(560);
+  await row.dispatchEvent('pointerup', point);
+  await expect(page.locator('.session-sheet')).toBeVisible();
+  await page.getByRole('menuitem', { name: '重命名' }).click();
+
+  const renaming = page.locator('.session-row-wrap.renaming');
+  await expect(renaming).toBeVisible();
+  const editing = await renaming.evaluate((element) => {
+    const input = element.querySelector('.rename-input')?.getBoundingClientRect();
+    const preview = element.querySelector('.session-preview')?.getBoundingClientRect();
+    const draft = element.querySelector('.session-draft-icon')?.getBoundingClientRect();
+    if (!input || !preview || !draft) return null;
+    const style = getComputedStyle(element);
+    return {
+      inputLeft: input.left,
+      previewLeft: preview.left,
+      draftRight: draft.right,
+      contentLeft:
+        element.getBoundingClientRect().left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth),
+    };
+  });
+  if (!editing) throw new Error('phone rename row is missing its input, preview or mark');
+  expect(Math.abs(editing.inputLeft - editing.previewLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(editing.inputLeft - editing.contentLeft)).toBeLessThanOrEqual(1);
+  expect(editing.draftRight).toBeLessThanOrEqual(editing.contentLeft);
+});
+
 test('phone settings names the icon switch under the session list', async ({ page }) => {
   await openApp(page);
   await page.locator('.mobile-tab').filter({ hasText: '设置' }).click();

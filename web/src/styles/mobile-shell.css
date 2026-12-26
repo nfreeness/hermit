@@ -883,6 +883,20 @@
   margin-left: auto;
 }
 
+/* Without the runtime icon column the draft mark sits inside .session-sub.
+   Keep it out of flow in the row's left inset so it does not push the preview
+   off the title's left edge. */
+.mobile-sessions-page .session-sub {
+  position: relative;
+}
+
+.mobile-sessions-page .session-sub > .session-draft-icon {
+  position: absolute;
+  left: -16px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
 /* Activity rows keep the default phone row: only the grouping changes. */
 
 /* Renaming on a phone keeps the same two-line row: title/time above,
