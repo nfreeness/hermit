@@ -138,6 +138,87 @@ test('scan classifies job states and unreadable entries without touching files',
   assert.equal(mystery?.sessionId, 's-mystery');
 });
 
+test('done jobs with active inFlight work stay running; drained, legacy and malformed ones finish', () => {
+  const jobsDir = makeJobsDir('done-active');
+  // Observed CLI shape: the turn ended (`done`) while a background bash task
+  // still runs (`inFlight.tasks > 0`, fan entry without `doneAt`).
+  writeJob(jobsDir, '11111111', {
+    state: 'done',
+    sessionId: 's-done-active',
+    inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'], drainableMonitors: 0 },
+    fan: [{ id: 'buihk30oq', kind: 'shell', label: 'sleep 120', startedAt: 1798263939882 }],
+  });
+  // Drained: inFlight is empty; fan keeps the completed entry with `doneAt`.
+  writeJob(jobsDir, '22222222', {
+    state: 'done',
+    sessionId: 's-done-drained',
+    inFlight: { tasks: 0, queued: 0, kinds: [], drainableMonitors: 0 },
+    fan: [{ id: 'b5vkczm7p', kind: 'shell', label: 'gh run watch', startedAt: 1, doneAt: 2 }],
+  });
+  // Pending queued work is not drained yet.
+  writeJob(jobsDir, '33333333', {
+    state: 'done',
+    sessionId: 's-done-queued',
+    inFlight: { tasks: 0, queued: 2, kinds: ['local_bash'], drainableMonitors: 0 },
+  });
+  // Older CLI state without inFlight: no active tasks.
+  writeJob(jobsDir, '44444444', { state: 'done', sessionId: 's-done-legacy' });
+  // Malformed inFlight fields never throw or invent running work.
+  writeJob(jobsDir, '55555555', { state: 'done', sessionId: 's-done-malformed', inFlight: 'bad' });
+  writeJob(jobsDir, '66666666', {
+    state: 'done',
+    sessionId: 's-done-malformed-tasks',
+    inFlight: { tasks: '1', queued: 0 },
+  });
+  writeJob(jobsDir, '77777777', {
+    state: 'done',
+    sessionId: 's-done-malformed-queued',
+    inFlight: { tasks: 0, queued: '2' },
+  });
+  writeJob(jobsDir, '88888888', { state: 'mystery', sessionId: 's-mystery', inFlight: { tasks: 1 } });
+  writeJob(jobsDir, '99999999', { state: 'stopped', sessionId: 's-stopped', inFlight: { tasks: 1 } });
+
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.equal(scan.ok, true);
+  const byId = new Map(scan.jobs.map((job) => [job.shortId, job]));
+  for (const id of ['11111111', '33333333']) {
+    const active = byId.get(id);
+    assert.equal(active?.stateClass, 'done', id);
+    assert.equal(active?.phase, 'running', id);
+    assert.equal(active?.action, 'stop', id);
+    assert.equal(active?.blocked, false, id);
+    assert.equal(active?.unreadable, false, id);
+  }
+  for (const id of ['22222222', '44444444', '55555555', '66666666', '77777777']) {
+    const finished = byId.get(id);
+    assert.equal(finished?.stateClass, 'done', id);
+    assert.equal(finished?.phase, 'finished', id);
+    assert.equal(finished?.action, 'release', id);
+  }
+  // Unknown and stopped states keep their existing classification.
+  assert.equal(byId.get('88888888')?.stateClass, 'unreadable');
+  assert.equal(byId.get('88888888')?.phase, 'running');
+  assert.equal(byId.get('88888888')?.action, 'stop');
+  assert.equal(byId.get('99999999')?.stateClass, 'stopped');
+  assert.equal(byId.get('99999999')?.phase, null);
+  assert.equal(byId.get('99999999')?.action, null);
+
+  // Snapshot key flips when the last task drains.
+  const before = scan.ok ? jobSnapshotKey(scan.jobs) : '';
+  writeJob(jobsDir, '11111111', {
+    state: 'done',
+    sessionId: 's-done-active',
+    inFlight: { tasks: 0, queued: 0, kinds: [], drainableMonitors: 0 },
+    fan: [{ id: 'buihk30oq', kind: 'shell', label: 'sleep 120', startedAt: 1798263939882, doneAt: 3 }],
+  });
+  const drained = scanBackgroundJobs(jobsDir);
+  assert.ok(drained.ok);
+  assert.notEqual(jobSnapshotKey(drained.jobs), before);
+  const aggregate = drained.ok ? aggregateBackgroundJobs(jobsForSession(drained.jobs, 's-done-active')) : null;
+  assert.equal(aggregate?.phase, 'finished');
+  assert.equal(aggregate?.action, 'release');
+});
+
 test('aggregation ranks running over blocked over finished and ignores stopped', () => {
   const jobsDir = makeJobsDir('aggregate');
   writeJob(jobsDir, '11111111', { state: 'done', sessionId: 's-aggregate' });
@@ -218,6 +299,58 @@ test('release refuses running and stop refuses done before invoking the CLI', as
   assert.equal(stop.ok, false);
   assert.equal(stop.results[0]?.ok, false);
   assert.deepEqual(readLog(logFile), []);
+});
+
+test('stop accepts a done job with active tasks and release refuses it before invoking the CLI', async () => {
+  const jobsDir = makeJobsDir('done-active-action');
+  writeJob(jobsDir, '11111111', {
+    state: 'done',
+    sessionId: 's-active',
+    inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
+  });
+  const { binary, logFile } = fakeCli(root, jobsDir, { '11111111': { effect: 'stop' } });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const target = scan.jobs.find((job) => job.shortId === '11111111');
+  assert.ok(target);
+  assert.equal(target.stateClass, 'done');
+  assert.equal(target.phase, 'running');
+
+  const release = await runBackgroundJobAction('release', [target], { jobsDir, binary });
+  assert.equal(release.ok, false);
+  assert.equal(release.code, 'session_background_action_failed');
+  assert.equal(release.results[0]?.ok, false);
+  assert.deepEqual(readLog(logFile), []);
+
+  const stop = await runBackgroundJobAction('stop', [target], { jobsDir, binary });
+  assert.equal(stop.ok, true);
+  assert.deepEqual(
+    readLog(logFile).map((entry) => [entry.command, entry.shortId]),
+    [['stop', '11111111']],
+  );
+  const after = scanBackgroundJobs(jobsDir);
+  assert.ok(after.ok);
+  assert.equal(after.jobs.find((job) => job.shortId === '11111111')?.stateClass, 'stopped');
+});
+
+test('stop on an active done job that stays done is reported as failed', async () => {
+  const jobsDir = makeJobsDir('done-active-noeffect');
+  writeJob(jobsDir, '11111111', {
+    state: 'done',
+    sessionId: 's-active-noeffect',
+    inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
+  });
+  const { binary, logFile } = fakeCli(root, jobsDir, { '11111111': { effect: 'none' } });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const target = scan.jobs.find((job) => job.shortId === '11111111');
+  assert.ok(target);
+
+  const result = await runBackgroundJobAction('stop', [target], { jobsDir, binary });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'session_background_action_failed');
+  assert.equal(result.results[0]?.ok, false);
+  assert.equal(readLog(logFile).length, 1);
 });
 
 test('dirty release output maps to session_background_dirty and beats other failures', async () => {

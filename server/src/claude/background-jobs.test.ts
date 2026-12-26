@@ -40,6 +40,22 @@ test('stopping a background job releases the session on the next scan', () => {
   }
 });
 
+test('a done job with active background tasks still owns its session until stopped', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-bg-jobs-'));
+  try {
+    writeJob(root, '01b3890b', {
+      state: 'done',
+      sessionId: 'session-active-done',
+      inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
+    });
+    assert.deepEqual([...backgroundOwnedIds(root)], ['01b3890b']);
+    writeJob(root, '01b3890b', { state: 'stopped', sessionId: 'session-active-done' });
+    assert.equal(backgroundOwnedIds(root).size, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a missing or empty jobs directory owns nothing', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-bg-jobs-'));
   try {

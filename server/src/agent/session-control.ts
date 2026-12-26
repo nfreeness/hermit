@@ -1469,6 +1469,8 @@ export class SessionControlService {
     if (aggregate.action !== action || revision !== expectedRevision || control.revision !== revision) {
       return { ok: false, code: 'session_job_state_changed' };
     }
+    // A `done` job with active background tasks is phase `running`, so it is a
+    // stop target; only `finished` jobs (done, no active tasks) can be released.
     const targets =
       action === 'stop'
         ? aggregate.jobs.filter((job) => job.phase === 'running' || job.phase === 'blocked')

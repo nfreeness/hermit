@@ -230,6 +230,114 @@ test('controlAction reports dirty and failed job actions without losing stable c
   }
 });
 
+test('done job with active background tasks stays running until tasks drain, then offers release', async () => {
+  const active = job({ stateClass: 'done', phase: 'running', action: 'stop' });
+  const finished = job({ stateClass: 'done', phase: 'finished', action: 'release' });
+  let jobs = [active];
+  const h = harness({ scanJobs: () => ({ ok: true, jobs }) });
+
+  const held = await h.service.refreshOccupancy('sess-bg');
+  assert.equal(held.status, 'held');
+  const running = h.service.current('sess-bg');
+  assert.ok(running);
+  assert.equal(running.holder, 'background');
+  if (running.holder === 'background') {
+    assert.equal(running.phase, 'running');
+    assert.equal(running.action, 'stop');
+  }
+  assert.match(running.revision, /^background:running:stop:/);
+  assert.deepEqual(h.changed, ['sess-bg']);
+
+  // Re-reading the same facts must not broadcast again.
+  await h.service.refreshOccupancy('sess-bg');
+  assert.deepEqual(h.changed, ['sess-bg']);
+
+  // Tasks drain: the job is still done, so control flips to finished/release.
+  const changesBeforeDrain = h.changed.length;
+  jobs = [finished];
+  await h.service.onJobsSnapshot({ ok: true, jobs });
+  const after = h.service.current('sess-bg');
+  assert.ok(after);
+  assert.equal(after.holder, 'background');
+  if (after.holder === 'background') {
+    assert.equal(after.phase, 'finished');
+    assert.equal(after.action, 'release');
+  }
+  assert.match(after.revision, /^background:finished:release:/);
+  assert.notEqual(after.revision, running.revision);
+  assert.ok(h.changed.length > changesBeforeDrain);
+  assert.equal(
+    h.changed.every((id) => id === 'sess-bg'),
+    true,
+  );
+});
+
+test('controlAction allows stop on a done job with active tasks and refuses release', async () => {
+  const active = job({ stateClass: 'done', phase: 'running', action: 'stop' });
+  const finished = job({ stateClass: 'done', phase: 'finished', action: 'release' });
+  let currentJobs = [active];
+  const actions: Array<{ action: BackgroundJobAction; targets: string[] }> = [];
+  const h = harness({
+    scanJobs: () => ({ ok: true, jobs: currentJobs }),
+    jobAction: async (action, targets) => {
+      actions.push({ action, targets: targets.map((target) => target.shortId) });
+      // Stopping leaves the done job in place with no active tasks: it still
+      // holds the session and must now be released.
+      currentJobs = [finished];
+      return { ok: true, results: targets.map((target) => ({ shortId: target.shortId, ok: true })) };
+    },
+  });
+  await h.service.refreshOccupancy('sess-bg');
+  const running = h.service.current('sess-bg');
+  assert.ok(running);
+
+  const refused = await h.service.controlAction('sess-bg', 'release', running.revision);
+  assert.equal(refused.ok, false);
+  assert.equal(!refused.ok && refused.code, 'session_job_state_changed');
+  assert.deepEqual(actions, []);
+
+  const stopped = await h.service.controlAction('sess-bg', 'stop', running.revision);
+  assert.equal(stopped.ok, true);
+  assert.deepEqual(actions, [{ action: 'stop', targets: ['aaaaaaaa'] }]);
+  const next = stopped.ok ? stopped.control : null;
+  assert.equal(next?.holder, 'background');
+  if (next?.holder === 'background') {
+    assert.equal(next.phase, 'finished');
+    assert.equal(next.action, 'release');
+  }
+  assert.match(next?.revision ?? '', /^background:finished:release:/);
+  const current = h.service.current('sess-bg');
+  assert.equal(current?.holder === 'background' && current.phase, 'finished');
+});
+
+test('controlAction refuses stop on a done job without active tasks', async () => {
+  const actions: Array<{ action: BackgroundJobAction; targets: string[] }> = [];
+  const h = harness({
+    scanJobs: () => ({ ok: true, jobs: [job({ stateClass: 'done', phase: 'finished', action: 'release' })] }),
+    jobAction: async (action, targets) => {
+      actions.push({ action, targets: targets.map((target) => target.shortId) });
+      return { ok: true, results: targets.map((target) => ({ shortId: target.shortId, ok: true })) };
+    },
+  });
+  await h.service.refreshOccupancy('sess-bg');
+  const control = h.service.current('sess-bg');
+  assert.ok(control);
+  assert.equal(control.holder === 'background' && control.action, 'release');
+  const result = await h.service.controlAction('sess-bg', 'stop', control.revision);
+  assert.equal(result.ok, false);
+  assert.equal(!result.ok && result.code, 'session_job_state_changed');
+  assert.deepEqual(actions, []);
+});
+
+test('done job with active background tasks does not allow a full fork', async () => {
+  const h = harness();
+  h.setJobs([job({ stateClass: 'done', phase: 'running', action: 'stop' })]);
+  await h.service.refresh('sess-bg');
+  assert.equal(h.service.current('sess-bg')?.holder === 'background' && h.service.current('sess-bg')?.phase, 'running');
+  assert.equal(h.calls.at(-1)?.allowFull, false);
+  assert.equal(h.service.current('sess-bg')?.fork?.mode, 'none');
+});
+
 test('stop and release force a fresh registry read and never publish external occupancy for the stopped job', async () => {
   const bgRow = externalRow({
     sessionId: 'sess-bg',

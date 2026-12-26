@@ -23,6 +23,12 @@ export type BackgroundJobAction = 'stop' | 'release';
 export interface JobSnapshot {
   shortId: string;
   sessionId: string;
+  /**
+   * Raw CLI state class. A `done` job can still have active background tasks
+   * (`inFlight.tasks`/`queued` > 0); its `phase`/`action` are then
+   * `running`/`stop`, and only a `done` job with no active tasks is
+   * `finished`/`release`.
+   */
   stateClass: BackgroundJobStateClass;
   /** Null for a stopped job (it owns nothing). */
   phase: BackgroundJobPhase | null;
@@ -50,6 +56,22 @@ function payloadCwd(state: Record<string, unknown>): string | null {
     if (typeof value === 'string' && value.trim()) return value;
   }
   return null;
+}
+
+/**
+ * A job whose turn ended (`state: "done"`) can still have background work in
+ * flight, e.g. a `run_in_background` Bash task that outlives the turn:
+ * `inFlight.tasks > 0`. `inFlight.queued > 0` is pending work as well. The
+ * `fan` list keeps completed entries (with `doneAt`), so its length is not an
+ * activity signal. Older jobs without `inFlight` and malformed fields are
+ * treated as having no active work instead of inventing a running job.
+ */
+function hasActiveBackgroundTasks(state: Record<string, unknown>): boolean {
+  const inFlight = state.inFlight;
+  if (!inFlight || typeof inFlight !== 'object' || Array.isArray(inFlight)) return false;
+  const { tasks, queued } = inFlight as Record<string, unknown>;
+  const positive = (value: unknown): boolean => typeof value === 'number' && Number.isFinite(value) && value > 0;
+  return positive(tasks) || positive(queued);
 }
 
 /** Raw scan of the jobs directory; never creates or modifies files. */
@@ -130,12 +152,13 @@ export function scanBackgroundJobs(jobsDir: string): BackgroundJobScan {
       continue;
     }
     if (rawState === 'done') {
+      const active = hasActiveBackgroundTasks(parsed);
       jobs.push({
         shortId,
         sessionId: sessionIdRaw,
         stateClass: 'done',
-        phase: 'finished',
-        action: 'release',
+        phase: active ? 'running' : 'finished',
+        action: active ? 'stop' : 'release',
         blocked: false,
         unreadable: false,
         cwd,
@@ -190,8 +213,9 @@ export interface SessionJobAggregate {
 }
 
 /**
- * Aggregate one session's jobs: running/unreadable beats blocked beats
- * finished; stopped and absent jobs own nothing.
+ * Aggregate one session's jobs: running/unreadable (including a done job with
+ * active background tasks) beats blocked beats finished; stopped and absent
+ * jobs own nothing.
  */
 export function aggregateBackgroundJobs(jobs: readonly JobSnapshot[]): SessionJobAggregate | null {
   const active = jobs.filter((job) => job.phase !== null);
@@ -299,9 +323,10 @@ function isDirtyOutput(result: { stdout: string; stderr: string }): boolean {
 
 /**
  * Execute stop/release for the given targets. Targets are re-validated against
- * the action (release never runs against a non-finished job). One job failing
- * does not prevent the others from running; the aggregate result is the most
- * specific failure (dirty beats action_failed).
+ * the action: release only runs against finished jobs, and stop only against
+ * running/blocked jobs (including a `done` job that still has active background
+ * tasks). One job failing does not prevent the others from running; the
+ * aggregate result is the most specific failure (dirty beats action_failed).
  */
 export async function runBackgroundJobAction(
   action: BackgroundJobAction,
@@ -322,12 +347,9 @@ export async function runBackgroundJobAction(
       sawFailed = true;
       continue;
     }
-    if (action === 'release' && target.stateClass !== 'done') {
-      results.push({ shortId: target.shortId, ok: false, code: 'session_background_action_failed' });
-      sawFailed = true;
-      continue;
-    }
-    if (action === 'stop' && target.stateClass === 'done') {
+    const allowed =
+      action === 'release' ? target.phase === 'finished' : target.phase === 'running' || target.phase === 'blocked';
+    if (!allowed) {
       results.push({ shortId: target.shortId, ok: false, code: 'session_background_action_failed' });
       sawFailed = true;
       continue;
