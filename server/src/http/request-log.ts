@@ -21,13 +21,27 @@ const MAX_LOG_PATH = 200;
 
 export type RequestLogMiddleware = (req: Request, res: Response, next: NextFunction) => void;
 
-function authenticatedLog(base: Logger, req: Request): Logger {
+/** Who made the request: the authenticated device and a validated `X-Hermit-Client`, when present. */
+export interface RequestActor {
+  deviceId?: string;
+  clientId?: string;
+}
+
+export function requestActor(req: Request): RequestActor {
   const identity = identityOf(req);
-  if (!identity) return base;
+  if (!identity) return {};
   const header = req.headers['x-hermit-client'];
   const raw = Array.isArray(header) ? header[0] : header;
   const clientId = typeof raw === 'string' && CLIENT_ID_PATTERN.test(raw) ? raw : undefined;
-  return base.child({ deviceId: identity.deviceId, ...(clientId ? { clientId } : {}) });
+  return { deviceId: identity.deviceId, ...(clientId ? { clientId } : {}) };
+}
+
+function authenticatedLog(base: Logger, req: Request): Logger {
+  const actor = requestActor(req);
+  if (!actor.deviceId) return base;
+  const bindings: Record<string, unknown> = { deviceId: actor.deviceId };
+  if (actor.clientId) bindings.clientId = actor.clientId;
+  return base.child(bindings);
 }
 
 export function createRequestLogMiddleware(

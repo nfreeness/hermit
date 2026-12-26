@@ -260,10 +260,18 @@ export function backgroundOwnedIds(jobsDir: string): Set<string> {
 
 export type BackgroundActionFailure = 'session_background_dirty' | 'session_background_action_failed';
 
+export type BackgroundJobCommand = 'rm' | 'stop';
+
 export interface BackgroundActionJobResult {
   shortId: string;
   ok: boolean;
   code?: BackgroundActionFailure;
+  /** CLI command actually used for this target; absent when the target is refused before the CLI runs. */
+  command?: BackgroundJobCommand;
+  /** CLI exit code; null when the CLI did not report one (timeout, missing cwd or spawn failure). */
+  exitCode?: number | null;
+  /** Time spent on the CLI call for this target, in milliseconds. */
+  durationMs?: number;
 }
 
 export interface BackgroundActionOptions {
@@ -368,17 +376,20 @@ export async function runBackgroundJobAction(
     // (working/blocked/unreadable) and release targets keep their semantics.
     const remove = action === 'release' || target.stateClass === 'done';
     const command = remove ? 'rm' : 'stop';
+    const startedAt = Date.now();
     const run = await runClaudeCli(binary, [command, target.shortId], {
       cwd: target.cwd ?? null,
       configDir,
       timeoutMs,
     });
+    const durationMs = Date.now() - startedAt;
+    const executed = { command, exitCode: run.code, durationMs } as const;
     if (run.code !== 0) {
       if (remove && isDirtyOutput(run)) {
-        results.push({ shortId: target.shortId, ok: false, code: 'session_background_dirty' });
+        results.push({ shortId: target.shortId, ok: false, code: 'session_background_dirty', ...executed });
         sawDirty = true;
       } else {
-        results.push({ shortId: target.shortId, ok: false, code: 'session_background_action_failed' });
+        results.push({ shortId: target.shortId, ok: false, code: 'session_background_action_failed', ...executed });
         sawFailed = true;
       }
       continue;
@@ -389,16 +400,16 @@ export async function runBackgroundJobAction(
       const ok = after.ok && entry === undefined;
       results.push(
         ok
-          ? { shortId: target.shortId, ok: true }
-          : { shortId: target.shortId, ok: false, code: 'session_background_action_failed' },
+          ? { shortId: target.shortId, ok: true, ...executed }
+          : { shortId: target.shortId, ok: false, code: 'session_background_action_failed', ...executed },
       );
       if (!ok) sawFailed = true;
     } else {
       const ok = after.ok && (entry === undefined || entry.stateClass === 'stopped');
       results.push(
         ok
-          ? { shortId: target.shortId, ok: true }
-          : { shortId: target.shortId, ok: false, code: 'session_background_action_failed' },
+          ? { shortId: target.shortId, ok: true, ...executed }
+          : { shortId: target.shortId, ok: false, code: 'session_background_action_failed', ...executed },
       );
       if (!ok) sawFailed = true;
     }

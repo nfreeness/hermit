@@ -17,11 +17,13 @@ import {
   runBackgroundJobAction,
   scanBackgroundJobsCached,
   type BackgroundActionFailure,
+  type BackgroundActionJobResult,
   type BackgroundJobAction,
   type BackgroundJobScan,
   type JobSnapshot,
   type SessionJobAggregate,
 } from '../claude/background-jobs.js';
+import { createLogger, type Logger } from '../logging/index.js';
 import { externalSessionsState, type ExternalSession } from '../claude/session-registry.js';
 import {
   hashRawFull,
@@ -144,6 +146,12 @@ interface Entry {
   generation: number;
 }
 
+/** Request identity carried into the `session_control_action` log bindings. */
+export interface ControlActionActor {
+  deviceId?: string;
+  clientId?: string;
+}
+
 export interface SessionControlDeps {
   localHold?(sessionId: string): boolean;
   emitChanged?(sessionIds: string[]): void;
@@ -166,8 +174,9 @@ export interface SessionControlDeps {
   ): Promise<{
     ok: boolean;
     code?: BackgroundActionFailure;
-    results: Array<{ shortId: string; ok: boolean; code?: BackgroundActionFailure }>;
+    results: BackgroundActionJobResult[];
   }>;
+  log?: Logger;
   now?(): number;
   unknownTtlMs?: number;
   forkDebounceMs?: number;
@@ -230,6 +239,7 @@ export class SessionControlService {
   private readonly ttlMs: number;
   private readonly forkDebounceMs: number;
   private readonly tailPollMs: number;
+  private readonly log: Logger;
   private jobsUnavailable: { reason: string; since: number } | null = null;
   private lastJobs: JobSnapshot[] | null = null;
 
@@ -237,6 +247,7 @@ export class SessionControlService {
     this.ttlMs = deps.unknownTtlMs ?? UNKNOWN_TTL_MS;
     this.forkDebounceMs = deps.forkDebounceMs ?? FORK_PLAN_DEBOUNCE_MS;
     this.tailPollMs = deps.tailPollMs ?? DEFAULT_TAIL_POLL_MS;
+    this.log = deps.log ?? createLogger({}, 'state');
   }
 
   private now(): number {
@@ -1438,13 +1449,60 @@ export class SessionControlService {
 
   /* ----------------------------- background actions ----------------------------- */
 
+  private logControlAction(
+    sessionId: string,
+    action: BackgroundJobAction,
+    actor: ControlActionActor | undefined,
+    startedAt: number,
+    outcome: 'ok' | 'rejected' | 'failed',
+    details: {
+      code?: ServerErrorCode;
+      targets?: readonly JobSnapshot[];
+      results?: readonly BackgroundActionJobResult[];
+    } = {},
+  ): void {
+    try {
+      const bindings: Record<string, unknown> = { sessionId };
+      if (actor?.deviceId) bindings.deviceId = actor.deviceId;
+      if (actor?.clientId) bindings.clientId = actor.clientId;
+      const data: Record<string, unknown> = {
+        action,
+        outcome,
+        durationMs: Date.now() - startedAt,
+      };
+      if (details.code) data.code = details.code;
+      if (details.targets) {
+        data.shortIds = details.targets.map((target) => target.shortId);
+        data.results = (details.results ?? []).map((entry) => ({
+          shortId: entry.shortId,
+          ok: entry.ok,
+          ...(entry.code ? { code: entry.code } : {}),
+          ...(entry.command ? { command: entry.command } : {}),
+          ...(entry.exitCode !== undefined ? { exitCode: entry.exitCode } : {}),
+          ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
+        }));
+      }
+      const log = this.log.child(bindings);
+      if (outcome === 'ok') log.info('session_control_action', data);
+      else log.warn('session_control_action', data);
+    } catch {
+      /* logging must never fail a control action */
+    }
+  }
+
   async controlAction(
     sessionId: string,
     action: BackgroundJobAction,
     expectedRevision: string,
+    actor?: ControlActionActor,
   ): Promise<{ ok: true; control: SessionControl | null } | { ok: false; code: ServerErrorCode }> {
+    const startedAt = Date.now();
+    const reject = (code: ServerErrorCode): { ok: false; code: ServerErrorCode } => {
+      this.logControlAction(sessionId, action, actor, startedAt, 'rejected', { code });
+      return { ok: false, code };
+    };
     const guard = await this.refreshOccupancy(sessionId);
-    if (guard.status === 'unknown') return { ok: false, code: 'session_state_unknown' };
+    if (guard.status === 'unknown') return reject('session_state_unknown');
     const control = this.current(sessionId);
     if (
       !control ||
@@ -1452,22 +1510,22 @@ export class SessionControlService {
       control.action !== action ||
       control.revision !== expectedRevision
     ) {
-      return { ok: false, code: 'session_job_state_changed' };
+      return reject('session_job_state_changed');
     }
     if (action === 'release' && control.phase !== 'finished') {
-      return { ok: false, code: 'session_job_state_changed' };
+      return reject('session_job_state_changed');
     }
     if (action === 'stop' && control.phase === 'finished') {
-      return { ok: false, code: 'session_job_state_changed' };
+      return reject('session_job_state_changed');
     }
     const scan = this.scanJobs(true);
-    if (!scan.ok) return { ok: false, code: 'session_state_unknown' };
+    if (!scan.ok) return reject('session_state_unknown');
     const jobs = jobsForSession(scan.jobs, sessionId);
     const aggregate = aggregateBackgroundJobs(jobs);
-    if (!aggregate) return { ok: false, code: 'session_job_state_changed' };
+    if (!aggregate) return reject('session_job_state_changed');
     const revision = backgroundRevision(aggregate, jobs);
     if (aggregate.action !== action || revision !== expectedRevision || control.revision !== revision) {
-      return { ok: false, code: 'session_job_state_changed' };
+      return reject('session_job_state_changed');
     }
     // A `done` job with active background tasks is phase `running`, so it is a
     // stop target (the CLI action removes that exited job with `rm`); only
@@ -1476,26 +1534,35 @@ export class SessionControlService {
       action === 'stop'
         ? aggregate.jobs.filter((job) => job.phase === 'running' || job.phase === 'blocked')
         : aggregate.jobs.filter((job) => job.phase === 'finished');
-    if (targets.length === 0) return { ok: false, code: 'session_job_state_changed' };
+    if (targets.length === 0) return reject('session_job_state_changed');
     const targetSignature = jobSnapshotKey(targets);
     const recheck = this.scanJobs(true);
-    if (!recheck.ok) return { ok: false, code: 'session_state_unknown' };
+    if (!recheck.ok) return reject('session_state_unknown');
     const recheckJobs = jobsForSession(recheck.jobs, sessionId);
     const recheckAggregate = aggregateBackgroundJobs(recheckJobs);
     if (!recheckAggregate || backgroundRevision(recheckAggregate, recheckJobs) !== expectedRevision) {
-      return { ok: false, code: 'session_job_state_changed' };
+      return reject('session_job_state_changed');
     }
     const recheckTargets =
       action === 'stop'
         ? recheckAggregate.jobs.filter((job) => job.phase === 'running' || job.phase === 'blocked')
         : recheckAggregate.jobs.filter((job) => job.phase === 'finished');
     if (jobSnapshotKey(recheckTargets) !== targetSignature) {
-      return { ok: false, code: 'session_job_state_changed' };
+      return reject('session_job_state_changed');
     }
     const actionRunner =
       this.deps.jobAction ??
       ((act: BackgroundJobAction, targetJobs: readonly JobSnapshot[]) => runBackgroundJobAction(act, targetJobs));
-    const result = await actionRunner(action, targets);
+    let result: { ok: boolean; code?: BackgroundActionFailure; results: BackgroundActionJobResult[] };
+    try {
+      result = await actionRunner(action, targets);
+    } catch (error) {
+      this.logControlAction(sessionId, action, actor, startedAt, 'failed', {
+        code: 'session_background_action_failed',
+        targets,
+      });
+      throw error;
+    }
     // The CLI action just changed job state; bypass the shared registry cache
     // so a pre-action busy daemon row cannot briefly reappear as external.
     await this.refreshOccupancy(sessionId, { freshRegistry: true }).catch(() => undefined);
@@ -1504,8 +1571,15 @@ export class SessionControlService {
       await this.refreshFork(sessionId).catch(() => undefined);
     }
     if (!result.ok) {
-      return { ok: false, code: result.code ?? 'session_background_action_failed' };
+      const code = result.code ?? 'session_background_action_failed';
+      this.logControlAction(sessionId, action, actor, startedAt, 'failed', {
+        code,
+        targets,
+        results: result.results,
+      });
+      return { ok: false, code };
     }
+    this.logControlAction(sessionId, action, actor, startedAt, 'ok', { targets, results: result.results });
     return { ok: true, control: this.current(sessionId) };
   }
 }

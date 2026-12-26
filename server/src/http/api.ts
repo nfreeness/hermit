@@ -213,6 +213,7 @@ import {
 } from './auth.js';
 import { issueWsTicket, sanitizeWsClient } from '../state/ws-tickets.js';
 import { filesRouter } from './files.js';
+import { requestActor } from './request-log.js';
 import { gitRouter } from './git.js';
 import { claudeSettingsRouter } from './claude-settings-router.js';
 import { parseDefaultsBody, parseShortcutPatch } from './preferences-patch.js';
@@ -3671,7 +3672,7 @@ export function apiRouter(deps: ApiDeps): Router {
       if ((action !== 'stop' && action !== 'release') || typeof expectedRevision !== 'string' || !expectedRevision) {
         return sendError(res, 400, 'request_malformed', 'action 或 expectedRevision 无效');
       }
-      const result = await controls.controlAction(req.params.id, action, expectedRevision);
+      const result = await controls.controlAction(req.params.id, action, expectedRevision, requestActor(req));
       if (!result.ok) {
         if (result.code === 'session_state_unknown') return sendUnknown(res);
         const status = result.code === 'session_background_action_failed' ? 502 : 409;

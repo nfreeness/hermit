@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
 import type { ServerErrorCode, SessionControl } from '@hermit/protocol';
+import type { JobSnapshot } from '../claude/background-jobs.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-control-api-'));
 process.env.HERMIT_STATE_DIR = path.join(root, 'state');
@@ -18,6 +19,9 @@ fs.mkdirSync(process.env.HERMIT_DATA_DIR, { recursive: true });
 const { apiRouter } = await import('./api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const { projectIdFor } = await import('../claude/project-id.js');
+const { attachIdentity } = await import('./auth.js');
+const { Logger } = await import('../logging/logger.js');
+const { SessionControlService } = await import('../agent/session-control.js');
 
 const heldControl: SessionControl = {
   holder: 'background',
@@ -41,7 +45,13 @@ let forkState: { status: string; token?: string; mode?: string } = {
   mode: 'last-completed-turn',
 };
 let revalidateResult: { ok: boolean } = { ok: false };
+type ControlActor = { deviceId?: string; clientId?: string };
+type ControlResult = { ok: boolean; code?: ServerErrorCode; control?: SessionControl | null };
+let controlActionImpl:
+  | ((sessionId: string, action: string, revision: string, actor?: ControlActor) => Promise<ControlResult>)
+  | null = null;
 const controlCalls: Array<{ sessionId: string; action: string; revision: string }> = [];
+const controlActors: Array<ControlActor | undefined> = [];
 const forkCalls: string[] = [];
 
 const controls = {
@@ -61,8 +71,10 @@ const controls = {
     forkCalls.push(`invalidate:${sessionId}`);
     return { status: 'pending' };
   },
-  controlAction: async (sessionId: string, action: string, revision: string) => {
+  controlAction: async (sessionId: string, action: string, revision: string, actor?: ControlActor) => {
     controlCalls.push({ sessionId, action, revision });
+    controlActors.push(actor);
+    if (controlActionImpl) return controlActionImpl(sessionId, action, revision, actor);
     return controlActionResult;
   },
 };
@@ -108,6 +120,11 @@ const deps = {
 
 const app = express();
 app.use(express.json());
+app.use('/api', (req, _res, next) => {
+  const device = req.headers['x-test-device-id'];
+  if (typeof device === 'string' && device) attachIdentity(req, { deviceId: device, legacy: false });
+  next();
+});
 app.use('/api', apiRouter(deps));
 const server = app.listen(0, '127.0.0.1');
 await new Promise<void>((resolve) => server.once('listening', resolve));
@@ -122,12 +139,14 @@ async function request(
   method: string,
   pathname: string,
   body?: unknown,
+  extraHeaders: Record<string, string> = {},
 ): Promise<{ status: number; headers: Headers; body: Record<string, unknown> }> {
   const response = await fetch(`${base}${pathname}`, {
     method,
     headers: {
       'content-type': 'application/json',
       'Accept-Encoding': 'identity',
+      ...extraHeaders,
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
@@ -143,9 +162,11 @@ test.beforeEach(() => {
   occupancyGuard = { status: 'clear' };
   currentControl = null;
   controlActionResult = { ok: true, control: null };
+  controlActionImpl = null;
   forkState = { status: 'ready', token: 'token-1', mode: 'last-completed-turn' };
   revalidateResult = { ok: false };
   controlCalls.length = 0;
+  controlActors.length = 0;
   forkCalls.length = 0;
 });
 
@@ -265,4 +286,105 @@ test('POST /sessions/:id/fork enforces occupancy and safe-fork preconditions', a
   assert.equal(stale.body.code, 'session_fork_changed');
   assert.ok(forkCalls.includes('refreshFork:sess-1'));
   assert.ok(forkCalls.includes('revalidate:sess-1'));
+});
+
+test('POST /sessions/:id/control passes request identity into the control action log', async () => {
+  const logFile = path.join(root, 'control-action-log.jsonl');
+  const log = new Logger({ file: logFile, level: 'info', scope: 'state' });
+  let jobs: JobSnapshot[] = [
+    {
+      shortId: 'aaaaaaaa',
+      sessionId: 'sess-1',
+      stateClass: 'working',
+      phase: 'running',
+      action: 'stop',
+      blocked: false,
+      unreadable: false,
+    },
+  ];
+  const service = new SessionControlService({
+    backendFor: () => 'claude-code',
+    fileFor: () => null,
+    scanJobs: () => ({ ok: true, jobs }),
+    registryState: () => ({ ok: true, rows: new Map() }),
+    jobAction: async (action, targets) => {
+      jobs = [];
+      return {
+        ok: true,
+        results: targets.map((target) => ({
+          shortId: target.shortId,
+          ok: true,
+          command: action === 'release' ? 'rm' : 'stop',
+          exitCode: 0,
+          durationMs: 2,
+        })),
+      };
+    },
+    log,
+  });
+  await service.refreshOccupancy('sess-1');
+  const control = service.current('sess-1');
+  assert.ok(control);
+  controlActionImpl = (sessionId, action, revision, actor) =>
+    service.controlAction(sessionId, action as 'stop' | 'release', revision, actor);
+
+  const ok = await request(
+    'POST',
+    '/sessions/sess-1/control',
+    { action: 'stop', expectedRevision: control.revision },
+    { 'x-test-device-id': 'device-api-test', 'x-hermit-client': 'client_abc-123' },
+  );
+  assert.equal(ok.status, 200);
+  assert.deepEqual(controlActors.at(-1), { deviceId: 'device-api-test', clientId: 'client_abc-123' });
+
+  // A malformed client header is dropped; the device identity still reaches the log.
+  const rejected = await request(
+    'POST',
+    '/sessions/sess-1/control',
+    { action: 'stop', expectedRevision: control.revision },
+    { 'x-test-device-id': 'device-api-2', 'x-hermit-client': 'bad client!' },
+  );
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.body.code, 'session_job_state_changed');
+  assert.deepEqual(controlActors.at(-1), { deviceId: 'device-api-2' });
+
+  await log.flush();
+  const lines = fs
+    .readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map(
+      (line) =>
+        JSON.parse(line) as {
+          level: string;
+          msg: string;
+          bindings: Record<string, unknown>;
+          data?: Record<string, unknown>;
+        },
+    );
+  const actions = lines.filter((line) => line.msg === 'session_control_action');
+  assert.equal(actions.length, 2);
+  const success = actions[0]!;
+  assert.equal(success.level, 'info');
+  assert.equal(success.bindings.module, 'state');
+  assert.equal(success.bindings.sessionId, 'sess-1');
+  assert.equal(success.bindings.deviceId, 'device-api-test');
+  assert.equal(success.bindings.clientId, 'client_abc-123');
+  assert.equal(success.data?.action, 'stop');
+  assert.equal(success.data?.outcome, 'ok');
+  assert.deepEqual(success.data?.shortIds, ['aaaaaaaa']);
+  const results = success.data?.results as Array<Record<string, unknown>>;
+  assert.equal(results[0]?.shortId, 'aaaaaaaa');
+  assert.equal(results[0]?.command, 'stop');
+  assert.equal(results[0]?.exitCode, 0);
+  assert.equal(typeof results[0]?.durationMs, 'number');
+
+  const failure = actions[1]!;
+  assert.equal(failure.level, 'warn');
+  assert.equal(failure.bindings.sessionId, 'sess-1');
+  assert.equal(failure.bindings.deviceId, 'device-api-2');
+  assert.equal('clientId' in failure.bindings, false);
+  assert.equal(failure.data?.outcome, 'rejected');
+  assert.equal(failure.data?.code, 'session_job_state_changed');
 });

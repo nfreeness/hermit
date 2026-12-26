@@ -6,12 +6,15 @@ import path from 'node:path';
 import test from 'node:test';
 import type { SessionControl } from '@hermit/protocol';
 import { SessionControlService, type SessionControlDeps } from './session-control.js';
-import type {
-  BackgroundActionFailure,
-  BackgroundJobAction,
-  BackgroundJobScan,
-  JobSnapshot,
+import {
+  runBackgroundJobAction,
+  scanBackgroundJobs,
+  type BackgroundActionFailure,
+  type BackgroundJobAction,
+  type BackgroundJobScan,
+  type JobSnapshot,
 } from '../claude/background-jobs.js';
+import { Logger } from '../logging/logger.js';
 import type { ExternalSession } from '../claude/session-registry.js';
 import type { SessionPulse } from './turn-pulse.js';
 import type {
@@ -147,6 +150,84 @@ function pulse(overrides: Partial<SessionPulse> = {}): SessionPulse {
     liveTasks: [],
     ...overrides,
   };
+}
+
+type LogLine = {
+  ts: string;
+  level: string;
+  msg: string;
+  bindings: Record<string, unknown>;
+  data?: Record<string, unknown>;
+};
+
+function captureLogger(name: string): { log: Logger; lines: () => Promise<LogLine[]>; file: string } {
+  const file = path.join(tmp, `${name}.jsonl`);
+  const log = new Logger({ file, level: 'info', scope: 'state' });
+  return {
+    log,
+    file,
+    lines: async () => {
+      await log.flush();
+      if (!fs.existsSync(file)) return [];
+      return fs
+        .readFileSync(file, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as LogLine);
+    },
+  };
+}
+
+interface ActionCliRule {
+  code?: number;
+  stdout?: string;
+  stderr?: string;
+  effect?: 'stop' | 'remove' | 'none';
+}
+
+function actionCli(jobsDir: string, behavior: Record<string, ActionCliRule>): string {
+  const cliDir = path.join(path.dirname(jobsDir), '__cli');
+  fs.mkdirSync(cliDir, { recursive: true });
+  const script = path.join(cliDir, 'fake-claude.mjs');
+  const body = `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const jobsDir = ${JSON.stringify(jobsDir)};
+const behavior = ${JSON.stringify(behavior)};
+const [command, shortId] = process.argv.slice(2);
+const rule = behavior[shortId] ?? {};
+if (rule.stdout) process.stdout.write(rule.stdout);
+if (rule.stderr) process.stderr.write(rule.stderr);
+const code = rule.code ?? 0;
+if (code === 0) {
+  const jobDir = path.join(jobsDir, shortId);
+  if (command === 'stop' && rule.effect === 'stop') {
+    const stateFile = path.join(jobDir, 'state.json');
+    if (fs.existsSync(stateFile)) {
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      state.state = 'stopped';
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+    }
+  } else if (command === 'rm' && rule.effect === 'remove') {
+    fs.rmSync(jobDir, { recursive: true, force: true });
+  }
+}
+process.exit(code);
+`;
+  fs.writeFileSync(script, body);
+  fs.chmodSync(script, 0o755);
+  return script;
+}
+
+function writeJobState(jobsDir: string, shortId: string, state: Record<string, unknown>): void {
+  const dir = path.join(jobsDir, shortId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify(state));
+}
+
+function activeDoneJob(sessionId = 'sess-bg'): Record<string, unknown> {
+  return { state: 'done', sessionId, inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] } };
 }
 
 function lastCompletedPlan(input: ControlForkPlanInput, suffix = 'a1'): ControlForkPlanResult {
@@ -367,6 +448,174 @@ test('controlAction refuses stop on a done job without active tasks', async () =
   assert.equal(result.ok, false);
   assert.equal(!result.ok && result.code, 'session_job_state_changed');
   assert.deepEqual(actions, []);
+});
+
+test('controlAction logs a successful CLI stop with actor, command facts and no CLI output text', async () => {
+  const jobsDir = path.join(tmp, 'log-success', 'jobs');
+  writeJobState(jobsDir, 'aaaaaaaa', activeDoneJob());
+  const binary = actionCli(jobsDir, {
+    aaaaaaaa: { effect: 'remove', stdout: 'removed aaaaaaaa\n', stderr: 'CLI_STDERR_SECRET' },
+  });
+  const capture = captureLogger('control-log-success');
+  let jobs: BackgroundJobScan = scanBackgroundJobs(jobsDir);
+  const h = harness({
+    log: capture.log,
+    scanJobs: () => jobs,
+    jobAction: async (action, targets) => {
+      const result = await runBackgroundJobAction(action, targets, { jobsDir, binary });
+      jobs = scanBackgroundJobs(jobsDir);
+      return result;
+    },
+  });
+  await h.service.refreshOccupancy('sess-bg');
+  const control = h.service.current('sess-bg')!;
+  const result = await h.service.controlAction('sess-bg', 'stop', control.revision, {
+    deviceId: 'device-1',
+    clientId: 'client_abc-123',
+  });
+  assert.equal(result.ok, true);
+  const lines = (await capture.lines()).filter((line) => line.msg === 'session_control_action');
+  assert.equal(lines.length, 1);
+  const line = lines[0]!;
+  assert.equal(line.level, 'info');
+  assert.equal(typeof line.ts, 'string');
+  assert.equal(line.bindings.module, 'state');
+  assert.equal(line.bindings.sessionId, 'sess-bg');
+  assert.equal(line.bindings.deviceId, 'device-1');
+  assert.equal(line.bindings.clientId, 'client_abc-123');
+  assert.equal(line.data?.action, 'stop');
+  assert.equal(line.data?.outcome, 'ok');
+  assert.equal(typeof line.data?.durationMs, 'number');
+  assert.deepEqual(line.data?.shortIds, ['aaaaaaaa']);
+  const results = line.data?.results as Array<Record<string, unknown>>;
+  assert.equal(results.length, 1);
+  assert.equal(results[0]?.shortId, 'aaaaaaaa');
+  assert.equal(results[0]?.ok, true);
+  assert.equal(results[0]?.command, 'rm');
+  assert.equal(results[0]?.exitCode, 0);
+  assert.equal(typeof results[0]?.durationMs, 'number');
+  assert.equal('code' in results[0]!, false);
+  const serialized = JSON.stringify(line);
+  assert.equal(serialized.includes('removed aaaaaaaa'), false);
+  assert.equal(serialized.includes('CLI_STDERR_SECRET'), false);
+});
+
+test('controlAction logs dirty worktree and CLI failures as warnings with stable codes', async () => {
+  const scenarios: Array<{ name: string; rule: ActionCliRule; code: BackgroundActionFailure }> = [
+    {
+      name: 'dirty',
+      rule: { code: 1, stdout: 'branch kept due to uncommitted changes\n' },
+      code: 'session_background_dirty',
+    },
+    { name: 'failed', rule: { code: 2, stderr: 'CLI_STDERR_SECRET' }, code: 'session_background_action_failed' },
+  ];
+  for (const scenario of scenarios) {
+    const jobsDir = path.join(tmp, `log-${scenario.name}`, 'jobs');
+    writeJobState(jobsDir, 'aaaaaaaa', activeDoneJob());
+    const binary = actionCli(jobsDir, { aaaaaaaa: scenario.rule });
+    const capture = captureLogger(`control-log-${scenario.name}`);
+    let jobs: BackgroundJobScan = scanBackgroundJobs(jobsDir);
+    const h = harness({
+      log: capture.log,
+      scanJobs: () => jobs,
+      jobAction: async (action, targets) => {
+        const result = await runBackgroundJobAction(action, targets, { jobsDir, binary });
+        jobs = scanBackgroundJobs(jobsDir);
+        return result;
+      },
+    });
+    await h.service.refreshOccupancy('sess-bg');
+    const control = h.service.current('sess-bg')!;
+    const result = await h.service.controlAction('sess-bg', 'stop', control.revision, { deviceId: 'device-2' });
+    assert.deepEqual(result, { ok: false, code: scenario.code }, scenario.name);
+    const lines = (await capture.lines()).filter((line) => line.msg === 'session_control_action');
+    assert.equal(lines.length, 1, scenario.name);
+    const line = lines[0]!;
+    assert.equal(line.level, 'warn', scenario.name);
+    assert.equal(line.bindings.deviceId, 'device-2', scenario.name);
+    assert.equal('clientId' in line.bindings, false, scenario.name);
+    assert.equal(line.data?.action, 'stop');
+    assert.equal(line.data?.outcome, 'failed');
+    assert.equal(line.data?.code, scenario.code);
+    assert.equal(typeof line.data?.durationMs, 'number');
+    assert.deepEqual(line.data?.shortIds, ['aaaaaaaa']);
+    const results = line.data?.results as Array<Record<string, unknown>>;
+    assert.equal(results[0]?.shortId, 'aaaaaaaa');
+    assert.equal(results[0]?.ok, false);
+    assert.equal(results[0]?.code, scenario.code);
+    assert.equal(results[0]?.command, 'rm');
+    assert.equal(results[0]?.exitCode, scenario.rule.code);
+    assert.equal(typeof results[0]?.durationMs, 'number');
+    const serialized = JSON.stringify(line);
+    assert.equal(serialized.includes('uncommitted'), false, scenario.name);
+    assert.equal(serialized.includes('CLI_STDERR_SECRET'), false, scenario.name);
+  }
+});
+
+test('controlAction logs state changes and unknown state as warnings with rejection codes', async () => {
+  const capture = captureLogger('control-log-rejected');
+  const h = harness({ log: capture.log });
+  h.setJobs([job()]);
+  await h.service.refreshOccupancy('sess-bg');
+  const stale = await h.service.controlAction('sess-bg', 'stop', 'stale-revision', { deviceId: 'device-3' });
+  assert.deepEqual(stale, { ok: false, code: 'session_job_state_changed' });
+
+  const captureUnknown = captureLogger('control-log-unknown');
+  const unknownHarness = harness({
+    log: captureUnknown.log,
+    scanJobs: () => ({ ok: false, reason: 'jobs unreadable' }),
+  });
+  const unknown = await unknownHarness.service.controlAction('sess-unknown', 'stop', 'rev', { deviceId: 'device-4' });
+  assert.deepEqual(unknown, { ok: false, code: 'session_state_unknown' });
+
+  const staleLines = (await capture.lines()).filter((line) => line.msg === 'session_control_action');
+  assert.equal(staleLines.length, 1);
+  assert.equal(staleLines[0]?.level, 'warn');
+  assert.equal(staleLines[0]?.bindings.module, 'state');
+  assert.equal(staleLines[0]?.bindings.sessionId, 'sess-bg');
+  assert.equal(staleLines[0]?.bindings.deviceId, 'device-3');
+  assert.equal(staleLines[0]?.data?.action, 'stop');
+  assert.equal(staleLines[0]?.data?.outcome, 'rejected');
+  assert.equal(staleLines[0]?.data?.code, 'session_job_state_changed');
+  assert.equal(typeof staleLines[0]?.data?.durationMs, 'number');
+  assert.equal('shortIds' in (staleLines[0]?.data ?? {}), false);
+
+  const unknownLines = (await captureUnknown.lines()).filter((line) => line.msg === 'session_control_action');
+  assert.equal(unknownLines.length, 1);
+  assert.equal(unknownLines[0]?.level, 'warn');
+  assert.equal(unknownLines[0]?.bindings.sessionId, 'sess-unknown');
+  assert.equal(unknownLines[0]?.bindings.deviceId, 'device-4');
+  assert.equal(unknownLines[0]?.data?.action, 'stop');
+  assert.equal(unknownLines[0]?.data?.outcome, 'rejected');
+  assert.equal(unknownLines[0]?.data?.code, 'session_state_unknown');
+});
+
+test('controlAction logs results from an injected jobAction that omits CLI command details', async () => {
+  const capture = captureLogger('control-log-injected');
+  let currentJobs = [job()];
+  const h = harness({
+    log: capture.log,
+    scanJobs: () => ({ ok: true, jobs: currentJobs }),
+    jobAction: async (_action, targets) => {
+      currentJobs = [];
+      return { ok: true, results: targets.map((target) => ({ shortId: target.shortId, ok: true })) };
+    },
+  });
+  await h.service.refreshOccupancy('sess-bg');
+  const control = h.service.current('sess-bg')!;
+  const result = await h.service.controlAction('sess-bg', 'stop', control.revision);
+  assert.equal(result.ok, true);
+  const lines = (await capture.lines()).filter((line) => line.msg === 'session_control_action');
+  assert.equal(lines.length, 1);
+  const line = lines[0]!;
+  assert.equal(line.level, 'info');
+  assert.equal(line.bindings.sessionId, 'sess-bg');
+  assert.equal('deviceId' in line.bindings, false);
+  assert.equal('clientId' in line.bindings, false);
+  assert.equal(line.data?.action, 'stop');
+  assert.equal(line.data?.outcome, 'ok');
+  assert.deepEqual(line.data?.shortIds, ['aaaaaaaa']);
+  assert.deepEqual(line.data?.results, [{ shortId: 'aaaaaaaa', ok: true }]);
 });
 
 test('done job with active background tasks does not allow a full fork', async () => {

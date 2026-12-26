@@ -35,6 +35,8 @@ interface FakeBehavior {
   stderr?: string;
   /** Filesystem effect on success (rc 0). */
   effect?: 'stop' | 'remove' | 'none';
+  /** Ignore the command and wait until the caller's timeout kills the CLI. */
+  hang?: boolean;
 }
 
 function fakeCli(
@@ -57,6 +59,9 @@ fs.appendFileSync(logFile, JSON.stringify({ command, shortId, configDir: process
 const rule = behavior[shortId] ?? {};
 if (rule.stdout) process.stdout.write(rule.stdout);
 if (rule.stderr) process.stderr.write(rule.stderr);
+if (rule.hang) {
+  setTimeout(() => {}, 10_000);
+} else {
 const code = rule.code ?? 0;
 if (code === 0) {
   const jobDir = path.join(jobsDir, shortId);
@@ -72,6 +77,7 @@ if (code === 0) {
   }
 }
 process.exit(code);
+}
 `;
   fs.writeFileSync(script, code);
   fs.chmodSync(script, 0o755);
@@ -562,4 +568,122 @@ test('invalid short ids are rejected without invoking the CLI', async () => {
   );
   assert.equal(result.ok, false);
   assert.deepEqual(readLog(logFile), []);
+  const rejected = result.results[0]!;
+  assert.equal(rejected.code, 'session_background_action_failed');
+  assert.equal(rejected.command, undefined);
+  assert.equal(rejected.exitCode, undefined);
+  assert.equal(rejected.durationMs, undefined);
+});
+
+test('action results report the executed command, exit code and duration without CLI output text', async () => {
+  const jobsDir = makeJobsDir('result-fields');
+  writeJob(jobsDir, '11111111', { state: 'working', sessionId: 's-stop' });
+  writeJob(jobsDir, '22222222', { state: 'done', sessionId: 's-release' });
+  writeJob(jobsDir, '33333333', {
+    state: 'done',
+    sessionId: 's-done-active',
+    inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
+  });
+  writeJob(jobsDir, '44444444', { state: 'done', sessionId: 's-dirty' });
+  writeJob(jobsDir, '55555555', { state: 'done', sessionId: 's-nonzero' });
+  writeJob(jobsDir, '66666666', { state: 'done', sessionId: 's-noeffect' });
+  writeJob(jobsDir, '77777777', { state: 'done', sessionId: 's-timeout' });
+  writeJob(jobsDir, '88888888', {
+    state: 'working',
+    sessionId: 's-missing-cwd',
+    cwd: path.join(root, 'missing-action-dir'),
+  });
+  const { binary } = fakeCli(root, jobsDir, {
+    '11111111': { effect: 'stop' },
+    '22222222': { effect: 'remove' },
+    '33333333': { effect: 'remove' },
+    '44444444': { code: 1, stdout: 'branch kept due to uncommitted changes\n', stderr: 'SECRET_STDERR_TEXT' },
+    '55555555': { code: 3, stderr: 'SECRET_STDERR_TEXT' },
+    '66666666': { effect: 'none' },
+    '77777777': { hang: true },
+  });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const target = (id: string) => {
+    const found = scan.jobs.find((entry) => entry.shortId === id);
+    assert.ok(found, id);
+    return found;
+  };
+  const durationOf = (result: { durationMs?: number }): number => {
+    assert.equal(typeof result.durationMs, 'number');
+    assert.ok(Number.isFinite(result.durationMs) && result.durationMs! >= 0);
+    return result.durationMs!;
+  };
+
+  const stop = await runBackgroundJobAction('stop', [target('11111111')], { jobsDir, binary });
+  assert.equal(stop.ok, true);
+  assert.equal(stop.results[0]?.command, 'stop');
+  assert.equal(stop.results[0]?.exitCode, 0);
+  durationOf(stop.results[0]!);
+
+  const release = await runBackgroundJobAction('release', [target('22222222')], { jobsDir, binary });
+  assert.equal(release.ok, true);
+  assert.equal(release.results[0]?.command, 'rm');
+  assert.equal(release.results[0]?.exitCode, 0);
+  durationOf(release.results[0]!);
+
+  const doneActive = await runBackgroundJobAction('stop', [target('33333333')], { jobsDir, binary });
+  assert.equal(doneActive.ok, true);
+  assert.equal(doneActive.results[0]?.command, 'rm');
+  assert.equal(doneActive.results[0]?.exitCode, 0);
+
+  const dirty = await runBackgroundJobAction('release', [target('44444444')], { jobsDir, binary });
+  assert.equal(dirty.ok, false);
+  assert.equal(dirty.code, 'session_background_dirty');
+  assert.equal(dirty.results[0]?.code, 'session_background_dirty');
+  assert.equal(dirty.results[0]?.command, 'rm');
+  assert.equal(dirty.results[0]?.exitCode, 1);
+  durationOf(dirty.results[0]!);
+
+  const nonzero = await runBackgroundJobAction('release', [target('55555555')], { jobsDir, binary });
+  assert.equal(nonzero.code, 'session_background_action_failed');
+  assert.equal(nonzero.results[0]?.command, 'rm');
+  assert.equal(nonzero.results[0]?.exitCode, 3);
+  durationOf(nonzero.results[0]!);
+
+  const noEffect = await runBackgroundJobAction('release', [target('66666666')], { jobsDir, binary });
+  assert.equal(noEffect.ok, false);
+  assert.equal(noEffect.results[0]?.code, 'session_background_action_failed');
+  assert.equal(noEffect.results[0]?.command, 'rm');
+  assert.equal(noEffect.results[0]?.exitCode, 0);
+  durationOf(noEffect.results[0]!);
+
+  // Timed-out CLI: the command ran but reported no exit code.
+  const timedOut = await runBackgroundJobAction('release', [target('77777777')], {
+    jobsDir,
+    binary,
+    timeoutMs: 120,
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.results[0]?.code, 'session_background_action_failed');
+  assert.equal(timedOut.results[0]?.command, 'rm');
+  assert.equal(timedOut.results[0]?.exitCode, null);
+  durationOf(timedOut.results[0]!);
+
+  // Missing cwd fails before spawning, so there is no exit code either.
+  const missingCwd = await runBackgroundJobAction('stop', [target('88888888')], { jobsDir, binary });
+  assert.equal(missingCwd.ok, false);
+  assert.equal(missingCwd.results[0]?.command, 'stop');
+  assert.equal(missingCwd.results[0]?.exitCode, null);
+  durationOf(missingCwd.results[0]!);
+
+  // A target refused before the CLI runs carries no command facts.
+  const refused = await runBackgroundJobAction('release', [target('11111111')], { jobsDir, binary });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.results[0]?.code, 'session_background_action_failed');
+  assert.equal(refused.results[0]?.command, undefined);
+  assert.equal(refused.results[0]?.exitCode, undefined);
+  assert.equal(refused.results[0]?.durationMs, undefined);
+
+  // Results feed structured logs; CLI stdout/stderr text must never ride along.
+  const serialized = JSON.stringify([dirty, nonzero, timedOut]);
+  assert.equal(serialized.includes('uncommitted'), false);
+  assert.equal(serialized.includes('SECRET_STDERR_TEXT'), false);
+  assert.equal(serialized.includes('stdout'), false);
+  assert.equal(serialized.includes('stderr'), false);
 });
