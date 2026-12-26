@@ -7192,6 +7192,7 @@ msgstr "Running commands"
 msgid "正在进入 Hermit…"
 msgstr "Entering Hermit…"
 
+#: src/components/ConnectionStatusBar.tsx
 #: src/PairPage.tsx
 msgid "正在连接…"
 msgstr "Connecting…"
@@ -8521,6 +8522,10 @@ msgstr "Missing plugin ID"
 msgid "缺少项目"
 msgstr "Project is required"
 
+#: src/components/ConnectionStatusBar.tsx
+msgid "网络不可用，恢复后会自动重连"
+msgstr "Network unavailable. Reconnecting when it returns."
+
 #: src/components/settings/claude-code/schema.ts
 msgid "网络与登录"
 msgstr "Network and login"
@@ -9196,6 +9201,10 @@ msgstr "Runtime"
 msgid "运行时：{0}"
 msgstr "Runtime: {0}"
 
+#: src/components/ConnectionStatusBar.tsx
+msgid "运行状态可能不是最新，重连后会自动更新"
+msgstr "Run status may be out of date; it refreshes after reconnecting."
+
 #: src/components/settings/claude-code/schema.ts
 msgid "运行该命令输出 Proxy-Authorization 头的值"
 msgstr "Run this command to output the Proxy-Authorization header value."
@@ -9507,6 +9516,10 @@ msgstr "Connection lost. Reconnecting. Your edits are kept."
 #: src/App.tsx
 msgid "连接已断开，正在重连，输入已保留"
 msgstr "Connection lost. Reconnecting. Your input is kept."
+
+#: src/components/ConnectionStatusBar.tsx
+msgid "连接已断开，正在重连…"
+msgstr "Connection lost. Reconnecting…"
 
 #: src/App.tsx
 msgid "连接断开，上一条消息状态未确认，已放回输入框"
@@ -9850,6 +9863,7 @@ msgid "重置缩放"
 msgstr "Reset zoom"
 
 #: src/App.tsx
+#: src/components/ConnectionStatusBar.tsx
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
 #: src/components/extensions/CodexMcpDialog.tsx

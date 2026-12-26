@@ -7192,6 +7192,7 @@ msgstr "正在运行命令"
 msgid "正在进入 Hermit…"
 msgstr "正在进入 Hermit…"
 
+#: src/components/ConnectionStatusBar.tsx
 #: src/PairPage.tsx
 msgid "正在连接…"
 msgstr "正在连接…"
@@ -8521,6 +8522,10 @@ msgstr "缺少插件 id"
 msgid "缺少项目"
 msgstr "缺少项目"
 
+#: src/components/ConnectionStatusBar.tsx
+msgid "网络不可用，恢复后会自动重连"
+msgstr "网络不可用，恢复后会自动重连"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "网络与登录"
 msgstr "网络与登录"
@@ -9196,6 +9201,10 @@ msgstr "运行时"
 msgid "运行时：{0}"
 msgstr "运行时：{0}"
 
+#: src/components/ConnectionStatusBar.tsx
+msgid "运行状态可能不是最新，重连后会自动更新"
+msgstr "运行状态可能不是最新，重连后会自动更新"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "运行该命令输出 Proxy-Authorization 头的值"
 msgstr "运行该命令输出 Proxy-Authorization 头的值"
@@ -9507,6 +9516,10 @@ msgstr "连接已断开，正在重连，编辑内容已保留"
 #: src/App.tsx
 msgid "连接已断开，正在重连，输入已保留"
 msgstr "连接已断开，正在重连，输入已保留"
+
+#: src/components/ConnectionStatusBar.tsx
+msgid "连接已断开，正在重连…"
+msgstr "连接已断开，正在重连…"
 
 #: src/App.tsx
 msgid "连接断开，上一条消息状态未确认，已放回输入框"
@@ -9850,6 +9863,7 @@ msgid "重置缩放"
 msgstr "重置缩放"
 
 #: src/App.tsx
+#: src/components/ConnectionStatusBar.tsx
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
 #: src/components/extensions/CodexMcpDialog.tsx

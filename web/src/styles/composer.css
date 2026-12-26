@@ -9,6 +9,46 @@
   padding: 4px var(--chat-gutter) calc(10px + var(--safe-bottom));
 }
 
+/* Connection state row shared by desktop and mobile: one quiet line above the
+   composer, only when sending is paused or the visible run may be stale. */
+.connection-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  margin-bottom: 6px;
+  padding: 4px 8px 4px 10px;
+  border-radius: var(--radius-control);
+  background: var(--warning-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+}
+
+.connection-status-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-circle);
+  background: var(--warning);
+}
+
+.connection-status-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.connection-status-hint {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.connection-status-retry {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
 /* The draft page shares the session column, so the input does not resize when
    the first message is sent; only its height differs. */
 .composer.composer-draft {

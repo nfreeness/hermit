@@ -32,6 +32,10 @@ function parseMessage(message: string | Buffer): Record<string, unknown> | null 
 interface SocketMock {
   send(frame: ServerMsg | Record<string, unknown>): void;
   close(): Promise<void>;
+  /** Refuse new sockets until set back to false, keeping the page offline. */
+  setOffline(offline: boolean): void;
+  /** Page sockets opened so far (reconnects increment it). */
+  connections: number;
   sent: Record<string, unknown>[];
 }
 
@@ -59,8 +63,29 @@ function watchClientLog(page: Page): (msg: string) => Promise<CapturedClientLogE
 async function installSocket(page: Page): Promise<SocketMock> {
   let sendRaw: ((payload: string) => void) | null = null;
   let closeRaw: (() => Promise<void>) | null = null;
+  let offline = false;
   const sent: Record<string, unknown>[] = [];
+  const mock: SocketMock = {
+    connections: 0,
+    sent,
+    send(frame) {
+      if (!sendRaw) throw new Error('websocket mock is not connected');
+      sendRaw(JSON.stringify(frame));
+    },
+    close() {
+      if (!closeRaw) throw new Error('websocket mock is not connected');
+      return closeRaw();
+    },
+    setOffline(value) {
+      offline = value;
+    },
+  };
   await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
+    mock.connections += 1;
+    if (offline) {
+      void ws.close();
+      return;
+    }
     sendRaw = (payload) => ws.send(payload);
     closeRaw = () => ws.close();
     const server = ws.connectToServer();
@@ -76,17 +101,7 @@ async function installSocket(page: Page): Promise<SocketMock> {
     });
     server.onMessage((message) => ws.send(message));
   });
-  return {
-    send(frame) {
-      if (!sendRaw) throw new Error('websocket mock is not connected');
-      sendRaw(JSON.stringify(frame));
-    },
-    close() {
-      if (!closeRaw) throw new Error('websocket mock is not connected');
-      return closeRaw();
-    },
-    sent,
-  };
+  return mock;
 }
 
 interface CapturedRun {
@@ -468,4 +483,83 @@ test('a disconnect while viewing another conversation writes the unconfirmed tex
   // draft back over the key another window removed.
   expect(await page.evaluate((key) => localStorage.getItem(key), `${DRAFT_PREFIX}${OTHER_SESSION_ID}`)).toBeNull();
   await page.screenshot({ path: path.join(artifacts, 'message-delivery-state-restored.png') });
+});
+
+test('offline keeps the composer editable, shows the reconnect row, and gates sends with feedback', async ({
+  page,
+}) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  await expect(page.locator('.connection-status')).toHaveCount(0);
+
+  mock.setOffline(true);
+  await mock.close();
+  const status = page.locator('.connection-status');
+  await expect(status).toBeVisible();
+  await expect(status).toContainText('连接已断开，正在重连');
+  await expect(status).toHaveAttribute('role', 'status');
+  await expect(status).toHaveAttribute('aria-live', 'polite');
+  await expect(status.locator('.connection-status-retry')).toBeVisible();
+
+  const input = page.locator('.composer-input');
+  const text = '离线保留的草稿';
+  await input.click();
+  await input.fill(text);
+  const send = page.locator('.composer-right .send-btn:not(.stop)');
+  await expect(send).toBeEnabled();
+  const before = runCount(mock);
+  await send.click();
+  await expect(page.locator('.hm-toast')).toContainText('连接已断开，正在重连，输入已保留');
+  await expect(input).toHaveText(text);
+  expect(runCount(mock)).toBe(before);
+
+  // The offline browser state only changes the copy, not the state machine.
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+    window.dispatchEvent(new Event('offline'));
+  });
+  await expect(status).toContainText('网络不可用，恢复后会自动重连');
+  await expect(status.locator('.connection-status-retry')).toBeVisible();
+});
+
+test('offline permission and plan controls give feedback without changing local state', async ({ page }) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  mock.setOffline(true);
+  await mock.close();
+  await expect(page.locator('.connection-status')).toBeVisible();
+
+  const permissionLabel = page.locator('.permission-chip .permission-label');
+  const before = (await permissionLabel.textContent())?.trim();
+  await page.locator('.permission-chip').click();
+  await page.locator('.permission-popover .popover-row:not(.selected)').first().click();
+  await expect(page.locator('.hm-toast')).toContainText('连接已断开，正在重连');
+  await expect(permissionLabel).toHaveText(before ?? '');
+  expect(mock.sent.some((frame) => frame.type === 'set_session_mode' || frame.type === 'set_permission_mode')).toBe(
+    false,
+  );
+
+  await page.locator('.composer-plus').click();
+  await page.locator('.plus-menu [role="menuitemcheckbox"]').click();
+  await expect(page.locator('.plan-chip')).toHaveCount(0);
+  expect(mock.sent.some((frame) => frame.type === 'set_session_mode' || frame.type === 'exit_plan')).toBe(false);
+});
+
+test('a fast reconnect restores unconfirmed text before the new hello clears in-flight records', async ({ page }) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  const text = '重连前未确认';
+  await sendFromComposer(page, text);
+  await waitForRun(mock);
+  await expect(page.locator('.composer-input')).toHaveText('');
+
+  mock.setOffline(false);
+  await mock.close();
+  await expect(page.locator('.connection-status')).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => mock.connections, { timeout: 8_000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('.connection-status')).toHaveCount(0);
+  await expect(page.locator('.composer-input')).toContainText(text);
+  await page.waitForTimeout(300);
+  expect(runCount(mock)).toBe(1);
 });

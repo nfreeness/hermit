@@ -77,6 +77,7 @@ import { errorText } from './i18n/server-errors';
 import type { ExportFormat } from './export/session-export';
 import { ApprovalCards, PlanHandoffCard } from './components/ApprovalCards';
 import { Composer, type ChatMode, type ComposerGoalActions } from './components/Composer';
+import { ConnectionStatusBar } from './components/ConnectionStatusBar';
 import { SessionHoldDock } from './components/SessionHoldDock';
 import { QueueReadOnlyStrip } from './components/QueuePanel';
 import { ConfirmDialog } from './components/ConfirmDialog';
@@ -2075,7 +2076,16 @@ export default function App() {
     timer: null,
   });
   const sendRef = useRef<(message: ClientMsg) => boolean>(() => false);
+  const sendProtocolRef = useRef<(message: ClientMsg) => boolean>(() => false);
+  /** True only after the current connection's `hello` has been applied. */
+  const onlineRef = useRef(false);
   const sendChatRef = useRef<(text: string, options?: SendChatOptions) => boolean>(() => false);
+  const notifyConnectionRequired = useCallback(
+    (message?: string) => {
+      setToast(message ?? t`连接已断开，正在重连`);
+    },
+    [setToast],
+  );
   const pendingInterjects = useRef(new Map<string, { text: string; attachments: AttachmentState }>());
   const goalClearPendingRef = useRef<{ clientId: string; sessionId: string } | null>(null);
   const forkRef = useRef<(title?: string) => void>(() => {});
@@ -4746,6 +4756,7 @@ export default function App() {
   // the tasks the CLI keeps alive remain.
   const paused = Boolean(viewRun && !viewRun.ended && viewRun.paused);
   const working = running && !paused;
+  const hasKnownRun = running || Object.values(runsState.runs).some((run) => !run.ended);
   // A live run blocked on a permission, question or approval keeps the legacy
   // turn header; the action label belongs to the session list.
   const requiresAction = Boolean(
@@ -4871,6 +4882,10 @@ export default function App() {
     async (action: ControlAction) => {
       const sessionId = activeSessionRef.current;
       if (!sessionId) return;
+      if (!onlineRef.current) {
+        notifyConnectionRequired();
+        return;
+      }
       if (pendingControlRef.current[sessionId]) return;
       const summary = findSession(sessionId) ?? sessionDetailRef.current?.summary;
       const control = summary?.control;
@@ -4911,6 +4926,7 @@ export default function App() {
       refreshList,
       setPendingControlEntry,
       setToast,
+      notifyConnectionRequired,
     ],
   );
 
@@ -5722,6 +5738,10 @@ export default function App() {
         setToast(t`先选择一个项目`);
         return false;
       }
+      if (!onlineRef.current) {
+        setToast(t`连接已断开，正在重连，输入已保留`);
+        return false;
+      }
       // The first turn fixes where this draft really runs (a restored draft can
       // name a worktree); later drafts remember that directory, not the
       // conversation the reader happened to open.
@@ -5903,17 +5923,20 @@ export default function App() {
       const target = activeSessionRef.current;
       const current = target ? activeRunForSession(runsState, target) : draftRun;
       if (current && !current.ended) {
-        queuedCommandRef.current = command;
         // A command replaces the run, so it takes the background tasks with it;
         // an interrupt alone would leave the session busy with nothing to run
         // the command in.
-        sendRef.current({ type: 'abort', runId: current.runId, hard: true });
+        if (!sendRef.current({ type: 'abort', runId: current.runId, hard: true })) {
+          notifyConnectionRequired();
+          return;
+        }
+        queuedCommandRef.current = command;
         setToast(t`正在停止当前运行，随后执行命令`);
         return;
       }
       sendChatRef.current(command, { preserveInput: true, command: true });
     },
-    [draftRun, runsState],
+    [draftRun, runsState, notifyConnectionRequired],
   );
 
   /**
@@ -5943,7 +5966,7 @@ export default function App() {
       effort: selectedEffort,
       mode: 'now',
     });
-    if (!sent) setToast(t`连接已断开，正在重连，输入已保留`);
+    if (!sent) setToast(t`连接已断开，正在重连`);
   }, [draftRun, runsState, queueCommand, chatMode, permissionMode, selectedModel, selectedEffort]);
 
   // Stream deltas are folded into one dispatch per window. 32ms is below what
@@ -6013,7 +6036,7 @@ export default function App() {
       if (resyncByRun.current.has(runId)) return true;
       const resyncId = uid();
       resyncByRun.current.set(runId, resyncId);
-      if (!sendRef.current({ type: 'run_resync', runId, resyncId })) {
+      if (!sendProtocolRef.current({ type: 'run_resync', runId, resyncId })) {
         resyncByRun.current.delete(runId);
         return false;
       }
@@ -6023,7 +6046,7 @@ export default function App() {
         if (!entry) return;
         entry.timer = null;
         const cleared = clearResync(resyncId);
-        sendRef.current({ type: 'run_resync_cancel', resyncId });
+        sendProtocolRef.current({ type: 'run_resync_cancel', resyncId });
         if (cleared) resyncQueueRef.current?.done(cleared);
       }, RUN_RESYNC_TIMEOUT_MS + 1_000);
       resyncAssemblies.current.set(resyncId, { state, timer });
@@ -6155,7 +6178,7 @@ export default function App() {
           const runId = result.state.runId ?? entry.state.runId;
           const cleared = clearResync(message.resyncId);
           if (message.type !== 'run_resync_error') {
-            sendRef.current({ type: 'run_resync_cancel', resyncId: message.resyncId });
+            sendProtocolRef.current({ type: 'run_resync_cancel', resyncId: message.resyncId });
             logClientEvent('warn', 'ws_resync_rejected', { code: result.code });
           }
           const release = cleared ?? runId ?? undefined;
@@ -6704,17 +6727,12 @@ export default function App() {
 
   // 4001 means the server rotated its token: stop retrying and ask for the new
   // one, instead of reconnecting forever with a token that will never work.
-  const socket = useSocket(handleServerMessage, () => setUnauthorized(true));
+  // The offline callback runs synchronously before any new attempt, so
+  // unconfirmed sends are restored before a fast reconnect's `hello` clears them.
+  const socket = useSocket(handleServerMessage, () => setUnauthorized(true), recoverInFlightSends);
   sendRef.current = socket.send;
-
-  // Only an open connection that drops restores unconfirmed sends; the
-  // initial connecting state and repeated non-open renders do nothing.
-  const previousSocketStatusRef = useRef(socket.status);
-  useEffect(() => {
-    const previous = previousSocketStatusRef.current;
-    previousSocketStatusRef.current = socket.status;
-    if (previous === 'open' && socket.status !== 'open') recoverInFlightSends();
-  }, [socket.status, recoverInFlightSends]);
+  sendProtocolRef.current = socket.sendProtocol;
+  onlineRef.current = socket.connected;
 
   // Tail capability is tied to one connection's hello epoch. A dropped socket
   // clears confirmations and returns the open view to the legacy cache path.
@@ -8664,21 +8682,26 @@ export default function App() {
       // approval will resume to. The server derives the same base when an
       // existing session stores its own mode, so this is only the fallback for
       // a draft.
-      rememberModes({ chatMode: 'plan', permissionMode });
-      if (sessionId) {
-        sendRef.current({ type: 'set_session_mode', sessionId, permissionMode: 'plan' });
+      if (sessionId && !sendRef.current({ type: 'set_session_mode', sessionId, permissionMode: 'plan' })) {
+        notifyConnectionRequired();
+        return;
       }
+      rememberModes({ chatMode: 'plan', permissionMode });
       return;
     }
     // Shift+Tab leaves plan by letting the server pick the CLI's plan-exit
     // target (bypass when this session used it, else auto, else acceptEdits).
     // A draft has no such history and returns to the base already in state.
-    rememberModes({ chatMode: 'normal' });
     if (sessionId) {
-      sendRef.current({ type: 'exit_plan', sessionId });
-    } else if (live) {
-      sendRef.current({ type: 'set_permission_mode', runId: live.runId, permissionMode });
+      if (!sendRef.current({ type: 'exit_plan', sessionId })) {
+        notifyConnectionRequired();
+        return;
+      }
+    } else if (live && !sendRef.current({ type: 'set_permission_mode', runId: live.runId, permissionMode })) {
+      notifyConnectionRequired();
+      return;
     }
+    rememberModes({ chatMode: 'normal' });
   };
 
   // The "+" panel offers plan as a plain switch: entering
@@ -8691,26 +8714,38 @@ export default function App() {
     // The permission chip is hidden while planning; if another path picks a
     // permission mode, that is a real mode switch and ends plan mode.
     const nextChatMode: ChatMode = chatMode === 'plan' ? 'normal' : chatMode;
-    rememberModes({ chatMode: nextChatMode, permissionMode: mode });
     const sessionId = modeTargetSession();
     if (sessionId) {
-      sendRef.current({ type: 'set_session_mode', sessionId, permissionMode: mode });
+      if (!sendRef.current({ type: 'set_session_mode', sessionId, permissionMode: mode })) {
+        notifyConnectionRequired();
+        return;
+      }
     } else if (viewRun && !viewRun.ended) {
-      sendRef.current({ type: 'set_permission_mode', runId: viewRun.runId, permissionMode: mode });
+      if (!sendRef.current({ type: 'set_permission_mode', runId: viewRun.runId, permissionMode: mode })) {
+        notifyConnectionRequired();
+        return;
+      }
     }
+    rememberModes({ chatMode: nextChatMode, permissionMode: mode });
   };
 
   const exitPlan = () => {
     // Claude Code exits plan mode through the permission-mode switch; the
     // server owns the target because it depends on the session's bypass fact
     // and the project's settings. This works during a live run too.
-    rememberModes({ chatMode: 'normal' });
     const sessionId = modeTargetSession();
     if (sessionId) {
-      sendRef.current({ type: 'exit_plan', sessionId });
+      if (!sendRef.current({ type: 'exit_plan', sessionId })) {
+        notifyConnectionRequired();
+        return;
+      }
     } else if (viewRun && !viewRun.ended) {
-      sendRef.current({ type: 'set_permission_mode', runId: viewRun.runId, permissionMode });
+      if (!sendRef.current({ type: 'set_permission_mode', runId: viewRun.runId, permissionMode })) {
+        notifyConnectionRequired();
+        return;
+      }
     }
+    rememberModes({ chatMode: 'normal' });
   };
 
   /**
@@ -8827,13 +8862,16 @@ export default function App() {
     // Account memory is written by the server when a session is created; an
     // in-session change stays with this conversation.
     if (targetSession) {
+      if (!onlineRef.current) {
+        notifyConnectionRequired();
+        return;
+      }
+      if (viewRun && !viewRun.ended && model && !sendRef.current({ type: 'set_model', runId: viewRun.runId, model })) {
+        notifyConnectionRequired();
+        return;
+      }
       setDraftModel(undefined);
       setSessionModelOverrides((current) => ({ ...current, [targetSession]: model }));
-      if (viewRun && !viewRun.ended) {
-        if (model) {
-          sendRef.current({ type: 'set_model', runId: viewRun.runId, model });
-        }
-      }
       const clearOverride = () =>
         setSessionModelOverrides((current) => {
           if (!Object.hasOwn(current, targetSession)) return current;
@@ -8860,14 +8898,19 @@ export default function App() {
       setDraftEffort(effort);
       return;
     }
+    if (!onlineRef.current) {
+      notifyConnectionRequired();
+      return;
+    }
+    if (viewRun && !viewRun.ended && !sendRef.current({ type: 'set_effort', runId: viewRun.runId, effort })) {
+      notifyConnectionRequired();
+      return;
+    }
     setDraftEffort(undefined);
     setSessionEffortOverrides((current) => ({
       ...current,
       [targetSession]: { value: effort, pending: true },
     }));
-    if (viewRun && !viewRun.ended) {
-      sendRef.current({ type: 'set_effort', runId: viewRun.runId, effort });
-    }
     const clearOverride = () =>
       setSessionEffortOverrides((current) => {
         if (!current[targetSession]) return current;
@@ -8887,9 +8930,16 @@ export default function App() {
 
   const refreshModels = () => {
     if (!cwd) return;
+    if (!onlineRef.current) {
+      notifyConnectionRequired();
+      return;
+    }
+    if (viewRun && !viewRun.ended && !sendRef.current({ type: 'refresh_capabilities', cwd, runId: viewRun.runId })) {
+      notifyConnectionRequired();
+      return;
+    }
     setRefreshingModels(true);
     if (viewRun && !viewRun.ended) {
-      sendRef.current({ type: 'refresh_capabilities', cwd, runId: viewRun.runId });
       window.setTimeout(() => setRefreshingModels(false), 1200);
       return;
     }
@@ -8913,7 +8963,11 @@ export default function App() {
   const answerApproval = (approvalId: string, approved: boolean, message?: string, optionId?: string) => {
     // The server applies the option's target mode and persists it; the run
     // status it broadcasts moves this window out of plan with the CLI's target.
-    sendRef.current({ type: 'approval_answer', approvalId, approved, message, ...(optionId ? { optionId } : {}) });
+    if (
+      !sendRef.current({ type: 'approval_answer', approvalId, approved, message, ...(optionId ? { optionId } : {}) })
+    ) {
+      notifyConnectionRequired();
+    }
   };
 
   const answerQuestion = (
@@ -8921,7 +8975,9 @@ export default function App() {
     answers: Record<string, string> | null,
     annotations?: Record<string, { preview?: string; notes?: string }>,
   ) => {
-    sendRef.current({ type: 'question_answer', requestId, answers, annotations });
+    if (!sendRef.current({ type: 'question_answer', requestId, answers, annotations })) {
+      notifyConnectionRequired();
+    }
   };
 
   const rejectQuestion = (
@@ -8930,21 +8986,29 @@ export default function App() {
     answers?: Record<string, string> | null,
     annotations?: Record<string, { preview?: string; notes?: string }>,
   ) => {
-    sendRef.current({ type: 'question_reject', requestId, kind, answers, annotations });
+    if (!sendRef.current({ type: 'question_reject', requestId, kind, answers, annotations })) {
+      notifyConnectionRequired();
+    }
   };
 
   const answerPermission = (requestId: string, allow: boolean, remember: boolean) => {
-    sendRef.current({ type: 'permission_answer', requestId, allow, remember });
+    if (!sendRef.current({ type: 'permission_answer', requestId, allow, remember })) {
+      notifyConnectionRequired();
+    }
   };
 
   const stopRun = () => {
     if (!viewRun) return;
-    sendRef.current({ type: 'abort', runId: viewRun.runId });
+    if (!sendRef.current({ type: 'abort', runId: viewRun.runId })) {
+      notifyConnectionRequired();
+    }
   };
 
   const stopTask = (taskId: string) => {
     if (!viewRun) return;
-    sendRef.current({ type: 'stop_task', runId: viewRun.runId, taskId });
+    if (!sendRef.current({ type: 'stop_task', runId: viewRun.runId, taskId })) {
+      notifyConnectionRequired();
+    }
   };
 
   const interject = (mode: 'now' | 'queue', options: { forceQueue?: boolean } = {}) => {
@@ -9044,19 +9108,21 @@ export default function App() {
   });
 
   const editQueueItem = (itemId: string, text: string) => {
-    sendRef.current({ type: 'queue_edit', ...queueTarget(), itemId, text });
+    if (!sendRef.current({ type: 'queue_edit', ...queueTarget(), itemId, text })) notifyConnectionRequired();
   };
 
   const removeQueueItem = (itemId: string) => {
-    sendRef.current({ type: 'queue_remove', ...queueTarget(), itemId });
+    if (!sendRef.current({ type: 'queue_remove', ...queueTarget(), itemId })) notifyConnectionRequired();
   };
 
   const sendQueueNow = (itemId?: string) => {
-    sendRef.current({ type: 'queue_send_now', ...queueTarget(), ...(itemId ? { itemId } : {}) });
+    if (!sendRef.current({ type: 'queue_send_now', ...queueTarget(), ...(itemId ? { itemId } : {}) })) {
+      notifyConnectionRequired();
+    }
   };
 
   const resumeQueue = () => {
-    sendRef.current({ type: 'queue_resume', ...queueTarget() });
+    if (!sendRef.current({ type: 'queue_resume', ...queueTarget() })) notifyConnectionRequired();
   };
 
   const copySessionId = (session: SessionSummary) => {
@@ -10637,6 +10703,7 @@ export default function App() {
             )}
 
             <div className={`composer${draftMode ? ' composer-draft' : ''}`}>
+              <ConnectionStatusBar status={socket.status} onRetry={socket.reconnect} hasKnownRun={hasKnownRun} />
               {goal?.active && canGoal && (
                 <GoalBar
                   goal={goal}
@@ -10692,7 +10759,7 @@ export default function App() {
                   onInterject={(mode) => interject(mode)}
                   running={working}
                   paused={paused}
-                  disabled={!cwd || !socket.connected || !projects.length}
+                  disabled={!cwd || !projects.length}
                   chatMode={chatMode}
                   onTogglePlan={togglePlan}
                   permissionMode={permissionMode}

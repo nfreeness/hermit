@@ -38,6 +38,8 @@ interface SocketMock {
   sendChunked(message: ServerMsg, chunkChars?: number): void;
   /** Send a raw wire payload to the page. */
   sendWire(payload: string): void;
+  /** Drop the current page socket so the next attempt reconnects. */
+  close(): void;
 }
 
 type HelloMessage = Extract<ServerMsg, { type: 'hello' }>;
@@ -140,6 +142,7 @@ function parseMessage(message: string | Buffer): Record<string, unknown> | null 
 
 async function installSocketMock(page: Page, options: MockOptions = {}): Promise<SocketMock> {
   let rawSend: ((payload: string) => void) | null = null;
+  let rawClose: (() => void) | null = null;
   let chunkCounter = 0;
   const mock: SocketMock = {
     connections: 0,
@@ -181,11 +184,16 @@ async function installSocketMock(page: Page, options: MockOptions = {}): Promise
       if (!rawSend) throw new Error('socket mock is not connected');
       rawSend(payload);
     },
+    close() {
+      if (!rawClose) throw new Error('socket mock is not connected');
+      rawClose();
+    },
   };
   const helloRuns = options.helloRuns ?? [];
   await page.routeWebSocket(/\/ws\?ticket=/, (ws) => {
     mock.connections += 1;
     rawSend = (payload) => ws.send(payload);
+    rawClose = () => ws.close();
     const server = ws.connectToServer();
     ws.onMessage((message) => {
       const parsed = parseMessage(message);
@@ -353,6 +361,32 @@ test('chunked server frames are reassembled while invalid chunks are dropped wit
   await expect(page.getByText('分片重组后的内容')).toBeVisible();
   expect(mock.connections).toBe(1);
   await expect(page.locator('.composer-plus')).toBeEnabled();
+});
+
+test('an active run resyncs during hello on reconnect and converges before UI reports', async ({ page }) => {
+  const viewed = SESSION_IDS.short;
+  const mock = await installSocketMock(page, {
+    helloRuns: [liveSnapshot('run-reconnect', viewed, '断线前尾部')],
+  });
+  await page.goto(`/session/${viewed}${TOKEN_QUERY}`);
+  await expect(page.locator('.composer-plus')).toBeEnabled();
+  await expect.poll(() => mock.requests.length).toBe(1);
+  mock.reply(0, fullSnapshot('run-reconnect', viewed, 2), [userItem('before', '断线前内容')]);
+  await expect(page.getByText('断线前内容')).toBeVisible();
+
+  mock.sent.length = 0;
+  mock.close();
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => mock.connections, { timeout: 8_000 }).toBe(2);
+  await expect.poll(() => mock.requests.length, { timeout: 8_000 }).toBe(2);
+  const types = mock.sent.map((frame) => String(frame.type));
+  const resyncIndex = types.indexOf('run_resync');
+  expect(resyncIndex).toBeGreaterThanOrEqual(0);
+  expect(resyncIndex).toBeLessThan(types.indexOf('client_state'));
+
+  mock.reply(0, fullSnapshot('run-reconnect', viewed, 3), [userItem('after', '重连后同步内容')]);
+  await expect(page.getByText('重连后同步内容')).toBeVisible();
+  expect(mock.connections).toBe(2);
 });
 
 test('two windows request their own viewed session runs independently', async ({ context }) => {
