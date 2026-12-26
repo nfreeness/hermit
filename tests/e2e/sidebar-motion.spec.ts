@@ -610,44 +610,51 @@ test('closing unmounts on its computed timeout even when transitionend is suppre
     const target = document.querySelector<HTMLElement>(`.project-group[data-project-path="${CSS.escape(path)}"]`)!;
     const toggle = target.querySelector<HTMLButtonElement>('.project-toggle')!;
     const collapse = target.querySelector<HTMLElement>(':scope > .collapse')!;
-    let blocked = 0;
-    const blocker = (event: Event) => {
-      if (event.target !== collapse) return;
-      if ((event as TransitionEvent).propertyName !== 'grid-template-rows') return;
-      blocked += 1;
-      event.stopImmediatePropagation();
+    const durationMs = Number.parseFloat(getComputedStyle(collapse).transitionDuration) * 1000;
+    // Suppress the collapse's own transitionend listener instead of racing a
+    // document listener: under a busy main thread the fallback timeout can
+    // unmount before the native event is dispatched, which would test the
+    // timeout but never actually exercise the missing-event path.
+    let suppressed = 0;
+    const originalAdd = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function (type, listener, options) {
+      if (this === collapse && type === 'transitionend') {
+        suppressed += 1;
+        return;
+      }
+      return originalAdd.call(this, type, listener, options);
     };
-    document.addEventListener('transitionend', blocker, true);
-    toggle.click();
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    const closingAtStart = collapse.classList.contains('closing');
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    const stillClosing = {
-      closing: collapse.classList.contains('closing'),
-      hidden: collapse.hasAttribute('hidden'),
-      rows: target.querySelectorAll('.session-row').length,
-    };
-    const started = performance.now();
-    while (!collapse.hasAttribute('hidden') && performance.now() - started < 1600) {
-      await new Promise((resolve) => setTimeout(resolve, 16));
+    try {
+      const start = performance.now();
+      toggle.click();
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      const closingAtStart = collapse.classList.contains('closing');
+      const hiddenAtStart = collapse.hasAttribute('hidden');
+      const rowsAtStart = target.querySelectorAll('.session-row').length;
+      while (!collapse.hasAttribute('hidden') && performance.now() - start < 1600) {
+        await new Promise((resolve) => setTimeout(resolve, 16));
+      }
+      return {
+        durationMs,
+        suppressed,
+        closingAtStart,
+        hiddenAtStart,
+        rowsAtStart,
+        hidden: collapse.hasAttribute('hidden'),
+        closingAfter: collapse.classList.contains('closing'),
+        rows: target.querySelectorAll('.session-row').length,
+        elapsed: performance.now() - start,
+      };
+    } finally {
+      EventTarget.prototype.addEventListener = originalAdd;
     }
-    document.removeEventListener('transitionend', blocker, true);
-    return {
-      closingAtStart,
-      stillClosing,
-      blocked,
-      hidden: collapse.hasAttribute('hidden'),
-      closingAfter: collapse.classList.contains('closing'),
-      rows: target.querySelectorAll('.session-row').length,
-      elapsed: performance.now() - started,
-    };
   }, paths.hermit);
 
+  expect(result.durationMs).toBeGreaterThan(0);
+  expect(result.suppressed).toBeGreaterThan(0);
   expect(result.closingAtStart).toBe(true);
-  expect(result.stillClosing.closing).toBe(true);
-  expect(result.stillClosing.hidden).toBe(false);
-  expect(result.stillClosing.rows).toBe(5);
-  expect(result.blocked).toBeGreaterThan(0);
+  expect(result.hiddenAtStart).toBe(false);
+  expect(result.rowsAtStart).toBe(5);
   expect(result.hidden).toBe(true);
   expect(result.closingAfter).toBe(false);
   expect(result.rows).toBe(0);

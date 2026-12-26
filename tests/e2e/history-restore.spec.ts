@@ -33,8 +33,9 @@ fs.mkdirSync(artifacts, { recursive: true });
 const PROJECT_DIR = path.join(E2E_SANDBOX_DIR, 'claude', 'projects', repoRoot.replace(/[^A-Za-z0-9]/g, '-'));
 const TURN_COUNT = 400;
 const TAIL_ITEMS = 400;
-/** The tail window aligns to whole turns, so its first turn is one before the limit boundary. */
-const TAIL_FIRST_TURN = 199;
+const TAIL_BYTES = 384 * 1024;
+/** The tail window fills 400 visible rows as 200 whole turns, starting at turn 200. */
+const TAIL_FIRST_TURN = 200;
 /** Eight other sessions fill MEMORY_SESSIONS and evict the long fixture's window. */
 const EVICT_SESSIONS = [
   SESSION_IDS.short,
@@ -207,20 +208,29 @@ test.afterEach(async ({ request }) => {
     .toBe(0);
 });
 
-/** Wait until the index has the long fixture and its newest tail page is full. */
+/** Wait until the index has the long fixture and tail mode serves its newest page. */
 async function waitFixtureIndexed(request: APIRequestContext, id: string): Promise<void> {
   let last = '';
   await expect
     .poll(
       async () => {
-        const response = await request.get(`/api/sessions/${id}?limit=${TAIL_ITEMS}&maxBytes=1048576`, { headers });
+        // The app opens in tail mode; a legacy detail fallback uses a
+        // different turn boundary, so wait for the tail projection itself.
+        const response = await request.get(
+          `/api/sessions/${id}?tail=1&acceptMetadataPartial=1&limit=${TAIL_ITEMS}&maxBytes=${TAIL_BYTES}`,
+          { headers },
+        );
         if (!response.ok()) {
           last = `status ${response.status()}`;
           return null;
         }
-        const detail = (await response.json()) as SessionDetail;
-        last = `items=${detail.items.length} hasMore=${String(detail.hasMoreBefore)} before=${String(detail.before)}`;
-        return detail.items.length >= TAIL_ITEMS && detail.hasMoreBefore === true ? (detail.before ?? true) : null;
+        const detail = (await response.json()) as SessionDetail & { updatedItemsComplete?: boolean };
+        last = `items=${detail.items.length} hasMore=${String(detail.hasMoreBefore)} before=${String(detail.before)} tail=${String(detail.updatedItemsComplete !== undefined)}`;
+        return detail.updatedItemsComplete !== undefined &&
+          detail.items.length >= TAIL_ITEMS &&
+          detail.hasMoreBefore === true
+          ? (detail.before ?? true)
+          : null;
       },
       { timeout: 30_000, intervals: [200, 300, 500] },
     )
