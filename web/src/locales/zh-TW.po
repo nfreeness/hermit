@@ -6445,6 +6445,14 @@ msgstr "更新失敗，點擊重試。"
 msgid "更新文件校验失败，请重试。"
 msgstr "更新檔案校驗失敗，請重試。"
 
+#: src/App.tsx
+msgid "更早的消息加载失败"
+msgstr "更早的訊息載入失敗"
+
+#: src/App.tsx
+msgid "更早的消息尚未加载完"
+msgstr "更早的訊息尚未載入完成"
+
 #: src/utils/transcriptNotice.ts
 msgid "更早的消息已被运行时在压缩时删除，无法显示"
 msgstr "更早的訊息已被執行階段在壓縮時刪除，無法顯示"
@@ -8469,6 +8477,10 @@ msgstr "終端裡 claude 的起始模式；Hermit 新工作階段沿用介面選
 #: src/components/QueuePanel.tsx
 msgid "继续"
 msgstr "繼續"
+
+#: src/App.tsx
+msgid "继续加载"
+msgstr "繼續載入"
 
 #: src/utils/tools.ts
 msgid "继续处理中"

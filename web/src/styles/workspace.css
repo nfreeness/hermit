@@ -3349,3 +3349,12 @@ img.welcome-icon {
 .transcript-status ~ .older-entry {
   top: 38px;
 }
+
+/* An open-status bar and a restore notice can both be present; stack them. */
+.transcript-status + .transcript-status {
+  top: 38px;
+}
+
+.transcript-status + .transcript-status ~ .older-entry {
+  top: 70px;
+}

@@ -16,7 +16,12 @@ import {
   negotiatedClientCapabilities,
   type TailFrameMessage,
 } from '../../web/src/state/sessionTail.ts';
-import { mergeTailWindow } from '../../web/src/state/transcriptPage.ts';
+import {
+  mergeTailWindow,
+  mergeTailWindowResult,
+  selectTailMergeBase,
+  tailReplacementInvalidatesHistory,
+} from '../../web/src/state/transcriptPage.ts';
 
 function order(ms: number, seq = 1, epoch = 'E1'): ContentOrder {
   return { epoch, ms, seq };
@@ -449,6 +454,7 @@ test('mergeTailWindow keeps older loaded rows and local notices', () => {
       { id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item,
       { id: 'a2', kind: 'assistant', timestamp: null, blocks: [{ kind: 'text', text: 'reply' }] } as Item,
     ],
+    turns: [{ id: 'u2' } as NonNullable<SessionDetail['turns']>[number]],
     hasMoreBefore: true,
     before: 'u2',
   };
@@ -459,6 +465,171 @@ test('mergeTailWindow keeps older loaded rows and local notices', () => {
   );
   assert.equal(merged.hasMoreBefore, true);
   assert.equal(merged.before, 'u0');
+  const result = mergeTailWindowResult(current, incoming);
+  assert.equal(result.kind, 'merged');
+  assert.equal(result.prefixRows, 2);
+});
+
+test('mergeTailWindow replaces the window when turns cannot prove the same branch', () => {
+  const current: SessionDetail = {
+    summary: { ...summary('s1'), lastTurnId: 'u1' },
+    items: [
+      { id: 'u0', kind: 'user', text: 'zero', timestamp: null } as Item,
+      { id: 'u1', kind: 'user', text: 'one', timestamp: null } as Item,
+      { id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item,
+    ],
+    hasMoreBefore: true,
+    before: 'u0',
+  };
+  const baseIncoming: SessionDetail = {
+    summary: summary('s1'),
+    items: [
+      { id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item,
+      { id: 'a2', kind: 'assistant', timestamp: null, blocks: [{ kind: 'text', text: 'new' }] } as Item,
+    ],
+    hasMoreBefore: true,
+    before: 'u2',
+  };
+  // A branch switch/rewind: the last base turn is no longer in the list.
+  const branch = mergeTailWindowResult(current, {
+    ...baseIncoming,
+    turns: [{ id: 'u2' } as NonNullable<SessionDetail['turns']>[number]],
+  });
+  assert.equal(branch.kind, 'replaced');
+  assert.deepEqual(
+    branch.detail.items.map((item) => item.id),
+    ['u2', 'a2'],
+  );
+  assert.equal(branch.detail.before, 'u2');
+
+  // Partial metadata or missing turns cannot be trusted to keep a prefix.
+  const partial = mergeTailWindowResult(current, {
+    ...baseIncoming,
+    turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
+    metadataPartial: true,
+  });
+  assert.equal(partial.kind, 'replaced');
+  assert.deepEqual(
+    partial.detail.items.map((item) => item.id),
+    ['u2', 'a2'],
+  );
+  const noTurns = mergeTailWindowResult(current, baseIncoming);
+  assert.equal(noTurns.kind, 'replaced');
+
+  // An explicit reset/truncation replaces even with a matching turn list.
+  const reset = mergeTailWindowResult(current, {
+    ...baseIncoming,
+    turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
+    reset: true,
+  });
+  assert.equal(reset.kind, 'replaced');
+  const truncated = mergeTailWindowResult(current, {
+    ...baseIncoming,
+    turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
+    historyTruncated: true,
+  });
+  assert.equal(truncated.kind, 'replaced');
+});
+
+test('tail replacement invalidates history only when the branch or reset is proven', () => {
+  const current: SessionDetail = {
+    summary: { ...summary('s1'), lastTurnId: 'u1' },
+    items: [
+      { id: 'u0', kind: 'user', text: 'zero', timestamp: null } as Item,
+      { id: 'u1', kind: 'user', text: 'one', timestamp: null } as Item,
+    ],
+    hasMoreBefore: true,
+    before: 'u0',
+  };
+  const incoming: SessionDetail = {
+    summary: summary('s1'),
+    items: [{ id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item],
+    hasMoreBefore: true,
+    before: 'u2',
+  };
+  const turn = (id: string) => ({ id }) as NonNullable<SessionDetail['turns']>[number];
+
+  // Unverifiable prefix (partial metadata / missing turns) is not a history reset.
+  assert.equal(
+    tailReplacementInvalidatesHistory(current, { ...incoming, turns: [turn('u1')], metadataPartial: true }),
+    false,
+  );
+  assert.equal(tailReplacementInvalidatesHistory(current, incoming), false);
+  // A verifiable turn list that no longer contains the base last turn is a branch switch.
+  assert.equal(tailReplacementInvalidatesHistory(current, { ...incoming, turns: [turn('u2')] }), true);
+  assert.equal(tailReplacementInvalidatesHistory(current, { ...incoming, turns: [turn('u1')], reset: true }), true);
+  assert.equal(
+    tailReplacementInvalidatesHistory(current, { ...incoming, turns: [turn('u1')], historyTruncated: true }),
+    true,
+  );
+  assert.equal(tailReplacementInvalidatesHistory({ ...current, historyTruncated: true }, incoming), true);
+  assert.equal(tailReplacementInvalidatesHistory(null, incoming), false);
+});
+
+test('tail merge base prefers the materialized transcript, then memory, never another session', () => {
+  const transcript = { ...summary('s1'), lastTurnId: 'u1' };
+  const current: SessionDetail = {
+    summary: transcript,
+    items: [{ id: 'u1', kind: 'user', text: 'one', timestamp: null } as Item],
+    before: 'u1',
+    hasMoreBefore: true,
+  };
+  const remembered: SessionDetail = {
+    summary: summary('s1'),
+    items: [{ id: 'u0', kind: 'user', text: 'zero', timestamp: null } as Item],
+    before: 'u0',
+    hasMoreBefore: true,
+  };
+  const other: SessionDetail = {
+    summary: summary('s2'),
+    items: [{ id: 's2u0', kind: 'user', text: 'other', timestamp: null } as Item],
+  };
+  assert.equal(selectTailMergeBase('s1', current, remembered), current);
+  assert.equal(selectTailMergeBase('s1', null, remembered), remembered);
+  assert.equal(selectTailMergeBase('s1', other, remembered), remembered);
+  assert.equal(selectTailMergeBase('s1', other, null), null);
+
+  // Merging into memory keeps the loaded older prefix and its cursor.
+  const incoming: SessionDetail = {
+    summary: summary('s1'),
+    items: [
+      { id: 'u1', kind: 'user', text: 'one', timestamp: null } as Item,
+      { id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item,
+    ],
+    turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
+    before: 'u1',
+    hasMoreBefore: true,
+  };
+  const merge = mergeTailWindowResult(selectTailMergeBase('s1', null, current), incoming);
+  assert.equal(merge.kind, 'merged');
+  assert.deepEqual(
+    merge.detail.items.map((item) => item.id),
+    ['u1', 'u2'],
+  );
+  assert.equal(merge.detail.before, 'u1');
+});
+
+test('mergeTailWindow uses the last user row when summary.lastTurnId is absent', () => {
+  const current: SessionDetail = {
+    summary: summary('s1'),
+    items: [
+      { id: 'u0', kind: 'user', text: 'zero', timestamp: null } as Item,
+      { id: 'u1', kind: 'user', text: 'one', timestamp: null } as Item,
+    ],
+    hasMoreBefore: true,
+    before: 'u0',
+  };
+  const incoming: SessionDetail = {
+    summary: summary('s1'),
+    items: [
+      { id: 'u1', kind: 'user', text: 'one', timestamp: null } as Item,
+      { id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item,
+    ],
+    turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
+    hasMoreBefore: true,
+    before: 'u1',
+  };
+  assert.equal(mergeTailWindowResult(current, incoming).kind, 'merged');
 });
 
 test('a newer versioned HTTP detail observed on the tail runtime rejects stale tail frames', () => {

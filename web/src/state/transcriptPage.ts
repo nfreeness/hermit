@@ -186,6 +186,56 @@ export function mergeOlderPage(current: SessionDetail, page: SessionDetail, curs
   };
 }
 
+/** The result of folding one confirmed tail window into the active transcript. */
+export interface TailWindowMerge {
+  detail: SessionDetail;
+  /**
+   * `fresh`: there was no base window; `merged`: the incoming tail still
+   * connects to the base window and keeps its older prefix; `replaced`: a base
+   * existed but its prefix was invalidated (branch/reset/truncation/partial
+   * metadata) and the whole window was replaced.
+   */
+  kind: 'fresh' | 'merged' | 'replaced';
+  /** Rows kept in front of the incoming window from the base. */
+  prefixRows: number;
+}
+
+function lastTurnIdOf(detail: SessionDetail): string | undefined {
+  if (typeof detail.summary.lastTurnId === 'string' && detail.summary.lastTurnId) return detail.summary.lastTurnId;
+  for (let index = detail.items.length - 1; index >= 0; index -= 1) {
+    const item = detail.items[index];
+    if (item?.kind === 'user') return item.id;
+  }
+  return undefined;
+}
+
+function canKeepTailPrefix(current: SessionDetail, incoming: SessionDetail): boolean {
+  // A partial/unknown turn list cannot prove the base and incoming share a
+  // branch. Truncated windows or responses that reset history replace whole.
+  if (current.historyTruncated === true) return false;
+  if (incoming.reset === true || incoming.historyTruncated === true) return false;
+  if (incoming.metadataPartial === true) return false;
+  if (!Array.isArray(incoming.turns)) return false;
+  const baseLastTurn = lastTurnIdOf(current);
+  if (!baseLastTurn) return false;
+  return incoming.turns.some((turn) => turn.id === baseLastTurn);
+}
+
+/**
+ * Choose the base a confirmed tail window merges into: the materialized
+ * current transcript window wins, then the previous session snapshot kept in
+ * memory, and only with neither is the incoming window fresh.
+ */
+export function selectTailMergeBase(
+  id: string,
+  currentStored: SessionDetail | null,
+  remembered: SessionDetail | null,
+): SessionDetail | null {
+  if (currentStored?.summary.id === id) return currentStored;
+  if (remembered?.summary.id === id) return remembered;
+  return null;
+}
+
 /**
  * Merge a freshly confirmed tail window into the active transcript.
  *
@@ -193,18 +243,21 @@ export function mergeOlderPage(current: SessionDetail, page: SessionDetail, curs
  * server cursor still anchors it), local notices, or the renderer-owned live
  * run. Branch resets / truncated history replace the window instead.
  */
-export function mergeTailWindow(current: SessionDetail | null, incoming: SessionDetail): SessionDetail {
-  if (!current || current.summary.id !== incoming.summary.id) return incoming;
+export function mergeTailWindowResult(current: SessionDetail | null, incoming: SessionDetail): TailWindowMerge {
+  if (!current || current.summary.id !== incoming.summary.id) {
+    return { detail: incoming, kind: 'fresh', prefixRows: 0 };
+  }
   const localNotices = current.items.filter(
     (item) => isLocalRow(item) && !incoming.items.some((next) => next.id === item.id),
   );
-  const withoutLocal = current.historyTruncated === true ? [] : current.items.filter((item) => !isLocalRow(item));
-  let prefix: Item[] = [];
+  const keepAllowed = canKeepTailPrefix(current, incoming);
+  const withoutLocal = keepAllowed ? current.items.filter((item) => !isLocalRow(item)) : [];
+  const cutoff = keepAllowed && incoming.before ? withoutLocal.findIndex((item) => item.id === incoming.before) : -1;
+  const kept = cutoff >= 0;
+  const prefix: Item[] = kept ? withoutLocal.slice(0, cutoff) : [];
   let before = incoming.before ?? null;
   let hasMoreBefore = incoming.hasMoreBefore === true;
-  if (!incoming.historyTruncated && incoming.before && withoutLocal.some((item) => item.id === incoming.before)) {
-    const at = withoutLocal.findIndex((item) => item.id === incoming.before);
-    prefix = withoutLocal.slice(0, at);
+  if (kept) {
     hasMoreBefore = current.hasMoreBefore === true;
     before = current.before ?? prefix[0]?.id ?? null;
   }
@@ -232,10 +285,33 @@ export function mergeTailWindow(current: SessionDetail | null, incoming: Session
       }
     }
   }
-  return {
+  const detail: SessionDetail = {
     ...incoming,
     items,
     before,
     ...(hasMoreBefore ? { hasMoreBefore: true } : { hasMoreBefore: false }),
   };
+  return { detail, kind: kept ? 'merged' : 'replaced', prefixRows: prefix.length };
+}
+
+/**
+ * Whether a replaced tail window proves the old branch or history was
+ * invalidated (branch switch, reset, truncation). Partial metadata or a
+ * missing turn list also replaces the window because it cannot prove the
+ * prefix, but it is still an ordinary newer tail: older-page work must rebase
+ * on the new cursor instead of treating the reader's target as gone.
+ */
+export function tailReplacementInvalidatesHistory(current: SessionDetail | null, incoming: SessionDetail): boolean {
+  if (!current || current.summary.id !== incoming.summary.id) return false;
+  if (current.historyTruncated === true) return true;
+  if (incoming.reset === true || incoming.historyTruncated === true) return true;
+  if (incoming.metadataPartial === true || !Array.isArray(incoming.turns)) return false;
+  const baseLastTurn = lastTurnIdOf(current);
+  if (!baseLastTurn) return false;
+  return !incoming.turns.some((turn) => turn.id === baseLastTurn);
+}
+
+/** Convenience wrapper for callers that only need the merged detail. */
+export function mergeTailWindow(current: SessionDetail | null, incoming: SessionDetail): SessionDetail {
+  return mergeTailWindowResult(current, incoming).detail;
 }

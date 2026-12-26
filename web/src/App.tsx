@@ -210,7 +210,14 @@ import {
   type RowTurnEntry,
   type ViewRow,
 } from './state/rowDesc';
-import { VIRTUAL_OVERSCAN, VIRTUALIZE_AFTER_ROWS } from './state/memoryBudget';
+import {
+  RESTORE_MAX_PAGES,
+  RESTORE_MAX_ROWS,
+  VIRTUAL_OVERSCAN,
+  VIRTUALIZE_AFTER_ROWS,
+  WINDOW_ROWS,
+} from './state/memoryBudget';
+import type { HistoryLoadOutcome } from './state/historyLoad';
 import { KeyedRowMetrics, type KeyedAnchor } from './utils/virtualRows';
 import { isLocalRow, lastServerRow } from './state/transcriptPage';
 import {
@@ -801,6 +808,8 @@ const OLDER_PREFETCH_SCREENS = 1.5;
  * that never mounts, so the transcript cannot stay un-pinnable forever.
  */
 const DESTINATION_LEASE_MS = 3000;
+/** Temporary anchor kept across bounded restore pages (released on every stop). */
+const RESTORE_ANCHOR_TTL_MS = 120_000;
 
 /** Who is settling the transcript offset; the reader is not in this list. */
 type DestinationKind = 'jump' | 'find';
@@ -1828,6 +1837,8 @@ export default function App() {
     loadOlder,
     consumeOlder,
     discardOlder,
+    loadToTarget,
+    cancelLoadToTarget,
     loadFull,
     patchSessionLocal,
     applyServerActivity,
@@ -2151,6 +2162,19 @@ export default function App() {
   // Reading position to put back after a session switch; null means "follow
   // the newest row" (the default for a conversation opened for the first time).
   const restoreRef = useRef<SessionView | null>(null);
+  /** Non-blocking stop notice when a bounded restore spent its budget or failed. */
+  const [restorePrompt, setRestorePrompt] = useState<{ sessionId: string; reason: 'budget' | 'failed' } | null>(null);
+  /** Bumped when a restore attempt is armed or a load result reruns landing. */
+  const [restoreTick, setRestoreTick] = useState(0);
+  const [restoreLoading, setRestoreLoading] = useState(false);
+  const restoreLoadingRef = useRef(false);
+  /** The remembered view a load already ran for; another pass must not loop. */
+  const restoreTriedRef = useRef<SessionView | null>(null);
+  /** Identifies one restore attempt for async guards and one-shot logging. */
+  const restoreTokenRef = useRef(0);
+  const restoreSeqRef = useRef(0);
+  const restoreLoggedRef = useRef<number | null>(null);
+  const cancelRestoreRef = useRef<(reason?: 'reader' | 'session') => void>(() => {});
   // The scrollport position the remembered view was captured at. A scroll after
   // that capture has not updated the view yet, so the view no longer describes
   // the row on screen until the capture lands.
@@ -2280,6 +2304,7 @@ export default function App() {
   const stopFollowing = useCallback(() => {
     // The reader moved on their own: a restore still settling must not pull
     // the transcript back to the remembered row.
+    cancelRestoreRef.current('reader');
     restoreRef.current = null;
     pendingBottomRef.current = false;
     stickRef.current = false;
@@ -2374,7 +2399,13 @@ export default function App() {
 
   /** Restart the settle window: the next resize re-arms it. */
   const keepOlderAnchor = useCallback(() => {
-    if (olderReleaseTimerRef.current !== null) window.clearTimeout(olderReleaseTimerRef.current);
+    if (olderReleaseTimerRef.current !== null) {
+      window.clearTimeout(olderReleaseTimerRef.current);
+      olderReleaseTimerRef.current = null;
+    }
+    // A restore owns its temporary anchor until it lands or stops, even when
+    // the next page takes longer than the ordinary settle window.
+    if (restoreRef.current || restoreLoadingRef.current) return;
     olderReleaseTimerRef.current = window.setTimeout(() => {
       olderReleaseTimerRef.current = null;
       releaseOlderAnchor();
@@ -2382,13 +2413,13 @@ export default function App() {
   }, [releaseOlderAnchor]);
 
   const armOlderAnchor = useCallback(
-    (anchor: OlderAnchor) => {
+    (anchor: OlderAnchor, ttlMs = 3000) => {
       olderAnchorRef.current = anchor;
       if (olderHardReleaseRef.current !== null) window.clearTimeout(olderHardReleaseRef.current);
       olderHardReleaseRef.current = window.setTimeout(() => {
         olderHardReleaseRef.current = null;
         if (olderAnchorRef.current === anchor) releaseOlderAnchor();
-      }, 3000);
+      }, ttlMs);
     },
     [releaseOlderAnchor],
   );
@@ -2400,7 +2431,7 @@ export default function App() {
    * The row inside the body, the window's first row, and its first prompt are
    * recorded too, so the compensation can use whichever row actually moved.
    */
-  const captureOlderAnchor = useCallback((element: HTMLElement): OlderAnchor | null => {
+  const captureOlderAnchor = useCallback((element: HTMLElement, ttlMs = 3000): OlderAnchor | null => {
     const sessionId = activeSessionRef.current;
     if (!sessionId) return null;
     const scrollerTop = element.getBoundingClientRect().top;
@@ -2452,7 +2483,7 @@ export default function App() {
       userContentTop: contentTop(userRow),
       scrollTop: element.scrollTop,
       heightBaseline: element.scrollHeight,
-      expiresAt: Date.now() + 3000,
+      expiresAt: Date.now() + ttlMs,
     };
     return anchor;
   }, []);
@@ -2612,6 +2643,7 @@ export default function App() {
    * still in flight is cancelled — an explicit "newest row" beats it.
    */
   const followBottomIntent = useCallback(() => {
+    cancelRestoreRef.current('reader');
     restoreRef.current = null;
     stickRef.current = true;
     newSinceRef.current = null;
@@ -2647,6 +2679,160 @@ export default function App() {
     if (!view) return;
     writeSessionView(id, view);
     rememberedTopRef.current = element.scrollTop;
+  }, []);
+
+  /** Bounded restore: log one stop per attempt, never per page/frame. */
+  const logRestoreStopped = useCallback((token: number, outcome: HistoryLoadOutcome) => {
+    if (!token || restoreLoggedRef.current === token) return;
+    restoreLoggedRef.current = token;
+    logClientEvent('info', 'session_restore_stopped', {
+      reason: outcome.result,
+      pages: outcome.pages,
+      rows: outcome.rows,
+      budgetPages: outcome.budgetPages,
+      budgetRows: outcome.budgetRows,
+    });
+  }, []);
+
+  const zeroRestoreOutcome = useCallback((result: HistoryLoadOutcome['result']): HistoryLoadOutcome => {
+    const rows = transcriptStructureRef.current?.rows.length ?? 0;
+    return {
+      result,
+      pages: 0,
+      rows: 0,
+      budgetPages: RESTORE_MAX_PAGES,
+      budgetRows: Math.min(RESTORE_MAX_ROWS, Math.max(0, WINDOW_ROWS - rows)),
+    };
+  }, []);
+
+  /** Stop the visible restore: clear the gating/prompt and drop the temp anchor. */
+  const cancelRestore = useCallback(
+    (reason: 'reader' | 'session' = 'reader') => {
+      const active = restoreRef.current !== null || restoreLoadingRef.current;
+      setRestorePrompt(null);
+      if (!active) return;
+      const token = restoreTokenRef.current;
+      restoreSeqRef.current += 1;
+      restoreTokenRef.current = 0;
+      restoreRef.current = null;
+      restoreTriedRef.current = null;
+      const hadLoad = restoreLoadingRef.current;
+      restoreLoadingRef.current = false;
+      setRestoreLoading(false);
+      releaseOlderAnchor();
+      if (hadLoad) {
+        // The page loop settles cancelled and logs its actual pages/rows.
+        cancelLoadToTarget(reason === 'session' ? 'session' : 'reader');
+      } else {
+        logRestoreStopped(token, zeroRestoreOutcome('cancelled'));
+      }
+    },
+    [cancelLoadToTarget, logRestoreStopped, releaseOlderAnchor, zeroRestoreOutcome],
+  );
+  cancelRestoreRef.current = cancelRestore;
+
+  /**
+   * The remembered row is not in the loaded window and older pages cannot
+   * supply it: forget the view and land at the newest row (tail behavior).
+   */
+  const finishRestoreGone = useCallback(
+    (id: string | null, token: number) => {
+      logRestoreStopped(token, zeroRestoreOutcome('exhausted'));
+      restoreRef.current = null;
+      restoreTriedRef.current = null;
+      restoreLoadingRef.current = false;
+      setRestoreLoading(false);
+      setRestorePrompt(null);
+      releaseOlderAnchor();
+      stickRef.current = true;
+      if (!id || activeSessionRef.current !== id) return;
+      clearSessionView(id);
+      const element = scrollRef.current;
+      if (element) pinToBottom(element, true);
+    },
+    [logRestoreStopped, pinToBottom, releaseOlderAnchor, zeroRestoreOutcome],
+  );
+
+  /**
+   * Page backwards from the current window towards `saved` under one bounded
+   * budget. Only the App touches scroll; the store merges pages and keeps the
+   * remembered window/cursor/cache coherent.
+   */
+  const beginRestoreLoad = useCallback(
+    (saved: SessionView, element: HTMLElement, token: number) => {
+      const id = activeSessionRef.current;
+      if (!id) return;
+      restoreTriedRef.current = saved;
+      restoreLoadingRef.current = true;
+      setRestoreLoading(true);
+      const anchor = captureOlderAnchor(element, RESTORE_ANCHOR_TTL_MS);
+      if (anchor) armOlderAnchor(anchor, RESTORE_ANCHOR_TTL_MS);
+      else releaseOlderAnchor();
+      const targetId = saved.anchorId.length > 2 ? saved.anchorId.slice(2) : '';
+      const settle = (outcome: HistoryLoadOutcome) => {
+        logRestoreStopped(token, outcome);
+        if (token !== restoreTokenRef.current || activeSessionRef.current !== id) return;
+        restoreLoadingRef.current = false;
+        setRestoreLoading(false);
+        if (restoreRef.current !== saved) return;
+        if (outcome.result === 'found') {
+          setRestoreTick((value) => value + 1);
+          return;
+        }
+        if (outcome.result === 'budget' || outcome.result === 'failed') {
+          // Release the restore gate but keep the saved view and current
+          // window; the reader can retry or switch away and back later.
+          restoreRef.current = null;
+          restoreTriedRef.current = null;
+          setRestorePrompt({
+            sessionId: id,
+            reason: outcome.result === 'budget' ? 'budget' : 'failed',
+          });
+          keepOlderAnchor();
+          return;
+        }
+        if (outcome.result === 'exhausted') {
+          finishRestoreGone(id, token);
+          return;
+        }
+        restoreRef.current = null;
+        restoreTriedRef.current = null;
+        releaseOlderAnchor();
+      };
+      if (!targetId) {
+        settle(zeroRestoreOutcome('exhausted'));
+        return;
+      }
+      void loadToTarget(id, targetId).then(settle, () => settle(zeroRestoreOutcome('failed')));
+    },
+    [
+      armOlderAnchor,
+      captureOlderAnchor,
+      finishRestoreGone,
+      keepOlderAnchor,
+      loadToTarget,
+      logRestoreStopped,
+      releaseOlderAnchor,
+      zeroRestoreOutcome,
+    ],
+  );
+
+  /** Explicit retry from the non-blocking stop notice; starts a fresh budget. */
+  const retryRestore = useCallback(() => {
+    const id = activeSessionRef.current;
+    if (!id) return;
+    const saved = readSessionView(id);
+    setRestorePrompt(null);
+    if (!saved) return;
+    const token = ++restoreSeqRef.current;
+    restoreTokenRef.current = token;
+    restoreRef.current = saved;
+    restoreTriedRef.current = null;
+    restoreLoadingRef.current = false;
+    setRestoreLoading(false);
+    pendingBottomRef.current = false;
+    stickRef.current = false;
+    setRestoreTick((value) => value + 1);
   }, []);
 
   /**
@@ -4601,7 +4787,8 @@ export default function App() {
       const view = sessionDetailRef.current;
       if (!element || !view || view.summary.id !== id) return;
       if (loading || loadingDetail || loadingOlder || pendingOlder) return;
-      if (restoreRef.current || pendingBottomRef.current) return;
+      if (restoreRef.current || restoreLoading || pendingBottomRef.current) return;
+      if (restorePrompt?.sessionId === id) return;
       if (openState.sessionId !== id || openState.phase !== 'paintable' || openState.unconfirmed === true) return;
       const stick = stickRef.current;
       const short = element.scrollHeight <= element.clientHeight + OLDER_SHORT_PAGE_SLACK_PX;
@@ -4634,6 +4821,8 @@ export default function App() {
       openState.sessionId,
       openState.unconfirmed,
       pendingOlder,
+      restoreLoading,
+      restorePrompt,
       rows.length,
       transcriptVisible,
     ],
@@ -4643,6 +4832,8 @@ export default function App() {
   /** An upward reader gesture may reopen a budget stop, never a failure. */
   const noteOlderGesture = useCallback(
     (sessionId: string | null = activeSessionRef.current) => {
+      // An upward reader gesture takes ownership away from a restore.
+      cancelRestoreRef.current('reader');
       if (!sessionId) return;
       dispatchOlderPrefetch({ type: 'gesture', sessionId });
     },
@@ -4686,6 +4877,8 @@ export default function App() {
     openState.sessionId === activeSessionId &&
     openState.phase === 'paintable' &&
     openState.unconfirmed !== true &&
+    !restoreLoading &&
+    restorePrompt?.sessionId !== activeSessionId &&
     olderPrefetch.sessionId === activeSessionId &&
     (olderPrefetch.stopReason === 'budget' || olderPrefetch.stopReason === 'failure');
 
@@ -4749,10 +4942,17 @@ export default function App() {
     // change, and the new scroller would otherwise start at the top.
     // An anchor from a request that was in flight belongs to the old mount and
     // must not drag the re-opened transcript back to it.
+    cancelRestoreRef.current('session');
     releaseOlderAnchor();
     resetOlderPrefetch();
     // A destination belongs to the transcript being replaced.
     cancelDestination();
+    restoreRef.current = null;
+    restoreTriedRef.current = null;
+    restoreLoadingRef.current = false;
+    restoreTokenRef.current = 0;
+    setRestorePrompt(null);
+    setRestoreLoading(false);
     if (isMobile && !mobileChatOpen) return;
     // A queued anchor measurement belongs to the transcript being replaced.
     if (captureFrameRef.current !== null) {
@@ -4763,6 +4963,7 @@ export default function App() {
     // Absence means the reader was following the newest row; presence is a
     // real reading position saved only after a gesture left the bottom.
     restoreRef.current = saved ?? null;
+    restoreTokenRef.current = saved ? ++restoreSeqRef.current : 0;
     // The previous conversation's new-content count says nothing about this one.
     newSinceRef.current = null;
     setNewContentCount(0);
@@ -6214,6 +6415,7 @@ export default function App() {
         setToast(t`请到底部终端执行 /cd；Hermit 会按新目录自动归类会话`);
         return false;
       }
+      cancelRestoreRef.current('reader');
       const runId = uid();
       // One uuid, three consumers: the server stamps it on the jsonl user row,
       // the live echo reuses it as the turn id, and the optimistic bubble below
@@ -7460,15 +7662,29 @@ export default function App() {
 
   // Put the reader back where they were once their conversation is on screen.
   // Rows above the viewport carry estimated heights until they are measured,
-  // so the anchor is re-applied for a few frames instead of once.
+  // so the anchor is re-applied for a few frames instead of once. If the
+  // remembered row is older than the loaded tail window, a bounded restore
+  // pages backwards instead of dropping the reader at the bottom.
   useLayoutEffect(() => {
     const saved = restoreRef.current;
     const element = scrollRef.current;
     if (!saved || !element) return;
+    if (restoreLoadingRef.current) return;
     if (activeSessionId && sessionDetailRef.current?.summary.id !== activeSessionId) return;
     if (rows.length === 0) return;
     let frame = 0;
     let pass = 0;
+    let landed = false;
+    const token = restoreTokenRef.current;
+    const markLanded = () => {
+      if (landed) return;
+      landed = true;
+      // The temporary anchor kept the viewport across restored pages; the
+      // remembered row now owns the position itself.
+      releaseOlderAnchor();
+      setRestorePrompt(null);
+      logRestoreStopped(token, zeroRestoreOutcome('found'));
+    };
     const virtualTargetFor = (): number | null => {
       if (!virtualActiveRef.current) return null;
       const metrics = virtualMetricsRef.current!;
@@ -7485,19 +7701,31 @@ export default function App() {
       virtualListTopRef.current = listTop;
       return Math.max(0, listTop + offset - saved.anchorOffset);
     };
+    const anchorProvablyAbsent = (): boolean => {
+      if (!saved.anchorId.startsWith('t:')) return false;
+      const view = sessionDetailRef.current;
+      if (!view || view.summary.id !== activeSessionId) return false;
+      if (view.metadataComplete !== true || !Array.isArray(view.turns)) return false;
+      const turnId = saved.anchorId.slice(2);
+      return !view.turns.some((turn) => turn.id === turnId);
+    };
     const apply = () => {
+      if (restoreRef.current !== saved) return;
+      if (restoreLoadingRef.current) return;
       // Prefer the body row under the top edge: a turn container reports its
       // digest, which stays put while the body the reader sees moves.
       const inner = saved.innerId ? findTimelineRow(element, saved.innerId) : null;
       const node = inner ?? findAnchor(element, saved.anchorId);
       const savedOffset = inner ? (saved.innerOffset ?? saved.anchorOffset) : saved.anchorOffset;
       if (node) {
+        markLanded();
         const delta = node.getBoundingClientRect().top - element.getBoundingClientRect().top - savedOffset;
         if (Math.abs(delta) > 1) writeViewport(element, element.scrollTop + delta);
         // The row is back at its remembered offset; a layout change from here
         // on is measured against where the scrollport landed.
         rememberedTopRef.current = element.scrollTop;
       } else if (virtualTargetFor() !== null) {
+        markLanded();
         const target = virtualTargetFor()!;
         if (Math.abs(target - element.scrollTop) > 1) writeViewport(element, target);
         rememberedTopRef.current = element.scrollTop;
@@ -7508,6 +7736,7 @@ export default function App() {
           frame = requestAnimationFrame(apply);
         } else if (restoreRef.current === saved) {
           restoreRef.current = null;
+          restoreTriedRef.current = null;
           if (nearOlderEdge(viewportMetrics(element))) evaluateOlderRef.current();
         }
         return;
@@ -7518,15 +7747,21 @@ export default function App() {
         frame = requestAnimationFrame(apply);
         return;
       } else {
-        // The remembered row is no longer in the loaded transcript. A pixel
-        // offset would park the reader somewhere arbitrary, so open at the
-        // newest row instead.
-        if (restoreRef.current === saved) {
-          restoreRef.current = null;
-          stickRef.current = true;
-          if (activeSessionId) clearSessionView(activeSessionId);
-          pinToBottom(element, true);
+        // The remembered row is not in the loaded window. A previous bounded
+        // attempt already ran (or the server confirms no older rows): forget
+        // the view and open at the newest row. Otherwise page backwards.
+        if (restoreRef.current !== saved) return;
+        if (restoreTriedRef.current === saved) {
+          finishRestoreGone(activeSessionId, token);
+          return;
         }
+        const view = sessionDetailRef.current;
+        if (!view || view.summary.id !== activeSessionId) return;
+        if (anchorProvablyAbsent() || view.hasMoreBefore !== true) {
+          finishRestoreGone(activeSessionId, token);
+          return;
+        }
+        beginRestoreLoad(saved, element, token);
         return;
       }
       lastScrollTopRef.current = element.scrollTop;
@@ -7536,6 +7771,7 @@ export default function App() {
         frame = requestAnimationFrame(apply);
       } else if (restoreRef.current === saved) {
         restoreRef.current = null;
+        restoreTriedRef.current = null;
         // The remembered row lives above the loaded page: fetch it rather
         // than leaving the reader at the top of a window that ends there.
         if (nearOlderEdge(viewportMetrics(element))) {
@@ -7560,7 +7796,13 @@ export default function App() {
     detail?.summary.id,
     mobileChatOpen,
     transcriptVisible,
-    pinToBottom,
+    restoreTick,
+    restoreLoading,
+    finishRestoreGone,
+    beginRestoreLoad,
+    releaseOlderAnchor,
+    logRestoreStopped,
+    zeroRestoreOutcome,
     writeViewport,
     captureOlderAnchor,
     armOlderAnchor,
@@ -9567,6 +9809,7 @@ export default function App() {
       return;
     }
     const current = sessionId ? activeRunForSession(runsState, sessionId) : draftRun;
+    cancelRestoreRef.current('reader');
     /** The server accepted the interjection: clear what it carried. */
     const settleSent = (clientId: string) => {
       // A rejected enqueue restores the draft, including images a compact
@@ -10891,6 +11134,11 @@ export default function App() {
               // Only a real reader position is worth remembering for the next open.
               const id = activeSessionRef.current;
               const readerMoved = movedByReader(metrics, ackTopRef.current);
+              if (readerMoved && id && detailIdRef.current === id) {
+                // A real reader move takes ownership from a restore or clears
+                // its stop notice; our own prepend compensation is not a move.
+                cancelRestoreRef.current('reader');
+              }
               // Fold the reader's own movement into a pending anchor before
               // acknowledging it. The correction restores an absolute position,
               // so the next settle pass has to measure growth from where the
@@ -11191,6 +11439,20 @@ export default function App() {
               <span>{openStatusText}</span>
               <button type="button" className="btn-ghost small" onClick={retryOpen}>
                 {t`重试`}
+              </button>
+            </div>
+          )}
+
+          {restorePrompt && restorePrompt.sessionId === activeSessionId && (
+            <div
+              className="transcript-status"
+              role="status"
+              aria-live="polite"
+              data-restore-status={restorePrompt.reason}
+            >
+              <span>{restorePrompt.reason === 'budget' ? t`更早的消息尚未加载完` : t`更早的消息加载失败`}</span>
+              <button type="button" className="btn-ghost small" onClick={retryRestore}>
+                {t`继续加载`}
               </button>
             </div>
           )}

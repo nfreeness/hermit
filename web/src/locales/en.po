@@ -6445,6 +6445,14 @@ msgstr "Update failed. Click to retry."
 msgid "更新文件校验失败，请重试。"
 msgstr "The update file failed verification. Try again."
 
+#: src/App.tsx
+msgid "更早的消息加载失败"
+msgstr "Older messages failed to load"
+
+#: src/App.tsx
+msgid "更早的消息尚未加载完"
+msgstr "Older messages haven't finished loading"
+
 #: src/utils/transcriptNotice.ts
 msgid "更早的消息已被运行时在压缩时删除，无法显示"
 msgstr "Earlier messages were removed by the runtime during compaction and can't be shown."
@@ -8469,6 +8477,10 @@ msgstr "Starting mode for claude in the terminal; a new Hermit conversation uses
 #: src/components/QueuePanel.tsx
 msgid "继续"
 msgstr "Resume"
+
+#: src/App.tsx
+msgid "继续加载"
+msgstr "Load more"
 
 #: src/utils/tools.ts
 msgid "继续处理中"

@@ -6445,6 +6445,14 @@ msgstr "更新失败，点击重试"
 msgid "更新文件校验失败，请重试。"
 msgstr "更新文件校验失败，请重试。"
 
+#: src/App.tsx
+msgid "更早的消息加载失败"
+msgstr "更早的消息加载失败"
+
+#: src/App.tsx
+msgid "更早的消息尚未加载完"
+msgstr "更早的消息尚未加载完"
+
 #: src/utils/transcriptNotice.ts
 msgid "更早的消息已被运行时在压缩时删除，无法显示"
 msgstr "更早的消息已被运行时在压缩时删除，无法显示"
@@ -8469,6 +8477,10 @@ msgstr "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，
 #: src/components/QueuePanel.tsx
 msgid "继续"
 msgstr "继续"
+
+#: src/App.tsx
+msgid "继续加载"
+msgstr "继续加载"
 
 #: src/utils/tools.ts
 msgid "继续处理中"

@@ -30,10 +30,26 @@ import {
   TailMetadataGate,
 } from './sessionObservation';
 import { useClientStores } from './clientStoreProvider';
-import { MEMORY_ROWS, MEMORY_SESSIONS, WINDOW_ROWS, evictWeighted, totalWeight } from './memoryBudget';
+import {
+  MEMORY_ROWS,
+  MEMORY_SESSIONS,
+  RESTORE_MAX_PAGES,
+  RESTORE_MAX_ROWS,
+  WINDOW_ROWS,
+  evictWeighted,
+  totalWeight,
+} from './memoryBudget';
 import { descFromItem, lastServerDesc, type RowDesc } from './rowDesc';
 import type { TranscriptMeta, TranscriptStructure } from './transcriptStore';
-import { foldLocalNotices, mergeOlderPage, mergeTailWindow, trimTailWindow } from './transcriptPage';
+import {
+  foldLocalNotices,
+  mergeOlderPage,
+  mergeTailWindowResult,
+  selectTailMergeBase,
+  tailReplacementInvalidatesHistory,
+  trimTailWindow,
+} from './transcriptPage';
+import { loadHistoryToTarget, windowContainsTarget, type HistoryLoadOutcome } from './historyLoad';
 import {
   applyServerFullList,
   applySessionPatch,
@@ -198,10 +214,35 @@ export interface OlderLoadResult {
   hasMoreBefore: boolean;
 }
 
+export type HistoryCancelReason = 'reader' | 'session' | 'reset' | 'superseded';
+
 /** Metadata half of a transcript window (no item array). */
 function metaOfDetail(detail: SessionDetail): TranscriptMeta {
   const { items: _items, ...meta } = detail;
   return meta;
+}
+
+function sameContentOrder(a: SessionDetail['contentOrder'], b: SessionDetail['contentOrder']): boolean {
+  if (!a || !b) return a === b;
+  return a.epoch === b.epoch && a.ms === b.ms && a.seq === b.seq;
+}
+
+/**
+ * Whether the materialized transcript already paints exactly this merged
+ * window: same identity/version/cursor and the same row order. Item content is
+ * immutable for one content version, so ids are enough.
+ */
+function sameDetailWindow(meta: TranscriptMeta | null, current: SessionDetail, merged: SessionDetail): boolean {
+  if (!meta || meta.summary.id !== current.summary.id) return false;
+  if (meta.metaVersion !== merged.metaVersion) return false;
+  if (!sameContentOrder(meta.contentOrder, merged.contentOrder)) return false;
+  if (current.before !== merged.before) return false;
+  if ((current.hasMoreBefore === true) !== (merged.hasMoreBefore === true)) return false;
+  if (current.items.length !== merged.items.length) return false;
+  for (let index = 0; index < current.items.length; index += 1) {
+    if (current.items[index]?.id !== merged.items[index]?.id) return false;
+  }
+  return true;
 }
 
 const memoryStructures = new WeakMap<SessionDetail, TranscriptStructure>();
@@ -321,6 +362,18 @@ interface SessionsData {
   consumeOlder: (id?: string | null) => boolean;
   /** Drop the fetched page and abort anything in flight. */
   discardOlder: (id?: string | null) => void;
+  /**
+   * Load older pages until `targetItemId` is in the active window, bounded by
+   * slots/row budget. Starts a fresh flight (aborting the previous restore),
+   * cancels ordinary older-page work and applies through the normal window.
+   */
+  loadToTarget: (
+    id: string | null,
+    targetItemId: string,
+    options?: { maxPages?: number; maxRows?: number; signal?: AbortSignal },
+  ) => Promise<HistoryLoadOutcome>;
+  /** Abort the active restore loop; `reset` settles as exhausted instead of cancelled. */
+  cancelLoadToTarget: (reason?: HistoryCancelReason, id?: string | null) => void;
   /**
    * Replace the loaded window with the whole transcript. Only a jump to a row
    * outside the window needs it; scrolling never does.
@@ -761,12 +814,15 @@ export function useSessionsData(
         const obs = tailRuntimeRef.current.getObservation(activeSessionId);
         return obs ? applyDynamicObservation(detail, obs) : detail;
       }
-      // Unconfirmed tail records/memory may paint first; unread gating and
-      // prefetch stay off until the connection confirms them.
+      // A remembered window is the materialized tail result for this session;
+      // it outranks a raw tail record that has not been merged yet.
+      const remembered = memoryRef.current.get(activeSessionId);
+      if (remembered) return metaOfDetail(remembered);
+      // Unconfirmed tail records may paint first; unread gating and prefetch
+      // stay off until the connection confirms them.
       const derived = tailRecordDetail(activeSessionId);
       if (derived) return metaOfDetail(derived);
-      const remembered = memoryRef.current.get(activeSessionId);
-      return remembered ? metaOfDetail(remembered) : null;
+      return null;
     }
     if (detail?.summary.id === activeSessionId) return detail;
     const remembered = memoryRef.current.get(activeSessionId);
@@ -790,10 +846,11 @@ export function useSessionsData(
       ) {
         return structureSnapshot;
       }
+      const remembered = memoryRef.current.get(activeSessionId);
+      if (remembered) return structureOfDetail(remembered);
       const derived = tailRecordDetail(activeSessionId);
       if (derived) return structureOfDetail(derived);
-      const remembered = memoryRef.current.get(activeSessionId);
-      return remembered ? structureOfDetail(remembered) : null;
+      return null;
     }
     if (detail?.summary.id === activeSessionId && structureSnapshot) return structureSnapshot;
     const remembered = memoryRef.current.get(activeSessionId);
@@ -882,6 +939,13 @@ export function useSessionsData(
    * window, or the rows the reader just loaded disappear.
    */
   const windowVersion = useRef(0);
+  /** The single bounded restore page loop on the wire; App owns scrolling. */
+  const historyFlightRef = useRef<{
+    id: string;
+    targetId: string;
+    controller: AbortController;
+    reason: HistoryCancelReason | null;
+  } | null>(null);
 
   /**
    * Clear the in-flight registrations that a newer detail request replaces.
@@ -1488,6 +1552,14 @@ export function useSessionsData(
     setLoadingOlder(false);
   }, []);
 
+  const cancelLoadToTarget = useCallback((reason: HistoryCancelReason = 'reader', id?: string | null) => {
+    const flight = historyFlightRef.current;
+    if (!flight) return;
+    if (id !== undefined && id !== null && flight.id !== id) return;
+    if (flight.reason === null || reason === 'reset') flight.reason = reason;
+    if (!flight.controller.signal.aborted) flight.controller.abort();
+  }, []);
+
   /**
    * Prepend the fetched page to the window as it stands now. The cursor is
    * re-checked here, not when the page was fetched: a tail reload may have
@@ -1619,6 +1691,7 @@ export function useSessionsData(
                 scheduleCachedTranscript(target, page, null);
                 scheduleCachedTailSegment(target, recordToInput(record), record.currentEpoch);
                 activeRuntime.observeDetailResponse(page);
+                cancelLoadToTarget('reset');
                 resetOlder();
                 setMissingSessionId(null);
                 const applied = apply(page);
@@ -1638,6 +1711,7 @@ export function useSessionsData(
               if (activeRuntime.isConfirmed(target) && existing?.summary.id === target) {
                 return { value: metaBefore ?? existing, rerunAllowed: false };
               }
+              cancelLoadToTarget('reset');
               resetOlder();
               setMissingSessionId(null);
               scheduleCachedTranscript(target, page, null);
@@ -1648,6 +1722,7 @@ export function useSessionsData(
               setWindowEpoch((epoch) => epoch + 1);
               return { value: applied, rerunAllowed: true };
             }
+            cancelLoadToTarget('reset');
             resetOlder();
             setMissingSessionId(null);
             scheduleCachedTranscript(target, page, null);
@@ -1687,6 +1762,7 @@ export function useSessionsData(
     [
       apply,
       beginDetailRequest,
+      cancelLoadToTarget,
       dispatchOpen,
       goalDetail,
       handleOpen404,
@@ -2076,6 +2152,7 @@ export function useSessionsData(
             scheduleCachedTranscript(target, result.data, result.etag);
             scheduleCachedTailSegment(target, recordToInput(record), record.currentEpoch);
             runtime.observeDetailResponse(result.data);
+            cancelLoadToTarget('reset');
             resetOlder();
             setMissingSessionId(null);
             const applied = apply(result.data);
@@ -2097,6 +2174,7 @@ export function useSessionsData(
           // An older server's full response carries no version: it feeds the
           // window and cache but never creates or changes a tail record.
           scheduleCachedTranscript(target, result.data, result.etag);
+          cancelLoadToTarget('reset');
           resetOlder();
           setMissingSessionId(null);
           const applied = apply(result.data);
@@ -2112,6 +2190,7 @@ export function useSessionsData(
           return applied;
         }
         scheduleCachedTranscript(target, result.data, result.etag);
+        cancelLoadToTarget('reset');
         resetOlder();
         setMissingSessionId(null);
         const applied = apply(result.data);
@@ -2132,6 +2211,7 @@ export function useSessionsData(
     [
       apply,
       beginDetailRequest,
+      cancelLoadToTarget,
       dispatchOpen,
       goalDetail,
       reportOpenFailure,
@@ -2139,6 +2219,107 @@ export function useSessionsData(
       scheduleCachedTailSegment,
       supersedeDetailFlights,
     ],
+  );
+
+  const loadToTarget = useCallback(
+    async (
+      id: string | null,
+      targetItemId: string,
+      options: { maxPages?: number; maxRows?: number; signal?: AbortSignal } = {},
+    ): Promise<HistoryLoadOutcome> => {
+      const target = id ?? activeRef.current;
+      const maxPages = Math.max(0, options.maxPages ?? RESTORE_MAX_PAGES);
+      const maxRows = Math.max(0, options.maxRows ?? RESTORE_MAX_ROWS);
+      const base = target ? materializeCurrent() : null;
+      const startRows = base && base.summary.id === target ? base.items.length : 0;
+      const budgetRows = Math.min(maxRows, Math.max(0, WINDOW_ROWS - startRows));
+      const stop = (result: HistoryLoadOutcome['result']): HistoryLoadOutcome => ({
+        result,
+        pages: 0,
+        rows: 0,
+        budgetPages: maxPages,
+        budgetRows,
+      });
+      const previous = historyFlightRef.current;
+      if (previous) {
+        previous.reason = 'superseded';
+        previous.controller.abort();
+      }
+      if (!target || !targetItemId || activeRef.current !== target) return stop('cancelled');
+      if (!base || base.summary.id !== target) return stop('cancelled');
+      if (windowContainsTarget(base, targetItemId)) return stop('found');
+      if (options.signal?.aborted) return stop('cancelled');
+      const controller = new AbortController();
+      const flight: NonNullable<typeof historyFlightRef.current> = {
+        id: target,
+        targetId: targetItemId,
+        controller,
+        reason: null,
+      };
+      historyFlightRef.current = flight;
+      // Ordinary older-page work belongs to a different trigger and would
+      // either race or block the restore cursor; drop it now.
+      resetOlder();
+      const externalAbort = () => {
+        if (historyFlightRef.current !== flight) return;
+        if (flight.reason === null) flight.reason = 'reader';
+        if (!controller.signal.aborted) controller.abort();
+      };
+      options.signal?.addEventListener('abort', externalAbort, { once: true });
+      const budget = pageBudget();
+      try {
+        if (controller.signal.aborted) return stop('cancelled');
+        const outcome = await loadHistoryToTarget({
+          sessionId: target,
+          targetId: targetItemId,
+          startRows,
+          pageLimit: budget.limit,
+          maxPages,
+          maxRows,
+          signal: controller.signal,
+          currentWindow: () => {
+            if (activeRef.current !== target || historyFlightRef.current !== flight) return null;
+            const current = materializeCurrent();
+            return current && current.summary.id === target ? current : null;
+          },
+          fetchPage: ({ before, limit, signal }) =>
+            api.sessionPage(target, {
+              before,
+              limit,
+              maxBytes: budget.maxBytes,
+              signal,
+            }),
+          applyPage: (next) => {
+            if (historyFlightRef.current !== flight || controller.signal.aborted) return;
+            if (activeRef.current !== target) return;
+            const applied = apply(next);
+            if (!(applied.hasMoreBefore && !applied.before)) {
+              scheduleCachedTranscript(
+                target,
+                () => {
+                  const stored = transcript.getMeta();
+                  if (!stored || stored.summary.id !== target) return null;
+                  const full = transcript.getDetail();
+                  if (!full || (full.hasMoreBefore && !full.before)) return null;
+                  return full;
+                },
+                null,
+              );
+            }
+            windowVersion.current += 1;
+          },
+        });
+        if (flight.reason === 'reset' && outcome.result !== 'found') {
+          return { ...outcome, result: 'exhausted' };
+        }
+        if (activeRef.current !== target) return { ...outcome, result: 'cancelled' };
+        return outcome;
+      } finally {
+        options.signal?.removeEventListener('abort', externalAbort);
+        if (historyFlightRef.current === flight) historyFlightRef.current = null;
+      }
+    },
+    [apply, materializeCurrent, resetOlder, transcript],
   );
 
   const tailWaitRef = useRef<{ id: string; timer: number } | null>(null);
@@ -2167,7 +2348,14 @@ export function useSessionsData(
         storedMeta.contentOrder.epoch === record.contentOrder.epoch &&
         storedMeta.contentOrder.ms === record.contentOrder.ms &&
         storedMeta.contentOrder.seq === record.contentOrder.seq;
-      if (appliedTailKeyRef.current.get(id) === key && sameStored) {
+      const currentStored = storedMeta?.summary.id === id ? transcript.getDetail() : null;
+      const detail = tailRecordToDetail(record);
+      const row = store.get(id);
+      if (row) {
+        const mergedSummary = mergeTailSummary(record.summary, row);
+        if (mergedSummary) detail.summary = mergedSummary;
+      }
+      const dispatchContent = () =>
         dispatchOpen({
           type: 'content',
           sessionId: id,
@@ -2177,27 +2365,59 @@ export function useSessionsData(
             ? { emptySession: true }
             : {}),
         });
-        return;
+      // The key only describes the tail record; a switch back must still
+      // materialize the remembered window even when the record is unchanged.
+      if (appliedTailKeyRef.current.get(id) === key && sameStored && currentStored) {
+        const merged = mergeTailWindowResult(currentStored, detail);
+        if (sameDetailWindow(detailRef.current, currentStored, merged.detail)) {
+          dispatchContent();
+          return;
+        }
       }
       appliedTailKeyRef.current.set(id, key);
-      const detail = tailRecordToDetail(record);
-      const row = store.get(id);
-      if (row) {
-        const merged = mergeTailSummary(record.summary, row);
-        if (merged) detail.summary = merged;
+      const remembered = memoryRef.current.get(id) ?? null;
+      const base = selectTailMergeBase(id, currentStored, remembered);
+      const merge = mergeTailWindowResult(base, detail);
+      if (base && merge.kind === 'replaced' && tailReplacementInvalidatesHistory(base, detail)) {
+        cancelLoadToTarget('reset');
+      }
+      if (merge.kind !== 'merged') {
+        resetOlder();
+        supersedeDetailFlights();
       }
       if (tailRuntimeRef.current?.isConfirmed(id)) clearTailWait(id);
-      resetOlder();
-      supersedeDetailFlights();
-      const current = transcript.getDetail();
-      const nextDetail = current && current.summary.id === id ? mergeTailWindow(current, detail) : detail;
-      const applied = apply(nextDetail);
+      const applied = apply(merge.detail);
       detailRef.current = applied;
+      if (!(applied.hasMoreBefore && !applied.before)) {
+        scheduleCachedTranscript(
+          id,
+          () => {
+            const stored = transcript.getMeta();
+            if (!stored || stored.summary.id !== id) return null;
+            const full = transcript.getDetail();
+            if (!full || (full.hasMoreBefore && !full.before)) return null;
+            return full;
+          },
+          null,
+        );
+      }
       setMissingSessionId(null);
       setLoadingDetail(false);
-      setWindowEpoch((epoch) => epoch + 1);
+      // Only a fresh/replaced window invalidates anchors and older prefetch;
+      // a prefix-preserving tail merge keeps the loaded history and cursor.
+      if (merge.kind !== 'merged') setWindowEpoch((epoch) => epoch + 1);
     },
-    [apply, clearTailWait, dispatchOpen, resetOlder, store, supersedeDetailFlights, transcript],
+    [
+      apply,
+      cancelLoadToTarget,
+      clearTailWait,
+      dispatchOpen,
+      resetOlder,
+      scheduleCachedTranscript,
+      store,
+      supersedeDetailFlights,
+      transcript,
+    ],
   );
 
   const requestTailMetadata = useCallback(
@@ -2450,6 +2670,7 @@ export function useSessionsData(
     activeRef.current = activeSessionId;
     // A page request for the previous session must not land in this one, and
     // its bytes must stop competing for the link.
+    cancelLoadToTarget('session');
     resetOlder();
     detailAbort.current?.abort();
     supersedeDetailFlights();
@@ -2622,6 +2843,7 @@ export function useSessionsData(
   }, [
     activeSessionId,
     applyTailRecordToActive,
+    cancelLoadToTarget,
     clearTailWait,
     dispatchOpen,
     refreshDetail,
@@ -2849,6 +3071,8 @@ export function useSessionsData(
     loadOlder,
     consumeOlder,
     discardOlder,
+    loadToTarget,
+    cancelLoadToTarget,
     loadFull,
     tailConnection,
     setTailConnection,

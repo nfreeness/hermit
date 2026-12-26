@@ -46,6 +46,14 @@ export const VIRTUALIZE_AFTER_ROWS = 80;
  */
 export const WINDOW_ROWS = 2_000;
 
+/**
+ * One bounded restore attempt may page this many times and prepend at most this
+ * many rows while loading back to a remembered reading position. Each retry
+ * starts a fresh window; total rows in the open window never exceed WINDOW_ROWS.
+ */
+export const RESTORE_MAX_PAGES = 6;
+export const RESTORE_MAX_ROWS = 1_200;
+
 interface CacheLimits {
   entries: number;
   weight: number;

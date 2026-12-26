@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   CLIENT_CAPABILITIES,
+  CLIENT_LOG_DATA_KEYS,
   CLIENT_LOG_EVENT_LEVELS,
   FRAME_CHUNKS_CAPABILITY,
   SERVER_CAPABILITIES,
@@ -110,5 +111,9 @@ test('T26: client log whitelist carries the new open and prefetch events at fixe
   assert.equal(CLIENT_LOG_EVENT_LEVELS.session_open_failed, 'warn');
   assert.equal(CLIENT_LOG_EVENT_LEVELS.session_open_offline, 'warn');
   assert.equal(CLIENT_LOG_EVENT_LEVELS.older_prefetch_stopped, 'info');
+  assert.equal(CLIENT_LOG_EVENT_LEVELS.session_restore_stopped, 'info');
   assert.equal(Object.keys(CLIENT_LOG_EVENT_LEVELS).filter((msg) => msg.startsWith('session_open_')).length, 2);
+  for (const key of ['reason', 'pages', 'rows', 'budgetPages', 'budgetRows']) {
+    assert.ok((CLIENT_LOG_DATA_KEYS as readonly string[]).includes(key), `client log data key ${key}`);
+  }
 });

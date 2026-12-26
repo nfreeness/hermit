@@ -295,6 +295,15 @@
 - 取消/被新请求取代/组件卸载的 `AbortError` 不报告为打开失败；收到内容、缓存命中、切换会话、用户手动重试或 `online` 会清掉待执行的自动重试并重置预算。
 - WS 断线重连（`setTailConnection` 换 epoch 清确认与 fallback 尝试）后重新 watch/tail 帧或重连触发的详情刷新继续推进同一会话，不需要用户切换会话；未确认缓存仍按既有规则不暴露未读，不因恢复流程提前标已读。
 
+### 14.1 阅读位置恢复（`viewState` / `loadToTarget`）
+
+- **状态**：无记录（跟随最新行）→ 有记录（`restoreRef = saved`，落位中）→ 加载中（`restoreLoading`，store 侧单飞 `historyFlight`）→ 已落位（落位成功后释放临时 `olderAnchor`）或停止提示（`restorePrompt = { sessionId, reason: 'budget' | 'failed' }`）；会话切换或取消回到无活动恢复。位置记录是每会话内存行锚点，只在真实读者移动后更新。
+- **进入**：会话挂载读取 `viewState`。无记录置 `pendingBottom + stick`；有记录清 `pendingBottom/stick` 并递增 `restoreToken`。落位在若干帧内重试；锚点已在窗口内时直接按偏移对齐并释放临时锚点。锚点不在窗口且未尝试过、`hasMoreBefore` 为真时进入加载：捕获当前视口为 TTL 120s 的临时 `olderAnchor`，调用 `loadToTarget`（单飞、开始时取消普通 older/prefetch 并重置其状态）。
+- **加载结果**：`found` → 释放 `restoreLoading`、递增 `restoreTick` 重跑落位；`budget`/`failed` → 清 `restoreRef/restoreTriedRef`、保留 `sessionView` 与当前窗口、`keepOlderAnchor` 并设置非阻塞提示；提示的「继续加载」清提示并重新置 `restoreRef`（新 token、从当前游标继续，预算重新计）；`exhausted` → `finishRestoreGone` 清 `sessionView`、置跟随并贴底；`cancelled` 只释放门控。
+- **取消**：读者真实滚动、发送、回底、切会话（`reader`/`session`）立即清提示与恢复状态、释放临时锚点并中止 `loadToTarget` 丢弃在途页；切会话不把旧锚点应用到新会话。恢复门控期间暂停普通 `evaluateOlder`/静默预取，提示存在时也不自动重发。
+- **tail 帧并发**：保留前缀的 `merged` tail 帧不递增 `windowEpoch`、不清恢复、不重置预算，下一页读取最新游标；`metadataPartial`/缺失 `turns` 导致的整窗替换也不清恢复，在途旧页按最新游标重取（旧页计入页预算）；只有可证明的分支切换/`reset`/截断替换才 `cancelLoadToTarget('reset')`，其结果按 `exhausted` 清记录回底。
+- **日志**：每个尝试 token 最多一次 `session_restore_stopped`（`reason`、`pages`、`rows`、`budgetPages`、`budgetRows`），不记锚点文本或消息内容。
+
 ## 15. Web 连接生命周期（`connectionController`）
 
 状态只有 `connecting | online | reconnecting | unauthorized`（`connected` 仅 `online` 为真）；`navigator.onLine === false` 只是 `reconnecting` 的展示分支，不改变状态机，也不作为活性证据。

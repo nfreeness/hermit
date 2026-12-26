@@ -3394,6 +3394,7 @@ export const CLIENT_LOG_EVENT_LEVELS = {
   session_open_failed: 'warn',
   session_open_offline: 'warn',
   older_prefetch_stopped: 'info',
+  session_restore_stopped: 'info',
 } as const satisfies Record<string, ServerLogLevel>;
 
 export type ClientLogMsg = keyof typeof CLIENT_LOG_EVENT_LEVELS;
@@ -3458,6 +3459,10 @@ export const CLIENT_LOG_DATA_KEYS = [
   'runIds',
   'draft',
   'restoredToComposer',
+  'pages',
+  'rows',
+  'budgetPages',
+  'budgetRows',
 ] as const;
 
 export type ClientLogDataKey = (typeof CLIENT_LOG_DATA_KEYS)[number];
