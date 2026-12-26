@@ -2210,6 +2210,8 @@ export default function App() {
   /** The loaded window an anchor belongs to; a wholesale replacement invalidates it. */
   const windowEpochRef = useRef(windowEpoch);
   windowEpochRef.current = windowEpoch;
+  /** The window generation the bottom pin last reacted to. */
+  const pinnedWindowEpochRef = useRef(windowEpoch);
   const olderAnchorEpochRef = useRef(-1);
   /** Episode state for silent older-history prefetch; see `state/olderPrefetch.ts`. */
   const [olderPrefetch, setOlderPrefetch] = useState<OlderPrefetchState>(INITIAL_OLDER_PREFETCH);
@@ -7637,6 +7639,11 @@ export default function App() {
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
+    // A replaced window shifts row positions on its own; a reader following
+    // the newest row must be pinned past that shift rather than treat it as
+    // foreign movement and detach from the bottom.
+    const windowReplaced = pinnedWindowEpochRef.current !== windowEpoch;
+    pinnedWindowEpochRef.current = windowEpoch;
     // A jump or find match owns the offset until it settles; a streamed token
     // must not pin the transcript back underneath it.
     if (destinationRef.current) return;
@@ -7654,9 +7661,10 @@ export default function App() {
       }
       return;
     }
-    if (stickRef.current) pinToBottom(element);
+    if (stickRef.current) pinToBottom(element, windowReplaced && !restoreRef.current);
   }, [
     rows,
+    windowEpoch,
     virtualTick,
     running,
     activeSessionId,
