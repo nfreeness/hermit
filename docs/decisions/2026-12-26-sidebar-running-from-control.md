@@ -33,7 +33,7 @@ Status: accepted (2026-12-26)
 
 - 列表缓存只保留 `running`、剥离 `control`（`control` 是 live-only 字段）：冷启动/刷新瞬间从缓存画出的列表没有 `control`，等实时列表到达后运行信号才补齐；这是不缓存 live 占用字段的既有取舍，不用旧 `running` 补画以免出现过期转圈。
 - `external/running` 的校正依赖 `turnEnded` 与 `runningSource`：服务端缺 `runningSource` 的旧环境或未归类来源仍按运行中显示，向前兼容但不做猜测校正。
-- 悬停卡的 `运行中` 仍只认本地 run 信号（`useSessionRunSignal`），control 驱动的外部/后台运行行悬停卡显示状态为运行中但无后台任务计数；`externalLive` 第二行活动文案继续读旧字段，属两套展示层各自既有契约。
+- 悬停卡的 `运行中` 状态已由 `runningSessionIds`（control 驱动）派生；后台任务计数与 `activeTurn` 仍只读本地 run 信号（`useSessionRunSignal`），因此 control 驱动的外部/后台运行行悬停卡显示「运行中」但没有后台任务计数；`externalLive` 第二行活动文案继续读旧字段，属两套展示层各自既有契约。
 - `background/blocked` 在侧栏没有等待黄点与通知（只有详情页占用浮层与等待文案），本次不新增，保持无额外提示。
 
 ## 验证
