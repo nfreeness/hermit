@@ -12,8 +12,8 @@ Status: accepted (2026-12-26)
 
 - 状态机显式携带 `content: 'none' | 'transcript' | 'live'` 与可选 `degraded`/`suppressLive`，phase 保持不变；整页加载与失败面板只在无可见内容（`content === 'none'`）时渲染。
 - 活动 run 的真实可见行（排除 `internal` 与原生 goal 控制命令）在无 transcript 内容时标 live，run 结束即撤销，不把已结束 run 的残留行当可见内容。
-- 已在屏的 transcript 窗口后台刷新失败不进入 `failed`；记为 `degraded` 并保留 phase/`unconfirmed`，顶部给非阻塞状态条与重试，`online` 或重试清除；未确认缓存失败仍不暴露或清除未读。
-- 404 对持久化 transcript（当前 transcript 内容、`memoryRef` 或 transcript 缓存元数据命中）视为确认删除：清 transcript/memory/tail 缓存并设置 `suppressLive`，live 行不能重生。仅 live 行存活时保留内容与非阻塞 `missing`，沿用有界 catch-up 重试，run 结束撤销 live 内容后整页 `missing` 生效。
+- 已在屏的 transcript 窗口或空会话里的 live 行后台刷新失败不进入 `failed`；记为 `degraded` 并保留 phase/`unconfirmed`，顶部给非阻塞状态条与重试，`online` 或重试清除；未确认缓存与 live 行都不暴露或清除未读（`canAutoReadOpen` 拒绝 `content: 'live'`）。
+- 404 对持久化 transcript（当前 transcript 内容，或 transcript/`memoryRef`/tail 记录含真实行；空窗口不算）视为确认删除：清 transcript/memory/tail 缓存并设置 `suppressLive`，`suppressLive` 跨非清除 `missing`/`retry` 保留到切会话或确认内容恢复，live 行不能重生。仅 live 行存活时（含空会话已 settled 的 live 行）保留内容与非阻塞 `missing`，沿用有界 catch-up 重试，run 结束撤销 live 内容后整页 `missing` 生效。
 - 不新增客户端日志事件名；沿用 `session_open_failed` / `session_open_offline`，只记录 `code`/`source` 等标量，不记正文或内容负载。
 
 ## 考虑过的方案

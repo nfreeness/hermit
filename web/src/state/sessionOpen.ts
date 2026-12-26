@@ -98,6 +98,7 @@ function withPhase(
   phase: SessionOpenPhase,
   patch: Partial<Pick<SessionOpenState, 'error' | 'retryable' | 'unconfirmed' | 'content' | 'suppressLive'>> = {},
 ): SessionOpenState {
+  const suppressLive = patch.suppressLive !== undefined ? patch.suppressLive : state.suppressLive;
   return {
     ...state,
     phase,
@@ -106,7 +107,7 @@ function withPhase(
     retryable: patch.retryable ?? false,
     ...(patch.unconfirmed !== undefined ? { unconfirmed: patch.unconfirmed } : { unconfirmed: undefined }),
     ...(patch.content !== undefined ? { content: patch.content } : {}),
-    ...(patch.suppressLive !== undefined ? { suppressLive: patch.suppressLive } : { suppressLive: undefined }),
+    ...(suppressLive ? { suppressLive: true } : { suppressLive: undefined }),
   };
 }
 
@@ -183,14 +184,15 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
       return withPhase(state, 'waiting');
     }
     case 'content': {
+      const unconfirmed = event.unconfirmed ?? (event.source === 'cache' || event.source === 'memory');
       if (event.emptySession) {
         return withPhase(state, 'empty-session', {
-          unconfirmed: false,
+          unconfirmed,
           content: state.content === 'live' ? 'live' : 'none',
+          suppressLive: false,
         });
       }
-      const unconfirmed = event.unconfirmed ?? (event.source === 'cache' || event.source === 'memory');
-      return withPhase(state, 'paintable', { unconfirmed, content: 'transcript' });
+      return withPhase(state, 'paintable', { unconfirmed, content: 'transcript', suppressLive: false });
     }
     case 'live-content': {
       if (state.suppressLive || state.content !== 'none') return state;
@@ -201,7 +203,9 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
       return { ...state, content: 'none' };
     }
     case 'degraded': {
-      if (state.content !== 'transcript' || !isSettled(state.phase)) return state;
+      // Settled visible content stays readable while a background refresh
+      // fails; live rows in an empty session are covered the same way.
+      if (!isSettled(state.phase) || state.content === 'none') return state;
       const degraded: SessionOpenDegraded = {
         kind: event.kind,
         ...(event.code !== undefined ? { code: event.code } : {}),
@@ -220,18 +224,19 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
       if (event.clearContent) {
         return withPhase(state, 'missing', { content: 'none', suppressLive: true });
       }
-      if (isSettled(state.phase)) return state;
+      // Live rows in a settled empty session stay visible until the run ends.
+      if (isSettled(state.phase) && state.content !== 'live') return state;
       return withPhase(state, 'missing');
     }
     case 'failed': {
-      if (isSettled(state.phase) || state.phase === 'missing') return state;
+      if ((isSettled(state.phase) && state.content !== 'live') || state.phase === 'missing') return state;
       return {
         ...withPhase(state, 'failed', { retryable: event.retryable ?? true }),
         error: event.error,
       };
     }
     case 'offline': {
-      if (isSettled(state.phase) || state.phase === 'missing') return state;
+      if ((isSettled(state.phase) && state.content !== 'live') || state.phase === 'missing') return state;
       return withPhase(state, 'offline');
     }
     case 'online': {
@@ -280,7 +285,7 @@ export function planOpenRetry(input: { transient: boolean; phase: SessionOpenPha
 
 /** Whether the open view has server-credited content that may auto-read. */
 export function canAutoReadOpen(state: SessionOpenState): boolean {
-  return isSettled(state.phase) && state.unconfirmed !== true;
+  return isSettled(state.phase) && state.unconfirmed !== true && state.content !== 'live';
 }
 
 /** Whether an open view should render the transcript rows. */

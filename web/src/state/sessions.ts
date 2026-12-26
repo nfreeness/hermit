@@ -83,6 +83,7 @@ import {
 } from './sessionTail';
 import {
   INITIAL_SESSION_OPEN,
+  hasVisibleOpenContent,
   planOpenRetry,
   reduceSessionOpen,
   type SessionOpenEvent,
@@ -492,10 +493,17 @@ export function useSessionsData(
     (id: string, fromDetailRefresh = false) => {
       const current = openStateRef.current;
       const stored = transcript.getMeta();
+      const storedDetail = stored?.summary.id === id ? transcript.getDetail() : null;
+      const remembered = memoryRef.current.get(id);
+      const tailRecord = tailRuntimeRef.current?.getRecord(id);
+      // Only real rows prove a persisted transcript: an empty session window
+      // (seen for a run-created session waiting for its jsonl) must keep its
+      // live-only path instead of being treated as a deleted transcript.
       const persisted =
         (current.sessionId === id && current.content === 'transcript') ||
-        memoryRef.current.has(id) ||
-        stored?.summary.id === id;
+        (storedDetail?.items.length ?? 0) > 0 ||
+        (remembered?.items.length ?? 0) > 0 ||
+        (tailRecord?.items.length ?? 0) > 0;
       if (persisted) {
         // A persisted window the server no longer serves is a confirmed
         // deletion: clear it and its caches, and suppress still-running live
@@ -544,12 +552,12 @@ export function useSessionsData(
         return;
       }
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      const visibleOnScreen =
+        previous.sessionId === id &&
+        hasVisibleOpenContent(previous) &&
+        (previous.phase === 'paintable' || previous.phase === 'empty-session');
       if (offline) {
-        const paintedTranscript =
-          previous.sessionId === id &&
-          previous.content === 'transcript' &&
-          (previous.phase === 'paintable' || previous.phase === 'empty-session');
-        if (paintedTranscript) {
+        if (visibleOnScreen) {
           dispatchOpen({ type: 'degraded', sessionId: id, kind: 'offline' });
           const next = openStateRef.current;
           if (next.sessionId === id && next.degraded?.kind === 'offline' && previous.degraded?.kind !== 'offline') {
@@ -574,10 +582,7 @@ export function useSessionsData(
           : error instanceof ApiError
             ? `http_${error.status}`
             : 'network';
-      const paintedTranscript =
-        previous.sessionId === id &&
-        previous.content === 'transcript' &&
-        (previous.phase === 'paintable' || previous.phase === 'empty-session');
+      const paintedTranscript = visibleOnScreen;
       if (paintedTranscript) {
         // A background refresh failing behind confirmed content becomes a
         // non-blocking degraded status; the transcript stays on screen and an

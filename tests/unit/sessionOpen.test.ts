@@ -321,3 +321,86 @@ test('404 clears persisted transcript content but keeps live-only content until 
   assert.equal(gone.phase, 'missing');
   assert.equal(gone.content, 'none');
 });
+
+test('live rows in a settled empty session never auto-read and keep failure channels', () => {
+  const live = reduceSessionOpen(open('s1'), { type: 'live-content', sessionId: 's1' });
+  const empty = reduceSessionOpen(live, {
+    type: 'content',
+    sessionId: 's1',
+    source: 'http',
+    unconfirmed: false,
+    emptySession: true,
+  });
+  assert.equal(empty.phase, 'empty-session');
+  assert.equal(empty.content, 'live');
+  assert.equal(canAutoReadOpen(empty), false, 'live content is never server-credited');
+
+  // Background failure becomes a non-blocking degradation over live rows.
+  const degraded = reduceSessionOpen(empty, {
+    type: 'degraded',
+    sessionId: 's1',
+    kind: 'failed',
+    code: 'timeout',
+  });
+  assert.equal(degraded.phase, 'empty-session');
+  assert.equal(degraded.content, 'live');
+  assert.deepEqual(degraded.degraded, { kind: 'failed', code: 'timeout', retryable: true });
+  const offline = reduceSessionOpen(empty, { type: 'degraded', sessionId: 's1', kind: 'offline' });
+  assert.deepEqual(offline.degraded, { kind: 'offline', retryable: true });
+  const retried = reduceSessionOpen(offline, { type: 'retry', sessionId: 's1' });
+  assert.equal(retried.phase, 'empty-session');
+  assert.equal(retried.content, 'live');
+  assert.equal(retried.degraded, undefined);
+
+  // Direct terminal events are also allowed while live rows are visible.
+  const failed = reduceSessionOpen(empty, { type: 'failed', sessionId: 's1', error: 'network' });
+  assert.equal(failed.phase, 'failed');
+  assert.equal(failed.content, 'live');
+  assert.equal(hasVisibleOpenContent(failed), true);
+  assert.equal(canAutoReadOpen(failed), false);
+  const missing = reduceSessionOpen(empty, { type: 'missing', sessionId: 's1' });
+  assert.equal(missing.phase, 'missing');
+  assert.equal(missing.content, 'live');
+  const gone = reduceSessionOpen(missing, { type: 'live-content-cleared', sessionId: 's1' });
+  assert.equal(gone.phase, 'missing');
+  assert.equal(gone.content, 'none');
+
+  // An unconfirmed empty-session stays unconfirmed after live rows clear.
+  const unconfirmed = reduceSessionOpen(open('s2'), {
+    type: 'content',
+    sessionId: 's2',
+    source: 'frame',
+    unconfirmed: true,
+    emptySession: true,
+  });
+  assert.equal(unconfirmed.unconfirmed, true);
+  assert.equal(canAutoReadOpen(unconfirmed), false);
+});
+
+test('persisted 404 keeps suppressLive until a confirmed content recovery', () => {
+  const painted = run([
+    { type: 'select', sessionId: 's1', mode: 'tail', remembered: true },
+    { type: 'content', sessionId: 's1', source: 'http', unconfirmed: false },
+  ]);
+  const deleted = reduceSessionOpen(painted, { type: 'missing', sessionId: 's1', clearContent: true });
+  assert.equal(deleted.suppressLive, true);
+  const retried = reduceSessionOpen(deleted, { type: 'retry', sessionId: 's1' });
+  assert.equal(retried.phase, 'waiting');
+  assert.equal(retried.suppressLive, true);
+  // Non-clear missing during catch-up retry must not drop the suppression.
+  const stillMissing = reduceSessionOpen(deleted, { type: 'missing', sessionId: 's1' });
+  assert.equal(stillMissing.suppressLive, true);
+  const liveAttempt = reduceSessionOpen(retried, { type: 'live-content', sessionId: 's1' });
+  assert.equal(liveAttempt, retried);
+
+  const recovered = reduceSessionOpen(retried, {
+    type: 'content',
+    sessionId: 's1',
+    source: 'http',
+    unconfirmed: false,
+  });
+  assert.equal(recovered.phase, 'paintable');
+  assert.equal(recovered.suppressLive, undefined);
+  const afterClear = reduceSessionOpen(recovered, { type: 'live-content-cleared', sessionId: 's1' });
+  assert.equal(afterClear.content, 'transcript');
+});
