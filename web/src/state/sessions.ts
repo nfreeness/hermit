@@ -11,6 +11,7 @@ import type {
   SessionActivity,
   SessionControl,
   SessionDetail,
+  SessionOutlinePage,
   SessionSummary,
   ContentOrder,
 } from '@hermit/protocol';
@@ -46,6 +47,7 @@ import {
   appendOutlineOlderPage,
   applyOutlineLatestPage,
   emptyOutlineState,
+  finalizeOutlineFill,
   outlineAutoShouldContinue,
   outlineStateBytes,
   type OutlineClientState,
@@ -1789,7 +1791,7 @@ export function useSessionsData(
   }, []);
 
   const refreshOutline = useCallback(
-    async (id?: string | null): Promise<void> => {
+    async (id?: string | null, seed?: SessionOutlinePage): Promise<void> => {
       const target = id === undefined ? activeRef.current : id;
       if (!target || activeRef.current !== target) return;
       const previous = currentOutlineFor(target);
@@ -1800,10 +1802,21 @@ export function useSessionsData(
         flight.seq === outlineSeqRef.current &&
         activeRef.current === target &&
         !signal.aborted;
-      commitOutline({ ...previous, sessionId: target, status: 'loading', failureKind: undefined, loadingMore: false });
+      commitOutline({
+        ...previous,
+        sessionId: target,
+        status: 'loading',
+        failureKind: undefined,
+        loadingMore: false,
+        autoPaused: false,
+      });
       try {
-        let state = currentOutlineFor(target);
-        let needLatest = true;
+        let state = seed ? applyOutlineLatestPage(previous, seed) : currentOutlineFor(target);
+        if (seed) {
+          outlineErrorLogRef.current = '';
+          commitOutline(state);
+        }
+        let needLatest = !seed;
         let resets = 0;
         while (true) {
           if (needLatest) {
@@ -1873,7 +1886,7 @@ export function useSessionsData(
         }
         if (!isCurrent()) return;
         releaseOutlineFlight(flight);
-        commitOutline({ ...state, status: 'idle', failureKind: undefined, loadingMore: false });
+        commitOutline(finalizeOutlineFill(state));
       } catch (error) {
         if (
           outlineAbortRef.current !== flight ||
@@ -1922,10 +1935,12 @@ export function useSessionsData(
         if (result.data === null) throw new Error('outline not modified');
         const page = result.data;
         if (page.reset) {
+          // The server dropped the old pagination: adopt its latest page and
+          // resume the normal fill loop (auto-fill to the budget, then the
+          // explicit "load earlier" control) from that page.
           releaseOutlineFlight(flight);
-          const latest = applyOutlineLatestPage(current, page);
           outlineErrorLogRef.current = '';
-          commitOutline({ ...latest, status: 'idle', failureKind: undefined, loadingMore: false });
+          await refreshOutline(target, page);
           return true;
         }
         if (page.outlineVersion !== current.outlineVersion) {

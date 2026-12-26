@@ -23,6 +23,12 @@ export interface OutlineClientState {
   failureKind?: string;
   /** An explicit older-page request is in flight. */
   loadingMore: boolean;
+  /**
+   * Automatic filling stopped early (for example repeated server resets)
+   * while the auto budget was still unmet; the explicit "load earlier" control
+   * owns any further pages instead of being hidden with no loop behind it.
+   */
+  autoPaused: boolean;
 }
 
 export function emptyOutlineState(sessionId: string | null = null): OutlineClientState {
@@ -36,6 +42,7 @@ export function emptyOutlineState(sessionId: string | null = null): OutlineClien
     complete: false,
     status: 'idle',
     loadingMore: false,
+    autoPaused: false,
   };
 }
 
@@ -83,6 +90,7 @@ export function applyOutlineLatestPage(state: OutlineClientState, page: SessionO
     status: 'idle',
     failureKind: undefined,
     loadingMore: false,
+    autoPaused: false,
   };
 }
 
@@ -105,15 +113,29 @@ export function appendOutlineOlderPage(state: OutlineClientState, page: SessionO
     status: 'idle',
     failureKind: undefined,
     loadingMore: false,
+    autoPaused: state.autoPaused,
   };
 }
 
 /** Whether automatic filling should request another older page. */
 export function outlineAutoShouldContinue(state: OutlineClientState): boolean {
   if (state.status !== 'idle') return false;
+  if (state.autoPaused) return false;
   if (!state.outlineVersion || !state.olderCursor || state.complete) return false;
   const budget = Math.min(state.total, OUTLINE_AUTO_MAX_ENTRIES);
   return state.loadedCount < budget;
+}
+
+/**
+ * Settle an auto-fill pass. If the loop stopped while it still wanted older
+ * pages (for example after repeated server resets), pause automatic filling so
+ * the explicit "load earlier" control stays visible instead of leaving a
+ * partial outline with no loop and no button.
+ */
+export function finalizeOutlineFill(state: OutlineClientState): OutlineClientState {
+  const settled: OutlineClientState = { ...state, status: 'idle', failureKind: undefined, loadingMore: false };
+  if (outlineAutoShouldContinue(settled)) settled.autoPaused = true;
+  return settled;
 }
 
 /** Remaining entries not yet loaded (for the explicit "load earlier" control). */

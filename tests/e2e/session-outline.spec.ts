@@ -3,7 +3,7 @@ import path from 'node:path';
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import type { SessionOutlinePage } from '@hermit/protocol';
 import { readToken } from './token';
-import { withCompact } from './display';
+import { setCompact, withCompact } from './display';
 import { SESSION_IDS } from './corpus';
 
 const token = readToken();
@@ -67,6 +67,26 @@ async function fetchPage(
     bytes: Buffer.byteLength(text, 'utf8'),
     etag: response.headers().etag ?? null,
   };
+}
+
+function outlineFixtureItems(
+  realItems: SessionOutlinePage['items'],
+  total: number,
+  itemIdPrefix: string,
+  previewPrefix: string,
+): SessionOutlinePage['items'] {
+  const syntheticCount = total - realItems.length;
+  return Array.from({ length: total }, (_, index) => {
+    if (index < syntheticCount) {
+      return {
+        index,
+        itemId: `${itemIdPrefix}-${index + 1}`,
+        turnId: `${itemIdPrefix}-turn-${index + 1}`,
+        preview: `${previewPrefix}问题 ${index + 1}`,
+      };
+    }
+    return { ...realItems[index - syntheticCount]!, index };
+  });
 }
 
 interface SocketMock {
@@ -475,6 +495,191 @@ test.describe('session outline navigation', () => {
     expect(await ticks.count()).toBeLessThanOrEqual(80);
   });
 
+  test('explicit load earlier reset adopts the new version and resumes auto-fill', async ({ page, request }) => {
+    const navId = SESSION_IDS.nav;
+    const realResponse = await request.get(`/api/sessions/${navId}/outline?limit=400`, { headers: auth });
+    expect(realResponse.status()).toBe(200);
+    const real = (await realResponse.json()) as SessionOutlinePage;
+    const total = 4010;
+    const v1 = outlineFixtureItems(real.items, total, 'synthetic', '合成');
+    const v2 = outlineFixtureItems(real.items, total, 'v2', '新版本');
+    const cursors: string[] = [];
+    let v2Active = false;
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${navId}/outline`,
+      async (route) => {
+        const url = new URL(route.request().url());
+        const limitParam = url.searchParams.get('limit');
+        const limit = limitParam ? Number(limitParam) : 200;
+        const cursor = url.searchParams.get('cursor');
+        if (cursor) cursors.push(cursor);
+        const version = v2Active ? 'outline-synthetic-v2' : 'outline-synthetic-v1';
+        const items = v2Active ? v2 : v1;
+        const prefix = v2Active ? 'v2-c-' : 'c-';
+        if (!cursor) {
+          const start = Math.max(0, total - limit);
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              sessionId: navId,
+              outlineVersion: version,
+              total,
+              items: items.slice(start, total),
+              olderCursor: start > 0 ? `${prefix}${start}` : null,
+            }),
+          });
+          return;
+        }
+        if (!v2Active && cursor === 'c-10') {
+          v2Active = true;
+          const start = Math.max(0, total - limit);
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              sessionId: navId,
+              outlineVersion: 'outline-synthetic-v2',
+              total,
+              items: v2.slice(start, total),
+              olderCursor: `v2-c-${start}`,
+              reset: true,
+            }),
+          });
+          return;
+        }
+        const match = /^(?:v2-)?c-(\d+)$/.exec(cursor);
+        const end = match ? Number(match[1]) : 0;
+        const start = Math.max(0, end - limit);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            sessionId: navId,
+            outlineVersion: version,
+            total,
+            items: items.slice(start, end),
+            olderCursor: start > 0 ? `${prefix}${start}` : null,
+          }),
+        });
+      },
+    );
+    await withCompact(page, false);
+    await page.goto(`/session/${navId}${TOKEN_QUERY}`);
+    await page.locator('.messages').waitFor();
+    const nav = page.locator('.message-nav');
+    await expect(nav).toHaveAttribute('data-outline-total', String(total), { timeout: 20_000 });
+    await expect(nav).toHaveAttribute('data-outline-loaded', '4000', { timeout: 20_000 });
+    const more = page.locator('[data-outline-more]');
+    await expect(more).toBeVisible();
+    const ticks = page.locator('.message-nav .message-tick');
+    await expect(ticks.first()).toHaveAttribute('aria-label', '合成问题 11');
+    await more.click();
+    await expect(ticks.first()).toHaveAttribute('aria-label', '新版本问题 11', { timeout: 20_000 });
+    await expect(nav).toHaveAttribute('data-outline-loaded', '4000');
+    await expect(more).toBeVisible();
+    await expect(more).toHaveAttribute('aria-label', '加载更早用户消息（还有 10 条）');
+    const labels = await tickLabels(page);
+    expect(labels.some((label) => label.includes('合成问题'))).toBe(false);
+    expect(labels.some((label) => label.startsWith('新版本问题'))).toBe(true);
+    const resetIndex = cursors.indexOf('c-10');
+    expect(resetIndex).toBeGreaterThanOrEqual(0);
+    expect(cursors.slice(resetIndex + 1).every((cursor) => cursor.startsWith('v2-c-'))).toBe(true);
+    await more.click();
+    await expect(nav).toHaveAttribute('data-outline-loaded', String(total), { timeout: 10_000 });
+    await expect(more).toHaveCount(0);
+    await expect(ticks.first()).toHaveAttribute('aria-label', '新版本问题 1');
+  });
+
+  test('repeated outline resets pause auto-fill but keep the load-earlier control usable', async ({
+    page,
+    request,
+  }) => {
+    const navId = SESSION_IDS.nav;
+    const realResponse = await request.get(`/api/sessions/${navId}/outline?limit=400`, { headers: auth });
+    expect(realResponse.status()).toBe(200);
+    const real = (await realResponse.json()) as SessionOutlinePage;
+    const total = 4010;
+    const v1 = outlineFixtureItems(real.items, total, 'synthetic', '合成');
+    const loopItems = outlineFixtureItems(real.items, total, 'loop', '循环');
+    let chainFinished = false;
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${navId}/outline`,
+      async (route) => {
+        const url = new URL(route.request().url());
+        const limitParam = url.searchParams.get('limit');
+        const limit = limitParam ? Number(limitParam) : 200;
+        const cursor = url.searchParams.get('cursor');
+        const respond = (
+          outlineVersion: string,
+          items: SessionOutlinePage['items'],
+          start: number,
+          end: number,
+          olderCursor: string | null,
+          reset = false,
+        ) =>
+          route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              sessionId: navId,
+              outlineVersion,
+              total,
+              items: items.slice(start, end),
+              olderCursor,
+              ...(reset ? { reset: true } : {}),
+            }),
+          });
+        const latestStart = Math.max(0, total - limit);
+        if (!cursor) {
+          await respond('loop-v1', v1, latestStart, total, latestStart > 0 ? `c-${latestStart}` : null);
+          return;
+        }
+        if (cursor === 'c-10') {
+          await respond('loop-v2', loopItems, latestStart, total, 'loop-1', true);
+          return;
+        }
+        if (/^c-\d+$/.test(cursor)) {
+          const end = Number(cursor.slice(2));
+          const start = Math.max(0, end - limit);
+          await respond('loop-v1', v1, start, end, start > 0 ? `c-${start}` : null);
+          return;
+        }
+        if (cursor === 'loop-1') {
+          await respond('loop-v3', loopItems, latestStart, total, 'loop-2', true);
+          return;
+        }
+        if (cursor === 'loop-2') {
+          await respond('loop-v4', loopItems, latestStart, total, 'loop-3', true);
+          return;
+        }
+        if (cursor === 'loop-3' && !chainFinished) {
+          chainFinished = true;
+          await respond('loop-v5', loopItems, latestStart, total, 'loop-4', true);
+          return;
+        }
+        await respond('loop-v4', loopItems, Math.max(0, 3810 - limit), 3810, 'loop-3610');
+      },
+    );
+    await withCompact(page, false);
+    await page.goto(`/session/${navId}${TOKEN_QUERY}`);
+    await page.locator('.messages').waitFor();
+    const nav = page.locator('.message-nav');
+    await expect(nav).toHaveAttribute('data-outline-loaded', '4000', { timeout: 20_000 });
+    const more = page.locator('[data-outline-more]');
+    await expect(more).toBeVisible();
+    await more.click();
+    await expect(nav).toHaveAttribute('data-outline-loaded', '200', { timeout: 10_000 });
+    await expect(more).toBeVisible();
+    await expect(more).toHaveAttribute('aria-label', '加载更早用户消息（还有 3810 条）');
+    await expect(page.locator('[data-outline-status="error"]')).toHaveCount(0);
+    await more.click();
+    await expect(nav).toHaveAttribute('data-outline-loaded', '400', { timeout: 10_000 });
+    await expect(more).toBeVisible();
+    await expect(more).toHaveAttribute('aria-label', '加载更早用户消息（还有 3610 条）');
+    await expect(page.locator('.message-nav .message-tick').first()).toHaveAttribute('aria-label', '循环问题 3611');
+  });
+
   test('live sends appear immediately, streaming never refetches and turn_end refreshes once', async ({ page }) => {
     const sessionId = SESSION_IDS.nav;
     const mock = await installSocket(page);
@@ -822,6 +1027,106 @@ test.describe('session outline navigation', () => {
       .first();
     await expect(lastPrompt).toBeInViewport();
     expect(aroundRequests).toBeGreaterThanOrEqual(2);
+  });
+
+  test('exhausted jump returns to the tail and is not compensated back later', async ({ page, request }) => {
+    await withCompact(page, false);
+    const realPage = await fetchPage(request, '?limit=200');
+    const ghost = { index: 0, itemId: 'ghost-old-branch-item', turnId: 'ghost-old-branch-turn', preview: '旧分支问题' };
+    const items = [ghost, ...realPage.body.items.map((item, index) => ({ ...item, index: index + 1 }))];
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${OUTLINE_SESSION}/outline`,
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            sessionId: OUTLINE_SESSION,
+            outlineVersion: 'outline-ghost-v1',
+            total: items.length,
+            items,
+            olderCursor: null,
+          }),
+        });
+      },
+    );
+    let beforeRequests = 0;
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${OUTLINE_SESSION}` && url.searchParams.has('before'),
+      async (route) => {
+        beforeRequests += 1;
+        const response = await route.fetch();
+        const body = (await response.json()) as Record<string, unknown>;
+        await route.fulfill({ response, json: { ...body, items: [], hasMoreBefore: false, before: null } });
+      },
+    );
+    await openOutlineSession(page);
+    const nav = page.locator('.message-nav');
+    await expect(nav).toHaveAttribute('data-outline-total', String(items.length), { timeout: 20_000 });
+    const ticks = page.locator('.message-nav .message-tick');
+    await expect(ticks.first()).toHaveAttribute('aria-label', '旧分支问题');
+    const scroller = page.locator('.messages');
+    // Leave the tail so the exhausted jump has a remembered place to clear.
+    await scroller.evaluate((element) => {
+      element.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+      element.scrollTop = Math.floor((element.scrollHeight - element.clientHeight) / 2);
+      element.dispatchEvent(new Event('scroll'));
+    });
+    const viewportState = () =>
+      scroller.evaluate((element) => {
+        const max = element.scrollHeight - element.clientHeight;
+        return { top: element.scrollTop, max, gap: Math.max(0, max - element.scrollTop) };
+      });
+    await expect.poll(async () => (await viewportState()).gap).toBeGreaterThan(200);
+    const beforeJumpGap = (await viewportState()).gap;
+    await ticks.first().click();
+    await expect(page.locator('[data-jump-status="exhausted"]')).toContainText('该消息已不存在');
+    expect(beforeRequests).toBeGreaterThanOrEqual(1);
+    await expect.poll(async () => (await viewportState()).gap).toBeLessThanOrEqual(2);
+    // Later layout measurement changes must not pull the view back to the
+    // anchor captured before the jump.
+    const startGapMonitor = () =>
+      scroller.evaluate((element) => {
+        const state = { max: 0, running: true };
+        (window as unknown as { __gapMonitor?: typeof state }).__gapMonitor = state;
+        const tick = () => {
+          if (!state.running) return;
+          state.max = Math.max(state.max, Math.max(0, element.scrollHeight - element.clientHeight - element.scrollTop));
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+    const stopGapMonitor = () =>
+      scroller.evaluate(() => {
+        const state = (window as unknown as { __gapMonitor?: { max: number; running: boolean } }).__gapMonitor;
+        if (!state) return 0;
+        state.running = false;
+        return state.max;
+      });
+    const preJumpGap = beforeJumpGap;
+    const nearTail = Math.max(800, Math.floor(preJumpGap * 0.25));
+    await startGapMonitor();
+    await setCompact(page, true);
+    await page.waitForTimeout(600);
+    let worstGap = await stopGapMonitor();
+    let state = await viewportState();
+    expect(worstGap).toBeLessThanOrEqual(nearTail);
+    expect(state.gap).toBeLessThanOrEqual(2);
+    await startGapMonitor();
+    await page.setViewportSize({ width: 1280, height: 760 });
+    await page.waitForTimeout(600);
+    worstGap = await stopGapMonitor();
+    state = await viewportState();
+    expect(state.max).toBeGreaterThan(200);
+    expect(worstGap).toBeLessThanOrEqual(nearTail);
+    expect(state.gap).toBeLessThanOrEqual(2);
+    await startGapMonitor();
+    await setCompact(page, false);
+    await page.waitForTimeout(600);
+    worstGap = await stopGapMonitor();
+    state = await viewportState();
+    expect(worstGap).toBeLessThanOrEqual(nearTail);
+    expect(state.gap).toBeLessThanOrEqual(2);
   });
 
   test('narrow viewport hides the outline rail', async ({ page }) => {

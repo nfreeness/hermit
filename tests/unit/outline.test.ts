@@ -7,6 +7,7 @@ import {
   appendOutlineOlderPage,
   applyOutlineLatestPage,
   emptyOutlineState,
+  finalizeOutlineFill,
   mergeOutlineNavEntries,
   outlineAutoShouldContinue,
   outlineEntryZone,
@@ -77,6 +78,35 @@ test('latest page replaces old items and 4000-entry budget keeps newer entries',
   assert.ok(more.loadedCount > OUTLINE_AUTO_MAX_ENTRIES);
   assert.equal(more.items[0]?.index, 950);
   assert.equal(more.items[more.items.length - 1]?.index, 5001);
+});
+
+test('finalizeOutlineFill pauses auto-fill instead of hiding the load-more control', () => {
+  const partial = applyOutlineLatestPage(emptyOutlineState('s1'), page([entry(4009)], 4010, 'c4009'));
+  assert.equal(outlineAutoShouldContinue(partial), true);
+  const paused = finalizeOutlineFill(partial);
+  assert.equal(paused.status, 'idle');
+  assert.equal(paused.autoPaused, true);
+  assert.equal(outlineAutoShouldContinue(paused), false);
+  assert.equal(paused.olderCursor, 'c4009');
+  assert.equal(outlineRemainingCount(paused), 4009);
+
+  // An explicit older page appends while staying paused so the control remains.
+  const more = appendOutlineOlderPage(paused, page([entry(4008)], 4010, 'c4008'));
+  assert.ok(more);
+  assert.equal(more.autoPaused, true);
+  assert.equal(outlineAutoShouldContinue(more), false);
+
+  // A fresh latest page (next refresh attempt) clears the pause.
+  const restarted = applyOutlineLatestPage(paused, page([entry(4009)], 4010, 'c4009', 'v2'));
+  assert.equal(restarted.autoPaused, false);
+  assert.equal(outlineAutoShouldContinue(restarted), true);
+
+  // Complete or budget-capped results do not need the pause flag.
+  const complete = finalizeOutlineFill(
+    applyOutlineLatestPage(emptyOutlineState('s1'), page([entry(0), entry(1)], 2, null)),
+  );
+  assert.equal(complete.autoPaused, false);
+  assert.equal(outlineAutoShouldContinue(complete), false);
 });
 
 test('older page from another version or reset is rejected for merging', () => {

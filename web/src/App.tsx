@@ -5732,7 +5732,7 @@ export default function App() {
         else releaseOlderAnchor();
         const outcome = await loadToTarget(sessionId, entry.id, { signal: controller.signal });
         if (jump.cancelReason === 'superseded') {
-          keepOlderAnchor();
+          // A newer jump owns the viewport and its own anchor; leave it alone.
           return;
         }
         if (jump.cancelReason !== null || outcome.result === 'cancelled') {
@@ -5746,6 +5746,7 @@ export default function App() {
           if (landed === 'landed') {
             logOutlineJump(sessionId, 'found', outcome.pages, outcome.rows, false);
           } else if (landed === 'cancelled') {
+            keepOlderAnchor();
             logOutlineJump(sessionId, 'cancelled', outcome.pages, outcome.rows, false);
           } else {
             keepOlderAnchor();
@@ -5775,6 +5776,10 @@ export default function App() {
         }
         // exhausted: older pages cannot supply the target; use the existing
         // gone-target rule (forget the saved view and return to the tail).
+        // Release the temporary anchor first: the viewport is about to be
+        // pinned to the newest row, and a lingering anchor would compensate
+        // later layout changes back to the pre-jump position.
+        releaseOlderAnchor();
         clearSessionView(sessionId);
         stickRef.current = true;
         const scrollElement = scrollRef.current;
