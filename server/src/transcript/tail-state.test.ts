@@ -278,7 +278,11 @@ test('oversized task set trims deterministically to 768 KiB and marks tasks inco
     big('s-new', 'completed', '2026-03-01T00:00:00.000Z'),
     big('s-mid', 'completed', '2026-02-01T00:00:00.000Z'),
   ];
-  const built = buildStateFrameFrom(view('s9', { metadataComplete: true, tasks }), captured(snapshot()), null);
+  const built = buildStateFrameFrom(
+    view('s9', { metadataComplete: true, tasks }),
+    captured(snapshot({ live: true, ownerStartedAt: '2026-01-01T00:00:00.000Z' })),
+    null,
+  );
   assert.equal(built.kind, 'state');
   if (built.kind !== 'state') return;
   const frame = built.frame;
