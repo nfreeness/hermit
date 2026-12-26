@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Item, SessionDetail } from '@hermit/protocol';
 import {
+  applyHistoryCancelReason,
   itemMatchesTarget,
   loadHistoryToTarget,
   windowContainsTarget,
@@ -288,4 +289,23 @@ test('a window replaced while a page is in flight drops the stale page and refet
     return detail(['u1'], { before: 'u1', hasMoreBefore: true });
   });
   assert.equal((await loadHistoryToTarget(nullWindow.options({ targetId: 'old' }))).result, 'cancelled');
+});
+
+test('only a proven history reset maps a cancelled restore to exhausted', () => {
+  const cancelled = {
+    result: 'cancelled' as const,
+    pages: 2,
+    rows: 300,
+    budgetPages: RESTORE_MAX_PAGES,
+    budgetRows: RESTORE_MAX_ROWS,
+  };
+  assert.deepEqual(applyHistoryCancelReason(cancelled, 'reset'), { ...cancelled, result: 'exhausted' });
+  assert.equal(applyHistoryCancelReason(cancelled, 'reader'), cancelled);
+  assert.equal(applyHistoryCancelReason(cancelled, 'session'), cancelled);
+  assert.equal(applyHistoryCancelReason(cancelled, 'superseded'), cancelled);
+  assert.equal(applyHistoryCancelReason(cancelled, null), cancelled);
+  const found = { ...cancelled, result: 'found' as const };
+  assert.equal(applyHistoryCancelReason(found, 'reset'), found);
+  const failed = { ...cancelled, result: 'failed' as const };
+  assert.deepEqual(applyHistoryCancelReason(failed, 'reset'), { ...failed, result: 'exhausted' });
 });

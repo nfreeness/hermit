@@ -4974,10 +4974,17 @@ export default function App() {
       pendingBottomRef.current = true;
       stickRef.current = true;
     }
-    // The previous conversation's position says nothing about this one.
-    lastScrollTopRef.current = 0;
-    ackTopRef.current = 0;
-    rememberedTopRef.current = 0;
+    // The previous conversation's position says nothing about this one. The
+    // scroller keeps its offset across the switch and the browser may clamp it
+    // to this conversation's shorter content: read where the viewport actually
+    // is now (after the new rows committed), so that clamp's scroll event is
+    // acknowledged instead of being mistaken for reader movement that cancels
+    // the restore and overwrites the saved position.
+    const element = scrollRef.current;
+    const retainedTop = element ? element.scrollTop : 0;
+    lastScrollTopRef.current = retainedTop;
+    ackTopRef.current = retainedTop;
+    rememberedTopRef.current = retainedTop;
     // Switching tabs unmounts the scroller without changing the session, so
     // the remembered row has to be read again when the transcript comes back.
   }, [

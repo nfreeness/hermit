@@ -3,6 +3,7 @@ import { RESTORE_MAX_PAGES, RESTORE_MAX_ROWS, WINDOW_ROWS } from './memoryBudget
 import { mergeOlderPage } from './transcriptPage';
 
 export type HistoryLoadResult = 'found' | 'exhausted' | 'budget' | 'failed' | 'cancelled';
+export type HistoryCancelReason = 'reader' | 'session' | 'reset' | 'superseded';
 
 export interface HistoryLoadOutcome {
   result: HistoryLoadResult;
@@ -12,6 +13,20 @@ export interface HistoryLoadOutcome {
   rows: number;
   budgetPages: number;
   budgetRows: number;
+}
+
+/**
+ * Map a cancelled flight to the result the caller acts on. Only a `reset`
+ * (a replacement proven to invalidate history: reset, truncation, branch
+ * switch) turns an unfinished restore into `exhausted`; reader/session cancels
+ * and supersession keep their cancelled meaning.
+ */
+export function applyHistoryCancelReason(
+  outcome: HistoryLoadOutcome,
+  reason: HistoryCancelReason | null,
+): HistoryLoadOutcome {
+  if (reason === 'reset' && outcome.result !== 'found') return { ...outcome, result: 'exhausted' };
+  return outcome;
 }
 
 /** Whether an item row belongs to the target turn/item/message identity. */

@@ -566,6 +566,49 @@ test('tail replacement invalidates history only when the branch or reset is prov
   assert.equal(tailReplacementInvalidatesHistory(null, incoming), false);
 });
 
+test('same-branch reload and full-detail replacements keep an in-flight restore alive', () => {
+  const current: SessionDetail = {
+    summary: { ...summary('s1'), lastTurnId: 'u2' },
+    items: [{ id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item],
+    hasMoreBefore: true,
+    before: 'u2',
+  };
+  const turns = ['u1', 'u2'].map((id) => ({ id }) as NonNullable<SessionDetail['turns']>[number]);
+  // A same-branch reload window and a full detail both carry the base's last
+  // turn in their turn list: they cannot prove the anchor turn is gone.
+  const reload: SessionDetail = {
+    summary: summary('s1'),
+    items: [{ id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item],
+    hasMoreBefore: true,
+    before: 'u2',
+    turns,
+  };
+  const full: SessionDetail = {
+    summary: summary('s1'),
+    items: [
+      { id: 'u1', kind: 'user', text: 'one', timestamp: null } as Item,
+      { id: 'u2', kind: 'user', text: 'two', timestamp: null } as Item,
+    ],
+    turns,
+  };
+  assert.equal(tailReplacementInvalidatesHistory(current, reload), false);
+  assert.equal(tailReplacementInvalidatesHistory(current, full), false);
+  assert.equal(tailReplacementInvalidatesHistory(current, { ...reload, metadataPartial: true }), false);
+  assert.equal(tailReplacementInvalidatesHistory(current, { ...reload, turns: undefined }), false);
+  // A reset, truncation, or a turn list without the base's last turn proves
+  // history moved to another branch and must still clear the restore.
+  assert.equal(tailReplacementInvalidatesHistory(current, { ...reload, reset: true }), true);
+  assert.equal(tailReplacementInvalidatesHistory(current, { ...reload, historyTruncated: true }), true);
+  assert.equal(
+    tailReplacementInvalidatesHistory(current, {
+      ...reload,
+      turns: [{ id: 'u3' } as NonNullable<SessionDetail['turns']>[number]],
+    }),
+    true,
+  );
+  assert.equal(tailReplacementInvalidatesHistory(current, { ...full, turns: [{ id: 'u3' } as never] }), true);
+});
+
 test('tail merge base prefers the materialized transcript, then memory, never another session', () => {
   const transcript = { ...summary('s1'), lastTurnId: 'u1' };
   const current: SessionDetail = {

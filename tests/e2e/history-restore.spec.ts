@@ -22,6 +22,7 @@ import { token } from './token';
 
 const TOKEN_QUERY = `?token=${encodeURIComponent(token)}`;
 const headers = { authorization: `Bearer ${token}` };
+const MOD = process.platform === 'darwin' ? 'Meta' : 'Control';
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/+$/, '');
 const artifacts = repoRoot.includes('/.claude/worktrees/')
   ? path.resolve(repoRoot, '../../..', 'artifacts')
@@ -159,7 +160,7 @@ function appendTurnRows(fixture: Fixture, options?: { title?: string }): Row[] {
   return rows;
 }
 
-function makeLongFixture(label: string): Fixture {
+function makeLongFixture(label: string, earlyMarker?: string): Fixture {
   const id = randomUUID();
   fs.mkdirSync(PROJECT_DIR, { recursive: true });
   const fixture: Fixture = {
@@ -175,7 +176,12 @@ function makeLongFixture(label: string): Fixture {
   fixtures.add(fixture);
   const rows: Row[] = [titleRow(fixture, `历史恢复样本：${label}`)];
   for (let turn = 0; turn < TURN_COUNT; turn += 1) {
-    rows.push(userRow(fixture, promptText(label, turn)));
+    rows.push(
+      userRow(
+        fixture,
+        earlyMarker && turn === 0 ? `${promptText(label, turn)} ${earlyMarker}` : promptText(label, turn),
+      ),
+    );
     rows.push(assistantRow(fixture, answerText(label, turn), `${fixture.id}-msg-${turn}`));
   }
   writeRows(fixture, rows);
@@ -451,6 +457,54 @@ function restoreStatus(page: Page) {
   return page.locator('.transcript-status[data-restore-status]');
 }
 
+/**
+ * Rewrite this fixture's live `session_tail` frames while `shouldMutate()` is
+ * true, modelling a partial updated-items frame so the client asks for a delta
+ * refresh without losing tail confirmation.
+ */
+async function mutateTailFrames(page: Page, fixtureId: string, shouldMutate: () => boolean): Promise<void> {
+  await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((message) => server.send(message));
+    let frozen = false;
+    server.onMessage((message) => {
+      // Once the partial frame has triggered its failed delta refresh, keep
+      // every later server frame from re-applying content and clearing the
+      // degraded notice before the test can press its retry.
+      if (frozen) return;
+      const text = typeof message === 'string' ? message : message.toString('utf8');
+      if (shouldMutate()) {
+        try {
+          const frame = JSON.parse(text) as { type?: string; sessionId?: string };
+          if (frame?.type === 'session_tail' && frame.sessionId === fixtureId) {
+            frozen = true;
+            ws.send(JSON.stringify({ ...frame, updatedItemsComplete: false }));
+            return;
+          }
+        } catch {
+          /* forward as-is */
+        }
+      }
+      ws.send(message);
+    });
+  });
+}
+
+function isFixtureReload(route: Route, fixtureId: string): boolean {
+  const url = new URL(route.request().url());
+  return (
+    route.request().method() === 'GET' &&
+    url.pathname === `/api/sessions/${fixtureId}` &&
+    url.searchParams.get('tail') === '1'
+  );
+}
+
+function settleFrames(page: Page): Promise<void> {
+  return page.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  );
+}
+
 test('switching back keeps the loaded older page, the anchor, and a newer tail frame', async ({ page, request }) => {
   test.setTimeout(70_000);
   const frames = watchFrames(page);
@@ -680,4 +734,344 @@ test('a tail frame arriving while a restore page is in flight continues the rest
   await expect(page.locator('.message-list').getByText(answerText(fixture.label, TURN_COUNT)).first()).toBeVisible({
     timeout: 10_000,
   });
+});
+
+test('switching back to a shorter remembered window restores its anchor instead of treating the clamp as a reader scroll', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const first = makeLongFixture('短窗切回');
+  const deeper = makeLongFixture('深滚对照');
+  await waitFixtureIndexed(request, first.id);
+  await waitFixtureIndexed(request, deeper.id);
+  await openLongFixture(page, first);
+
+  // Park the first conversation in the middle of its tail window and let the
+  // reader move be remembered as its saved view.
+  const firstWindow = await page.locator('.messages').evaluate((node) => {
+    const element = node as HTMLElement;
+    element.scrollTop = Math.round((element.scrollHeight - element.clientHeight) * 0.45);
+    return {
+      floor: Math.max(0, element.scrollHeight - element.clientHeight),
+      top: element.scrollTop,
+    };
+  });
+  expect(firstWindow.top).toBeGreaterThan(0);
+  // Let the virtual list mount the rows for the programmatic jump, then nudge
+  // the scroller so the remembered view is captured against the mounted rows.
+  await page.waitForTimeout(400);
+  await page.locator('.messages').evaluate((node) => {
+    const element = node as HTMLElement;
+    element.scrollTop += 3;
+  });
+  await page.waitForTimeout(400);
+  const anchor = await captureAnchor(page);
+  expect(anchor).not.toBeNull();
+
+  // The second conversation loads its earlier page, so its scroller is much
+  // deeper than the first window's floor.
+  await clickSidebarSession(page, deeper.id);
+  await expect(page.locator('.messages').getByText(answerText(deeper.label, TURN_COUNT - 1))).toBeVisible({
+    timeout: 20_000,
+  });
+  await expect(page.locator('.message-list')).toHaveAttribute('data-has-more-before', 'true', { timeout: 20_000 });
+  await requestOlderPage(page);
+  await expect(page.locator('.message-list')).toHaveAttribute('data-has-more-before', 'false', { timeout: 20_000 });
+  await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', { timeout: 20_000 });
+  await page.locator('.messages').evaluate((node) => {
+    const element = node as HTMLElement;
+    element.scrollTop = element.scrollHeight;
+  });
+  await expect.poll(() => distanceToBottom(page)).toBeLessThanOrEqual(2);
+  const deeperTop = await page.locator('.messages').evaluate((node) => (node as HTMLElement).scrollTop);
+  expect(deeperTop).toBeGreaterThan(firstWindow.floor);
+
+  await clickSidebarSession(page, first.id);
+  await expectAnchorRestored(page, anchor!, 20_000);
+  await expect(restoreStatus(page)).toHaveCount(0);
+
+  // A second visit proves the browser clamp did not overwrite the saved view.
+  await clickSidebarSession(page, SESSION_IDS.short);
+  await expect(page.locator('.messages').getByText('这是一条很短的回答。')).toBeVisible({ timeout: 15_000 });
+  await clickSidebarSession(page, first.id);
+  await expectAnchorRestored(page, anchor!, 20_000);
+});
+
+test('a same-branch reload during a held restore keeps the saved view and continues from the new cursor', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(110_000);
+  const fixture = makeLongFixture('同分支重载');
+  await waitFixtureIndexed(request, fixture.id);
+  let mutateTail = false;
+  await mutateTailFrames(page, fixture.id, () => mutateTail);
+  await openLongFixture(page, fixture);
+  const anchor = await loadOldPageAndParkAtStart(page, fixture);
+  await evictRememberedWindow(page);
+
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let heldCount = 0;
+  let deltaFailures = 0;
+  let reloadRequests = 0;
+  await page.route('**/api/sessions/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (route.request().method() !== 'GET' || url.pathname !== `/api/sessions/${fixture.id}`) {
+      await route.continue();
+      return;
+    }
+    if (url.searchParams.get('metadata') === 'complete') {
+      // A metadata completion would re-apply the partial tail record and clear
+      // the degraded notice before the test can press its retry.
+      await held;
+      await route.continue().catch(() => {});
+      return;
+    }
+    if (url.searchParams.has('before')) {
+      heldCount += 1;
+      await held;
+      await route.continue().catch(() => {});
+      return;
+    }
+    if (url.searchParams.has('after')) {
+      deltaFailures += 1;
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'temporary' }),
+      });
+      return;
+    }
+    if (isFixtureReload(route, fixture.id)) {
+      reloadRequests += 1;
+      const response = await route.fetch();
+      await route.fulfill({ response });
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    await clickSidebarSession(page, fixture.id);
+    await expect.poll(() => heldCount, { timeout: 20_000 }).toBeGreaterThan(0);
+    // A partial updated-items tail frame asks for a delta refresh; the failed
+    // delta shows the non-blocking status whose retry reloads the tail window.
+    mutateTail = true;
+    appendTurnRows(fixture, { title: `同分支重载推进 ${fixture.label}` });
+    const status = page.locator('.transcript-status[data-open-status="failed"]');
+    await expect(status).toBeVisible({ timeout: 20_000 });
+    await expect.poll(() => deltaFailures, { timeout: 10_000 }).toBeGreaterThan(0);
+    const reloadResponse = page.waitForResponse(
+      (response) => {
+        const url = new URL(response.url());
+        return url.pathname === `/api/sessions/${fixture.id}` && url.searchParams.get('tail') === '1';
+      },
+      { timeout: 20_000 },
+    );
+    await status.getByRole('button', { name: '重试' }).click();
+    await (await reloadResponse).finished().catch(() => null);
+    await expect.poll(() => reloadRequests).toBeGreaterThan(0);
+    await settleFrames(page);
+    expect(heldCount).toBeGreaterThan(0);
+    release();
+    await expectAnchorRestored(page, anchor, 25_000);
+    await expect(restoreStatus(page)).toHaveCount(0);
+  } finally {
+    release();
+  }
+});
+
+test('a same-branch full load during a held restore lands on the saved anchor', async ({ page, request }) => {
+  test.setTimeout(110_000);
+  const marker = `定位词${randomUUID().slice(0, 8)}`;
+  const fixture = makeLongFixture('全文重载', marker);
+  await waitFixtureIndexed(request, fixture.id);
+  await expect
+    .poll(
+      async () => {
+        const response = await request.get(`/api/search/sessions?q=${encodeURIComponent(marker)}`, { headers });
+        if (!response.ok()) return false;
+        const body = (await response.json()) as { groups?: Array<{ session?: { id?: string } }> };
+        return (body.groups ?? []).some((group) => group.session?.id === fixture.id);
+      },
+      { timeout: 25_000, intervals: [250, 500, 1000] },
+    )
+    .toBe(true);
+  await openLongFixture(page, fixture);
+  const anchor = await loadOldPageAndParkAtStart(page, fixture);
+  await evictRememberedWindow(page);
+
+  // Keep the search hit's row id stale, as an index that has not caught up
+  // with a rewrite would: opening it still asks for the full transcript, but
+  // the destination never takes the viewport away from the restore.
+  await page.route('**/api/search/sessions**', async (route) => {
+    const response = await route.fetch();
+    const body = (await response.json()) as {
+      groups?: Array<{ session?: { id?: string }; hits?: Array<{ itemId?: string; turnId?: string }> }>;
+    };
+    for (const group of body.groups ?? []) {
+      if (group.session?.id !== fixture.id) continue;
+      for (const hit of group.hits ?? []) {
+        hit.itemId = `${fixture.id}-stale-hit`;
+        delete hit.turnId;
+      }
+    }
+    await route.fulfill({
+      status: response.status(),
+      contentType: 'application/json',
+      body: JSON.stringify(body),
+    });
+  });
+
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let heldCount = 0;
+  let fullRequests = 0;
+  await page.route('**/api/sessions/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (route.request().method() !== 'GET' || url.pathname !== `/api/sessions/${fixture.id}`) {
+      await route.continue();
+      return;
+    }
+    if (url.searchParams.has('before')) {
+      heldCount += 1;
+      await held;
+      await route.continue().catch(() => {});
+      return;
+    }
+    if (url.search === '') {
+      fullRequests += 1;
+      const response = await route.fetch();
+      await route.fulfill({ response });
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    await clickSidebarSession(page, fixture.id);
+    await expect.poll(() => heldCount, { timeout: 20_000 }).toBeGreaterThan(0);
+    await page.keyboard.press(`${MOD}+KeyK`);
+    const dialog = page.getByRole('dialog', { name: '搜索会话' });
+    await expect(dialog).toBeVisible();
+    await dialog.locator('.search-input').fill(marker);
+    await expect(dialog.locator('.search-row').first().locator('.search-row-snippet')).toBeVisible({ timeout: 25_000 });
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+    // A tail frame changes rows after the jump was armed, which is when the
+    // pending jump outside the window asks for the full transcript.
+    appendTurnRows(fixture, { title: `全文重载推进 ${fixture.label}` });
+    await expect.poll(() => fullRequests, { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(page.locator('.message-list')).toHaveAttribute('data-has-more-before', 'false', { timeout: 20_000 });
+    expect(heldCount).toBeGreaterThan(0);
+    release();
+    await expectAnchorRestored(page, anchor, 25_000);
+    await expect(restoreStatus(page)).toHaveCount(0);
+  } finally {
+    release();
+  }
+});
+
+test('a branch-switch reload during a held restore clears the saved view and returns to the newest row', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(110_000);
+  const fixture = makeLongFixture('分支切换');
+  await waitFixtureIndexed(request, fixture.id);
+  let mutateTail = false;
+  await mutateTailFrames(page, fixture.id, () => mutateTail);
+  await openLongFixture(page, fixture);
+  await loadOldPageAndParkAtStart(page, fixture);
+  await evictRememberedWindow(page);
+
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let heldCount = 0;
+  await page.route('**/api/sessions/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (route.request().method() !== 'GET' || url.pathname !== `/api/sessions/${fixture.id}`) {
+      await route.continue();
+      return;
+    }
+    if (url.searchParams.get('metadata') === 'complete') {
+      // A metadata completion would re-apply the partial tail record and clear
+      // the degraded notice before the test can press its retry.
+      await held;
+      await route.continue().catch(() => {});
+      return;
+    }
+    if (url.searchParams.has('before')) {
+      heldCount += 1;
+      await held;
+      await route.continue().catch(() => {});
+      return;
+    }
+    if (url.searchParams.has('after')) {
+      await route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'temporary' }),
+      });
+      return;
+    }
+    if (isFixtureReload(route, fixture.id)) {
+      const response = await route.fetch();
+      const body = (await response.json()) as {
+        turns?: unknown[];
+        metadataPartial?: boolean;
+        metadataComplete?: boolean;
+      };
+      // A different branch no longer lists the base window's last turn, and
+      // its complete metadata makes the missing turn conclusive.
+      body.turns = [];
+      body.metadataPartial = false;
+      body.metadataComplete = true;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(body),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  try {
+    await clickSidebarSession(page, fixture.id);
+    await expect.poll(() => heldCount, { timeout: 20_000 }).toBeGreaterThan(0);
+    mutateTail = true;
+    appendTurnRows(fixture, { title: `分支切换推进 ${fixture.label}` });
+    const status = page.locator('.transcript-status[data-open-status="failed"]');
+    await expect(status).toBeVisible({ timeout: 20_000 });
+    const reloadResponse = page.waitForResponse(
+      (response) => {
+        const url = new URL(response.url());
+        return url.pathname === `/api/sessions/${fixture.id}` && url.searchParams.get('tail') === '1';
+      },
+      { timeout: 20_000 },
+    );
+    await status.getByRole('button', { name: '重试' }).click();
+    await (await reloadResponse).finished().catch(() => null);
+    await settleFrames(page);
+    release();
+    await expect.poll(() => distanceToBottom(page), { timeout: 20_000 }).toBeLessThanOrEqual(2);
+    await expect(restoreStatus(page)).toHaveCount(0);
+    await expect(page.locator('.messages').getByText(promptText(fixture.label, 0))).toHaveCount(0);
+
+    // The form is gone: visiting again lands at the newest row, not the anchor.
+    await clickSidebarSession(page, SESSION_IDS.short);
+    await clickSidebarSession(page, fixture.id);
+    await expect.poll(() => distanceToBottom(page), { timeout: 20_000 }).toBeLessThanOrEqual(2);
+  } finally {
+    release();
+  }
 });

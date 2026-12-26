@@ -49,7 +49,13 @@ import {
   tailReplacementInvalidatesHistory,
   trimTailWindow,
 } from './transcriptPage';
-import { loadHistoryToTarget, windowContainsTarget, type HistoryLoadOutcome } from './historyLoad';
+import {
+  applyHistoryCancelReason,
+  loadHistoryToTarget,
+  windowContainsTarget,
+  type HistoryCancelReason,
+  type HistoryLoadOutcome,
+} from './historyLoad';
 import {
   applyServerFullList,
   applySessionPatch,
@@ -213,8 +219,6 @@ export interface OlderLoadResult {
   empty: boolean;
   hasMoreBefore: boolean;
 }
-
-export type HistoryCancelReason = 'reader' | 'session' | 'reset' | 'superseded';
 
 /** Metadata half of a transcript window (no item array). */
 function metaOfDetail(detail: SessionDetail): TranscriptMeta {
@@ -1561,6 +1565,24 @@ export function useSessionsData(
   }, []);
 
   /**
+   * A detail response replacing the loaded window (reload/full) invalidates an
+   * in-flight anchor restore only when it proves the history is gone: a reset,
+   * truncated history, or a branch switch whose turn list lacks the base's
+   * last turn. Any other same-branch replacement keeps the restore alive so
+   * `loadHistoryToTarget` can rebase on the new window cursor or find the
+   * target in it.
+   */
+  const invalidateRestoreOnReplace = useCallback(
+    (target: string, incoming: SessionDetail) => {
+      const current = materializeCurrent();
+      if (current?.summary.id === target && tailReplacementInvalidatesHistory(current, incoming)) {
+        cancelLoadToTarget('reset');
+      }
+    },
+    [cancelLoadToTarget, materializeCurrent],
+  );
+
+  /**
    * Prepend the fetched page to the window as it stands now. The cursor is
    * re-checked here, not when the page was fetched: a tail reload may have
    * replaced the window while the page was waiting.
@@ -1691,7 +1713,7 @@ export function useSessionsData(
                 scheduleCachedTranscript(target, page, null);
                 scheduleCachedTailSegment(target, recordToInput(record), record.currentEpoch);
                 activeRuntime.observeDetailResponse(page);
-                cancelLoadToTarget('reset');
+                invalidateRestoreOnReplace(target, page);
                 resetOlder();
                 setMissingSessionId(null);
                 const applied = apply(page);
@@ -1711,7 +1733,7 @@ export function useSessionsData(
               if (activeRuntime.isConfirmed(target) && existing?.summary.id === target) {
                 return { value: metaBefore ?? existing, rerunAllowed: false };
               }
-              cancelLoadToTarget('reset');
+              invalidateRestoreOnReplace(target, page);
               resetOlder();
               setMissingSessionId(null);
               scheduleCachedTranscript(target, page, null);
@@ -1722,7 +1744,7 @@ export function useSessionsData(
               setWindowEpoch((epoch) => epoch + 1);
               return { value: applied, rerunAllowed: true };
             }
-            cancelLoadToTarget('reset');
+            invalidateRestoreOnReplace(target, page);
             resetOlder();
             setMissingSessionId(null);
             scheduleCachedTranscript(target, page, null);
@@ -1762,10 +1784,10 @@ export function useSessionsData(
     [
       apply,
       beginDetailRequest,
-      cancelLoadToTarget,
       dispatchOpen,
       goalDetail,
       handleOpen404,
+      invalidateRestoreOnReplace,
       reportOpenFailure,
       resetOlder,
       supersedeDetailFlights,
@@ -2152,7 +2174,7 @@ export function useSessionsData(
             scheduleCachedTranscript(target, result.data, result.etag);
             scheduleCachedTailSegment(target, recordToInput(record), record.currentEpoch);
             runtime.observeDetailResponse(result.data);
-            cancelLoadToTarget('reset');
+            invalidateRestoreOnReplace(target, result.data);
             resetOlder();
             setMissingSessionId(null);
             const applied = apply(result.data);
@@ -2174,7 +2196,7 @@ export function useSessionsData(
           // An older server's full response carries no version: it feeds the
           // window and cache but never creates or changes a tail record.
           scheduleCachedTranscript(target, result.data, result.etag);
-          cancelLoadToTarget('reset');
+          invalidateRestoreOnReplace(target, result.data);
           resetOlder();
           setMissingSessionId(null);
           const applied = apply(result.data);
@@ -2190,7 +2212,7 @@ export function useSessionsData(
           return applied;
         }
         scheduleCachedTranscript(target, result.data, result.etag);
-        cancelLoadToTarget('reset');
+        invalidateRestoreOnReplace(target, result.data);
         resetOlder();
         setMissingSessionId(null);
         const applied = apply(result.data);
@@ -2211,9 +2233,9 @@ export function useSessionsData(
     [
       apply,
       beginDetailRequest,
-      cancelLoadToTarget,
       dispatchOpen,
       goalDetail,
+      invalidateRestoreOnReplace,
       reportOpenFailure,
       resetOlder,
       scheduleCachedTailSegment,
@@ -2309,11 +2331,10 @@ export function useSessionsData(
             windowVersion.current += 1;
           },
         });
-        if (flight.reason === 'reset' && outcome.result !== 'found') {
-          return { ...outcome, result: 'exhausted' };
-        }
+        const settled = applyHistoryCancelReason(outcome, flight.reason);
+        if (settled.result !== outcome.result) return settled;
         if (activeRef.current !== target) return { ...outcome, result: 'cancelled' };
-        return outcome;
+        return settled;
       } finally {
         options.signal?.removeEventListener('abort', externalAbort);
         if (historyFlightRef.current === flight) historyFlightRef.current = null;
