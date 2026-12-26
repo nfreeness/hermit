@@ -636,6 +636,10 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           elapsedMs: Date.now() - runStartedAt,
           exit: exitInfo,
         });
+        // A probe that was already clamped to the remaining total budget has
+        // consumed it; timers can leave a stray millisecond, which must not
+        // start another request.
+        if (timeoutMs >= remaining) break;
         // A cold CLI control handshake can exceed one probe ceiling. Keep
         // retrying while the total budget lasts; each attempt is clamped to
         // the remaining budget, so startup never waits past it.
