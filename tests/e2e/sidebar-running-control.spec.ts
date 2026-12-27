@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect, type Page, type Route } from '@playwright/test';
-import type { SessionChanges, SessionControl, SessionSummary } from '@hermit/protocol';
+import type { SessionChanges, SessionControl, SessionDetail, SessionSummary } from '@hermit/protocol';
 import { SESSION_IDS } from './corpus';
+import { E2E_SANDBOX_DIR } from './sandbox';
 import { readToken } from './token';
 
 /**
@@ -276,8 +277,18 @@ test('sessions_changed 广播驱动 running→非 running，无需刷新面板',
   const mock = await mockControlStates(page, states);
 
   const before = (await (await request.get('/api/sessions', { headers })).json()) as SessionSummary[];
-  const originalPinnedAt = before.find((session) => session.id === sessionId)?.pinnedAt;
-  const wasPinned = Boolean(originalPinnedAt);
+  const summary = before.find((session) => session.id === sessionId);
+  test.skip(!summary, 'short sample session not present');
+  const originalMessageCount = summary!.messageCount;
+  const transcriptFile = path.join(
+    E2E_SANDBOX_DIR,
+    'claude',
+    'projects',
+    summary!.projectPath.replace(/[^A-Za-z0-9]/g, '-'),
+    `${sessionId}.jsonl`,
+  );
+  const original = fs.existsSync(transcriptFile) ? fs.readFileSync(transcriptFile, 'utf8') : null;
+  test.skip(original === null, 'short transcript fixture not present');
 
   try {
     await page.goto(`/${TOKEN_QUERY}`);
@@ -286,16 +297,72 @@ test('sessions_changed 广播驱动 running→非 running，无需刷新面板',
     const running = activitySection(page, '正在运行');
     await expect(running.locator(`.session-row[data-session-id="${sessionId}"]`)).toBeVisible();
     await expect(running.locator(`.session-row[data-session-id="${sessionId}"] .session-spinner`)).toHaveCount(1);
+    const changesBefore = mock.changesRequests();
 
-    // The server finishes the job; pinning the conversation makes the server
-    // broadcast `sessions_changed` with this id. The patch follows that delta.
+    // The server finishes the job; a real transcript append makes it broadcast
+    // `sessions_changed` with this id (metadata-only signals stay empty-ids).
+    // The `/api/sessions/changes` delta follows that content signal.
     states.set(sessionId, { control: background('finished') });
-    const pinResponse = await request.post(`/api/sessions/${sessionId}/pin`, {
-      headers,
-      data: { pinned: !wasPinned },
-    });
-    expect(pinResponse.ok()).toBeTruthy();
-    await expect.poll(() => mock.changesRequests()).toBeGreaterThan(0);
+    const lastUuid = (() => {
+      for (const line of original!.split('\n').reverse()) {
+        if (!line.trim()) continue;
+        try {
+          const row = JSON.parse(line) as { uuid?: unknown };
+          if (typeof row.uuid === 'string') return row.uuid;
+        } catch {
+          // Ignore non-JSON lines; the fixture ends with a valid row.
+        }
+      }
+      return null;
+    })();
+    const now = Date.now();
+    const promptUuid = `${sessionId}-e2e-prompt-${now}`;
+    const answerUuid = `${sessionId}-e2e-answer-${now}`;
+    const durationUuid = `${sessionId}-e2e-duration-${now}`;
+    const base = { sessionId, cwd: summary!.projectPath, isSidechain: false, isMeta: false };
+    const appended = [
+      {
+        ...base,
+        type: 'user',
+        uuid: promptUuid,
+        promptId: promptUuid,
+        ...(lastUuid ? { parentUuid: lastUuid } : {}),
+        timestamp: new Date(now).toISOString(),
+        permissionMode: 'default',
+        message: { role: 'user', content: '侧栏运行态刷新：真实追加的提问' },
+      },
+      {
+        ...base,
+        type: 'assistant',
+        uuid: answerUuid,
+        parentUuid: promptUuid,
+        timestamp: new Date(now + 1000).toISOString(),
+        message: {
+          id: `${sessionId}-e2e-msg-${now}`,
+          model: 'claude-sonnet-4-5',
+          usage: {
+            input_tokens: 1_200,
+            output_tokens: 180,
+            cache_read_input_tokens: 400,
+            cache_creation_input_tokens: 80,
+            cache_creation: { ephemeral_5m_input_tokens: 80, ephemeral_1h_input_tokens: 0 },
+          },
+          content: [{ type: 'text', text: '侧栏运行态刷新：真实追加的回答。' }],
+        },
+      },
+      {
+        ...base,
+        type: 'system',
+        subtype: 'turn_duration',
+        uuid: durationUuid,
+        parentUuid: answerUuid,
+        timestamp: new Date(now + 2000).toISOString(),
+        durationMs: 42_000,
+        messageCount: 4,
+      },
+    ];
+    fs.appendFileSync(transcriptFile, `${appended.map((row) => JSON.stringify(row)).join('\n')}\n`);
+    await expect.poll(() => mock.changesRequests(), { timeout: 20_000 }).toBeGreaterThan(changesBefore);
 
     await expect(running.locator(`.session-row[data-session-id="${sessionId}"]`)).toHaveCount(0);
     const row = sessionRow(page, sessionId);
@@ -306,6 +373,19 @@ test('sessions_changed 广播驱动 running→非 running，无需刷新面板',
     await page.screenshot({ path: path.join(artifacts, 'sidebar-running-control-finished-light.png') });
     expect(errors).toEqual([]);
   } finally {
-    await request.post(`/api/sessions/${sessionId}/pin`, { headers, data: { pinned: wasPinned } });
+    if (original !== null) {
+      fs.writeFileSync(transcriptFile, original);
+      await expect
+        .poll(
+          async () => {
+            const response = await request.get(`/api/sessions/${sessionId}`, { headers });
+            if (!response.ok()) return null;
+            const detail = (await response.json()) as SessionDetail;
+            return detail.summary.messageCount;
+          },
+          { timeout: 20_000 },
+        )
+        .toBe(originalMessageCount);
+    }
   }
 });

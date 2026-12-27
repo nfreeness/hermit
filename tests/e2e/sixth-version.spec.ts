@@ -137,10 +137,14 @@ test('a turn reads as prose, tool calls, prose; folding a call and folding a tur
     await openAllProcessGroups(page);
     // Keep the turn by position: a filter on `.tool-card` stops matching the
     // very turn we folded, and would silently re-resolve to a different one.
-    const toolGroupIndex = await page
+    // The first tool-bearing turn ends on work with no closing answer (it keeps
+    // its process visible), so choose the next tool-bearing turn that ends on
+    // a closing answer and folds to that prose.
+    const toolGroupIndexes = await page
       .locator('.focus-group')
-      .evaluateAll((nodes) => nodes.findIndex((node) => node.querySelector('.tool-card')));
-    test.skip(toolGroupIndex < 0, 'session has no tool call');
+      .evaluateAll((nodes) => nodes.flatMap((node, index) => (node.querySelector('.tool-card') ? [index] : [])));
+    test.skip(toolGroupIndexes.length < 2, 'session has no tool turn with a closing answer');
+    const toolGroupIndex = toolGroupIndexes[1]!;
     const group = page.locator('.focus-group').nth(toolGroupIndex);
 
     // An opened detailed turn groups like every level, with the completion
@@ -151,6 +155,15 @@ test('a turn reads as prose, tool calls, prose; folding a call and folding a tur
     await expect(group.locator('.turn-digest')).toBeVisible();
     await expect(group.locator('.turn-digest')).toContainText('已完成');
     await expect(group.locator('.tool-title').first()).toBeVisible();
+    const textBlocks = await group.locator('.turn-text .markdown').allTextContents();
+    const earlierText = textBlocks[0]?.trim() ?? '';
+    const closingText = textBlocks.at(-1)?.trim() ?? '';
+    test.skip(
+      textBlocks.length < 2 || !earlierText || !closingText || earlierText === closingText,
+      'chosen turn has no closing answer after its process',
+    );
+    const earlierMarker = earlierText.slice(0, 16);
+    const closingMarker = closingText.slice(0, 16);
 
     // Opening one call restores its input/output in place; closing hides it.
     const head = group.locator('.tool-head').first();
@@ -163,14 +176,23 @@ test('a turn reads as prose, tool calls, prose; folding a call and folding a tur
 
     // A finished turn stays folded across a level change; the digest is the
     // header that reopens it. The preference is global now, so the change
-    // arrives over the websocket instead of a header button. This turn ends on
-    // work, so folding leaves the digest alone — there is no closing answer to
-    // keep beside it.
+    // arrives over the websocket instead of a header button. Folding keeps the
+    // closing answer beside the digest and hides the earlier prose and process.
     await group.locator('.turn-digest').click();
     await expect(group.locator('.turn-digest')).toHaveAttribute('aria-expanded', 'false');
+    const timeline = group.locator('.turn-timeline');
+    await expect(timeline).toBeVisible();
+    await expect(timeline).toContainText(closingMarker);
+    await expect(timeline).not.toContainText(earlierMarker);
+    await expect(group.locator('.turn-text')).toHaveCount(1);
+    await expect(group.locator('.turn-segment')).toHaveCount(0);
+    await expect(group.locator('.tool-card')).toHaveCount(0);
     await setCompact(page, true);
     const folded = page.locator('.focus-group').nth(toolGroupIndex);
-    await expect(folded.locator('.turn-timeline')).toBeHidden();
+    await expect(folded.locator('.turn-timeline')).toBeVisible();
+    await expect(folded.locator('.turn-timeline')).toContainText(closingMarker);
+    await expect(folded.locator('.turn-timeline')).not.toContainText(earlierMarker);
+    await expect(folded.locator('.turn-text')).toHaveCount(1);
     await expect(folded.locator('.turn-digest')).toBeVisible();
     await expect(folded.locator('.turn-digest')).toHaveAttribute('aria-expanded', 'false');
     await expect(folded.locator('.turn-segment')).toHaveCount(0);
@@ -180,6 +202,7 @@ test('a turn reads as prose, tool calls, prose; folding a call and folding a tur
     // the calls are on screen without another click.
     await folded.locator('.turn-digest').click();
     await expect(folded.locator('.turn-digest')).toHaveAttribute('aria-expanded', 'true');
+    await expect(folded.locator('.turn-timeline')).toContainText(earlierMarker);
     await expect(folded.locator('.turn-segment').first()).toBeVisible();
     await expect(folded.locator('.tool-card').first()).toBeVisible();
     // A run folds by hand, and its calls go with it.
@@ -378,13 +401,16 @@ test('switching to the detailed level drops the reading cap and its edge fades',
 
 /**
  * A turn does not have to end on prose. The first turn of this sample writes a
- * line, runs six edits, and stops on the last edit. "Final answer only" leaves
- * a fold of just the digest here — there is no closing answer — so opening the
- * digest must still bring back the last words it wrote.
+ * line, runs a tool, and stops on the last tool call. Trailing process rows do
+ * not cancel the prose it already wrote, so folding keeps that last prose and
+ * hides the tool run; opening restores the process.
  */
 const TOOL_END_SESSION = SESSION_IDS.toolEnd;
 
-test('a turn that ends on a tool run folds to its digest and keeps its words inside', async ({ page, request }) => {
+test('a turn that ends on a tool run folds to its last prose and restores the process on open', async ({
+  page,
+  request,
+}) => {
   const detail = await loadDetail(request, TOOL_END_SESSION);
   test.skip(!detail, 'tool-ended sample session not present');
 
@@ -406,11 +432,19 @@ test('a turn that ends on a tool run folds to its digest and keeps its words ins
   try {
     await openSession(page, detail!);
     const group = page.locator('.focus-group').first();
-    await expect(group.locator('.turn-digest')).toBeVisible();
-    // No closing answer to keep: the folded turn is its digest.
-    await expect(group.locator('.turn-timeline')).not.toContainText(marker);
-    await group.locator('.turn-digest').click();
-    await expect(group.locator('.turn-timeline')).toContainText(marker);
+    const digest = group.locator('.turn-digest');
+    await expect(digest).toBeVisible();
+    await expect(digest).toHaveAttribute('aria-expanded', 'false');
+    const timeline = group.locator('.turn-timeline');
+    await expect(timeline).toBeVisible();
+    await expect(timeline).toContainText(marker);
+    await expect(group.locator('.turn-segment')).toHaveCount(0);
+    await expect(group.locator('.tool-card')).toHaveCount(0);
+    await digest.click();
+    await expect(digest).toHaveAttribute('aria-expanded', 'true');
+    await expect(timeline).toContainText(marker);
+    await expect(group.locator('.turn-segment').first()).toBeVisible();
+    await expect(group.locator('.tool-card').first()).toBeVisible();
   } finally {
     await restore();
   }

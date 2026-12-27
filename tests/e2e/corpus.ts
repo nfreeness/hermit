@@ -43,7 +43,7 @@ export const SESSION_IDS = {
   scroll: '5e6f7081-92a3-4b45-c6d7-e8f901234567',
   /** A finished turn whose process is thinking only. */
   noTool: 'f0eeefe6-9697-42d9-a75c-ba24e9915b88',
-  /** First turn ends on a tool call, with prose before it. */
+  /** First turn ends on a tool call after prose; folding keeps that prose and hides the tool run. */
   toolEnd: 'fa41d7c3-d89b-4b17-914f-18960d9cc586',
   /** Short transcript that never scrolls. */
   short: '6518e441-dab8-4f10-a99e-f6a76370719b',
@@ -461,8 +461,10 @@ export function writeCorpus(options: { claudeConfigDir: string; repoRoot: string
     group.text('先说明我要做什么：检查配置文件、目录结构和构建脚本，然后给出结论，并标出需要修改的位置。');
     group.tool('Bash', { command: `ls ${turn}` }, `package.json\nREADME.md\nround ${turn}`);
     group.tool('Read', { file_path: path.join(paths.hermit, 'README.md') }, '# Hermit');
-    // The first tool-bearing turn ends on work: folding it must hide the
-    // timeline instead of keeping a closing answer beside the digest.
+    // The first tool-bearing turn ends on work after its opening prose, so
+    // folding keeps that prose and hides the process. Later turns add closing
+    // prose after the work so folding keeps only the closing answer and hides
+    // the earlier prose as well.
     if (turn > 0) {
       group.text('检查完成：配置文件一致，目录结构完整，构建脚本没有遗漏，结论是可以继续。');
     }
@@ -589,7 +591,8 @@ export function writeCorpus(options: { claudeConfigDir: string; repoRoot: string
   noTool.endTurn();
   all.push(...noTool.take());
 
-  // First turn ends on a tool run: folding it leaves only the digest.
+  // First turn ends on a tool run after prose: trailing process rows do not
+  // cancel that prose, so folding keeps it and hides the tool run.
   const toolEnd = new Session(SESSION_IDS.toolEnd, paths.hermit, Date.UTC(2026, 10, 9, 12, 0));
   toolEnd.prompt('工具结束轮次样本');
   toolEnd.text('先说明处理步骤，然后调用工具收尾，不再追加结论文本。');
