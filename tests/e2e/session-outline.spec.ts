@@ -5,6 +5,7 @@ import type { SessionOutlinePage } from '@hermit/protocol';
 import { readToken } from './token';
 import { setCompact, withCompact } from './display';
 import { SESSION_IDS } from './corpus';
+import { disableTailCapability } from './tail';
 
 const token = readToken();
 const TOKEN_QUERY = `?token=${encodeURIComponent(token)}`;
@@ -28,9 +29,89 @@ async function expandProjects(page: Page): Promise<void> {
   }
 }
 
-async function openOutlineSession(page: Page): Promise<void> {
-  await page.goto(`/session/${OUTLINE_SESSION}${TOKEN_QUERY}`);
+/**
+ * Arm page-lifetime probes for chat connection readiness. `session_watch` is
+ * sent only after the socket's `hello` has been applied (including the
+ * connection-backed tail state); when the tail capability is hidden the app
+ * sends no watch frame, so the processed `hello` itself is the readiness
+ * signal. Opening a session after either point keeps the active-session reset
+ * from racing the outline fetch.
+ */
+async function armConnectionProbe(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const target = window as typeof window & {
+      __hermitE2eConnectionProbe?: boolean;
+      __hermitE2eWatchSent?: boolean;
+      __hermitE2eHelloReady?: boolean;
+    };
+    if (target.__hermitE2eConnectionProbe) return;
+    target.__hermitE2eConnectionProbe = true;
+    const send = WebSocket.prototype.send;
+    WebSocket.prototype.send = function patchedSend(
+      this: WebSocket,
+      data: string | ArrayBufferLike | Blob | ArrayBufferView,
+    ) {
+      if (typeof data === 'string' && data.includes('"type":"session_watch"')) {
+        target.__hermitE2eWatchSent = true;
+      }
+      return send.call(this, data);
+    };
+    const descriptor = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'onmessage');
+    if (!descriptor?.set) return;
+    const setOnMessage = descriptor.set;
+    const markHelloAfterRender = () => {
+      window.setTimeout(() => {
+        target.__hermitE2eHelloReady = true;
+      }, 0);
+    };
+    Object.defineProperty(WebSocket.prototype, 'onmessage', {
+      configurable: descriptor.configurable,
+      enumerable: descriptor.enumerable,
+      get: descriptor.get,
+      set(this: WebSocket, handler: ((this: WebSocket, event: MessageEvent) => unknown) | null) {
+        if (typeof handler !== 'function') {
+          setOnMessage.call(this, handler);
+          return;
+        }
+        setOnMessage.call(this, function (this: WebSocket, event: MessageEvent) {
+          const result = handler.call(this, event);
+          if (typeof event.data === 'string' && event.data.includes('"type":"hello"')) {
+            markHelloAfterRender();
+          }
+          return result;
+        });
+      },
+    });
+  });
+}
+
+async function waitConnectionReady(page: Page, mode: 'watch' | 'hello' = 'watch'): Promise<void> {
+  await page.waitForFunction(
+    (expected) => {
+      const target = window as typeof window & {
+        __hermitE2eWatchSent?: boolean;
+        __hermitE2eHelloReady?: boolean;
+      };
+      return expected === 'watch' ? target.__hermitE2eWatchSent === true : target.__hermitE2eHelloReady === true;
+    },
+    mode,
+    { timeout: 15_000 },
+  );
+}
+
+async function openSession(page: Page, sessionId: string, readiness: 'watch' | 'hello' = 'watch'): Promise<void> {
+  await armConnectionProbe(page);
+  await page.goto(`/${TOKEN_QUERY}`);
+  await waitConnectionReady(page, readiness);
+  await expandProjects(page);
+  const row = page.locator(`.session-row[data-session-id="${sessionId}"]`).first();
+  await row.waitFor({ state: 'visible', timeout: 15_000 });
+  await row.click();
   await page.locator('.messages').waitFor();
+}
+
+async function openOutlineSession(page: Page, readiness: 'watch' | 'hello' = 'watch'): Promise<void> {
+  await openSession(page, OUTLINE_SESSION, readiness);
   await expect(page.locator('.head-title')).toHaveText(OUTLINE_PROMPT);
 }
 
@@ -478,8 +559,7 @@ test.describe('session outline navigation', () => {
       },
     );
     await withCompact(page, false);
-    await page.goto(`/session/${navId}${TOKEN_QUERY}`);
-    await page.locator('.messages').waitFor();
+    await openSession(page, navId);
     const nav = page.locator('.message-nav');
     await expect(nav).toHaveAttribute('data-outline-total', String(total), { timeout: 20_000 });
     await expect(nav).toHaveAttribute('data-outline-loaded', '4000', { timeout: 20_000 });
@@ -565,8 +645,7 @@ test.describe('session outline navigation', () => {
       },
     );
     await withCompact(page, false);
-    await page.goto(`/session/${navId}${TOKEN_QUERY}`);
-    await page.locator('.messages').waitFor();
+    await openSession(page, navId);
     const nav = page.locator('.message-nav');
     await expect(nav).toHaveAttribute('data-outline-total', String(total), { timeout: 20_000 });
     await expect(nav).toHaveAttribute('data-outline-loaded', '4000', { timeout: 20_000 });
@@ -652,8 +731,7 @@ test.describe('session outline navigation', () => {
       },
     );
     await withCompact(page, false);
-    await page.goto(`/session/${navId}${TOKEN_QUERY}`);
-    await page.locator('.messages').waitFor();
+    await openSession(page, navId);
     const nav = page.locator('.message-nav');
     const error = page.locator('[data-outline-status="error"]');
     const more = page.locator('[data-outline-more]');
@@ -744,8 +822,7 @@ test.describe('session outline navigation', () => {
       },
     );
     await withCompact(page, false);
-    await page.goto(`/session/${navId}${TOKEN_QUERY}`);
-    await page.locator('.messages').waitFor();
+    await openSession(page, navId);
     const nav = page.locator('.message-nav');
     await expect(nav).toHaveAttribute('data-outline-loaded', '4000', { timeout: 20_000 });
     const more = page.locator('[data-outline-more]');
@@ -773,8 +850,7 @@ test.describe('session outline navigation', () => {
       }
     });
     await withCompact(page, false);
-    await page.goto(`/session/${sessionId}${TOKEN_QUERY}`);
-    await page.locator('.messages').waitFor();
+    await openSession(page, sessionId);
     const nav = page.locator('.message-nav');
     await expect(nav).toHaveAttribute('data-outline-total', '6');
     await expect.poll(() => outlineRequests.length).toBeGreaterThan(0);
@@ -878,8 +954,7 @@ test.describe('session outline navigation', () => {
     );
     const mock = await installSocket(page);
     await withCompact(page, false);
-    await page.goto(`/session/${navId}${TOKEN_QUERY}`);
-    await page.locator('.messages').waitFor();
+    await openSession(page, navId);
     const nav = page.locator('.message-nav');
     await expect(nav).toHaveAttribute('data-outline-loaded', '6');
     await expect.poll(() => outlineRequests).toBeGreaterThan(0);
@@ -1000,9 +1075,11 @@ test.describe('session outline navigation', () => {
         });
       },
     );
+    await armConnectionProbe(page);
     await withCompact(page, false);
     await page.goto(`/${TOKEN_QUERY}`);
     await expect(page.locator('.sidebar')).toBeVisible();
+    await waitConnectionReady(page);
     await page.locator('.new-chat-btn').click();
     await expect(page.locator('.new-chat-view')).toBeVisible();
     await page.locator('.new-chat-controls .project-pill').click();
@@ -1142,7 +1219,11 @@ test.describe('session outline navigation', () => {
         await route.fulfill({ response, json: { ...body, items: [], hasMoreBefore: false, before: null } });
       },
     );
-    await openOutlineSession(page);
+    await armConnectionProbe(page);
+    // Cover the HTTP detail jump path here; tail-enabled sessions are covered
+    // by the session-tail specs and keep their own watch-driven window.
+    await disableTailCapability(page);
+    await openOutlineSession(page, 'hello');
     const nav = page.locator('.message-nav');
     await expect(nav).toHaveAttribute('data-outline-total', String(items.length), { timeout: 20_000 });
     const ticks = page.locator('.message-nav .message-tick');
