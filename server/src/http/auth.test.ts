@@ -13,7 +13,11 @@ process.env.HERMIT_STATE_DIR = stateDir;
 process.env.HERMIT_TOKEN = 'auth-test-token';
 process.env.HERMIT_WEB_PORT = '5299';
 
-test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+test.after(async () => {
+  const { flushAudit } = await import('../state/audit.js');
+  await flushAudit();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
 
 const {
   buildSourceList,

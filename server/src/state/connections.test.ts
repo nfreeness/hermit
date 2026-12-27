@@ -21,7 +21,11 @@ const {
 } = await import('./connections.js');
 const { addDevice, deviceById, labelFromUserAgent } = await import('./devices.js');
 
-test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+test.after(async () => {
+  const { flushAudit } = await import('./audit.js');
+  await flushAudit();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
 
 async function waitForDevice(
   id: string,

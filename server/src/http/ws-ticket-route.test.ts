@@ -45,8 +45,10 @@ const server = app.listen(0, '127.0.0.1');
 await new Promise<void>((resolve) => server.once('listening', resolve));
 const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
 
-test.after(() => {
+test.after(async () => {
   server.close();
+  const { flushAudit } = await import('../state/audit.js');
+  await flushAudit();
   rmSync(stateDir, { recursive: true, force: true });
 });
 
