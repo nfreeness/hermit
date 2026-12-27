@@ -10,8 +10,10 @@ import {
   createPendingWatchFiles,
   createTurnEndRefreshWindow,
   fileSignature,
+  fileSignatureAsync,
   markTurnEndBaseline,
   notifyWatchReparse,
+  notifyWatchReparseAsync,
   resolveProjectWatchFile,
 } from './turn-end-refresh.js';
 
@@ -43,6 +45,31 @@ test('file signature covers missing paths, append, truncation and same-size rewr
   const rewritten = fileSignature(file);
   assert.notEqual(rewritten, truncated, 'same-size rewrite is a change');
   assert.equal(fs.statSync(file, { bigint: true }).ino, inodeBefore);
+});
+
+test('async watcher reparse awaits the async signature and refresh predicate', async () => {
+  const file = path.join(root, 'async-window.jsonl');
+  fs.writeFileSync(file, 'a\n');
+  assert.equal(await fileSignatureAsync(null), fileSignature(null));
+  assert.equal(await fileSignatureAsync(file), fileSignature(file));
+  const window = createTurnEndRefreshWindow();
+  window.mark('s1', await fileSignatureAsync(file), 1_000);
+  fs.appendFileSync(file, 'b\n');
+  const notified: string[][] = [];
+  const result = await notifyWatchReparseAsync({
+    entries: [
+      { id: 's1', file },
+      { id: 's2', file: null },
+    ],
+    window,
+    now: 1_100,
+    isRunning: () => false,
+    snapshotFile: () => null,
+    needsRefresh: async (id) => id === 's2',
+    notify: (ids) => notified.push(ids),
+  });
+  assert.deepEqual(result, ['s1', 's2']);
+  assert.deepEqual(notified, [['s1', 's2']]);
 });
 
 test('an idle window triggers once per new version and ignores the unchanged baseline', () => {

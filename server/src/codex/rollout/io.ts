@@ -1,4 +1,5 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { open as openAsync, stat as statAsync } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -8,7 +9,7 @@ import {
   splitTranscriptWindows,
   type TranscriptWindowSegments,
 } from '../../transcript/read.js';
-import { transcriptFormat, type TranscriptFormat } from '../../transcript/format.js';
+import { transcriptFormat, transcriptFormatAsync, type TranscriptFormat } from '../../transcript/format.js';
 import {
   boundedFileIdentity,
   readBoundedTailText,
@@ -399,6 +400,42 @@ export function readRolloutHeader(file: string, maxBytes = 1024 * 1024): Rollout
     // be parsed as one JSON object.
     return null;
   }
+  return parseHeaderRow(buffer.subarray(0, newline).toString('utf8'));
+}
+
+/** Async variant of `readRolloutHeader` for watcher callbacks. */
+export async function readRolloutHeaderAsync(file: string, maxBytes = 1024 * 1024): Promise<RolloutRow | null> {
+  const format = await transcriptFormatAsync(file);
+  if (format !== 'plain') return readPackedHeader(file, format, maxBytes);
+  let size: number;
+  try {
+    size = (await statAsync(file)).size;
+  } catch {
+    return null;
+  }
+  const length = Math.min(size, maxBytes);
+  if (length === 0) return null;
+  const buffer = Buffer.allocUnsafe(length);
+  let handle: Awaited<ReturnType<typeof openAsync>>;
+  try {
+    handle = await openAsync(file, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    let total = 0;
+    while (total < length) {
+      const { bytesRead } = await handle.read(buffer, total, length - total, total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+    }
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  const newline = buffer.indexOf(0x0a);
+  if (newline < 0) return null;
   return parseHeaderRow(buffer.subarray(0, newline).toString('utf8'));
 }
 

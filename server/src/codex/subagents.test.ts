@@ -254,6 +254,19 @@ test('change routing walks a child thread to its top-level session', () => {
   assert.equal(codexSubagents.ownerOf?.(NESTED, nestedFile), PARENT);
 });
 
+test('async change routing resolves the same parent chain without blocking fs', async () => {
+  const freshChild = randomUUID();
+  const childFile = childRollout(freshChild, PARENT, { complete: true });
+  assert.equal(await codexSubagents.ownerOfAsync?.(freshChild, childFile), PARENT);
+  const parentFile = codexTranscriptFile(PARENT);
+  assert.ok(parentFile);
+  assert.equal(await codexSubagents.ownerOfAsync?.(PARENT, parentFile), null);
+  // Non-header bytes leave the thread uncached and owned by nobody.
+  const incomplete = path.join(dir, 'incomplete-header.jsonl');
+  fs.writeFileSync(incomplete, '{"timestamp":"2026-01-02T03:04:05.000Z"');
+  assert.equal(await codexSubagents.ownerOfAsync?.(randomUUID(), incomplete), null);
+});
+
 test('the index pass marks a child rollout as a subagent, not a session', async () => {
   const childFile = codexTranscriptFile(DONE);
   assert.ok(childFile);

@@ -33,6 +33,8 @@ export interface SubagentProvider {
    * caller has one.
    */
   ownerOf?(threadId: string, file?: string | null, options?: { allowSyncLookup?: boolean }): string | null;
+  /** Async variant of `ownerOf` for watcher callbacks (no sync file reads). */
+  ownerOfAsync?(threadId: string, file?: string | null): Promise<string | null>;
   /**
    * Subscribe to this provider's incremental events. Returns an unsubscribe
    * function. Backends whose writes already reach the transcript watcher leave

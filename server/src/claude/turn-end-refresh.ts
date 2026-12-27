@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 
 /**
@@ -51,6 +52,17 @@ export function fileSignature(file: string | null): string {
   try {
     const stat = statSync(file, { bigint: true });
     return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return `missing:${file}`;
+  }
+}
+
+/** Async variant of `fileSignature` for watcher callbacks. */
+export async function fileSignatureAsync(file: string | null): Promise<string> {
+  if (!file) return 'missing:null';
+  try {
+    const info = await stat(file, { bigint: true });
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
   } catch {
     return `missing:${file}`;
   }
@@ -225,6 +237,47 @@ export function notifyWatchReparse(options: {
 }): string[] {
   const { notify, ...decision } = options;
   const reparse = collectWatchReparseIds(decision);
+  if (reparse.length > 0) notify(reparse, { reparse: true });
+  return reparse;
+}
+
+/** Async variant for watcher callbacks; the decision order is unchanged. */
+export async function collectWatchReparseIdsAsync(options: {
+  entries: ReadonlyArray<WatchFlushEntry>;
+  window: TurnEndRefreshWindow;
+  now: number;
+  isRunning: (id: string) => boolean;
+  snapshotFile: (id: string) => string | null | undefined;
+  needsRefresh: (id: string) => boolean | Promise<boolean>;
+}): Promise<string[]> {
+  const reparse: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of options.entries) {
+    if (seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    const file = entry.file ?? options.snapshotFile(entry.id) ?? null;
+    const changed = options.window.takeChanged(entry.id, await fileSignatureAsync(file), {
+      running: options.isRunning(entry.id),
+      now: options.now,
+    });
+    const needsRefresh = await options.needsRefresh(entry.id);
+    if (changed || needsRefresh) reparse.push(entry.id);
+  }
+  return reparse;
+}
+
+/** Async variant of `notifyWatchReparse` for watcher callbacks. */
+export async function notifyWatchReparseAsync(options: {
+  entries: ReadonlyArray<WatchFlushEntry>;
+  window: TurnEndRefreshWindow;
+  now: number;
+  isRunning: (id: string) => boolean;
+  snapshotFile: (id: string) => string | null | undefined;
+  needsRefresh: (id: string) => boolean | Promise<boolean>;
+  notify: WatchReparseNotifier;
+}): Promise<string[]> {
+  const { notify, ...decision } = options;
+  const reparse = await collectWatchReparseIdsAsync(decision);
   if (reparse.length > 0) notify(reparse, { reparse: true });
   return reparse;
 }

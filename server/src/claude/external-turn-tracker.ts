@@ -61,7 +61,7 @@ interface TrackedSession {
 interface ExternalTurnTrackerDeps {
   externalSessions(): Map<string, ExternalSession>;
   /** Force a registry read; used by the 3s waiting confirmation. */
-  externalSessionsFresh(): Map<string, ExternalSession>;
+  externalSessionsFresh(): Map<string, ExternalSession> | Promise<Map<string, ExternalSession>>;
   isLocalRunning(sessionId: string): boolean;
   readPulse(sessionId: string): Promise<SessionPulse | null>;
   /**
@@ -112,7 +112,11 @@ export class ExternalTurnTracker {
   }
 
   /** Sessions whose transcript changed; the registry map is this flush's snapshot. */
-  async onProjectFlush(ids: readonly string[], externals: Map<string, ExternalSession>): Promise<void> {
+  async onProjectFlush(
+    ids: readonly string[],
+    externals: Map<string, ExternalSession> | Promise<Map<string, ExternalSession>>,
+  ): Promise<void> {
+    const registry = await externals;
     const targets = new Set(ids);
     // A session that was busy and whose registry row vanished must get one
     // final evaluation even if its transcript never changes again.
@@ -121,17 +125,17 @@ export class ExternalTurnTracker {
     }
     await Promise.all(
       [...targets].map((id) =>
-        this.enqueue(id, () => this.evaluate(id, externals.get(id))).catch((error) => {
+        this.enqueue(id, () => this.evaluate(id, registry.get(id))).catch((error) => {
           this.log(`evaluate ${id} after transcript flush failed`, error);
         }),
       ),
     );
-    this.prune(externals);
+    this.prune(registry);
   }
 
   /** The registry changed: status, waitingFor or a vanished process. */
   async onRegistryChange(): Promise<void> {
-    const externals = this.deps.externalSessionsFresh();
+    const externals = await this.deps.externalSessionsFresh();
     const targets = new Set<string>(externals.keys());
     for (const id of this.states.keys()) targets.add(id);
     await Promise.all(
@@ -405,7 +409,7 @@ export class ExternalTurnTracker {
         if (fallbackKey !== state.lastHandledTurnKey && !this.deps.getSessionState(id).archivedAt) {
           // The snapshot that triggered this evaluation can be older than the
           // turn; only a fresh registry read may declare the prompt free.
-          const live = this.deps.externalSessionsFresh().get(id);
+          const live = (await this.deps.externalSessionsFresh()).get(id);
           if (!live?.alive || live.busy || live.held) return;
           if (this.deps.hasVisibleViewer(id)) {
             // The user is looking at the turn already; refresh the projection
@@ -514,7 +518,7 @@ export class ExternalTurnTracker {
     kind: 'input' | 'approval',
   ): Promise<void> {
     if (this.deps.isLocalRunning(id)) return;
-    const external = this.deps.externalSessionsFresh().get(id);
+    const external = (await this.deps.externalSessionsFresh()).get(id);
     if (
       !external ||
       (external.source !== 'terminal' && external.source !== 'desktop') ||
@@ -562,8 +566,8 @@ export class ExternalTurnTracker {
     const timer = setTimeout(
       () => {
         this.recheckTimers.delete(id);
-        void this.enqueue(id, () => this.evaluate(id, this.deps.externalSessionsFresh().get(id))).catch((error) =>
-          this.log(`recheck ${id} failed`, error),
+        void this.enqueue(id, async () => this.evaluate(id, (await this.deps.externalSessionsFresh()).get(id))).catch(
+          (error) => this.log(`recheck ${id} failed`, error),
         );
       },
       Math.max(50, delayMs),

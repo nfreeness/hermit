@@ -56,7 +56,12 @@ import {
 } from './config.js';
 import { childProcessEnv } from './process/host-env.js';
 import { guardStdio } from './process/stdio.js';
-import { externalSessions, externalSessionsFresh, probeInteractiveTty } from './claude/session-registry.js';
+import {
+  externalSessions,
+  externalSessionsAsync,
+  externalSessionsFreshAsync,
+  probeInteractiveTty,
+} from './claude/session-registry.js';
 import { ExternalTurnTracker } from './claude/external-turn-tracker.js';
 import { watchTarget } from './claude/watch-policy.js';
 import { closeCodexConnections } from './codex/connection.js';
@@ -64,7 +69,7 @@ import {
   createPendingWatchFiles,
   createTurnEndRefreshWindow,
   markTurnEndBaseline,
-  notifyWatchReparse,
+  notifyWatchReparseAsync,
   type WatchFlushEntry,
 } from './claude/turn-end-refresh.js';
 import { generateCodexSessionTitle } from './codex/title.js';
@@ -99,7 +104,7 @@ import {
   startReadModel,
   whenReadModelInitialPassDone,
 } from './read-model/index.js';
-import { classifyAppend } from './read-model/freshness.js';
+import { classifyAppendAsync } from './read-model/freshness.js';
 import { getSnapshot, knownProjectPaths } from './read-model/model.js';
 import { createPerfObserver } from './observability/perf.js';
 import { getInteractivePool } from './transcript/interactive-pool.js';
@@ -479,7 +484,7 @@ const perfObserver = process.env.HERMIT_PERF_OBSERVE === '1' ? createPerfObserve
  */
 const externalTracker = new ExternalTurnTracker({
   externalSessions,
-  externalSessionsFresh,
+  externalSessionsFresh: externalSessionsFreshAsync,
   isLocalRunning: (sessionId) => runManager.isRunning(sessionId),
   readPulse: readPulseForSession,
   // Whether an outside writer can exist and how an existing session is
@@ -818,7 +823,7 @@ async function runWatchFlush(entries: WatchFlushEntry[]): Promise<void> {
   // The tracker owns the transcript read: it needs the turn pulse, not just a
   // message count, and its state machine decides whether anything is news.
   if (eligible.length > 0) {
-    await externalTracker.onProjectFlush(eligible, externalSessions());
+    await externalTracker.onProjectFlush(eligible, externalSessionsAsync());
   }
   runManager.refreshGoalsFromWatcher(ids);
   for (const id of ids) controls.onTranscriptChanged(id);
@@ -829,13 +834,13 @@ async function runWatchFlush(entries: WatchFlushEntry[]): Promise<void> {
   // turn is not reparsed per write. The catch-up decision runs on every entry
   // even when the ordinary predicate already asks for a refresh, so the
   // window baseline still advances.
-  notifyWatchReparse({
+  await notifyWatchReparseAsync({
     entries,
     window: turnEndRefresh,
     now: Date.now(),
     isRunning: (id) => runManager.isRunning(id),
     snapshotFile: (id) => getSnapshot().sessions.get(id)?.file,
-    needsRefresh: needsReadModelRefresh,
+    needsRefresh: needsReadModelRefreshAsync,
     notify: notifyReadModel,
   });
 }
@@ -846,14 +851,14 @@ async function runWatchFlush(entries: WatchFlushEntry[]): Promise<void> {
  * know yet, or a runtime whose turn-end signal cannot be relied on for this
  * write.
  */
-function needsReadModelRefresh(id: string): boolean {
+async function needsReadModelRefreshAsync(id: string): Promise<boolean> {
   const session = getSnapshot().sessions.get(id);
   // An unlisted id may be a conversation the projection has never seen; its
   // first substantive rows must reach the sidebar without waiting for 60s.
   if (!session) return true;
   const profile = readModelProfileFor(session.backend);
   const hasTitle = session.summary.title.length > 0;
-  if (classifyAppend(id, session.file, profile, hasTitle) !== 'content') return true;
+  if ((await classifyAppendAsync(id, session.file, profile, hasTitle)) !== 'content') return true;
   // A runtime without an outside-process registry cannot rely on the tracker
   // alone: it does read Codex's pulse, but it drops a turn end whose transcript
   // timestamp precedes the process start (copied corpora, clock skew). The
@@ -1308,30 +1313,39 @@ let stopCodexWatch: (() => void) | null = null;
  * id is queued too — a session Hermit just started has no projection row until
  * this first parse creates one.
  */
+async function handleCodexWatchEvent(id: string, file: string): Promise<void> {
+  // The usage ledger indexes Codex rollouts too; a transcript write must
+  // reach it before the session-id filter, exactly like the Claude watcher.
+  notifyCostsChanged();
+  void noteSessionFileEvent('codex', id, file);
+  // A subagent thread is a child rollout. Its writes change only the
+  // parent's agent list: flushing the child as a session would add a
+  // conversation nobody asked for. The provider owns the layout, so the
+  // routing asks it instead of matching file names here.
+  const provider = harnessForBackend('codex')?.subagents;
+  const owner = provider?.ownerOfAsync
+    ? await provider.ownerOfAsync(id, file)
+    : (provider?.ownerOf?.(id, file) ?? null);
+  if (owner) {
+    pendingSubagentIds.add(owner);
+    scheduleSubagentNotify();
+    return;
+  }
+  const target = watchTarget({
+    running: runManager.isRunning(id),
+    subagentFile: false,
+  });
+  if (target === 'skip') return;
+  pendingWatchFiles.recordFile(id, file);
+  scheduleWatchFlush();
+}
+
 function startCodexWatcher(): void {
   if (stopCodexWatch || shuttingDown) return;
   stopCodexWatch = watchCodexSessions((id, file) => {
-    // The usage ledger indexes Codex rollouts too; a transcript write must
-    // reach it before the session-id filter, exactly like the Claude watcher.
-    notifyCostsChanged();
-    void noteSessionFileEvent('codex', id, file);
-    // A subagent thread is a child rollout. Its writes change only the
-    // parent's agent list: flushing the child as a session would add a
-    // conversation nobody asked for. The provider owns the layout, so the
-    // routing asks it instead of matching file names here.
-    const owner = harnessForBackend('codex')?.subagents?.ownerOf?.(id, file) ?? null;
-    if (owner) {
-      pendingSubagentIds.add(owner);
-      scheduleSubagentNotify();
-      return;
-    }
-    const target = watchTarget({
-      running: runManager.isRunning(id),
-      subagentFile: false,
+    void handleCodexWatchEvent(id, file).catch((error) => {
+      console.warn('[codex] 监听刷新失败', error);
     });
-    if (target === 'skip') return;
-    pendingWatchFiles.recordFile(id, file);
-    scheduleWatchFlush();
   });
 }
 

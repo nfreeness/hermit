@@ -9,6 +9,7 @@ import {
   __appendCursorForTests,
   __resetAppendCursorsForTests,
   classifyAppend,
+  classifyAppendAsync,
   forgetAppendCursor,
   noteParsedSize,
 } from './freshness.js';
@@ -134,4 +135,22 @@ test('a shrunk or replaced file is unknown, not a stale cursor', () => {
   assert.equal(classifyAppend(other.id, replacement, CLAUDE), 'unknown');
   forgetAppendCursor(other.id);
   assert.equal(__appendCursorForTests(other.id), null);
+});
+
+test('async append classification shares the same cursor and decision rules', async () => {
+  const { id, file } = fileWith(line({ type: 'user', message: { content: 'first prompt' } }));
+  assert.equal(await classifyAppendAsync(id, file, CLAUDE), 'unknown');
+  noteParsedSize(id, file, fs.statSync(file).size);
+  append(file, line({ type: 'user', message: { content: 'next' } }));
+  assert.equal(await classifyAppendAsync(id, file, CLAUDE), 'content');
+  append(file, line({ type: 'ai-title', aiTitle: 'Generated title' }));
+  assert.equal(await classifyAppendAsync(id, file, CLAUDE, true), 'metadata');
+  // The sync reader sees the cursor advanced by the async reader.
+  append(file, line({ type: 'user', message: { content: 'third' } }));
+  assert.equal(classifyAppend(id, file, CLAUDE, true), 'content');
+
+  const packed = `freshness-packed-async-${++counter}`;
+  const packedFile = path.join(root, `${packed}.jsonl.zst`);
+  fs.writeFileSync(packedFile, zstdCompressSync(Buffer.from(line({ type: 'session_meta' }))));
+  assert.equal(await classifyAppendAsync(packed, packedFile, CODEX, true), 'unknown');
 });

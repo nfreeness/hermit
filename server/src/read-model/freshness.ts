@@ -1,6 +1,7 @@
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import { open, stat } from 'node:fs/promises';
 import type { ReadModelProfile } from '@hermit/protocol';
-import { transcriptFormat } from '../transcript/format.js';
+import { transcriptFormat, transcriptFormatAsync } from '../transcript/format.js';
 
 /**
  * Incremental freshness for the transcript watchers.
@@ -119,21 +120,63 @@ function scanLines(file: string, from: number, size: number, types: Set<string>)
  *   external-turn tracker, the run manager) decide when a reparse is due.
  * - `unknown`: no trustworthy cursor — the caller must parse and establish one.
  */
+async function scanLinesAsync(
+  file: string,
+  from: number,
+  size: number,
+  types: Set<string>,
+): Promise<ScanResult | null> {
+  const handle = await open(file, 'r');
+  let position = from;
+  let consumed = from;
+  let pending = Buffer.alloc(0);
+  let hit = false;
+  const inspect = (line: Buffer): void => {
+    const type = lineType(line.toString('utf8'));
+    if (type !== null && types.has(type)) hit = true;
+  };
+  try {
+    while (position < size) {
+      const length = Math.min(CHUNK_BYTES, size - position);
+      const buffer = Buffer.allocUnsafe(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, position);
+      if (bytesRead <= 0) return null;
+      position += bytesRead;
+      const combined =
+        pending.length > 0 ? Buffer.concat([pending, buffer.subarray(0, bytesRead)]) : buffer.subarray(0, bytesRead);
+      let start = 0;
+      for (;;) {
+        const newline = combined.indexOf(10, start);
+        if (newline < 0) break;
+        inspect(combined.subarray(start, newline));
+        start = newline + 1;
+        consumed = position - combined.length + start;
+      }
+      pending = combined.subarray(start);
+      if (pending.length > MAX_PENDING_BYTES) pending = Buffer.alloc(0);
+    }
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  return { hit, consumed };
+}
+
+function precheck(profile: ReadModelProfile, hasTitle: boolean): { kind: AppendKind } | { types: Set<string> } {
+  if (profile.title.source === 'none') return { kind: 'content' };
+  if (profile.title.source === 'first-user-message') return { kind: hasTitle ? 'content' : 'metadata' };
+  const declared = profile.title.lineTypes;
+  if (!declared || declared.length === 0) return { kind: 'content' };
+  return { types: new Set(declared) };
+}
+
 export function classifyAppend(id: string, file: string, profile: ReadModelProfile, hasTitle = false): AppendKind {
   // A packed transcript cannot be judged by file bytes: its decompressed
   // positions do not line up with the archive's, so any cursor over it is
   // meaningless. It is frozen and read whole, so every observation is a parse.
   if (transcriptFormat(file) !== 'plain') return 'unknown';
-  if (profile.title.source === 'none') return 'content';
-  if (profile.title.source === 'first-user-message') {
-    // The title is fixed by the first prompt. Before it exists any append may
-    // establish it; afterwards a later message cannot change it.
-    return hasTitle ? 'content' : 'metadata';
-  }
-
-  const declared = profile.title.lineTypes;
-  if (!declared || declared.length === 0) return 'content';
-  const types = new Set(declared);
+  const short = precheck(profile, hasTitle);
+  if ('kind' in short) return short.kind;
+  const types = short.types;
 
   let size: number;
   try {
@@ -148,6 +191,42 @@ export function classifyAppend(id: string, file: string, profile: ReadModelProfi
   let scanned: ScanResult | null;
   try {
     scanned = scanLines(file, cursor.offset, size, types);
+  } catch {
+    return 'unknown';
+  }
+  if (!scanned) return 'unknown';
+  cursor.offset = scanned.consumed;
+  return scanned.hit ? 'metadata' : 'content';
+}
+
+/**
+ * Async variant of `classifyAppend` for watcher callbacks. It shares the same
+ * cursor map so sync and async callers see one baseline.
+ */
+export async function classifyAppendAsync(
+  id: string,
+  file: string,
+  profile: ReadModelProfile,
+  hasTitle = false,
+): Promise<AppendKind> {
+  if ((await transcriptFormatAsync(file)) !== 'plain') return 'unknown';
+  const short = precheck(profile, hasTitle);
+  if ('kind' in short) return short.kind;
+  const types = short.types;
+
+  let size: number;
+  try {
+    size = (await stat(file)).size;
+  } catch {
+    return 'unknown';
+  }
+  const cursor = cursors.get(id);
+  if (!cursor || cursor.file !== file || size < cursor.offset) return 'unknown';
+  if (size === cursor.offset) return 'content';
+
+  let scanned: ScanResult | null;
+  try {
+    scanned = await scanLinesAsync(file, cursor.offset, size, types);
   } catch {
     return 'unknown';
   }

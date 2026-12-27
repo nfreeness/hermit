@@ -421,6 +421,17 @@ export function externalSessions(): Map<string, ExternalSession> {
   return rows;
 }
 
+/** Async variant of `externalSessions` for watcher callbacks. */
+export async function externalSessionsAsync(): Promise<Map<string, ExternalSession>> {
+  const now = Date.now();
+  if (cached && now - cached.at < CACHE_MS) return cached.rows;
+  const read = await readRegistryEntriesForSessionAsync();
+  const rows = buildExternalRows(read.entries, await ownPidsAsync());
+  cached = { at: now, rows, ok: read.ok, reason: read.reason };
+  bumpRuntimeVersion();
+  return rows;
+}
+
 function buildExternalRows(entries: readonly RegistryEntry[], own: ReadonlySet<number>): Map<string, ExternalSession> {
   const rows = new Map<string, ExternalSession>();
   for (const entry of entries) {
@@ -524,7 +535,7 @@ export function probeInteractiveTty(deps: TtyProbe = {}): Promise<boolean> {
 async function runTtyProbe(deps: TtyProbe): Promise<boolean> {
   try {
     const own = await ownPidsAsync();
-    const read = readRegistryEntries();
+    const read = await readRegistryEntriesForSessionAsync();
     if (!read.ok) return false;
     const candidates = read.entries.flatMap((entry) => {
       if (own.has(entry.pid)) return [];
@@ -575,4 +586,14 @@ async function runTtyProbe(deps: TtyProbe): Promise<boolean> {
 export function externalSessionsFresh(): Map<string, ExternalSession> {
   cached = null;
   return externalSessions();
+}
+
+/** Async fresh registry read for timers/background callbacks (no sync fs). */
+export async function externalSessionsFreshAsync(): Promise<Map<string, ExternalSession>> {
+  cached = null;
+  const read = await readRegistryEntriesForSessionAsync();
+  const rows = buildExternalRows(read.entries, await ownPidsAsync());
+  cached = { at: Date.now(), rows, ok: read.ok, reason: read.reason };
+  bumpRuntimeVersion();
+  return rows;
 }

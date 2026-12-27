@@ -1,7 +1,7 @@
 import { statSync } from 'node:fs';
 import type { SubagentInfo, SubagentStatus, SubagentTerminalReason } from '@hermit/protocol';
 import type { SubagentProvider, SubagentReadContext } from '../agent/subagents.js';
-import { readRolloutHeader, readRolloutRows, type RolloutRow } from './rollout/io.js';
+import { readRolloutHeader, readRolloutHeaderAsync, readRolloutRows, type RolloutRow } from './rollout/io.js';
 import { parentThreadIdOf } from './rollout/meta.js';
 import { findRolloutFile } from './rollout/io.js';
 import { codexTranscriptFile } from './rollout/scan.js';
@@ -534,6 +534,17 @@ function parentOfThread(
   return parent;
 }
 
+async function parentOfThreadAsync(threadId: string, file?: string | null): Promise<string | null> {
+  if (parentCache.has(threadId)) return parentCache.get(threadId) ?? null;
+  const path = file ?? codexTranscriptFile(threadId);
+  if (!path) return null;
+  const header = await readRolloutHeaderAsync(path);
+  if (!header) return null;
+  const parent = parentThreadIdOf(rec(header.payload));
+  cacheSet(parentCache, threadId, parent, PARENT_LIMIT);
+  return parent;
+}
+
 export const codexSubagents: SubagentProvider = {
   list(sessionId, context = {}) {
     const parentFile = codexTranscriptFile(sessionId);
@@ -565,6 +576,25 @@ export const codexSubagents: SubagentProvider = {
     let currentFile = file ?? null;
     for (let depth = 0; depth < 16; depth += 1) {
       const parent = parentOfThread(current, currentFile, options);
+      if (!parent) {
+        if (depth === 0) return null;
+        cacheSet(rootCache, threadId, current, PARENT_LIMIT);
+        return current;
+      }
+      current = parent;
+      currentFile = null;
+    }
+    cacheSet(rootCache, threadId, current, PARENT_LIMIT);
+    return current;
+  },
+
+  async ownerOfAsync(threadId, file) {
+    const cached = rootCache.get(threadId);
+    if (cached) return cached;
+    let current = threadId;
+    let currentFile = file ?? null;
+    for (let depth = 0; depth < 16; depth += 1) {
+      const parent = await parentOfThreadAsync(current, currentFile);
       if (!parent) {
         if (depth === 0) return null;
         cacheSet(rootCache, threadId, current, PARENT_LIMIT);
