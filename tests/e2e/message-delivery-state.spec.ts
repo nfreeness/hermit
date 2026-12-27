@@ -193,11 +193,19 @@ async function uploadImage(page: Page): Promise<void> {
 }
 
 async function reconnect(page: Page, mock: SocketMock): Promise<void> {
+  const before = mock.connections;
   await mock.close();
-  await expect(page.locator('.connection-status')).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect.poll(() => mock.connections, { timeout: 8_000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => mock.connections, { timeout: 8_000 }).toBeGreaterThan(before);
   await expect(page.locator('.connection-status')).toHaveCount(0);
+}
+
+/** Report the browser itself as offline (what a phone does when the network drops). */
+async function markBrowserOffline(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
+    window.dispatchEvent(new Event('offline'));
+  });
 }
 
 function draftSnapshot(run: CapturedRun, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -521,7 +529,7 @@ test('a disconnect with an empty composer restores the unconfirmed text and does
   await expect(page.locator('.composer-input')).toHaveText('');
 
   await mock.close();
-  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.hm-toast')).toContainText('连接正在恢复，上一条消息尚未确认，已放回输入框');
   await expect(page.locator('.composer-input')).toContainText(text);
   const logged = await waitForLog('delivery_disconnected');
   expect(logged).toMatchObject({
@@ -607,7 +615,7 @@ test('edit resend confirm clears the in-flight record, while an unconfirmed edit
   const second = await waitForRun(mock, 1);
   expect(second.text).toBe('编辑后断线');
   await mock.close();
-  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.hm-toast')).toContainText('连接正在恢复，上一条消息尚未确认，已放回输入框');
   await expect(page.locator('.composer-input')).toContainText('编辑后断线');
   await expect(page.locator('.composer-input')).not.toContainText('编辑后确认');
   expect(runCount(mock)).toBe(2);
@@ -640,7 +648,7 @@ test('a disconnect with a non-empty composer appends the unconfirmed text on a n
   await input.click();
   await input.fill(typed);
   await mock.close();
-  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.hm-toast')).toContainText('连接正在恢复，上一条消息尚未确认，已放回输入框');
   await expect(input).toContainText(typed);
   await expect(input).toContainText(pending);
   const lines = await input.evaluate((element) => (element as HTMLElement).innerText.trim().split('\n'));
@@ -673,7 +681,7 @@ test('a disconnect while viewing another conversation writes the unconfirmed tex
   await page.evaluate((key) => localStorage.removeItem(key), `${DRAFT_PREFIX}${OTHER_SESSION_ID}`);
 
   await mock.close();
-  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.hm-toast')).toContainText('连接正在恢复，上一条消息尚未确认，已放回输入框');
   await expect(page.locator('.composer-input')).toContainText(otherDraft);
   await expect(page.locator('.composer-input')).not.toContainText(pending);
   await expect
@@ -703,10 +711,11 @@ test('offline keeps the composer editable, shows the reconnect row, and gates se
   await expect(page.locator('.connection-status')).toHaveCount(0);
 
   mock.setOffline(true);
+  await markBrowserOffline(page);
   await mock.close();
   const status = page.locator('.connection-status');
   await expect(status).toBeVisible();
-  await expect(status).toContainText('连接已断开，正在重连');
+  await expect(status).toContainText('网络不可用，恢复后会自动重连');
   await expect(status).toHaveAttribute('role', 'status');
   await expect(status).toHaveAttribute('aria-live', 'polite');
   await expect(status.locator('.connection-status-retry')).toBeVisible();
@@ -722,14 +731,34 @@ test('offline keeps the composer editable, shows the reconnect row, and gates se
   await expect(page.locator('.hm-toast')).toContainText('连接已断开，正在重连，输入已保留');
   await expect(input).toHaveText(text);
   expect(runCount(mock)).toBe(before);
-
-  // The offline browser state only changes the copy, not the state machine.
-  await page.evaluate(() => {
-    Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false });
-    window.dispatchEvent(new Event('offline'));
-  });
-  await expect(status).toContainText('网络不可用，恢复后会自动重连');
   await expect(status.locator('.connection-status-retry')).toBeVisible();
+});
+
+test('a send during the brief recovery window keeps the input without claiming a disconnect', async ({ page }) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  await page.waitForLoadState('networkidle');
+  const text = '恢复窗口内发送';
+  await mock.close();
+  // The browser is still online, so the transient recovery row stays quiet.
+  await expect(page.locator('.connection-status')).toHaveCount(0);
+
+  const input = page.locator('.composer-input');
+  await input.click();
+  await input.fill(text);
+  const send = page.locator('.composer-right .send-btn:not(.stop)');
+  await expect(send).toBeEnabled();
+  const before = runCount(mock);
+  await send.click();
+  await expect(page.locator('.hm-toast')).toContainText('连接正在恢复，刚才的内容未发送，稍后重试');
+  await expect(input).toHaveText(text);
+  expect(runCount(mock)).toBe(before);
+  await expect(page.locator('.connection-status')).toHaveCount(0);
+
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect.poll(() => mock.connections, { timeout: 8_000 }).toBeGreaterThanOrEqual(2);
+  await expect(page.locator('.connection-status')).toHaveCount(0);
+  await expect(input).toHaveText(text);
 });
 
 test('offline permission and plan controls give feedback without changing local state', async ({ page }) => {
@@ -740,6 +769,7 @@ test('offline permission and plan controls give feedback without changing local 
   // going offline belong to this assertion.
   mock.sent.length = 0;
   mock.setOffline(true);
+  await markBrowserOffline(page);
   await mock.close();
   await expect(page.locator('.connection-status')).toBeVisible();
 
@@ -769,7 +799,8 @@ test('a fast reconnect restores unconfirmed text before the new hello clears in-
 
   mock.setOffline(false);
   await mock.close();
-  await expect(page.locator('.connection-status')).toBeVisible();
+  // A quick reconnect stays silent: no connection row during the grace window.
+  await expect(page.locator('.connection-status')).toHaveCount(0);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect.poll(() => mock.connections, { timeout: 8_000 }).toBeGreaterThanOrEqual(2);
   await expect(page.locator('.connection-status')).toHaveCount(0);
@@ -1187,7 +1218,7 @@ test('new server missing origin with all successful detail reads and no hit roll
     id === candidate.id ? { summary: candidate, items: [userRow('other-row', '别人的消息')] } : null;
 
   await reconnect(page, mock);
-  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.hm-toast')).toContainText('连接正在恢复，上一条消息尚未确认，已放回输入框');
   await expect(page.locator('.new-chat-view')).toBeVisible();
   await expect(page.locator('.composer-input')).toContainText(text);
   await expect(page.locator('.attachment-strip .image-chip:not(.uploading)')).toHaveCount(1);
@@ -1851,7 +1882,7 @@ test('an unconfirmed draft send on disconnect restores the prompt to the new-cha
   const run = await waitForRun(mock);
 
   await mock.close();
-  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.hm-toast')).toContainText('连接正在恢复，上一条消息尚未确认，已放回输入框');
   await expect(page.locator('.new-chat-view')).toBeVisible();
   await expect(page.locator('.composer-input')).toContainText(text);
   const logged = await waitForLog('delivery_disconnected');

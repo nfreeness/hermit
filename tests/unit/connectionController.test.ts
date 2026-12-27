@@ -7,6 +7,7 @@ import {
   HEARTBEAT_MS,
   HEARTBEAT_PROBE_MS,
   HELLO_TIMEOUT_MS,
+  RECOVERY_GRACE_MS,
   RESUME_PROBE_MS,
   STABLE_ONLINE_MS,
   WS_CONNECT_TIMEOUT_MS,
@@ -130,7 +131,7 @@ function createHarness(options: HarnessOptions = {}) {
       options.onMessage?.(message);
     },
     onStatus: (status, previous, reason) => events.push(`status:${previous}->${status}:${reason}`),
-    onOffline: () => events.push('offline'),
+    onOffline: (recovering) => events.push(recovering ? 'offline:recovering' : 'offline'),
     onAuthFailure: () => events.push('auth_failure'),
     onTokenRevoked: () => events.push('token_revoked'),
     onDeviceRevoked: () => events.push('device_revoked'),
@@ -518,8 +519,10 @@ test('token rotation reconnects with a refreshed desktop token, otherwise asks f
   const refreshable = createHarness({ refreshDesktopToken: () => 'fresh' });
   await bringOnline(refreshable);
   refreshable.sockets[0].serverClose(4001);
-  assert.equal(refreshable.controller.currentStatus, 'reconnecting');
+  assert.equal(refreshable.controller.currentStatus, 'recovering');
   assert.equal(refreshable.events.includes('auth_failure'), false);
+  refreshable.clock.advance(RECOVERY_GRACE_MS);
+  assert.equal(refreshable.controller.currentStatus, 'reconnecting');
 
   const locked = createHarness({ refreshDesktopToken: () => null });
   await bringOnline(locked);
@@ -539,4 +542,119 @@ test('heartbeat probes are driven by main tick and judged by matching pong', asy
   harness.clock.jump(HEARTBEAT_PROBE_MS + 1);
   harness.controller.tick(harness.clock.now);
   assert.equal(socket.closed, false);
+});
+
+test('a quick resume replaces the dead socket in recovering and returns online without reporting a disconnect', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  harness.controller.resume('visibility');
+  harness.clock.advance(RESUME_PROBE_MS);
+  assert.equal(socket.closed, true, 'unanswered probe replaces the socket');
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  assert.equal(harness.events.filter((event) => event === 'offline:recovering').length, 1);
+  assert.equal(
+    harness.events.some((event) => event.startsWith('status:online->reconnecting')),
+    false,
+  );
+  await flush();
+  const replacement = harness.sockets[1];
+  replacement.open();
+  replacement.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.currentStatus, 'online');
+  assert.equal(harness.events.includes('status:online->recovering:probe_timeout'), true);
+  assert.equal(harness.events.includes('status:recovering->online:hello'), true);
+  assert.equal(
+    harness.events.some((event) => event.startsWith('status:recovering->reconnecting')),
+    false,
+  );
+  assert.equal(harness.events.includes('offline'), false, 'the transient loss never reports a disconnect');
+});
+
+test('a socket closed while away recovers through the transient state without reconnecting status', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  socket.serverClose(1006);
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  await flush();
+  harness.clock.advance(800);
+  await flush();
+  const replacement = harness.sockets[1];
+  replacement.open();
+  replacement.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.currentStatus, 'online');
+  assert.equal(
+    harness.events.some((event) => event.startsWith('status:online->reconnecting')),
+    false,
+  );
+});
+
+test('a loss that outlives the grace window promotes to reconnecting on its own timer', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  socket.serverClose(1006);
+  await flush();
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  harness.clock.advance(RECOVERY_GRACE_MS - 1);
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  harness.clock.advance(1);
+  assert.equal(harness.controller.currentStatus, 'reconnecting');
+  assert.equal(harness.events.includes('status:recovering->reconnecting:recovery_timeout'), true);
+  assert.equal(harness.events.filter((event) => event.startsWith('offline')).length, 1);
+});
+
+test('external tick expires the recovery grace when renderer timers are frozen', async () => {
+  const harness = createHarness();
+  await bringOnline(harness);
+  harness.controller.resume('visibility');
+  harness.clock.jump(RESUME_PROBE_MS);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  harness.clock.jump(RECOVERY_GRACE_MS - 1);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  harness.clock.jump(1);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(harness.controller.currentStatus, 'reconnecting');
+});
+
+test('user actions are refused while recovering instead of pretending to send', async () => {
+  const harness = createHarness();
+  await bringOnline(harness);
+  harness.controller.resume('visibility');
+  harness.clock.advance(RESUME_PROBE_MS);
+  await flush();
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  assert.equal(harness.controller.send({ type: 'run', runId: 'r1' } as never, 'action'), false);
+  const replacement = harness.sockets[1];
+  replacement.open();
+  replacement.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.currentStatus, 'online');
+  assert.equal(harness.controller.send({ type: 'run', runId: 'r1' } as never, 'action'), true);
+  assert.equal(
+    replacement.sent.some((frame) => frame.type === 'run'),
+    true,
+  );
+});
+
+test('manual retry during recovery surfaces reconnecting immediately', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  socket.serverClose(1006);
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  harness.controller.retryNow('manual');
+  assert.equal(harness.controller.currentStatus, 'reconnecting');
+});
+
+test('dispose clears the recovery grace timer', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  socket.serverClose(1006);
+  assert.equal(harness.controller.currentStatus, 'recovering');
+  harness.controller.dispose();
+  assert.equal(harness.clock.pendingTimerCount, 0);
+  harness.clock.advance(RECOVERY_GRACE_MS * 2);
+  assert.equal(harness.controller.currentStatus, 'recovering');
 });

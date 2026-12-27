@@ -16,6 +16,10 @@ interface ResumeProbe {
   drop: boolean;
   /** The fallback socket that is allowed to deliver its hello. */
   allowedFrom: number;
+  /** Whether a connection row was ever rendered during the observed window. */
+  statusSeen: boolean;
+  /** Toast text rendered during the observed window. */
+  toasts: string[];
 }
 
 declare global {
@@ -33,8 +37,27 @@ async function installProbe(page: Page): Promise<void> {
       instances: [],
       drop: false,
       allowedFrom: Number.POSITIVE_INFINITY,
+      statusSeen: false,
+      toasts: [],
     };
     window.__resumeProbe = probe;
+    const observe = () => {
+      const scan = () => {
+        if (document.querySelector('.connection-status')) probe.statusSeen = true;
+        for (const toast of document.querySelectorAll('.hm-toast')) {
+          const text = toast.textContent ?? '';
+          if (text && !probe.toasts.includes(text)) probe.toasts.push(text);
+        }
+      };
+      scan();
+      new MutationObserver(scan).observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    };
+    if (document.documentElement) observe();
+    else document.addEventListener('DOMContentLoaded', observe, { once: true });
     window.WebSocket = class extends Original {
       constructor(...args: ConstructorParameters<typeof WebSocket>) {
         super(...args);
@@ -97,6 +120,8 @@ test('a locked-page socket is replaced as soon as the page resumes', async ({ pa
     const probe = window.__resumeProbe!;
     probe.drop = true;
     probe.allowedFrom = probe.sockets.length;
+    probe.statusSeen = false;
+    probe.toasts = [];
   });
   // Longer than RESUME_STALE_MS, so the resume path treats it as stale.
   await page.waitForTimeout(6_000);
@@ -114,4 +139,12 @@ test('a locked-page socket is replaced as soon as the page resumes', async ({ pa
       { timeout: 5_000 },
     )
     .toBe(true);
+  // The brief foreground recovery replaces the socket without ever showing
+  // the disconnect row or a disconnect toast.
+  const observed = await page.evaluate(() => ({
+    statusSeen: window.__resumeProbe!.statusSeen,
+    toasts: window.__resumeProbe!.toasts,
+  }));
+  expect(observed.statusSeen).toBe(false);
+  expect(observed.toasts).toEqual([]);
 });
