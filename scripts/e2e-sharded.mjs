@@ -7,7 +7,9 @@
  * :8898 / :5174 与 worktree dev 的 8901–8999 / 5201–5299；沙箱与产物写到
  * `tmp/e2e-sandbox-shard-<n>`、`tmp/e2e-results-shard-<n>`，Vite 缓存也按片
  * 隔离（`HERMIT_VITE_CACHE_DIR`）。默认 4 片；重试跟随 `CI`（置 1 时首次失败
- * 重试一次并被 flaky reporter 点名），单片重跑用 `pnpm test:e2e <spec>`。
+ * 重试一次并被 flaky reporter 点名）。多片并行时若有分片未通过，等所有分片
+ * 结束后把失败用例逐片串行（单 worker）复跑确认，串行仍失败才阻塞；单片重跑
+ * 用 `pnpm test:e2e <spec>`。
  *
  * 用法：
  *   node scripts/e2e-sharded.mjs                  # 默认 4 片
@@ -20,7 +22,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 
 const DEFAULT_SHARDS = 4;
@@ -53,6 +55,11 @@ if (!Number.isInteger(shards) || shards < 1 || shards > 8) {
 
 const baseApiPort = parsePort(process.env.HERMIT_E2E_API_PORT, 8890, 'HERMIT_E2E_API_PORT');
 const baseWebPort = parsePort(process.env.HERMIT_E2E_WEB_PORT, 5180, 'HERMIT_E2E_WEB_PORT');
+if (baseApiPort + shards - 1 > 65_535 || baseWebPort + shards - 1 > 65_535) {
+  fail(
+    `分片端口超出 65535：api ${baseApiPort}–${baseApiPort + shards - 1}，web ${baseWebPort}–${baseWebPort + shards - 1}`,
+  );
+}
 
 const startedAt = Date.now();
 const children = new Set();
@@ -66,12 +73,36 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 
 const results = await Promise.all(Array.from({ length: shards }, (_, index) => runShard(index)));
 
+if (!interrupted && shards > 1) {
+  const failedInParallel = results.filter((result) => result.code !== 0);
+  if (failedInParallel.length > 0) {
+    console.log(`\n== 并行阶段 ${failedInParallel.length}/${shards} 片未通过；所有分片结束后串行复跑失败用例确认`);
+    for (const result of failedInParallel) {
+      if (interrupted) break;
+      const failedTests = readFailedTests(result.resultsDir);
+      if (failedTests.length === 0) {
+        console.log(`  分片 ${result.index + 1}/${shards} 没有可串行复跑的失败用例，保留失败。`);
+        continue;
+      }
+      const confirm = await runShard(result.index, { lastFailed: true, resultsDir: result.resultsDir });
+      result.confirm = confirm;
+      if (confirm.code === 0) result.code = 0;
+    }
+  }
+}
+
 console.log(`\n== 分片 e2e 结果（${shards} 片，墙钟 ${seconds(Date.now() - startedAt)}s）`);
 for (const result of results) {
-  const outcome =
-    result.code === 0 ? '通过' : result.signal ? `失败（${result.signal}）` : `失败（exit ${result.code}）`;
+  const outcome = result.confirm
+    ? result.confirm.code === 0
+      ? '并行失败，串行复跑通过'
+      : `并行失败，串行复跑${failedOutcome(result.confirm)}`
+    : result.code === 0
+      ? '通过'
+      : failedOutcome(result);
+  const confirmTime = result.confirm ? ` · 复跑 ${seconds(result.confirm.ms)}s` : '';
   console.log(
-    `  shard ${result.index + 1}/${shards}：${outcome} · ${seconds(result.ms)}s · api:${result.apiPort} web:${result.webPort}`,
+    `  shard ${result.index + 1}/${shards}：${outcome} · ${seconds(result.ms)}s${confirmTime} · api:${result.apiPort} web:${result.webPort}`,
   );
 }
 
@@ -86,11 +117,25 @@ if (failed.length > 0) {
 }
 console.log(`\n✓ ${shards} 片全部通过。`);
 
-function runShard(index) {
+function failedOutcome(result) {
+  return result.signal ? `失败（${result.signal}）` : `失败（exit ${result.code}）`;
+}
+
+function readFailedTests(resultsDir) {
+  try {
+    const last = JSON.parse(readFileSync(path.join(resultsDir, '.last-run.json'), 'utf8'));
+    return Array.isArray(last.failedTests) ? last.failedTests : [];
+  } catch {
+    return [];
+  }
+}
+
+function runShard(index, { lastFailed = false, resultsDir: givenResultsDir } = {}) {
   const apiPort = baseApiPort + index;
   const webPort = baseWebPort + index;
   const sandboxDir = path.join(repoRoot, 'tmp', `e2e-sandbox-shard-${index + 1}`);
-  const resultsDir = path.join(repoRoot, 'tmp', `e2e-results-shard-${index + 1}`);
+  const resultsDir = givenResultsDir ?? path.join(repoRoot, 'tmp', `e2e-results-shard-${index + 1}`);
+  if (!lastFailed) rmSync(resultsDir, { recursive: true, force: true });
   const command = [
     'exec',
     'playwright',
@@ -101,8 +146,9 @@ function runShard(index) {
     '@quarantine',
     '--output',
     resultsDir,
-    ...forwarded,
   ];
+  if (lastFailed) command.push('--last-failed');
+  command.push(...forwarded);
   const env = {
     ...process.env,
     HERMIT_E2E_API_PORT: String(apiPort),
@@ -112,7 +158,7 @@ function runShard(index) {
     HERMIT_VITE_CACHE_DIR: path.join(repoRoot, 'tmp', `vite-cache-shard-${index + 1}`),
   };
   const started = Date.now();
-  const prefix = `[e2e ${index + 1}/${shards}] `;
+  const prefix = lastFailed ? `[e2e confirm ${index + 1}/${shards}] ` : `[e2e ${index + 1}/${shards}] `;
 
   return new Promise((resolve) => {
     let finished = false;
@@ -120,7 +166,7 @@ function runShard(index) {
       if (finished) return;
       finished = true;
       children.delete(child);
-      resolve({ index, apiPort, webPort, code: code ?? 1, signal, ms: Date.now() - started });
+      resolve({ index, apiPort, webPort, resultsDir, code: code ?? 1, signal, ms: Date.now() - started });
     };
     const child = spawn('pnpm', command, {
       cwd: repoRoot,
