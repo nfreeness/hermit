@@ -246,7 +246,6 @@ interface CachedRegistryFile {
 }
 
 const fileCache = new Map<string, CachedRegistryFile>();
-let lastRegistryFiles = new Set<string>();
 
 function refreshRegistryFileSync(file: string, useCache: boolean): RegistryEntry | null {
   const full = path.join(REGISTRY_DIR, file);
@@ -319,13 +318,14 @@ function readRegistryEntries(): { entries: RegistryEntry[]; ok: boolean; reason?
   for (const file of [...fileCache.keys()]) {
     if (!current.has(file)) fileCache.delete(file);
   }
-  lastRegistryFiles = current;
   return { entries, ok: true };
 }
 
 /**
- * Fresh read limited to one session's registry rows: known files are re-read
- * only when their stat changed, and newly appeared files are parsed once.
+ * Fresh read limited to one session's registry rows. Every listed file is
+ * checked through the mtime/size cache because a row file can be rewritten in
+ * place for another sessionId (same `<pid>.json` reused by a new session or a
+ * reused pid); only changed files are parsed again.
  */
 function readRegistryEntriesForSessionSync(sessionId: string): {
   entries: RegistryEntry[];
@@ -334,17 +334,11 @@ function readRegistryEntriesForSessionSync(sessionId: string): {
 } {
   const listed = listRegistryFilesSync();
   if (!listed.ok) return { entries: [], ok: false, reason: listed.reason };
-  const candidates = new Set<string>();
-  for (const file of listed.files) {
-    const cached = fileCache.get(file);
-    if (cached?.entry?.sessionId === sessionId || !lastRegistryFiles.has(file)) candidates.add(file);
-  }
-  for (const file of candidates) refreshRegistryFileSync(file, true);
+  for (const file of listed.files) refreshRegistryFileSync(file, true);
   const current = new Set(listed.files);
   for (const file of [...fileCache.keys()]) {
     if (!current.has(file)) fileCache.delete(file);
   }
-  lastRegistryFiles = current;
   const entries: RegistryEntry[] = [];
   for (const cached of fileCache.values()) {
     if (cached.entry?.sessionId === sessionId) entries.push(cached.entry);
@@ -363,25 +357,11 @@ async function readRegistryEntriesForSessionAsync(
     if (code === 'ENOENT' || code === 'ENOTDIR') return { entries: [], ok: true };
     return { entries: [], ok: false, reason: error instanceof Error ? error.message : String(error) };
   }
-  const candidates = new Set<string>();
-  for (const file of files) {
-    const cached = fileCache.get(file);
-    if (sessionId === undefined) {
-      if (!cached) candidates.add(file);
-      else {
-        // Full async refresh still checks changed files.
-        candidates.add(file);
-      }
-    } else if (cached?.entry?.sessionId === sessionId || !lastRegistryFiles.has(file)) {
-      candidates.add(file);
-    }
-  }
-  await Promise.all([...candidates].map((file) => refreshRegistryFileAsync(file)));
+  await Promise.all(files.map((file) => refreshRegistryFileAsync(file)));
   const current = new Set(files);
   for (const file of [...fileCache.keys()]) {
     if (!current.has(file)) fileCache.delete(file);
   }
-  lastRegistryFiles = current;
   const entries: RegistryEntry[] = [];
   for (const cached of fileCache.values()) {
     if (!cached.entry) continue;
