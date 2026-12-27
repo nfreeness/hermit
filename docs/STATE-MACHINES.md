@@ -234,6 +234,7 @@
 
 - 连接记录：`visible`（前后台）、`viewingSessionId`、`lastSeen`；心跳超时丢连接。可见连接沿用 `CONNECTION_TIMEOUT_MS`（70s）严格超时；隐藏连接给 `HIDDEN_CONNECTION_TIMEOUT_MS`（5 分钟，单点常量）有界宽限，宽限内不因节流被踢，到期仍 `dropClient('timeout')`；隐藏/可见的 viewer、watch、coverage 与未读判定仍只看 `visible`，不加宽限。tick 超时写 `ws_timeout`（`visible`、`idleMs`、`limitMs`）。
 - 可见且正在看某会话的窗口决定 turn_end 是否产生未读；半死 socket 超过 `CONNECTION_TIMEOUT_MS` 不算 viewer。
+- 信号拆分：`sessions_changed.ids` 非空当且仅当该会话 transcript 内容变化；列表/运行态/标题覆盖/registry 心跳/配置/可见性变化广播 `ids: []`，只刷列表与动态状态，不触发内容窗口重建；`notifySessionsChanged(ids, { reparse: false })` 不把 id 当作内容变化，hub 只有非空 ids 才 `pushWatchedTails`。reconcile 无实际变化不广播、不重推 `session_tail_skip`（记 `reconcile_skipped`），内容失效记 `reconcile_content_invalidated`；layout 只有语义变化才通知。`session_tail_skip` 是能力/模式信号，有已加载窗口时不替换窗口、不请求、不改滚动。
 - 回合结束/读侧刷新时序：`turn_end` 结算时钟、写用时记录并触发 `onSessionChanged` 的定点重解析，同时在内存登记 15s 补解析窗口（文件签名基线；仅 `markUnread=true` 的 `finishEditGate` 登记，失败/回滚的编辑 gate 不登记）。watcher flush 按事件绝对路径比较当前签名：变化即定点 reparse 并走既有 200ms 防抖/300ms 合批广播 `sessions_changed`，与未读抑制及外部 tracker 解耦；`running` 会话（如 queued follow-up 立即启动）每窗口至多一次补解析且不推进后续流式基线，窗口过期后未使用的机会可由下一次 flush 补做一次。无新增轮询/定时器，窗口外或事件丢失由后续 `turn_end` 与 60s 对账兜底。
 - 设备撤销：先关闭该设备所有 socket，再中止其发起的运行、删除其排队消息；其他设备保留。
 - 配对码：`none | live | consumed/expired/locked`；一次性、5 分钟、10 次错误上限、按来源限流；公开入口还需要 QR 里的 secret。流程是 `verify(consume=false) → addDevice → consume`。
@@ -298,11 +299,11 @@
 ### 14.1 阅读位置恢复（`viewState` / `loadToTarget`）
 
 - **状态**：无记录（跟随最新行）→ 有记录（`restoreRef = saved`，落位中）→ 加载中（`restoreLoading`，store 侧单飞 `historyFlight`）→ 已落位（落位成功后释放临时 `olderAnchor`）或停止提示（`restorePrompt = { sessionId, reason: 'budget' | 'failed' }`）；会话切换或取消回到无活动恢复。位置记录是每会话内存行锚点，只在真实读者移动后更新。
-- **进入**：会话挂载读取 `viewState`。无记录置 `pendingBottom + stick`；有记录清 `pendingBottom/stick` 并递增 `restoreToken`。切会话时浏览器可能把沿用自上一会话的 `scrollTop` 钳到新窗口的 floor；切换 effect 以提交后的实际 `scrollTop` 作为 `ackTop`，该钳制不算读者移动，也不覆盖已保存位置。落位在若干帧内重试；锚点已在窗口内时直接按偏移对齐并释放临时锚点。锚点不在窗口且未尝试过、`hasMoreBefore` 为真时进入加载：捕获当前视口为 TTL 120s 的临时 `olderAnchor`，调用 `loadToTarget`（单飞、开始时取消普通 older/prefetch 并重置其状态）。
+- **进入**：会话挂载先读内存 `viewState`，缺失时异步读 IndexedDB `session-views` 锚点（当前会话受保护，DB_VERSION 9）；无记录置 `pendingBottom + stick`；有记录清 `pendingBottom/stick` 并递增 `restoreToken`。切回时若内存无窗口但 IDB 有 history 缓存，先画 tail 再用 `mergeTailWindowResult` 把更新 tail 合到缓存旧页上，命中可锚定现有范围直接恢复。切会话时浏览器可能把沿用自上一会话的 `scrollTop` 钳到新窗口的 floor；切换 effect 以提交后的实际 `scrollTop` 作为 `ackTop`，该钳制不算读者移动，也不覆盖已保存位置。落位在若干帧内重试；锚点已在窗口内时直接按偏移对齐并释放临时锚点。锚点不在窗口且未尝试过、`hasMoreBefore` 为真时进入加载：捕获当前视口为 TTL 120s 的临时 `olderAnchor`，调用 `loadToTarget`（单飞、开始时取消普通 older/prefetch 并重置其状态）。
 - **加载结果**：`found` → 释放 `restoreLoading`、递增 `restoreTick` 重跑落位；`budget`/`failed` → 清 `restoreRef/restoreTriedRef`、保留 `sessionView` 与当前窗口、`keepOlderAnchor` 并设置非阻塞提示；提示的「继续加载」清提示并重新置 `restoreRef`（新 token、从当前游标继续，预算重新计）；`exhausted` → `finishRestoreGone` 清 `sessionView`、置跟随并贴底；`cancelled` 只释放门控。
 - **取消**：读者真实滚动（`movedByReader`，不含布局钳制）、发送、回底、切会话（`reader`/`session`）立即清提示与恢复状态、释放临时锚点并中止 `loadToTarget` 丢弃在途页；切会话不把旧锚点应用到新会话。恢复门控期间暂停普通 `evaluateOlder`/静默预取，提示存在时也不自动重发。
 - **窗口替换并发**：保留前缀的 `merged` tail 帧不递增 `windowEpoch`、不清恢复、不重置预算，下一页读取最新游标；`reloadDetail`/`loadFull` 或其他 tail 帧导致的整窗替换同理，只有可证明的分支切换（元数据完整且 `turns` 不含基窗最后回合）、`reset` 或 `historyTruncated` 才 `cancelLoadToTarget('reset')`，其结果按 `exhausted` 清记录回底；同分支、partial 或缺 `turns` 的替换保留恢复，在途旧页按新窗口游标重取或直接在新窗口找到锚点（旧页计入页预算；搜索跳转等显式目的地仍按 destinations 规则接管视口）。
-- **日志**：每个尝试 token 最多一次 `session_restore_stopped`（`reason`、`pages`、`rows`、`budgetPages`、`budgetRows`），不记锚点文本或消息内容。
+- **日志**：每个尝试 token 最多一次 `session_restore_stopped`（`reason`、`pages`、`rows`、`budgetPages`、`budgetRows`）与降级时 `session_restore_degraded`（同一字段），不记锚点文本或消息内容；内容合并失败有限缺口记 `session_content_gap`（`reason`、`result` 保留旧窗口），不记正文。
 
 ### 14.2 会话大纲与导航跳转（`outline` / `loadAround` / `MessageNav`）
 
@@ -312,7 +313,8 @@
 - **跳转阶段**：目标行已在窗口直接 `jumpToItem`（平滑锚定到所属回合头）；否则按大纲索引与窗口边界判上下方：
   - 上方：捕获临时 `olderAnchor` 并调 `loadToTarget`（共享单次 6 页/1200 行预算，不超 `WINDOW_ROWS`）。`found` 落位（`jumpToItem` 开始时释放临时锚点）；`budget` 且本页仍新增行时保留窗口与锚点、显示「继续加载到该消息」，重试开新预算继续；预算无进展（无新增行或窗口余量不足）转 `around`；`failed` 保留窗口与锚点、显示「无法跳转到该消息」可重试；`found` 落位前被取消或 `cancelled` 转入 settle 后释放锚点；`superseded` 不触碰新跳转持有的锚点；`exhausted` 先释放临时锚点再清保存视图、置跟随贴底并提示（避免后续布局补偿把视口拉回跳转前位置）。
   - 下方或回退：`loadAround` 单飞调 `api.sessionPage(around=<itemId>, limit/maxBytes=现有页预算)`，成功整窗替换 transcript/`detailRef`/`memoryRef` 并清旧游标与 `olderAnchor`（窗口 ≤`WINDOW_ROWS`，遵守 `hasMoreBefore && !before` 不写缓存，绝不写 `tail-segments`），再挂目的地落位；`reset` 不改变窗口，调 `invalidateOutline` 重取大纲并显示「该消息已不存在」；`failed` 不改变窗口并显示「无法跳转到该消息」可重试；超过窗口行数的响应按失败处理。
-- **取消与并发**：新点击取代旧跳转（旧请求 abort、旧结果忽略），在途请求按会话/请求序号/大纲代次校验，切会话丢弃不串会话。加载期间读者滚轮/触摸/翻页键、发送或切回过取消当前跳转并恢复自由滚动；任务落定后释放手势监听。所有阶段不置 `openState=failed`、不清已显示内容。
+- **满窗滑动与恢复**：`WINDOW_ROWS=2000` 内，跟随尾部时裁最老端；离开尾部向上翻到满窗时窗口向更早方向滑动，`slideOlderWindow` 只裁掉距读者至少一屏的最新端行并保持锚点/scrollTop，记录客户端局部 `forwardBoundary`（不新增协议 cursor）。向下回到边界时 `loadForward` 单飞调用现有 `api.sessionPage({around: boundary})`，`mergeForwardPage` 追加页行并对称裁最老端，仍 ≤`WINDOW_ROWS`；回底、切会话、回到底部按钮、显式重载与 tail 整窗替换取消/清边界。旧端仍可经 `before` 重新加载。
+- **取消与并发**：新点击取代旧跳转（旧请求 abort、旧结果忽略），在途请求按会话/请求序号/大纲代次校验，切会话丢弃不串会话；位置驱动的更早加载靠近顶部一次一页、prepend 保锚点，离开阈值自然停，切会话/回底/读者接管取消，失败停可重试；`loadForward` 也随切会话/回底/显式重载取消。加载期间读者滚轮/触摸/翻页键、发送或切回过取消当前跳转并恢复自由滚动；任务落定后释放手势监听。所有阶段不置 `openState=failed`、不清已显示内容。
 - **日志**：每次跳转结束按 `sessionId|reason|pages|rows|usedAround` 去重记 `outline_jump_stopped` info（`reason` 为 `found`/`exhausted`/`budget`/`failed`/`cancelled`/`reset`，`pages`/`rows` 为本次加载量，`usedAround` 表示是否走整窗替换），不记目标文本、预览或会话内容。服务端大纲读取失败记 `outline_read_failed` warn（`sessionId`/`code`）。
 
 ## 15. Web 连接生命周期（`connectionController`）
