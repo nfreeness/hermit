@@ -532,7 +532,7 @@ function currentBranch(workdir) {
 }
 
 function mainPushDenial() {
-  return '直接推 main 会绕过合并门禁。用 `pnpm merge:main`：它先推分支并对分支跑 CI，绿了才 ff 合并进 main。';
+  return '直接推 main 会绕过合并门禁。本地合并用 `pnpm merge:local`（按改动范围本地跑检查后 ff）；同步远端或发版用 `pnpm merge:main`（推分支跑 CI，绿了才 ff 并推 main）。';
 }
 
 // ---------- PreToolUse: 提交门禁 ----------

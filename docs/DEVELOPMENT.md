@@ -30,7 +30,7 @@ pnpm dev:fast           # 只起 server watch + vite，不拉桌面窗口
 
 `pnpm dev` / `pnpm dev:fast` 启动前会检查 `node_modules` 与 `pnpm-lock.yaml` 是否一致、各工作区的 `workspace:*` 依赖是否已链接；拉取新增 workspace 依赖的提交后不重新安装会被直接拦下，按提示跑 `pnpm install --frozen-lockfile`。
 
-pnpm perf:gate          # 提交后在本机跑与 PR CI 同一组性能门禁（需干净 checkout）
+pnpm perf:gate          # 提交后在本机跑与 PR CI 同一组性能门禁（需干净 checkout；merge:local 用 PERF_GATE_BASE_REF=main）
 pnpm perf:build         # 观察构建（性能门禁前置）
 pnpm perf:renderer --enforce --mode ci
 pnpm perf:ledger --check --mode ci --out tmp/perf-ledger-ci.json
@@ -74,6 +74,7 @@ node --import ./tests/unit/lingui-setup.mjs --test tests/unit/<file>.test.ts   #
 pnpm test:server        # server 内的 *.test.ts
 pnpm typecheck:tests    # tests/ 的类型检查（单测与 e2e 不在子包 tsconfig 里）
 pnpm test:e2e           # e2e；自带隔离的 server :8898 + Vite :5174
+pnpm test:e2e:sharded   # 阻塞档全量 e2e 分片并行（默认 4 片，每片独立端口/沙箱/产物目录）
 pnpm perf:entry-bytes   # 构建后测量 web 入口/关键 chunk 字节（基线见 tests/perf/perf-entry-baseline.json）
 ```
 
@@ -83,38 +84,48 @@ pnpm perf:entry-bytes   # 构建后测量 web 入口/关键 chunk 字节（基�
 - `server/src/**/*.test.ts`：与实现同目录，覆盖鉴权/Origin、进程登记与回收、run 路由、后台任务、会话分页、增量解析、未读状态与 presence、设置写入等；W3 另覆盖后台 worker 车道与取消/队列上限（`costs/worker-lane.test.ts`）、app-state 合批/锁内判定/失败回滚/双进程并发（`state/app-state.test.ts`）、费用 SQLite 页缓存与查询计划（`costs/store/read-budget.test.ts`）、异步命令队列（`process/command-runner.test.ts`）、文件/Git/扩展缓存失效（`http/files-async.test.ts`、`http/git.test.ts`、`extensions/cache.test.ts`、`claude/extension-version.test.ts`、`claude/extensions-provider-cache.test.ts`）以及终端 256KB ring/outbound 背压（`terminal/output-ring.test.ts`、`terminal/outbound-queue.test.ts`、`terminal/terminal-backpressure.test.ts`）；W4 覆盖 `/ws` outbound 队列/合并/硬上限/超大有界分片与共享预算（`ws/outbound.test.ts`）、慢连接两阶段 4003/1013 与 `run_resync` 分块流控/缓冲/恢复及经解析器的消息端到端（`ws/hub-resync.test.ts`、`ws/parse-client-message.test.ts`）、分片暂存/共享预算/commit/supersede/error flush（`ws/hub-large-frame.test.ts`）、`hello`/`run_snapshot` 回放预算（`ws/hub-snapshot.test.ts`）、真实 WebSocket 溢出重连恢复与默认 4 MiB 上限下超大 `hello` 的有界发送/旧客户端兼容/3 并发 `resync_busy`（`ws/hub-resync-ws.test.ts`）、真实 WebSocket 超大单帧与 >64 MiB 聚合帧分片重组/重连不循环（`ws/hub-large-frame-ws.test.ts`）、RunManager 帧回放预算/多 run 分摊/`startRunResync` 完整回归（`agent/run-snapshot-wire.test.ts`）、run spool 溢写/压缩/上限/写失败/孤立清理/边界 seq/待写字节记账/分块写/worker 崩溃重建与故障期关闭删除/恢复清扫/同 id 复用（`agent/run-spool.test.ts`）、队列 shutdown 落盘（`agent/run-manager.test.ts`）以及 RunManager 溢写 resync/draft 与跨 EVENT_LIMIT/受控终止/清理（`agent/run-manager-spool.test.ts`）。费用冷启动/增量/查询基准用 `pnpm -C server costs:bench --tier smoke`；W4 的 `sessions_changed` 窗口放大与 delta 合并基准结论见 [PERF.md](PERF.md)。
 - `tests/e2e/`：Playwright；默认自带隔离的 server + Vite，不需要先跑 `pnpm dev`。`tests/e2e/transcript-virtual.spec.ts` 通过拦截会话详情造 >80 行的合成转录，覆盖转录行 DOM 虚拟化的窗口/overscan/行高/锚定/折叠/查找/导航/跨行复制/手机端；`tests/e2e/ws-resync.spec.ts` 用 `routeWebSocket` 改写截断 `hello`/`run_snapshot` 并应答 `run_resync`，覆盖连接不重连、「+」保持可用、只请求当前查看会话 run、并发上限 2、切换会话与双窗口各自同步、commit 后 items 显示及分片重组/非法分片丢弃；`tests/e2e/diagnostics-log.spec.ts` 验证页面 `console.error` 上报后可通过 `/api/diagnostics/logs?source=client&level=warn` 查到带同一 per-tab `clientId` 的记录；其余会话/滚动/折叠/搜索/移动端 spec 作为两套 shell 的回归。
 
-e2e 默认在 `tmp/e2e-sandbox` 里起一套隔离环境：server 用 `:8898`，Vite 用 `:5174`（`strictPort`，端口被占直接失败而不是漂移），每次运行前清空。Hermit 自己的配置、状态、附件、令牌和会话语料都在沙箱内。会话不是从本机复制的：`tests/e2e/corpus.ts` 生成一份确定性语料（项目、compact 边界、目标已达成、子代理、长消息、分页长会话、超尾窗口的分页时间线等），`CLAUDE_CONFIG_DIR` 指向它；`tests/e2e/codex-corpus.ts` 生成一份 Codex rollout（一个已完成回合、一次已回答的 `request_user_input`），`CODEX_HOME` 指向沙箱。所以干净检出和 CI 跑的断言与开发者本机完全一致，也不会读写 `~/.claude` 或 `~/.codex`。项目列表与置顶/归档状态同样由生成器写入。偏好（详细程度、外观、快捷键、上次权限模式等）**不复制**，从默认值开始——用例改偏好只影响沙箱。语言、外观、详细程度、通知、数字键目标是设备级：用例用 `page.addInitScript` 在页面启动前写设备 store（`tests/e2e/display.ts`），Playwright 每个 test 一个新 context，所以设备状态天然隔离，不需要服务端 PATCH 恢复。跑完可以直接删 `tmp/e2e-sandbox`；沙箱目录必须位于仓库 `tmp/` 下，指到别处（比如 `~/.hermit-ai`）会直接拒绝启动。
+e2e 默认在 `tmp/e2e-sandbox` 里起一套隔离环境：server 用 `:8898`，Vite 用 `:5174`（`strictPort`，端口被占直接失败而不是漂移），每次运行前清空；分片运行时每片使用独立端口（从 :8890 / :5180 起依次递增，避开单跑 e2e 的 :8898 / :5174 与 worktree dev 的 8901–8999 / 5201–5299）和目录（`tmp/e2e-sandbox-shard-<n>`、`tmp/e2e-results-shard-<n>`（含该片的 `flaky.txt`），Vite 缓存也在 `tmp/vite-cache-shard-<n>`），`HERMIT_E2E_SHARDS` 改片数，`HERMIT_E2E_API_PORT` / `HERMIT_E2E_WEB_PORT` 改起始端口。沙箱路径由 `HERMIT_E2E_SANDBOX_DIR` 覆盖，仍必须位于仓库 `tmp/` 下。Hermit 自己的配置、状态、附件、令牌和会话语料都在沙箱内。会话不是从本机复制的：`tests/e2e/corpus.ts` 生成一份确定性语料（项目、compact 边界、目标已达成、子代理、长消息、分页长会话、超尾窗口的分页时间线等），`CLAUDE_CONFIG_DIR` 指向它；`tests/e2e/codex-corpus.ts` 生成一份 Codex rollout（一个已完成回合、一次已回答的 `request_user_input`），`CODEX_HOME` 指向沙箱。所以干净检出和 CI 跑的断言与开发者本机完全一致，也不会读写 `~/.claude` 或 `~/.codex`。项目列表与置顶/归档状态同样由生成器写入。偏好（详细程度、外观、快捷键、上次权限模式等）**不复制**，从默认值开始——用例改偏好只影响沙箱。语言、外观、详细程度、通知、数字键目标是设备级：用例用 `page.addInitScript` 在页面启动前写设备 store（`tests/e2e/display.ts`），Playwright 每个 test 一个新 context，所以设备状态天然隔离，不需要服务端 PATCH 恢复。跑完可以直接删 `tmp/e2e-sandbox`；沙箱目录必须位于仓库 `tmp/` 下，指到别处（比如 `~/.hermit-ai`）会直接拒绝启动。
 
 想对已经在跑的实例跑测试时，设置 `HERMIT_URL`（例如 `HERMIT_URL=http://127.0.0.1:5173 pnpm test:e2e`，指向 `pnpm dev` 的 Vite），此时不再启动沙箱，也不再生成语料。令牌优先用 `HERMIT_E2E_TOKEN`，否则按端口从 `~/.hermit-ai-dev/token` / `~/.hermit-ai/token` 里找。注意这条路径会让用例直接写该实例的偏好，用例也会按该实例的真实会话查找目标，缺少某种形状时会 `test.skip`。
 
 语料要改形状时，改 `tests/e2e/corpus.ts` 并同步本节的语料说明；固定会话 id 是 spec 的契约，新增形状优先加会话，不要改已有 id 的语义。用例不应退回「读本机碰运气」：需要新形状就在语料里造，`test.skip` 只作为生成器缺数据的兜底，CI 上应保持 0 skip。
 
-全量 e2e 约 13–15 分钟。只调一条用例时不要推 PR 等全量，推到没有 PR 的临时分支后手动指定 spec：
+全量 e2e 单进程串行约 13–15 分钟（空闲机器）；阻塞档（排除 `@quarantine`）默认分 4 片并行，空闲约 4–5 分钟，机器有其他重负载时可能到 10 分钟以上且时序用例会抖动（合并门禁用与 CI 相同的一次重试，单跑仍不重试）：
 
 ```bash
-gh workflow run CI --ref <branch> -f spec=tests/e2e/scroll-position.spec.ts
+pnpm test:e2e:sharded
+pnpm test:e2e:sharded --shards 2
+pnpm test:e2e tests/e2e/scroll-position.spec.ts   # 只调一条用例：独立沙箱直接跑
 ```
 
-`spec` 非空时 verify 跳过，只跑指定文件，job 名为 `e2e (single spec)`，不会被当成 PR 必需的 `e2e` 检查；一轮约 2–3 分钟。确认后再跑合并门禁（见下）或推 PR。
+分片各起一套 server/Vite/Chromium，必须单独占用端口；不要和 `pnpm dev` 或其他分片跑撞同一组端口，脚本拒绝带 `HERMIT_URL` 运行。需要在 GitHub 托管 runner 上复核单 spec 时仍可 `gh workflow run CI --ref <branch> -f spec=tests/e2e/scroll-position.spec.ts`（`spec` 非空时 verify 跳过，job 名为 `e2e (single spec)`，不受 PR 必需检查影响）。
 
-e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，本地和 CI 用同一构建）、`timezoneId: 'UTC'`、`deviceScaleFactor: 1`、`reducedMotion: 'reduce'`。reduced motion 会把 `--motion-fast/base/enter` 归零、把跳转改成瞬时写入，动画窗口不再参与断言；专门验证平滑滚动分支的用例自己切到 `no-preference`。本地预检直接 `pnpm test:e2e`（不重试，比 CI 更严格）；要连重试行为一起复现 CI 才用 `CI=1 pnpm test:e2e`。
+e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，本地和 CI 用同一构建）、`timezoneId: 'UTC'`、`deviceScaleFactor: 1`、`reducedMotion: 'reduce'`。reduced motion 会把 `--motion-fast/base/enter` 归零、把跳转改成瞬时写入，动画窗口不再参与断言；专门验证平滑滚动分支的用例自己切到 `no-preference`。本地预检直接 `pnpm test:e2e`（不重试，比 CI 更严格）；要连重试行为一起复现 CI 才用 `CI=1 pnpm test:e2e`（合并门禁的分片 e2e 置 `CI=1`，与 CI 同档）。
 
-分支合并进 main 前跑一次合并门禁，不需要 PR：
+日常合并到本地 main 走本地门禁，不推远端：
+
+```bash
+pnpm merge:local
+```
+
+前置：当前 checkout 在该分支、工作区干净、分支已 rebase 到 main（main 是分支祖先）、提交信息符合 `type(scope): 描述` 且不含 merge commit。门禁按 `git diff main...HEAD` 用 `scripts/ci-scope.mjs` 分类，在本机依次跑与 CI 相同的对应项：
+
+- 只有 `docs/**`、`*.md`：`pnpm check` 与 `pnpm check:docs`
+- 只改 `server/**`：加 `check:css`、`deadcode`、`typecheck`、单测、server 测试与性能门禁（不跑普通 web 构建、发布剥离检查与 e2e；性能门禁内部自带观察构建与采样）
+- 改 `web/**`、`packages/protocol/**` 或运行时/根配置：加 i18n catalog 校验、web 构建、发布构建剥离检查、性能门禁与分片全量 e2e（与 CI 同档：首次失败重试一次并由 flaky reporter 点名）
+- 根配置、锁文件、CI、scripts、认不出的路径：全量
+
+默认全量，只有能明确归类的改动才缩小范围；`--force` 只给远端 dispatch 调试用。性能门禁以本地 main 为基准（`PERF_GATE_BASE_REF=main`），排在分片 e2e 之前串行执行，避免 Chromium 余热影响采样。全绿后才 ff 合并进本地 main，不推送远端。耗时随改动范围和本机负载：文档几秒；只改 server 约 5–7 分钟（主要是类型/测试与性能门禁）；改 web 约 15 分钟起（含构建、性能门禁和分片 e2e；空闲机器上 e2e 约 4–5 分钟，本机并发重负载时整体可到 20 分钟以上）。本地门禁与性能门禁共用本机资源：运行期间不要同时跑其他 e2e、构建或测试；机器负载高时性能和时序用例会波动，先等重负载结束再重跑。`--dry-run` 只打印将执行的检查与写操作。合并前会检查线性历史与提交信息格式，不符合直接拒绝。
+
+同步远端或发版走远端门禁：
 
 ```bash
 pnpm merge:main
 ```
 
-门禁把分支推上去，CI 按 `git diff origin/main...HEAD` 选择验证范围：
+它把分支推上去，对分支跑远端 CI（verify 矩阵 + 托管 macOS e2e + 自托管 perf-gate），绿了才 ff 合并并推 main；`--skip-ci` 用于已在本地跑过全量的情况。托管 macOS 机器池会排队甚至因容量取消，日常合并不要走这条路。main 不在每次 push 时重复跑 CI：ff 合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量（`main-full` 与 `flake-watch`），兜住分层漏检和绕过门禁的直接推送。
 
-- 只有 `docs/**`、`*.md`：只跑 `pnpm check` 与 `pnpm check:docs`
-- 只改 `server/**`：check、typecheck、单测、server 测试，不跑 e2e
-- 改 `web/**`、`packages/protocol/**`：加 web 构建、i18n catalog 检查和全量 e2e
-- 根配置、锁文件、CI、scripts、认不出的路径：全量
-
-默认全量，只有能明确归类的改动才缩小范围；`--force` 只给手动 dispatch 调试用。耗时大致是：文档约 3 分钟，只改 server 约 4 分钟，改 web 约 14 分钟（其中全量 e2e 约 13 分钟）。main 不在每次 push 时重复跑 CI：ff 合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送。合并前会检查分支内没有 merge commit，且提交信息符合 `type(scope): 描述`；不符合直接拒绝。`--dry-run` 只打印写操作，`--skip-ci` 用于已在本地跑过全量的情况。
-
-不直接推 main：合并走 `pnpm merge:main`，它在推分支前检查线性历史与提交信息格式，CI 通过后才 ff 合并。
+不直接推 main：直接 push main 会被 verify-gate 拦截，两个合并入口都会先检查线性历史与提交信息格式。
 
 布局相关的失败先按环境时序判断：本地通过不代表修好。可先用 CDP `Emulation.setCPUThrottlingRate` 节流 4–6 倍并 `--repeat-each` 在本机尝试复现；复现不了就以 CI 慢机为准。断言阅读位置时比较视口顶部那一行，不要比较 `scrollTop`——上方占位行晚测量会改变滚动偏移，而阅读位置不变。
 

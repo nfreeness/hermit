@@ -11,6 +11,9 @@ const apiPort = process.env.HERMIT_API_PORT || '8787';
 const api = `127.0.0.1:${apiPort}`;
 
 export default defineConfig({
+  // Sharded e2e starts one Vite per shard; each gets its own dependency cache
+  // so concurrent optimization does not overwrite the others' files.
+  cacheDir: process.env.HERMIT_VITE_CACHE_DIR || undefined,
   define: {
     // Only the perf gate builds enable the renderer observer; release builds
     // fold it to `false` so the instrumentation and global are dropped.

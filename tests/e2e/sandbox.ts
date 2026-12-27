@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
@@ -22,5 +23,18 @@ export const E2E_WEB_PORT = Number(process.env.HERMIT_E2E_WEB_PORT) || 5174;
 export const E2E_API_URL = `http://127.0.0.1:${E2E_API_PORT}`;
 export const E2E_WEB_URL = `http://127.0.0.1:${E2E_WEB_PORT}`;
 
-/** Config, state, attachments and the token live here; wiped on every run. */
-export const E2E_SANDBOX_DIR = fileURLToPath(new URL('../../tmp/e2e-sandbox', import.meta.url));
+/**
+ * Config, state, attachments and the token live here; wiped on every run.
+ *
+ * The env override gives each shard (or worktree) its own sandbox. Like the
+ * server wrapper, only paths under the repo `tmp/` are accepted: this
+ * directory is wiped, and a typo must not point it at real data.
+ */
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/+$/, '');
+const sandboxRoot = path.join(repoRoot, 'tmp');
+export const E2E_SANDBOX_DIR = path.resolve(
+  process.env.HERMIT_E2E_SANDBOX_DIR || path.join(sandboxRoot, 'e2e-sandbox'),
+);
+if (!E2E_SANDBOX_DIR.startsWith(sandboxRoot + path.sep)) {
+  throw new Error(`e2e sandbox must live under ${sandboxRoot}: ${E2E_SANDBOX_DIR}`);
+}

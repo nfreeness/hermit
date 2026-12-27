@@ -9,7 +9,7 @@
 - 全量：`pnpm verify`（格式 + 文档链接 + CSS 未引用 + 死代码 + 类型 + 单测 + server 测试 + web 构建）
 - 常用：`pnpm check`、`pnpm check:docs`、`pnpm test:unit`、`pnpm test:server`；单包检查用 `pnpm -C <pkg> typecheck`。
 - 单文件单测与 e2e 见 `docs/DEVELOPMENT.md` §3；i18n 命令见「文案与多语言」。
-- 合并进 main：`pnpm merge:main`（按改动范围对分支跑 CI，绿了才 ff 合并；走 PR 时以必需检查为准）。
+- 合并进 main：日常用 `pnpm merge:local`（按改动范围本地跑检查，绿了才 ff 合并进本地 main）；同步远端或发版用 `pnpm merge:main`（推分支跑 CI，绿了才 ff 合并并推 main；走 PR 时以必需检查为准）。
 - 改了 CSS 必须 `pnpm build`。
 
 ## 优先级
@@ -66,7 +66,7 @@
 3. 「提交」只做提交：看清改动范围、按逻辑拆分、写 `type(scope): 中文描述`；不改代码、不补验证，合并、推送、修问题只在明确要求时做。改动没有验证证据时在汇报里写明「未验证」。
 4. 同一次提交更新受影响文档，归属见「文档」。
 
-`scripts/verify-gate.mjs` 仅作本地 Stop 提醒（Claude Code 由 `.claude/settings.json` 调用，其他 agent 可走 `--host generic`）：检查代码改动后是否运行过验证，`docs/` 与 `tmp/` 不在范围；不做 shell / Git 命令静态拦截。合并门禁 `pnpm merge:main` 检查线性提交和提交信息格式。
+`scripts/verify-gate.mjs` 仅作本地 Stop 提醒（Claude Code 由 `.claude/settings.json` 调用，其他 agent 可走 `--host generic`）：检查代码改动后是否运行过验证，`docs/` 与 `tmp/` 不在范围；不做 shell / Git 命令静态拦截。合并门禁 `pnpm merge:local` / `pnpm merge:main` 检查线性提交和提交信息格式。
 
 ## UI
 
