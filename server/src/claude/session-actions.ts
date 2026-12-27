@@ -16,6 +16,7 @@ import {
 import { deleteSessionState, getSessionState, setSessionBackend } from '../state/app-state.js';
 import { invalidateSession, resolveForkPoint } from './store.js';
 import { suppressAutoUnread } from './unread-guard.js';
+import { forgetSessionFile, requestSessionProbe } from '../read-model/session-index.js';
 
 interface SessionMutationResult {
   ok: true;
@@ -100,6 +101,9 @@ export async function renameSessionAction(
     await renameSession(sessionId, trimmed, { dir: summary.projectPath });
   }
   invalidateSession(sessionId);
+  // Write-through index update: rename rewrites the same file; refresh its
+  // stat now instead of waiting for the watcher (which still delivers the row).
+  void requestSessionProbe(sessionId, backend, { reason: 'rename', throttle: false }).catch(() => undefined);
   return { ok: true, sessionId, projectPath: summary.projectPath, title: trimmed, backend };
 }
 
@@ -214,6 +218,9 @@ export async function forkSessionAction(
     await setSessionBackend(newSessionId, backend);
   }
   invalidateSession(newSessionId);
+  // Write-through index update: the fork's new transcript is indexed right
+  // away; the watcher remains a backstop, not the only trigger.
+  void requestSessionProbe(newSessionId, backend, { reason: 'fork', throttle: false }).catch(() => undefined);
   let warning: 'binding_write_failed' | undefined;
   if (sourceBinding) {
     try {
@@ -308,6 +315,9 @@ export async function deleteSessionAction(
     await deleteSession(sessionId, { dir: projectPath });
   }
   invalidateSession(sessionId);
+  // Write-through removal: do not return the deleted path from synchronous
+  // lookups while watcher/unlink events are still in flight.
+  forgetSessionFile(sessionId, backend);
   await deleteSessionState(sessionId);
   try {
     prompts.deleteBinding(sessionId);

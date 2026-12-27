@@ -108,6 +108,9 @@ interface IndexJob {
   /** User-visible open: jump queued background jobs in the same slot. */
   priority?: boolean;
   tier?: JobTier;
+  /** Worker-side read-model task (full-tree scan/rollout parse) instead of a transcript parse. */
+  task?: string;
+  threadId?: string;
 }
 
 type PoolJob = CostJob | CostQueryJob | IndexJob | TailJob;
@@ -549,6 +552,16 @@ class WorkerLane {
       });
       return;
     }
+    if (job.task) {
+      worker.postMessage({
+        id: entry.id,
+        kind: 'index',
+        task: job.task,
+        threadId: job.threadId,
+        file: job.file,
+      });
+      return;
+    }
     worker.postMessage({
       id: entry.id,
       kind: 'index',
@@ -722,7 +735,7 @@ class WorkerLane {
     this.noteActiveDone(entry);
     this.active.delete(worker);
     const jobStats = message.stats;
-    if (jobStats) {
+    if (jobStats && !(entry.job.kind === 'index' && entry.job.task)) {
       // Bounded tail reads have their own projection metrics; `index.count`
       // tracks full summary/text parse jobs only (background-parse-baseline).
       if (!(entry.job.kind === 'index' && entry.job.boundedTail === true)) {
@@ -1014,6 +1027,24 @@ export function indexInPool(job: {
     profile,
     ...(job.priority !== undefined ? { priority: job.priority } : {}),
     ...(job.tier ? { tier: job.tier } : {}),
+  });
+}
+
+/** Run one worker-side read-model task (full-tree scan, rollout parse). */
+export function runReadModelTaskInPool<T>(
+  task: string,
+  payload: { threadId?: string; file?: string } = {},
+  tier: JobTier = 'foreground',
+): Promise<T> {
+  return indexLane.submit<T>({
+    kind: 'index',
+    file: payload.file ?? '',
+    sessionId: `task:${task}:${payload.threadId ?? ''}`,
+    collectText: false,
+    profile: LEGACY_INDEX_PROFILE,
+    task,
+    threadId: payload.threadId,
+    tier,
   });
 }
 

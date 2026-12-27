@@ -10,7 +10,8 @@ import { renderSessionReferenceContext } from '@hermit/protocol/session-referenc
 import { projectIdFor } from '../../claude/project-id.js';
 import { replaceSnapshot, resetSnapshot } from '../../read-model/model.js';
 import { codexRead } from './transcript.js';
-import { codexTranscriptFile, rootReadable, scanCodex } from './scan.js';
+import { codexTranscriptFile, rootReadable, scanCodex as rawScanCodex } from './scan.js';
+import { __seedSessionIndexForTests, applyTranscriptScan } from '../../read-model/session-index.js';
 import { parseRolloutFileName } from './io.js';
 import { parseCodexForIndex, parseCodexIndexOutcome } from './parse.js';
 import { foldRollout, readCodexRollout } from './view.js';
@@ -36,11 +37,36 @@ const T2 = '2026-01-02T03:04:07.000Z';
 const T3 = '2026-01-02T03:04:08.000Z';
 const T8 = '2026-01-02T03:04:13.000Z';
 
+function scanCodex() {
+  const scan = rawScanCodex();
+  applyTranscriptScan({
+    source: 'write-through',
+    silent: true,
+    result: {
+      files: scan.files.map((entry) => ({ ...entry, backend: 'codex' as const })),
+      candidates: scan.candidates.map((entry) => ({ ...entry, backend: 'codex' as const })),
+      unreadableDirs: scan.unreadableDirs,
+      readableBackends: scan.readable ? ['codex'] : [],
+    },
+  });
+  return scan;
+}
+
+function seedCodexFile(id: string, file: string): void {
+  try {
+    const info = fs.statSync(file);
+    __seedSessionIndexForTests([{ backend: 'codex', id, file, mtimeMs: info.mtimeMs, size: info.size }]);
+  } catch {
+    /* the test removed the file */
+  }
+}
+
 function writeRollout(lines: unknown[], id = randomUUID()): { file: string; id: string } {
   const day = path.join(process.env.CODEX_HOME as string, 'sessions', '2026', '01', '02');
   fs.mkdirSync(day, { recursive: true });
   const file = path.join(day, `rollout-2026-01-02T03-04-05-${id}.jsonl`);
   fs.writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`);
+  seedCodexFile(id, file);
   return { file, id };
 }
 
@@ -55,6 +81,7 @@ function writeReplacement(threadId: string, fileId: string, lines: unknown[], mt
   const file = path.join(day, `rollout-2026-01-02T03-04-05-${threadId}_${fileId}.jsonl`);
   fs.writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`);
   fs.utimesSync(file, mtime, mtime);
+  seedCodexFile(threadId, file);
   return file;
 }
 

@@ -337,7 +337,8 @@ function conversationIdOf(state: RolloutCostState, ref: SourceFileRef): string {
   const threadId = state.sessionId ?? ref.conversationId ?? '';
   if (!state.parentThreadId) return threadId;
   if (!threadId) return state.parentThreadId;
-  state.rootThreadId ??= codexSubagents.ownerOf?.(threadId, ref.path) ?? state.parentThreadId;
+  state.rootThreadId ??=
+    codexSubagents.ownerOf?.(threadId, ref.path, { allowSyncLookup: true }) ?? state.parentThreadId;
   return state.rootThreadId;
 }
 

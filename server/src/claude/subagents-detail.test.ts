@@ -14,6 +14,7 @@ process.env.CLAUDE_CONFIG_DIR = configDir;
 const { getSubagent } = await import('./subagents.js');
 // Transcript files resolve through the harness registry, as at server boot.
 await import('./backend.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -33,6 +34,7 @@ function row(sessionId: string, value: Record<string, unknown>): string {
 const sessionFile = path.join(projectDir, `${SESSION}.jsonl`);
 const subagentsDir = path.join(projectDir, SESSION, 'subagents');
 fs.mkdirSync(subagentsDir, { recursive: true });
+__seedSessionIndexForTests([{ backend: 'claude-code', id: SESSION, file: sessionFile }]);
 
 test('getSubagent returns the agent transcript turns', () => {
   const agentId = 'agent_detail';

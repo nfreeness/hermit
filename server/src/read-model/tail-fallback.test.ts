@@ -82,6 +82,7 @@ function removeStoreFiles(): void {
 }
 
 test.after(async () => {
+  model.__setLayoutBuildHookForTests(null);
   await shutdownReadModel();
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -1456,6 +1457,7 @@ test('a bounded projection failure does not trigger a full-parse fallback', asyn
         units: [],
       },
     ]);
+    await model.ensureLayoutReady();
     const before = readModelTailDiagnostics().metrics;
     const outcome = await ensureModelTail(id, { background: true });
     assert.equal(outcome.status, 'unavailable');
@@ -1545,6 +1547,51 @@ test('transcript file lookup uses the read-model snapshot without rescanning pro
     mutableFs.readdirSync = originalReaddir;
     syncBuiltinESMExports();
   }
+});
+
+test('cold start keeps persisted units and tails fail-closed until the first layout resolves', async () => {
+  await freshCorpus();
+  writeConfig();
+  const id = 'tail-layout-gate';
+  transcript(id, 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail(id);
+  await __flushReadModelPersistForTests();
+  const unitsBefore = getSnapshot().sessions.get(id)?.units?.length ?? 0;
+  const tailBefore = getSnapshot().sessions.get(id)?.tail?.staticBytes ?? 0;
+  assert.ok(unitsBefore > 0);
+  assert.ok(tailBefore > 0);
+  await shutdownReadModel();
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  model.__setLayoutBuildHookForTests(() => gate);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitFor(() => Boolean(getSnapshot().sessions.get(id)), 10_000);
+  // Before the first layout is authoritative external authorization is
+  // fail-closed and loaded search/tail data stays untouched.
+  assert.equal(model.layoutStatus(), 'not_ready');
+  assert.equal(model.knownProjectPaths().size, 0);
+  const during = getSnapshot().sessions.get(id);
+  assert.equal(during?.units?.length, unitsBefore);
+  assert.equal(during?.tail?.staticBytes, tailBefore);
+  assert.equal(
+    [...model.searchableSessions()].some((session) => session.id === id),
+    true,
+  );
+
+  release();
+  model.__setLayoutBuildHookForTests(null);
+  await waitReady();
+  assert.equal(model.layoutStatus(), 'ready');
+  assert.equal(model.knownProjectPaths().has(projectPath), true);
+  const after = getSnapshot().sessions.get(id);
+  assert.equal(after?.units?.length, unitsBefore);
+  assert.equal(after?.tail?.staticBytes, tailBefore);
+  await shutdownReadModel();
 });
 
 test('T13: an active priority worker failure skips without index fallback', async () => {

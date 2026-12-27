@@ -21,6 +21,7 @@ const {
   turnByToolUse,
 } = await import('./turn-review.js');
 await import('./backend.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(() => {
   clearSubagentChangeCache();
@@ -32,6 +33,7 @@ const CWD = '/private/tmp/hermit-turn-review';
 const parentFile = path.join(projectDir, `${SESSION}.jsonl`);
 const subagentsDir = path.join(projectDir, SESSION, 'subagents');
 fs.mkdirSync(subagentsDir, { recursive: true });
+__seedSessionIndexForTests([{ backend: 'claude-code', id: SESSION, file: parentFile }]);
 
 function line(value: Record<string, unknown>): string {
   return `${JSON.stringify({ sessionId: SESSION, cwd: CWD, isSidechain: true, isMeta: false, ...value })}\n`;

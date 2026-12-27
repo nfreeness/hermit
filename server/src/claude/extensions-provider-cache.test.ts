@@ -28,8 +28,12 @@ fs.writeFileSync(
 
 const { claudeExtensionProvider } = await import('./extensions-provider.js');
 const { invalidateExtensionCache } = await import('../extensions/cache.js');
+const { ensureLayoutReady } = await import('../read-model/model.js');
 
-test.beforeEach(() => invalidateExtensionCache());
+test.beforeEach(async () => {
+  invalidateExtensionCache();
+  await ensureLayoutReady();
+});
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 function writeJson(file: string, value: unknown): void {

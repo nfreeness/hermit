@@ -10,10 +10,20 @@ import {
   type AppConfig,
 } from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
-import { findTranscriptFile } from '../agent/registry.js';
+import {
+  currentIndexedFile,
+  noteSessionRecord,
+  requestSessionProbe,
+  seedSessionIndexRecords,
+} from './session-index.js';
 import { canonicalPath, canonicalPathAsync, directoryExists } from '../claude/fsutil.js';
 import { projectIdFor } from '../claude/project-id.js';
-import { createProjectResolver, createProjectResolverAsync } from '../claude/project-merge.js';
+import {
+  createProjectResolver,
+  createProjectResolverAsync,
+  createProjectResolverFromResolved,
+} from '../claude/project-merge.js';
+import { createLogger } from '../logging/index.js';
 import { worktrees } from '../claude/worktree-root.js';
 import { resolveVisibleProjects } from '../claude/project-visibility.js';
 import { clearAllTitleOverrides } from './title-overrides.js';
@@ -177,6 +187,8 @@ function removeFromPathIndex(scope: string, id: string, projectPath: string): bo
 
 /* ------------------------------ layout cache ------------------------------- */
 
+const logger = createLogger({}, 'read-model');
+
 const DEFAULT_LAYOUT_TTL_MS = 30_000;
 const LAYOUT_CACHE_BUDGET_BYTES = 1_000_000;
 const BASE_ORDER_CACHE_BUDGET_BYTES = 4_000_000;
@@ -195,6 +207,9 @@ interface LayoutEntry {
   mergedSourceCount?: number;
 }
 
+type LayoutStatus = 'ready' | 'rebuilding' | 'not_ready';
+type ProjectPathClass = 'visible' | 'hidden' | 'pending';
+
 interface LayoutState {
   scope: string;
   version: string;
@@ -204,6 +219,17 @@ interface LayoutState {
   knownPaths: Set<string>;
   /** Raw project path → canonical group key for this scope. */
   pathGroup: Map<string, string>;
+  /** Raw spelling → canonical path, learned from async fs during the last build. */
+  canonicalByRaw: Map<string, string>;
+  /** Canonical path → worktree root, learned from async fs during the last build. */
+  rootByCanonical: Map<string, string>;
+  /** Canonical path → merged group key. */
+  groupByCanonical: Map<string, string>;
+  hiddenPaths: Set<string>;
+  visibleGroups: Set<string>;
+  hiddenGroups: Set<string>;
+  /** A provisional view built synchronously from already-resolved paths. */
+  provisional?: boolean;
   bytes: number;
 }
 
@@ -250,7 +276,7 @@ function configSignatureOf(config: AppConfig): string {
 }
 
 function layoutBytes(layout: Omit<LayoutState, 'bytes'>): number {
-  let bytes = 256 + layout.knownPaths.size * 48;
+  let bytes = 256 + layout.knownPaths.size * 48 + layout.hiddenPaths.size * 48;
   for (const [raw, group] of layout.pathGroup) bytes += raw.length * 2 + group.length * 2 + 64;
   for (const entry of layout.entries) {
     bytes += 200 + entry.path.length * 2 + entry.name.length * 2;
@@ -291,6 +317,15 @@ function clearLayoutTtlTimer(): void {
   layoutTtlTimer = null;
 }
 
+function layoutTtlTick(): void {
+  layoutTtlTimer = null;
+  const now = Date.now();
+  for (const [scope, layout] of [...layoutByScope]) {
+    if (now - layout.builtAt >= layoutTtlMs) void scheduleLayoutRebuild(scope);
+  }
+  scheduleLayoutTtlTimer();
+}
+
 /** Reset the TTL timer to the earliest cached layout expiry. */
 function scheduleLayoutTtlTimer(): void {
   clearLayoutTtlTimer();
@@ -301,14 +336,7 @@ function scheduleLayoutTtlTimer(): void {
   }
   if (!Number.isFinite(earliest)) return;
   const delay = Math.max(0, earliest - Date.now());
-  layoutTtlTimer = setTimeout(() => {
-    layoutTtlTimer = null;
-    const now = Date.now();
-    for (const [scope, layout] of [...layoutByScope]) {
-      if (now - layout.builtAt >= layoutTtlMs) void scheduleLayoutRebuild(scope);
-    }
-    scheduleLayoutTtlTimer();
-  }, delay);
+  layoutTtlTimer = setTimeout(layoutTtlTick, delay);
   layoutTtlTimer.unref?.();
 }
 
@@ -323,58 +351,6 @@ function sameKnownPaths(a: Set<string>, b: Set<string>): boolean {
   return true;
 }
 
-/**
- * Re-read the config signature outside the authorization hot path. Called by
- * visibility refreshes (metadata notifications, config watcher); a changed
- * config file bumps the layout config revision without rebuilding on
- * unchanged pin/unread/state notifications.
- */
-export function refreshLayoutConfig(): void {
-  syncConfigCommit();
-  const config = loadConfig();
-  const signature = configSignatureOf(config);
-  if (signature !== lastConfigSignature) {
-    lastConfigSignature = signature;
-    layoutConfigRevision += 1;
-    // Config edits are explicit and rare: drop the stale layout so visibility
-    // changes apply immediately instead of waiting for an async rebuild.
-    invalidateLayoutCaches();
-  }
-}
-
-/**
- * Drop the cached layout/statistics. Config edits bump `configRevision`;
- * Pass 1 and reconcile re-resolve candidate worktrees and advance
- * `worktreeEpoch` before the next build.
- */
-export function invalidateLayout(reason: 'config' | 'worktree' | 'pass1' = 'config'): void {
-  syncConfigCommit();
-  if (reason === 'config') {
-    layoutConfigRevision += 1;
-  } else {
-    worktreeEpoch += 1;
-    worktrees.clear();
-  }
-  // Keep the previous layout as a stale-while-revalidate snapshot: readers
-  // keep their cached authorization while the next layout is rebuilt off the
-  // request path. A cold cache still builds synchronously on first use.
-}
-
-function freshWorktreeCandidates(rawPaths: Iterable<string>, config: AppConfig): void {
-  const candidates = new Set<string>();
-  for (const project of config.projects) candidates.add(project.path);
-  for (const value of normalizeHiddenProjects(config.hiddenProjects)) candidates.add(value);
-  for (const merge of config.projectMerges ?? []) {
-    candidates.add(merge.from);
-    candidates.add(merge.to);
-  }
-  for (const value of rawPaths) candidates.add(value);
-  for (const raw of candidates) {
-    // Refresh the worktree resolver with what is on disk now.
-    worktrees.rootOfFresh(raw);
-  }
-}
-
 function samePathGroup(a: Map<string, string>, b: Map<string, string>): boolean {
   if (a.size !== b.size) return false;
   for (const [key, value] of a) {
@@ -383,42 +359,82 @@ function samePathGroup(a: Map<string, string>, b: Map<string, string>): boolean 
   return true;
 }
 
-function buildLayout(scope: string, config: AppConfig): LayoutState {
-  const configSignature = configSignatureOf(config);
-  lastConfigSignature = configSignature;
-  syncConfigCommit();
-  // Lock the version before probing: a build only reads the current epoch.
-  // Advancing it here would invalidate every other scope's cached layout on
-  // each alternating call and turn the authorization hot path into a rebuild.
-  const version = getLayoutVersion();
+function commitLayout(
+  scope: string,
+  layout: LayoutState,
+  previous: LayoutState | undefined,
+  countBuild: boolean,
+): void {
+  layoutByScope.set(scope, layout);
+  if (!previous || !samePathGroup(previous.pathGroup, layout.pathGroup)) {
+    groupStatsByScope.delete(scope);
+  }
+  trimLayoutCache();
+  if (countBuild) layoutBuilds += 1;
+  scheduleLayoutTtlTimer();
+}
 
+function notifyLayoutChanged(scope: string, previous: LayoutState | undefined, layout: LayoutState): void {
+  if (previous && !previousChanged(previous, layout)) return;
+  if (!layoutRebuildListener) return;
+  try {
+    layoutRebuildListener(scope);
+  } catch (error) {
+    console.warn('[read-model] 布局重建回调失败', error);
+  }
+}
+
+function discoveredRawPathsFor(scope: string): string[] {
   const pathStats = pathIndexes.get(scope) ?? new Map<string, PathStat>();
-  const discoveredRawPaths = [...pathStats.entries()]
+  return [...pathStats.entries()]
     .sort((a, b) => (b[1].latestAt ?? '').localeCompare(a[1].latestAt ?? ''))
     .map(([rawPath]) => rawPath);
-  freshWorktreeCandidates(discoveredRawPaths, config);
+}
 
-  const canonicalCache = new Map<string, string>();
-  const canonical = (target: string): string => {
-    let value = canonicalCache.get(target);
-    if (value === undefined) {
-      value = canonicalPath(target);
-      canonicalCache.set(target, value);
-    }
-    return value;
-  };
+function layoutCandidatePaths(discoveredRawPaths: string[], config: AppConfig): Set<string> {
+  const candidates = new Set<string>();
+  for (const project of config.projects) candidates.add(project.path);
+  for (const value of normalizeHiddenProjects(config.hiddenProjects)) candidates.add(value);
+  for (const merge of config.projectMerges ?? []) {
+    candidates.add(merge.from);
+    candidates.add(merge.to);
+  }
+  for (const value of discoveredRawPaths) candidates.add(value);
+  return candidates;
+}
+
+interface AssembleInput {
+  scope: string;
+  config: AppConfig;
+  version: string;
+  configSignature: string;
+  discoveredRawPaths: string[];
+  canonicalByRaw: Map<string, string>;
+  rootByCanonical: Map<string, string>;
+  provisional: boolean;
+}
+
+function assembleLayout(input: AssembleInput): LayoutState {
+  const { scope, config, version, configSignature, discoveredRawPaths, canonicalByRaw, rootByCanonical } = input;
+  const canonical = (raw: string): string | null => canonicalByRaw.get(raw) ?? null;
+  const rootOf = (canonicalValue: string): string => rootByCanonical.get(canonicalValue) ?? canonicalValue;
 
   // Linked worktrees are folded into their main checkout before manual merges
   // are applied, so the sidebar and the cost summary group them the same way.
   // The session's real cwd is unchanged; only the project key is.
-  const groups = createProjectResolver(config.projectMerges, worktrees);
-  const groupOf = (value: string): string => groups.groupOfCanonical(value);
+  const groups = createProjectResolverFromResolved(
+    config.projectMerges,
+    (raw) => canonical(raw),
+    (canonicalValue) => rootByCanonical.get(canonicalValue) ?? null,
+  );
+  const groupOf = (canonicalValue: string): string => groups.groupOfCanonical(canonicalValue);
 
   const claimedByCanonical = new Map<string, { project: (typeof config.projects)[number]; secondary: boolean }>();
   for (const project of config.projects) {
     const canonicalPathValue = canonical(project.path);
+    if (!canonicalPathValue) continue;
     const key = groupOf(canonicalPathValue);
-    const worktree = worktrees.rootOfCanonical(canonicalPathValue) !== canonicalPathValue;
+    const worktree = rootOf(canonicalPathValue) !== canonicalPathValue;
     // A merge source's own claim must not name the target either.
     const source = groups.sourceCanonicals.has(canonicalPathValue) && key !== canonicalPathValue;
     const secondary = worktree || source;
@@ -445,17 +461,19 @@ function buildLayout(scope: string, config: AppConfig): LayoutState {
   };
   for (const project of config.projects) {
     const canonicalPathValue = canonical(project.path);
+    if (!canonicalPathValue) continue;
     addSpelling(spellingsByCanonical, canonicalPathValue, project.path);
     addSpelling(spellingsByGroup, groupOf(canonicalPathValue), project.path);
   }
   for (const rawPath of discoveredRawPaths) {
     const canonicalPathValue = canonical(rawPath);
+    if (!canonicalPathValue) continue;
     const key = groupOf(canonicalPathValue);
     if (!discoveredByCanonical.has(key)) {
       // A merge target or worktree displays the group root, not whichever
       // source session happened to be scanned first; other spellings keep
       // their original form.
-      const root = worktrees.rootOfCanonical(canonicalPathValue);
+      const root = rootOf(canonicalPathValue);
       discoveredByCanonical.set(key, groups.spellingOfCanonical(key) ?? (root === canonicalPathValue ? rawPath : root));
     }
     // Keep every spelling, not just the first: a client matches sessions by
@@ -467,7 +485,8 @@ function buildLayout(scope: string, config: AppConfig): LayoutState {
   const hidden = new Set<string>();
   for (const raw of normalizeHiddenProjects(config.hiddenProjects)) {
     const canonicalPathValue = canonical(raw);
-    const root = worktrees.rootOfCanonical(canonicalPathValue);
+    if (!canonicalPathValue) continue;
+    const root = rootOf(canonicalPathValue);
     // Removing a worktree must not remove the main checkout. A merge source is
     // already hidden by the merge itself.
     if (root !== canonicalPathValue || groups.sourceCanonicals.has(root)) continue;
@@ -538,7 +557,37 @@ function buildLayout(scope: string, config: AppConfig): LayoutState {
   const pathGroup = new Map<string, string>();
   for (const rawPath of discoveredRawPaths) {
     const canonicalPathValue = canonical(rawPath);
+    if (!canonicalPathValue) continue;
     pathGroup.set(rawPath, groupOf(canonicalPathValue));
+  }
+
+  const allCanonicals = new Set<string>(canonicalByRaw.values());
+  for (const root of rootByCanonical.values()) allCanonicals.add(root);
+  for (const canonicalValue of rootByCanonical.keys()) allCanonicals.add(canonicalValue);
+  for (const target of groups.targetCanonicals) allCanonicals.add(target);
+  for (const source of groups.sourceCanonicals) allCanonicals.add(source);
+  const groupByCanonical = new Map<string, string>();
+  for (const canonicalValue of allCanonicals) {
+    groupByCanonical.set(canonicalValue, groupOf(canonicalValue));
+  }
+  const visibleGroups = new Set<string>(groupByCanonical.values());
+  for (const key of visible) visibleGroups.add(key);
+  for (const key of [...visibleGroups]) {
+    if (!visible.has(key)) visibleGroups.delete(key);
+  }
+  const hiddenGroups = new Set<string>();
+  const hiddenPaths = new Set<string>();
+  for (const [raw, canonicalValue] of canonicalByRaw) {
+    const group = groupByCanonical.get(canonicalValue) ?? groupOf(canonicalValue);
+    if (visibleGroups.has(group)) continue;
+    hiddenGroups.add(group);
+    hiddenPaths.add(raw);
+    hiddenPaths.add(canonicalValue);
+    hiddenPaths.add(rootOf(canonicalValue));
+    hiddenPaths.add(group);
+  }
+  for (const group of groupByCanonical.values()) {
+    if (!visibleGroups.has(group)) hiddenGroups.add(group);
   }
 
   const layout: LayoutState = {
@@ -549,20 +598,148 @@ function buildLayout(scope: string, config: AppConfig): LayoutState {
     entries,
     knownPaths,
     pathGroup,
+    canonicalByRaw: new Map(canonicalByRaw),
+    rootByCanonical: new Map(rootByCanonical),
+    groupByCanonical,
+    hiddenPaths,
+    visibleGroups,
+    hiddenGroups,
+    ...(input.provisional ? { provisional: true } : {}),
     bytes: 0,
   };
   layout.bytes = layoutBytes(layout);
-  const previous = layoutByScope.get(scope);
-  layoutByScope.set(scope, layout);
-  // A TTL rebuild keeps the version string, so a changed worktree grouping
-  // must drop this scope's statistics instead of leaving the old pathGroup.
-  if (!previous || !samePathGroup(previous.pathGroup, layout.pathGroup)) {
-    groupStatsByScope.delete(scope);
-  }
-  trimLayoutCache();
-  layoutBuilds += 1;
-  scheduleLayoutTtlTimer();
   return layout;
+}
+
+let layoutBuildHookForTests: ((scope: string) => void | Promise<void>) | null = null;
+
+/** Test hook: delay or fail a layout build to exercise cold-start/rebuild semantics. */
+export function __setLayoutBuildHookForTests(hook: ((scope: string) => void | Promise<void>) | null): void {
+  layoutBuildHookForTests = hook;
+}
+
+async function buildLayoutAsync(
+  scope: string,
+  config: AppConfig,
+  version: string,
+  configSignature: string,
+): Promise<LayoutState> {
+  if (layoutBuildHookForTests) await layoutBuildHookForTests(scope);
+  const discoveredRawPaths = discoveredRawPathsFor(scope);
+  const candidates = layoutCandidatePaths(discoveredRawPaths, config);
+  // Refresh the worktree resolver with what is on disk now, all through async
+  // fs. The sync resolver calls in assembleLayout then only read memory.
+  await Promise.all([...candidates].map((raw) => worktrees.rootOfFreshAsync(raw)));
+  const canonicalByRaw = new Map<string, string>();
+  await Promise.all(
+    [...candidates].map(async (raw) => {
+      canonicalByRaw.set(raw, await canonicalPathAsync(raw));
+    }),
+  );
+  const canonicals = [...new Set(canonicalByRaw.values())];
+  const rootByCanonical = new Map<string, string>();
+  const roots = await Promise.all(
+    canonicals.map(async (canonicalValue) => {
+      const root = await worktrees.rootOfCanonicalAsync(canonicalValue);
+      rootByCanonical.set(canonicalValue, root);
+      return root;
+    }),
+  );
+  const extra = [...new Set(roots)].filter((root) => !rootByCanonical.has(root));
+  if (extra.length > 0) {
+    await Promise.all(
+      extra.map(async (root) => {
+        rootByCanonical.set(root, await worktrees.rootOfCanonicalAsync(root));
+      }),
+    );
+  }
+  return assembleLayout({
+    scope,
+    config,
+    version,
+    configSignature,
+    discoveredRawPaths,
+    canonicalByRaw,
+    rootByCanonical,
+    provisional: false,
+  });
+}
+
+/**
+ * Synchronous provisional view after an explicit config change: apply the new
+ * visibility/merge/hidden rules to paths we have already canonicalized and
+ * resolved. Unknown new paths stay unresolved (pending, fail-closed) until the
+ * async rebuild finishes.
+ */
+function provisionalLayout(
+  scope: string,
+  cached: LayoutState,
+  config: AppConfig,
+  version: string,
+  configSignature: string,
+): LayoutState {
+  const canonicalByRaw = new Map(cached.canonicalByRaw);
+  const rootByCanonical = new Map(cached.rootByCanonical);
+  const discoveredRawPaths = discoveredRawPathsFor(scope);
+  return assembleLayout({
+    scope,
+    config,
+    version,
+    configSignature,
+    discoveredRawPaths,
+    canonicalByRaw,
+    rootByCanonical,
+    provisional: true,
+  });
+}
+
+function applyProvisionalConfig(config: AppConfig, signature: string): void {
+  const version = getLayoutVersion();
+  for (const [scope, cached] of [...layoutByScope]) {
+    if (cached.configSignature === signature && !cached.provisional) continue;
+    const layout = provisionalLayout(scope, cached, config, version, signature);
+    commitLayout(scope, layout, cached, false);
+    void scheduleLayoutRebuild(scope);
+  }
+}
+
+/**
+ * Re-read the config signature outside the authorization hot path. Called by
+ * visibility refreshes (metadata notifications, config watcher); a changed
+ * config file bumps the layout config revision and applies a provisional view
+ * immediately, then rebuilds off the request path.
+ */
+export function refreshLayoutConfig(): void {
+  syncConfigCommit();
+  const config = loadConfig();
+  const signature = configSignatureOf(config);
+  if (signature !== lastConfigSignature) {
+    lastConfigSignature = signature;
+    layoutConfigRevision += 1;
+    applyProvisionalConfig(config, signature);
+  }
+}
+
+/**
+ * Drop the cached layout/statistics. Config edits bump `configRevision` and
+ * apply a provisional view; Pass 1 and reconcile re-resolve candidate
+ * worktrees and advance `worktreeEpoch` before the next async build.
+ */
+export function invalidateLayout(reason: 'config' | 'worktree' | 'pass1' = 'config'): void {
+  syncConfigCommit();
+  if (reason === 'config') {
+    layoutConfigRevision += 1;
+    const config = loadConfig();
+    const signature = configSignatureOf(config);
+    lastConfigSignature = signature;
+    applyProvisionalConfig(config, signature);
+  } else {
+    worktreeEpoch += 1;
+    worktrees.clear();
+  }
+  // Keep the previous layout as a stale-while-revalidate snapshot: readers
+  // keep their cached authorization while the next layout is rebuilt off the
+  // request path.
 }
 
 function layoutNeedsRebuild(
@@ -571,6 +748,7 @@ function layoutNeedsRebuild(
   now: number,
 ): boolean {
   if (!cached) return true;
+  if (cached.provisional) return true;
   const version = `${layoutConfigRevision}:${discoveryRevision}:${worktreeEpoch}`;
   if (cached.version !== version) return true;
   if (options.checkConfig && cached.configSignature !== options.signature) return true;
@@ -588,6 +766,26 @@ function currentConfigSignature(config: AppConfig): string {
   return signature;
 }
 
+function notReadyLayout(scope: string, version: string, configSignature: string): LayoutState {
+  return {
+    scope,
+    version,
+    configSignature,
+    builtAt: Date.now(),
+    entries: [],
+    knownPaths: new Set(),
+    pathGroup: new Map(),
+    canonicalByRaw: new Map(),
+    rootByCanonical: new Map(),
+    groupByCanonical: new Map(),
+    hiddenPaths: new Set(),
+    visibleGroups: new Set(),
+    hiddenGroups: new Set(),
+    provisional: true,
+    bytes: 0,
+  };
+}
+
 /**
  * Async single-flight layout rebuild. The previous layout stays readable until
  * the rebuild swaps it in; failures keep the previous snapshot and are retried
@@ -597,6 +795,7 @@ function previousChanged(previous: LayoutState, layout: LayoutState): boolean {
   return (
     previous.version !== layout.version ||
     previous.configSignature !== layout.configSignature ||
+    Boolean(previous.provisional) !== Boolean(layout.provisional) ||
     !sameKnownPaths(previous.knownPaths, layout.knownPaths) ||
     !samePathGroup(previous.pathGroup, layout.pathGroup)
   );
@@ -606,37 +805,51 @@ function scheduleLayoutRebuild(scope: string): Promise<LayoutState | null> {
   const existing = pendingLayoutRebuilds.get(scope);
   if (existing) return existing;
   let promise: Promise<LayoutState | null>;
+  let retry = false;
   const generation = layoutGeneration;
+  const startedAt = Date.now();
+  const run = async (): Promise<LayoutState | null> => {
+    const config = loadConfig();
+    const signature = currentConfigSignature(config);
+    const cached = layoutByScope.get(scope);
+    if (!layoutNeedsRebuild(cached, { checkConfig: true, signature }, Date.now())) {
+      return cached ?? null;
+    }
+    const version = getLayoutVersion();
+    const layout = await buildLayoutAsync(scope, config, version, signature);
+    if (generation !== layoutGeneration) {
+      return layoutByScope.get(scope) ?? null;
+    }
+    if (layout.version !== getLayoutVersion() || layout.configSignature !== currentConfigSignature(loadConfig())) {
+      // Config/version moved while building; discard and rebuild once more.
+      retry = true;
+      return layoutByScope.get(scope) ?? null;
+    }
+    const previous = layoutByScope.get(scope);
+    commitLayout(scope, layout, previous, true);
+    layoutRebuilds += 1;
+    notifyLayoutChanged(scope, previous, layout);
+    return layout;
+  };
   promise = Promise.resolve()
-    .then(() => {
-      if (generation !== layoutGeneration) return null;
-      const config = loadConfig();
-      const signature = currentConfigSignature(config);
-      const cached = layoutByScope.get(scope);
-      if (!layoutNeedsRebuild(cached, { checkConfig: true, signature }, Date.now())) {
-        return cached ?? null;
-      }
-      const previous = cached;
-      const layout = buildLayout(scope, config);
-      layoutRebuilds += 1;
-      const changed = !previous || previousChanged(previous, layout);
-      if (changed && layoutRebuildListener) {
-        try {
-          layoutRebuildListener(scope);
-        } catch (error) {
-          console.warn('[read-model] 布局重建回调失败', error);
-        }
-      }
-      return layout;
-    })
+    .then(run)
     .catch((error: unknown) => {
       layoutRebuildFailures += 1;
+      const reason = (error as NodeJS.ErrnoException)?.code ?? 'build failed';
+      logger.warn('layout_rebuild_failed', {
+        phase: 'build',
+        scope,
+        result: 'failed',
+        reason,
+        durationMs: Date.now() - startedAt,
+      });
       console.warn('[read-model] 布局重建失败，保留上一份快照', error);
       return layoutByScope.get(scope) ?? null;
     })
     .finally(() => {
       if (pendingLayoutRebuilds.get(scope) === promise) pendingLayoutRebuilds.delete(scope);
       scheduleLayoutTtlTimer();
+      if (retry && generation === layoutGeneration) void scheduleLayoutRebuild(scope);
     });
   pendingLayoutRebuilds.set(scope, promise);
   return promise;
@@ -645,28 +858,18 @@ function scheduleLayoutRebuild(scope: string): Promise<LayoutState | null> {
 function ensureLayout(scope: string, options: { checkConfig?: boolean; config?: AppConfig } = {}): LayoutState {
   syncConfigCommit();
   const now = Date.now();
-  let signature: string | undefined;
   if (options.checkConfig) {
     const config = options.config ?? loadConfig();
-    signature = currentConfigSignature(config);
-    const cached = layoutByScope.get(scope);
+    const signature = currentConfigSignature(config);
+    let cached = layoutByScope.get(scope);
     if (cached && cached.configSignature !== signature) {
-      // Explicit config changes still rebuild inline so visibility and hidden
-      // rules take effect on the same read; discovery/worktree/TTL staleness
-      // stays stale-while-revalidate.
-      layoutRebuilds += 1;
-      const layout = buildLayout(scope, config);
-      const changed = previousChanged(cached, layout);
-      if (changed && layoutRebuildListener) {
-        try {
-          layoutRebuildListener(scope);
-        } catch (error) {
-          console.warn('[read-model] 布局重建回调失败', error);
-        }
-      }
-      return layout;
+      // Explicit config changes apply immediately through the provisional view;
+      // canonicalization/worktree work still rebuilds asynchronously.
+      const layout = provisionalLayout(scope, cached, config, getLayoutVersion(), signature);
+      commitLayout(scope, layout, cached, false);
+      cached = layout;
     }
-    if (!layoutNeedsRebuild(cached, { checkConfig: true, signature }, now) && cached) {
+    if (cached && !layoutNeedsRebuild(cached, { checkConfig: true, signature }, now)) {
       touchLayout(scope, cached);
       return cached;
     }
@@ -674,7 +877,8 @@ function ensureLayout(scope: string, options: { checkConfig?: boolean; config?: 
       void scheduleLayoutRebuild(scope);
       return cached;
     }
-    return buildLayout(scope, config);
+    void scheduleLayoutRebuild(scope);
+    return notReadyLayout(scope, getLayoutVersion(), signature);
   }
   const cached = layoutByScope.get(scope);
   if (cached && !layoutNeedsRebuild(cached, { checkConfig: false }, now)) {
@@ -685,7 +889,65 @@ function ensureLayout(scope: string, options: { checkConfig?: boolean; config?: 
     void scheduleLayoutRebuild(scope);
     return cached;
   }
-  return buildLayout(scope, loadConfig());
+  const config = loadConfig();
+  const signature = currentConfigSignature(config);
+  void scheduleLayoutRebuild(scope);
+  return notReadyLayout(scope, getLayoutVersion(), signature);
+}
+
+/** Current layout state for explicit readiness checks; pending work is fail-closed. */
+export function layoutStatus(scope = '*'): LayoutStatus {
+  const layout = layoutByScope.get(scope);
+  if (!layout) return 'not_ready';
+  if (pendingLayoutRebuilds.has(scope) || layout.provisional) return 'rebuilding';
+  const now = Date.now();
+  const version = getLayoutVersion();
+  if (layout.version !== version) return 'rebuilding';
+  if (layoutTtlMs <= 0) return 'rebuilding';
+  if (Number.isFinite(layoutTtlMs) && now - layout.builtAt > layoutTtlMs) return 'rebuilding';
+  const config = loadConfig();
+  if (layout.configSignature !== configSignatureOf(config)) return 'rebuilding';
+  return 'ready';
+}
+
+/**
+ * Classify a raw project path against the cached layout:
+ * - visible: covered by a visible project/group spelling (authorization set)
+ * - hidden: resolved to a group/rule that is deliberately not visible
+ * - pending: unknown/unresolved while the layout is cold/provisional (keep data)
+ */
+export function classifyProjectPath(rawPath: string, scope = '*'): ProjectPathClass {
+  const layout = layoutByScope.get(scope);
+  if (!layout) return 'pending';
+  if (layout.knownPaths.has(rawPath)) return 'visible';
+  if (layout.hiddenPaths.has(rawPath)) return 'hidden';
+  const resolved = layout.canonicalByRaw.get(rawPath) ?? rawPath;
+  if (layout.knownPaths.has(resolved)) return 'visible';
+  if (layout.hiddenPaths.has(resolved)) return 'hidden';
+  const canonicalValue = layout.canonicalByRaw.get(rawPath) ?? null;
+  const keys = new Set<string>([resolved, rawPath]);
+  if (canonicalValue) {
+    keys.add(canonicalValue);
+    const root = layout.rootByCanonical.get(canonicalValue);
+    if (root) keys.add(root);
+  }
+  for (const key of keys) {
+    const group = layout.groupByCanonical.get(key);
+    if (!group) continue;
+    if (layout.visibleGroups.has(group)) return 'visible';
+    if (layout.hiddenGroups.has(group)) return 'hidden';
+  }
+  return 'pending';
+}
+
+/**
+ * Wait for a fresh authoritative layout. Used by startup/rebuild callers that
+ * must not expose a provisional or empty authorization set.
+ */
+export async function ensureLayoutReady(scope = '*'): Promise<void> {
+  ensureLayout(scope, { checkConfig: true });
+  const pending = pendingLayoutRebuilds.get(scope);
+  if (pending) await pending;
 }
 
 /** Resolves after any scheduled layout rebuilds have settled. */
@@ -698,7 +960,7 @@ export async function whenLayoutRebuilt(): Promise<void> {
 }
 
 function statsForLayout(layout: LayoutState): Map<string, GroupStat> {
-  const cached = groupStatsByScope.get(layout.scope);
+  const cached = layout.provisional ? undefined : groupStatsByScope.get(layout.scope);
   if (cached && cached.layoutVersion === layout.version) return cached.stats;
   const stats = new Map<string, GroupStat>();
   const paths = pathIndexes.get(layout.scope);
@@ -717,11 +979,13 @@ function statsForLayout(layout: LayoutState): Map<string, GroupStat> {
       }
     }
   }
-  groupStatsByScope.set(layout.scope, {
-    layoutVersion: layout.version,
-    projectionRevision,
-    stats,
-  });
+  if (!layout.provisional) {
+    groupStatsByScope.set(layout.scope, {
+      layoutVersion: layout.version,
+      projectionRevision,
+      stats,
+    });
+  }
   statsRebuilds += 1;
   return stats;
 }
@@ -883,6 +1147,7 @@ class TrackedSessions extends Map<string, ReadModelSession> {
     const oldRecord = super.get(id);
     super.set(id, record);
     if (this.tracking) onSessionRecordChange(id, oldRecord, record);
+    noteSessionRecord(record);
     return this;
   }
 
@@ -939,6 +1204,7 @@ export function replaceSnapshot(next: ReadModelSnapshot): void {
     builtAt: next.builtAt,
   };
   rebuildIndexesFromSessions();
+  seedSessionIndexRecords(tracked.values());
   transcriptVersion += 1;
   projectionRevision += 1;
   discoveryRevision += 1;
@@ -1218,16 +1484,19 @@ export function snapshotSessionFile(id: string): string | null {
   return snapshot.sessions.get(id)?.file ?? null;
 }
 
+/**
+ * The indexed file for a session id. Reads only the projection snapshot and
+ * the shared session index; a miss schedules one coalesced async probe and
+ * returns null (never a synchronous corpus scan, never the deleted path).
+ */
 export function sessionFilePath(id: string): string | null {
   const snapshotFile = snapshotSessionFile(id);
   if (snapshotFile) return snapshotFile;
-  try {
-    return findTranscriptFile(id, snapshot.sessions.get(id)?.backend);
-  } catch {
-    // The projects root can vanish or become unreadable between requests; a
-    // detail read is then a miss, not an unhandled rejection.
-    return null;
-  }
+  const snapshotBackend = snapshot.sessions.get(id)?.backend;
+  const indexed = currentIndexedFile(id, snapshotBackend ?? null);
+  if (indexed) return indexed.file;
+  if (id) void requestSessionProbe(id, snapshotBackend ?? undefined, { reason: 'session-file', throttle: true });
+  return null;
 }
 
 export function hasSession(id: string): boolean {

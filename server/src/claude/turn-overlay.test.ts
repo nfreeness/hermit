@@ -26,6 +26,7 @@ const { configureParserCache } = await import('./parser.js');
 configureParserCache({ bytes: 128 * 1024 * 1024, transcriptEntries: 8, detailEntries: 8, summaryEntries: 16 });
 const { recordTurnDuration, readTurnDurations } = await import('../state/turn-durations.js');
 await import('./backend.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -42,6 +43,7 @@ function row(value: Record<string, unknown>): string {
 }
 
 const file = path.join(projectDir, `${SESSION}.jsonl`);
+__seedSessionIndexForTests([{ backend: 'claude-code', id: SESSION, file }]);
 fs.writeFileSync(
   file,
   `${[
@@ -144,6 +146,7 @@ test('a record also overrides a span-derived turn without changing its source', 
 test('a prototype-named turn or session id never injects a non-number duration', () => {
   const PROTO_SESSION = 'proto-fixture-0001';
   const protoFile = path.join(projectDir, `${PROTO_SESSION}.jsonl`);
+  __seedSessionIndexForTests([{ backend: 'claude-code', id: PROTO_SESSION, file: protoFile }]);
   fs.writeFileSync(
     protoFile,
     `${[

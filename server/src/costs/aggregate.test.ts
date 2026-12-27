@@ -19,6 +19,7 @@ const { buildCostSummary } = await import('./aggregate.js');
 const { __resetPricingForTests, __setRemotePricesForTests } = await import('./pricing.js');
 const { __setPricingSnapshotForTests } = await import('./tariffs/index.js');
 const { foldCostStatesForTests } = await import('./sources/claude-code/scan.js');
+const { ensureLayoutReady } = await import('../read-model/model.js');
 
 const MODEL = 'claude-sonnet-4-5';
 const AT_10 = '2026-01-01T10:00:00.000Z';
@@ -658,7 +659,7 @@ test('projects merge by canonical cwd, not by folder name', () => {
   );
 });
 
-test('a manual merge groups the project summary and keeps each session cwd', () => {
+test('a manual merge groups the project summary and keeps each session cwd', async () => {
   writeFileSync(
     process.env.HERMIT_CONFIG_FILE!,
     JSON.stringify({
@@ -667,6 +668,7 @@ test('a manual merge groups the project summary and keeps each session cwd', () 
     }),
   );
   reloadConfigFromDisk();
+  await ensureLayoutReady();
   const tokens = usage({ input: 1_000_000 });
   const files = [
     file({ sessionId: 'a1', cwd: '/repo/alpha', messages: [message('m1', AT_10, MODEL, tokens)] }),

@@ -409,6 +409,35 @@ test('a grandchild belongs to the root thread, never to the middle one', async (
   );
 });
 
+test('leaf-first parse resolves the grandchild root without parent parse order', async () => {
+  const ROOT = '01a22b1d-75d7-7d52-a501-cd8356ebf0b1';
+  const MID = '01a22b1d-75d7-7d52-a501-cd8356ebf0b2';
+  const LEAF = '01a22b1d-75d7-7d52-a501-cd8356ebf0b3';
+  const rootFile = rollout(`rollout-2026-01-05T10-40-00-${ROOT}.jsonl`, [
+    row('session_meta', { id: ROOT, cwd: '/repo/beta' }),
+    row('turn_context', { turn_id: 'r2', model: 'gpt-5-codex', cwd: '/repo/beta' }),
+    tokenRow('resp-root-2', 200, 0, 0, '2026-01-05T10:40:05.000Z'),
+  ]);
+  const midFile = rollout(`rollout-2026-01-05T10-40-10-${MID}.jsonl`, [
+    row('session_meta', { id: MID, cwd: '/repo/beta', parent_thread_id: ROOT }),
+  ]);
+  const leafFile = rollout(`rollout-2026-01-05T10-40-20-${LEAF}.jsonl`, [
+    row('session_meta', { id: LEAF, cwd: '/repo/beta', parent_thread_id: MID }),
+    row('turn_context', { turn_id: 'l2', model: 'gpt-5-codex', cwd: '/repo/beta' }),
+    tokenRow('resp-leaf-2', 150, 0, 0, '2026-01-05T10:40:22.000Z'),
+  ]);
+
+  // Parsing the leaf before its ancestors catches any dependency on cache order.
+  const leaf = await codexSource.parseFile(refOf(leafFile, LEAF));
+  const mid = await codexSource.parseFile(refOf(midFile, MID));
+  const root = await codexSource.parseFile(refOf(rootFile, ROOT));
+  const batches = [leaf, mid, root].filter((batch): batch is Exclude<typeof batch, null> => batch !== null);
+  const result = buildCostSummary(batches, PERIOD);
+  assert.equal(result.totalSessions, 1);
+  assert.equal(result.sessions[0]?.sessionId, ROOT);
+  assert.equal(result.sessions[0]?.inputTokens, 350);
+});
+
 const LEGACY_ID = '01a22b1d-75d7-7d52-a501-cd8356ebf301';
 const MIXED_ID = '01a22b1d-75d7-7d52-a501-cd8356ebf302';
 const AGG_ID = '01a22b1d-75d7-7d52-a501-cd8356ebf303';

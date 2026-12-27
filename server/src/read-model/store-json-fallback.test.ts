@@ -37,13 +37,16 @@ const {
   shutdownReadModel,
   startReadModel,
   __flushReadModelPersistForTests,
+  __resetReadModelForTests,
 } = await import('./index.js');
 await import('../claude/backend.js');
-const { getSnapshot } = await import('./model.js');
+const model = await import('./model.js');
+const { getSnapshot } = model;
 const { READ_MODEL_FILE, loadPersisted } = await import('./persist.js');
 const { READ_MODEL_DB_FILE, storeFileSizes } = await import('./store.js');
 
 test.after(async () => {
+  model.__setLayoutBuildHookForTests(null);
   await shutdownReadModel();
   delete process.env.HERMIT_READ_MODEL_STORE;
   fs.rmSync(root, { recursive: true, force: true });
@@ -112,4 +115,49 @@ test('forced JSON mode uses the legacy file and never creates a SQLite store', a
   await shutdownReadModel();
   assert.equal(loadedReadModelVersion(), null);
   assert.equal(fs.existsSync(READ_MODEL_DB_FILE), false);
+});
+
+test('legacy JSON cold start keeps projection and fails closed until layout is ready', async () => {
+  __resetReadModelForTests();
+  transcript('json-gate', 'legacy projection survives layout wait');
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  const unitsDeadline = Date.now() + 10_000;
+  while ((getSnapshot().sessions.get('json-gate')?.units?.length ?? 0) === 0 && Date.now() < unitsDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  await __flushReadModelPersistForTests();
+  const unitsBefore = getSnapshot().sessions.get('json-gate')?.units?.length ?? 0;
+  assert.ok(unitsBefore > 0);
+  await shutdownReadModel();
+  __resetReadModelForTests();
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  model.__setLayoutBuildHookForTests(() => gate);
+  startReadModel({ notifySessionsChanged: () => {} });
+  const deadline = Date.now() + 10_000;
+  while (!getSnapshot().sessions.has('json-gate') && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(getSnapshot().sessions.has('json-gate'), true);
+  assert.equal(model.layoutStatus(), 'not_ready');
+  assert.equal(model.knownProjectPaths().size, 0);
+  // The persisted text waits in the loaded projection map until the layout
+  // resolves; nothing is rewritten or dropped during the wait.
+  assert.equal(fs.existsSync(READ_MODEL_FILE), true);
+
+  release();
+  model.__setLayoutBuildHookForTests(null);
+  await waitReady();
+  assert.equal(model.layoutStatus(), 'ready');
+  assert.equal(model.knownProjectPaths().has(projectPath), true);
+  assert.equal(getSnapshot().sessions.get('json-gate')?.units?.length, unitsBefore);
+  assert.equal(
+    [...model.searchableSessions()].some((session) => session.id === 'json-gate'),
+    true,
+  );
+  await shutdownReadModel();
 });

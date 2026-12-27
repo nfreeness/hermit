@@ -12,6 +12,7 @@ process.env.CODEX_HOME = path.join(dir, 'codex');
 const { codexSubagents } = await import('./subagents.js');
 const { codexTranscriptFile } = await import('./rollout/scan.js');
 const { parseCodexForIndex } = await import('./rollout/parse.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(() => {
   if (previousHome === undefined) delete process.env.CODEX_HOME;
@@ -35,6 +36,7 @@ function writeRollout(id: string, lines: unknown[]): string {
   fs.mkdirSync(day, { recursive: true });
   const file = path.join(day, `rollout-2026-01-02T03-04-05-${id}.jsonl`);
   fs.writeFileSync(file, `${lines.map((line) => JSON.stringify(line)).join('\n')}\n`);
+  __seedSessionIndexForTests([{ backend: 'codex', id, file }]);
   return file;
 }
 

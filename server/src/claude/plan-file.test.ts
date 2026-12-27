@@ -23,6 +23,7 @@ process.env.CLAUDE_CONFIG_DIR = configDir;
 const { exitPlanInput, recoverPlanForSession, resolvePlanPayload } = await import('./plan-file.js');
 // Transcript files resolve through the harness registry, as at server boot.
 await import('./backend.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -30,7 +31,9 @@ const PLAN_TEXT = '# Plan\n\n- recover the plan\n- hand it back on approval\n';
 
 function writeTranscript(id: string, rows: unknown[]): void {
   const body = rows.map((row) => JSON.stringify(row)).join('\n');
-  fs.writeFileSync(path.join(projectDir, `${id}.jsonl`), `${body}\n`);
+  const file = path.join(projectDir, `${id}.jsonl`);
+  fs.writeFileSync(file, `${body}\n`);
+  __seedSessionIndexForTests([{ backend: 'claude-code', id, file }]);
 }
 
 function attachmentRow(id: string, planFilePath: string, slug?: string): unknown {

@@ -3,6 +3,7 @@ import type { SubagentInfo, SubagentStatus, SubagentTerminalReason } from '@herm
 import type { SubagentProvider, SubagentReadContext } from '../agent/subagents.js';
 import { readRolloutHeader, readRolloutRows, type RolloutRow } from './rollout/io.js';
 import { parentThreadIdOf } from './rollout/meta.js';
+import { findRolloutFile } from './rollout/io.js';
 import { codexTranscriptFile } from './rollout/scan.js';
 import { readCodexRollout } from './rollout/view.js';
 
@@ -512,9 +513,15 @@ function cacheSet<T>(cache: Map<string, T>, key: string, value: T, limit: number
 }
 
 /** The immediate parent recorded in a thread's `session_meta`, if any. */
-function parentOfThread(threadId: string, file?: string | null): string | null {
+function parentOfThread(
+  threadId: string,
+  file?: string | null,
+  options: { allowSyncLookup?: boolean } = {},
+): string | null {
   if (parentCache.has(threadId)) return parentCache.get(threadId) ?? null;
-  const path = file ?? codexTranscriptFile(threadId);
+  // Cost parsing runs in its own worker with no session index; only that
+  // worker opts into the synchronous tree lookup for a missing parent file.
+  const path = file ?? codexTranscriptFile(threadId) ?? (options.allowSyncLookup ? findRolloutFile(threadId) : null);
   if (!path) return null;
   const header = readRolloutHeader(path);
   if (!header) {
@@ -551,13 +558,13 @@ export const codexSubagents: SubagentProvider = {
     return { info, items: parsed.items, turns: parsed.turns };
   },
 
-  ownerOf(threadId, file) {
+  ownerOf(threadId, file, options = {}) {
     const cached = rootCache.get(threadId);
     if (cached) return cached;
     let current = threadId;
     let currentFile = file ?? null;
     for (let depth = 0; depth < 16; depth += 1) {
-      const parent = parentOfThread(current, currentFile);
+      const parent = parentOfThread(current, currentFile, options);
       if (!parent) {
         if (depth === 0) return null;
         cacheSet(rootCache, threadId, current, PARENT_LIMIT);

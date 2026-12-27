@@ -10,6 +10,7 @@ import {
   type Dirent,
   type Stats,
 } from 'node:fs';
+import { open as openAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { weighValue } from '@hermit/protocol/weigh';
@@ -20,6 +21,7 @@ import {
   stripSessionReferenceContext,
 } from '@hermit/protocol/session-reference';
 import { isGoalClearCommand } from '../agent/goal-control.js';
+import { currentIndexedFile, requestSessionProbe } from '../read-model/session-index.js';
 import type {
   BackgroundTaskInfo,
   Block,
@@ -210,31 +212,31 @@ export interface TaskTailEvidence {
  * the last `maxBytes` proves the task ended. No marker or any read failure
  * returns `exited:false`, leaving the task conservatively alive.
  */
-export function readTaskTailEvidence(file: string, maxBytes = 64 * 1024): TaskTailEvidence {
+function tailEvidenceFromText(tail: string): TaskTailEvidence {
+  let match: RegExpExecArray | null = null;
+  for (const candidate of tail.matchAll(TASK_EXIT_RE)) match = candidate;
+  if (!match) return { exited: false };
+  if (match[1] !== undefined) return { exited: true, exitCode: Number(match[1]) };
+  return { exited: true, killed: true };
+}
+
+/** Async counterpart used by main-thread occupancy/fork refresh paths. */
+export async function readTaskTailEvidenceAsync(file: string, maxBytes = 64 * 1024): Promise<TaskTailEvidence> {
   try {
-    const stat = statSync(file);
-    if (!stat.isFile()) return { exited: false };
-    const length = Math.min(stat.size, maxBytes);
+    const info = await statAsync(file);
+    if (!info.isFile()) return { exited: false };
+    const length = Math.min(info.size, maxBytes);
     if (length <= 0) return { exited: false };
-    const fd = openSync(file, 'r');
+    const handle = await openAsync(file, 'r');
     let tail = '';
     try {
       const buffer = Buffer.alloc(length);
-      let total = 0;
-      while (total < length) {
-        const read = readSync(fd, buffer, total, length - total, stat.size - length + total);
-        if (read <= 0) break;
-        total += read;
-      }
-      tail = buffer.toString('utf8', 0, total);
+      const { bytesRead } = await handle.read(buffer, 0, length, info.size - length);
+      tail = buffer.toString('utf8', 0, bytesRead);
     } finally {
-      closeSync(fd);
+      await handle.close();
     }
-    let match: RegExpExecArray | null = null;
-    for (const candidate of tail.matchAll(TASK_EXIT_RE)) match = candidate;
-    if (!match) return { exited: false };
-    if (match[1] !== undefined) return { exited: true, exitCode: Number(match[1]) };
-    return { exited: true, killed: true };
+    return tailEvidenceFromText(tail);
   } catch {
     return { exited: false };
   }
@@ -4994,6 +4996,8 @@ export function sessionsRootReadable(): boolean {
 
 interface SessionScan {
   files: { file: string; id: string; mtimeMs: number; size: number }[];
+  /** Every physical copy seen, including the ones superseded by a newer copy. */
+  allFiles: { file: string; id: string; mtimeMs: number; size: number }[];
   /** Project directories that exist but could not be listed. */
   unreadableDirs: Set<string>;
 }
@@ -5005,13 +5009,13 @@ interface SessionScan {
  */
 export function sessionScan(): SessionScan {
   const unreadableDirs = new Set<string>();
-  if (!existsSync(CLAUDE_PROJECTS_DIR)) return { files: [], unreadableDirs };
+  if (!existsSync(CLAUDE_PROJECTS_DIR)) return { files: [], allFiles: [], unreadableDirs };
   let dirs: Dirent[] | null = null;
   try {
     dirs = readdirSync(CLAUDE_PROJECTS_DIR, { withFileTypes: true });
   } catch {
     unreadableDirs.add(CLAUDE_PROJECTS_DIR);
-    return { files: [], unreadableDirs };
+    return { files: [], allFiles: [], unreadableDirs };
   }
   const out: { file: string; id: string; mtimeMs: number; size: number }[] = [];
   for (const dir of dirs) {
@@ -5045,13 +5049,15 @@ export function sessionScan(): SessionScan {
     const current = byId.get(entry.id);
     if (!current || entry.mtimeMs > current.mtimeMs) byId.set(entry.id, entry);
   }
-  return { files: [...byId.values()], unreadableDirs };
+  return { files: [...byId.values()], allFiles: out, unreadableDirs };
 }
 
 /** The physical file for a session id, without parsing anything. */
 export function findSessionFile(id: string): string | null {
-  const entry = sessionScan().files.find((item) => item.id === id);
-  return entry?.file ?? null;
+  const indexed = currentIndexedFile(id, 'claude-code');
+  if (indexed) return indexed.file;
+  if (id) void requestSessionProbe(id, 'claude-code', { reason: 'find-session-file', throttle: true });
+  return null;
 }
 
 /** A real prompt starts a new turn; tool results and metadata rows do not. */

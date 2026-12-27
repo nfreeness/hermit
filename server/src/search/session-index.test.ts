@@ -36,7 +36,7 @@ const { searchSessions } = await import('./session-index.js');
 // The model resolves session files through the registry; register Claude Code.
 await import('../claude/backend.js');
 const { searchDocs } = await import('./session-search.js');
-const { replaceSnapshot, resetSnapshot, getSnapshot } = await import('../read-model/model.js');
+const { replaceSnapshot, resetSnapshot, getSnapshot, ensureLayoutReady } = await import('../read-model/model.js');
 const { setArchived, setPinned } = await import('../state/app-state.js');
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -63,7 +63,7 @@ function units(id: string, text: string): SearchUnit[] {
   return [{ id: `user:${id}`, itemId: id, role: 'user', timestamp: null, text }];
 }
 
-function install(): void {
+async function install(): Promise<void> {
   resetSnapshot();
   const sessions = new Map<string, ReadModelSession>();
   const add = (id: string, projectPath: string, text: string | null): void => {
@@ -87,10 +87,11 @@ function install(): void {
     discoveredPaths: new Set([projA, projB]),
     builtAt: null,
   });
+  await ensureLayoutReady();
 }
 
 test('searchSessions equals searchDocs over visible, non-archived sessions', async () => {
-  install();
+  await install();
   await setArchived('s2', true);
   await setPinned('s1', false);
 
@@ -120,7 +121,7 @@ test('searchSessions equals searchDocs over visible, non-archived sessions', asy
 });
 
 test('searchSessions merges pin state that is not part of the projection', async () => {
-  install();
+  await install();
   await setPinned('s1', true);
   const result = searchSessions('alpha');
   assert.equal(result.groups.length, 1);
@@ -128,8 +129,8 @@ test('searchSessions merges pin state that is not part of the projection', async
   await setPinned('s1', false);
 });
 
-test('collected-but-empty text still lets the title match', () => {
-  install();
+test('collected-but-empty text still lets the title match', async () => {
+  await install();
   // `undefined` means text was never collected; `[]` means it was collected
   // and the transcript has no body text. The title must still be searchable.
   getSnapshot().sessions.get('s4')!.units = [];

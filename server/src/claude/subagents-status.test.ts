@@ -15,6 +15,7 @@ const { listSubagents, sessionResumeTimes, sessionResumeTimesAsync } = await imp
 // Transcript files resolve through the harness registry, as at server boot.
 await import('./backend.js');
 const { parseTaskNotifications } = await import('./parser.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -145,12 +146,14 @@ function writeAgent(sessionId: string, agentId: string, lines: string[], meta: R
 
 function useSession(name: string, parentLines: string[] = []): string {
   fs.mkdirSync(path.join(projectDir, name, 'subagents'), { recursive: true });
+  const file = path.join(projectDir, `${name}.jsonl`);
   fs.writeFileSync(
-    path.join(projectDir, `${name}.jsonl`),
+    file,
     parentLines.length > 0
       ? parentLines.join('')
       : row(name, { type: 'user', uuid: 'stub', timestamp: OWNER, message: { role: 'user', content: 'go' } }),
   );
+  __seedSessionIndexForTests([{ backend: 'claude-code', id: name, file }]);
   return name;
 }
 

@@ -1,4 +1,5 @@
-import { existsSync, watch, type FSWatcher } from 'node:fs';
+import { watch, type FSWatcher } from 'node:fs';
+import { access as accessAsync } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -8,14 +9,8 @@ import {
   type IndexStatus,
   type SessionSummary,
 } from '@hermit/protocol';
-import { CONFIG_FILE, reloadConfigFromDisk } from '../config.js';
-import {
-  backendOfSession,
-  findTranscriptFile,
-  parserVersionFor,
-  readModelProfileFor,
-  scanTranscripts,
-} from '../agent/registry.js';
+import { CONFIG_FILE, reloadConfigFromDiskAsync } from '../config.js';
+import { backendOfSession, parserVersionFor, readModelProfileFor } from '../agent/registry.js';
 import {
   boundedTailInPool,
   cancelBackgroundPassJobs,
@@ -28,6 +23,7 @@ import {
   isQueueFullError,
   poolSize,
   poolDisabled,
+  runReadModelTaskInPool,
   type JobTier,
 } from '../costs/worker-pool.js';
 import type { BoundedTailResult } from '../transcript/bounded-read.js';
@@ -110,6 +106,8 @@ import {
 } from './store.js';
 import { forgetAppendCursor, noteParsedSize } from './freshness.js';
 import {
+  classifyProjectPath,
+  ensureLayoutReady,
   getSnapshot,
   invalidateLayout,
   knownProjectPaths,
@@ -117,7 +115,6 @@ import {
   refreshLayoutConfig,
   replaceSnapshot,
   resetSnapshot,
-  whenLayoutRebuilt,
   type ReadModelSession,
 } from './model.js';
 import {
@@ -128,8 +125,41 @@ import {
   trimUnitsToBudget,
 } from '../search/extract.js';
 import type { SearchUnit } from '../search/session-search.js';
+import { applyTranscriptScan, currentIndexedFile, onSessionIndexChange } from './session-index.js';
+import type { TranscriptScanTaskResult } from './worker-task.js';
 
 const logger = createLogger({}, 'read-model');
+
+/**
+ * Full corpus enumeration runs in the worker lane: the main thread only
+ * applies the difference to the session index and projection.
+ */
+async function scanTranscriptsAsync(): Promise<TranscriptScanTaskResult> {
+  return runReadModelTaskInPool<TranscriptScanTaskResult>('scan-transcripts', {}, 'foreground');
+}
+
+function scanViewFromResult(result: TranscriptScanTaskResult): {
+  files: TranscriptScanTaskResult['files'];
+  unreadableDirs: Set<string>;
+  readable: boolean;
+  readableBackends: Set<AgentBackend>;
+} {
+  return {
+    files: result.files,
+    unreadableDirs: new Set(result.unreadableDirs),
+    readable: result.readable,
+    readableBackends: new Set(result.readableBackends),
+  };
+}
+
+async function pathExistsAsync(file: string): Promise<boolean> {
+  try {
+    await accessAsync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Lifecycle of the read model.
@@ -356,7 +386,10 @@ const tailMetrics = {
 export type TailMetricCounters = typeof tailMetrics;
 /** Ids whose summary actually changed, for the next broadcast. */
 const changedIds = new Set<string>();
-const retries = new Map<string, { attempts: number; timer: NodeJS.Timeout | null; key: string }>();
+const retries = new Map<
+  string,
+  { attempts: number; timer: NodeJS.Timeout | null; key: string; backend?: AgentBackend }
+>();
 /** Files that exhausted their retries, keyed by the bytes that failed. */
 const abandoned = new Map<string, string>();
 
@@ -1026,7 +1059,7 @@ function clearRetry(id: string): void {
   retries.delete(id);
 }
 
-function scheduleRetry(id: string, file: string, key: string): void {
+function scheduleRetry(id: string, file: string, key: string, backend?: AgentBackend): void {
   pendingText.delete(id);
   const previous = retries.get(id);
   // A second failure for the same id replaces its pending timer instead of
@@ -1036,6 +1069,7 @@ function scheduleRetry(id: string, file: string, key: string): void {
   // actually backs off and reaches the cap instead of restarting at 1.
   const attempts = (previous?.attempts ?? 0) + 1;
   const retryKey = previous?.key || key;
+  const retryBackend = backend ?? previous?.backend;
   if (attempts > MAX_RETRY_ATTEMPTS) {
     // Give up on these exact bytes; reconcile must not requeue them every
     // minute. A changed key (new mtime/size) clears this.
@@ -1046,14 +1080,14 @@ function scheduleRetry(id: string, file: string, key: string): void {
   }
   const timer = setTimeout(
     () => {
-      retries.set(id, { attempts, timer: null, key: retryKey });
+      retries.set(id, { attempts, timer: null, key: retryKey, backend: retryBackend });
       dirty.set(id, file);
       scheduleDirtyFlush(0);
     },
     Math.min(30_000, retryBaseMs * 2 ** (attempts - 1)),
   );
   timer.unref?.();
-  retries.set(id, { attempts, timer, key: retryKey });
+  retries.set(id, { attempts, timer, key: retryKey, backend: retryBackend });
   degraded = true;
 }
 
@@ -1083,14 +1117,16 @@ function scanVisiblePaths(): Set<string> {
 }
 
 /** Update one session's pending text/tail membership from memory only. */
-function updateSessionPending(
-  session: ReadModelSession,
-  visible: Set<string>,
-  rootReadable: boolean,
-): { changed: boolean; queued: boolean } {
+function updateSessionPending(session: ReadModelSession, rootReadable: boolean): { changed: boolean; queued: boolean } {
   const id = session.id;
+  const pathClass = classifyProjectPath(session.summary.projectPath);
+  // Not ready / unknown paths keep their text, tail and pending work until the
+  // authoritative layout resolves them; only an explicit hidden classification
+  // clears internal projections.
+  if (pathClass === 'pending') return { changed: false, queued: false };
+  const visible = pathClass === 'visible';
   let changed = false;
-  if (session.units && !visible.has(session.summary.projectPath)) {
+  if (session.units && !visible) {
     removeProjectionUnits(session.units);
     session.units = undefined;
     delete session.unitsTruncated;
@@ -1104,10 +1140,7 @@ function updateSessionPending(
     changed = true;
     markSessionDirty(id);
   }
-  if (
-    (session.tail || session.tailMetaVersion || session.tailContentOrder) &&
-    !visible.has(session.summary.projectPath)
-  ) {
+  if ((session.tail || session.tailMetaVersion || session.tailContentOrder) && !visible) {
     if (session.tail) tailMemoryBytes -= session.tail.staticBytes;
     delete session.tail;
     delete session.tailMetaVersion;
@@ -1127,7 +1160,7 @@ function updateSessionPending(
     !hasFreshUnits(session) &&
     session.summary.messageCount > 0 &&
     session.substantive &&
-    visible.has(session.summary.projectPath) &&
+    visible &&
     !retries.has(id) &&
     // Abandoned bytes cannot succeed without a new file version; queueing
     // them again would restart an empty text pass forever. Compare by id,
@@ -1143,7 +1176,7 @@ function updateSessionPending(
   const needsTail =
     needsTailBackfill(session) &&
     !inLockedDir &&
-    visible.has(session.summary.projectPath) &&
+    visible &&
     rootReadable &&
     hasFreshUnits(session) &&
     session.summary.messageCount > 0 &&
@@ -1173,11 +1206,10 @@ function kickPendingPasses(rootReadable: boolean): void {
  */
 function refreshVisibility(): boolean {
   refreshLayoutConfig();
-  const visible = knownProjectPaths();
   const rootReadable = lastScanReadable;
   let changed = false;
   for (const session of getSnapshot().sessions.values()) {
-    changed = updateSessionPending(session, visible, rootReadable).changed || changed;
+    changed = updateSessionPending(session, rootReadable).changed || changed;
   }
   for (const [id, entry] of tailUnavailable) {
     const session = getSnapshot().sessions.get(id);
@@ -1197,9 +1229,8 @@ function noteSessionVisibility(id: string): void {
     pendingTail.delete(id);
     return;
   }
-  const visible = knownProjectPaths();
   const rootReadable = lastScanReadable;
-  const { changed } = updateSessionPending(session, visible, rootReadable);
+  const { changed } = updateSessionPending(session, rootReadable);
   const blocked = tailUnavailable.get(id);
   if (blocked && session.key !== blocked.key) tailUnavailable.delete(id);
   if (changed) schedulePersist();
@@ -1849,14 +1880,14 @@ async function indexFile(
     if (isCanceledError(error)) return false;
     const fallbackKey = workerKey ?? key ?? existing?.key ?? retries.get(entry.id)?.key ?? entry.file;
     if (requireTail) markTailUnavailable(entry.id, fallbackKey, 'parse-failed', 'index-worker-failed');
-    scheduleRetry(entry.id, entry.file, fallbackKey);
+    scheduleRetry(entry.id, entry.file, fallbackKey, entry.backend);
     return false;
   }
   if (!result || 'missing' in result) {
     if (!result) {
       const fallbackKey = key ?? existing?.key ?? retries.get(entry.id)?.key ?? entry.file;
       if (requireTail) markTailUnavailable(entry.id, fallbackKey, 'parse-failed', 'index-empty');
-      scheduleRetry(entry.id, entry.file, fallbackKey);
+      scheduleRetry(entry.id, entry.file, fallbackKey, entry.backend);
       return false;
     }
     if (canRemoveMissing(entry.file, unreadable)) {
@@ -2106,7 +2137,7 @@ async function flushDirty(): Promise<void> {
       next += 1;
       if (index >= entries.length) return;
       const [id, hinted] = entries[index]!;
-      const file = hinted ?? getSnapshot().sessions.get(id)?.file ?? findTranscriptFile(id) ?? null;
+      const file = hinted ?? getSnapshot().sessions.get(id)?.file ?? currentIndexedFile(id)?.file ?? null;
       if (!file) {
         removeSession(id);
         continue;
@@ -2116,7 +2147,7 @@ async function flushDirty(): Promise<void> {
       // not collect text for a project the config may hide; refreshVisibility
       // queues it for Pass 2 if it turns out visible.
       const collectText = existing ? visible.has(existing.summary.projectPath) || existing.units !== undefined : false;
-      const backend = existing?.backend ?? backendOfSession(id);
+      const backend = existing?.backend ?? backendOfSession(id) ?? retries.get(id)?.backend ?? null;
       if (!backend) {
         removeSession(id);
         continue;
@@ -2214,7 +2245,9 @@ async function runPass1(): Promise<void> {
     // list because the disk is unavailable would look like data loss. Each
     // backend is judged on its own root, so one missing CLI does not delete
     // the other's conversations.
-    const scan = scanTranscripts();
+    const result = await scanTranscriptsAsync();
+    applyTranscriptScan({ source: 'reconcile', result, reason: 'pass1', silent: true });
+    const scan = scanViewFromResult(result);
     noteScan(scan);
     const readable = scan.readable;
     const files = scan.files;
@@ -2223,8 +2256,7 @@ async function runPass1(): Promise<void> {
       total = files.length;
       indexed = 0;
     }
-    void knownProjectPaths();
-    await whenLayoutRebuilt();
+    await ensureLayoutReady();
     const visible = scanVisiblePaths();
     const seen = new Set<string>();
     // Only rows that existed before this pass can be missing from `seen`; a
@@ -2299,110 +2331,138 @@ async function runPass1(): Promise<void> {
 
 /* ------------------------------- reconcile ------------------------------- */
 
+function reconcileTick(): void {
+  void reconcile();
+}
+
 async function reconcile(): Promise<void> {
   // Worktrees move and are repaired outside Hermit; a periodic pass is the
   // cheap point to forget cached relationships instead of serving a stale main
   // checkout until the next full rebuild.
-  invalidateLayout('worktree');
-  void knownProjectPaths();
-  if (building) return;
-  const scan = scanTranscripts();
-  noteScan(scan);
-  if (!scan.readable) return;
-  await whenLayoutRebuilt();
-  const files = scan.files;
-  const byId = new Map(files.map((entry) => [entry.id, entry]));
-  const preexisting = [...getSnapshot().sessions.keys()];
-  let changed = false;
-  let count = 0;
-  for (const id of preexisting) {
-    const session = getSnapshot().sessions.get(id);
-    if (!session) continue;
-    const entry = byId.get(id);
-    if (!entry) {
-      // An unreadable project directory — or a backend root that could not be
-      // listed — is not an empty one.
-      if (!scan.readableBackends.has(session.backend)) continue;
-      if (inUnreadableDir(session.file, scan.unreadableDirs)) continue;
-      if (removeSession(id)) changed = true;
-      continue;
-    }
-    const key = fileKey(entry.mtimeMs, entry.size);
-    const abandonedKey = abandoned.get(id);
-    if (abandonedKey !== undefined && abandonedKey !== key) abandoned.delete(id);
-    // The same bytes already failed; keep the last snapshot and wait for the
-    // file to change instead of re-queuing an OOM parse every reconcile.
-    if (abandonedKey !== key && (entry.file !== session.file || key !== session.key || !isFreshParser(session))) {
-      dirty.set(id, entry.file);
-      changed = true;
-    }
-    count += 1;
-    if (count % 100 === 0) await yieldToLoop();
-  }
-  for (const entry of files) {
-    if (getSnapshot().sessions.has(entry.id)) continue;
-    const key = fileKey(entry.mtimeMs, entry.size);
-    const record = ignored.get(entry.id);
-    if (record) {
-      if (isFreshIgnored(record, key, entry.backend)) {
-        if (record.file !== entry.file) {
-          rememberIgnored(entry.id, { ...record, file: entry.file });
-          changed = true;
-        }
+  const startedAt = Date.now();
+  try {
+    invalidateLayout('worktree');
+    if (building) return;
+    const layoutReady = ensureLayoutReady();
+    const result = await scanTranscriptsAsync();
+    applyTranscriptScan({ source: 'reconcile', result, reason: 'reconcile', silent: true });
+    const scan = scanViewFromResult(result);
+    noteScan(scan);
+    if (!scan.readable) return;
+    await layoutReady;
+    const files = scan.files;
+    const byId = new Map(files.map((entry) => [entry.id, entry]));
+    const preexisting = [...getSnapshot().sessions.keys()];
+    let changed = false;
+    let count = 0;
+    for (const id of preexisting) {
+      const session = getSnapshot().sessions.get(id);
+      if (!session) continue;
+      const entry = byId.get(id);
+      if (!entry) {
+        // An unreadable project directory — or a backend root that could not be
+        // listed — is not an empty one.
+        if (!scan.readableBackends.has(session.backend)) continue;
+        if (inUnreadableDir(session.file, scan.unreadableDirs)) continue;
+        if (removeSession(id)) changed = true;
         continue;
       }
-      forgetIgnored(entry.id);
+      const key = fileKey(entry.mtimeMs, entry.size);
+      const abandonedKey = abandoned.get(id);
+      if (abandonedKey !== undefined && abandonedKey !== key) abandoned.delete(id);
+      // The same bytes already failed; keep the last snapshot and wait for the
+      // file to change instead of re-queuing an OOM parse every reconcile.
+      if (abandonedKey !== key && (entry.file !== session.file || key !== session.key || !isFreshParser(session))) {
+        dirty.set(id, entry.file);
+        changed = true;
+      }
+      count += 1;
+      if (count % 100 === 0) await yieldToLoop();
+    }
+    for (const entry of files) {
+      if (getSnapshot().sessions.has(entry.id)) continue;
+      const key = fileKey(entry.mtimeMs, entry.size);
+      const record = ignored.get(entry.id);
+      if (record) {
+        if (isFreshIgnored(record, key, entry.backend)) {
+          if (record.file !== entry.file) {
+            rememberIgnored(entry.id, { ...record, file: entry.file });
+            changed = true;
+          }
+          continue;
+        }
+        forgetIgnored(entry.id);
+        changed = true;
+      }
+      // An exhausted file is retried only when its bytes change.
+      if (abandoned.get(entry.id) === key) continue;
+      abandoned.delete(entry.id);
+      dirty.set(entry.id, entry.file);
       changed = true;
     }
-    // An exhausted file is retried only when its bytes change.
-    if (abandoned.get(entry.id) === key) continue;
-    abandoned.delete(entry.id);
-    dirty.set(entry.id, entry.file);
-    changed = true;
-  }
-  for (const id of [...ignored.keys()]) {
-    if (getSnapshot().sessions.has(id)) continue;
-    if (byId.has(id)) continue;
-    const record = ignored.get(id);
-    if (!record) continue;
-    if (!scan.readableBackends.has(record.backend)) continue;
-    if (inUnreadableDir(record.file, scan.unreadableDirs)) continue;
-    forgetIgnored(id);
-    changed = true;
-  }
-  // Recover text work that could not be queued while the projects root was
-  // unreadable, and re-apply visibility after an outage.
-  refreshVisibility();
-  if (changed) {
-    if (dirty.size > 0) scheduleDirtyFlush(0);
-    // A deletion (or a file move with no reparse) changes the snapshot without
-    // adding a dirty entry; flush those side effects here instead of waiting
-    // for a later flush that may never come.
-    if (changedIds.size > 0) scheduleBroadcast();
-    if (hasPendingPersist()) schedulePersist();
+    for (const id of [...ignored.keys()]) {
+      if (getSnapshot().sessions.has(id)) continue;
+      if (byId.has(id)) continue;
+      const record = ignored.get(id);
+      if (!record) continue;
+      if (!scan.readableBackends.has(record.backend)) continue;
+      if (inUnreadableDir(record.file, scan.unreadableDirs)) continue;
+      forgetIgnored(id);
+      changed = true;
+    }
+    // Recover text work that could not be queued while the projects root was
+    // unreadable, and re-apply visibility after an outage.
+    refreshVisibility();
+    if (changed) {
+      if (dirty.size > 0) scheduleDirtyFlush(0);
+      // A deletion (or a file move with no reparse) changes the snapshot without
+      // adding a dirty entry; flush those side effects here instead of waiting
+      // for a later flush that may never come.
+      if (changedIds.size > 0) scheduleBroadcast();
+      if (hasPendingPersist()) schedulePersist();
+    }
+  } catch (error) {
+    const reason = (error as NodeJS.ErrnoException)?.code ?? 'reconcile error';
+    logger.warn('reconcile_failed', {
+      phase: 'scan',
+      scope: 'transcripts',
+      result: 'failed',
+      reason,
+      durationMs: Date.now() - startedAt,
+    });
+    console.warn('[read-model] 对账失败，保留上一份索引与布局', error);
   }
 }
 
 /* ------------------------------- lifecycle ------------------------------- */
 
 /** An external `config.json` edit changes visibility; apply it immediately. */
+function configRefreshApplied(): void {
+  refreshVisibility();
+  touchPersist();
+  schedulePersist();
+  scheduleBroadcast();
+  if (onConfigExternalChange) {
+    try {
+      onConfigExternalChange();
+    } catch (error) {
+      console.warn('[read-model] config 状态检查失败', error);
+    }
+  }
+}
+
+function configRefreshFailed(error: unknown): void {
+  console.warn('[read-model] config 状态检查失败', error);
+}
+
+function configRefreshTick(): void {
+  configTimer = null;
+  void reloadConfigFromDiskAsync().then(configRefreshApplied, configRefreshFailed);
+}
+
 function scheduleConfigRefresh(): void {
   if (configTimer) return;
-  configTimer = setTimeout(() => {
-    configTimer = null;
-    reloadConfigFromDisk();
-    refreshVisibility();
-    touchPersist();
-    schedulePersist();
-    scheduleBroadcast();
-    if (onConfigExternalChange) {
-      try {
-        onConfigExternalChange();
-      } catch (error) {
-        console.warn('[read-model] config 状态检查失败', error);
-      }
-    }
-  }, 250);
+  configTimer = setTimeout(configRefreshTick, 250);
   configTimer.unref?.();
 }
 
@@ -2541,7 +2601,7 @@ export function readModelStoreDiagnostics(): {
   };
 }
 
-function installLegacyPersisted(): void {
+async function installLegacyPersisted(): Promise<void> {
   const loaded = loadPersisted();
   if (!loaded) {
     loadedPersistedVersion = null;
@@ -2565,12 +2625,16 @@ function installLegacyPersisted(): void {
   // must not be treated as "every file is gone". One scan also keeps this
   // linear instead of running a full corpus walk per stale row.
   let repaired = false;
+  const layoutReady = ensureLayoutReady();
   {
-    const scan = scanTranscripts();
+    const result = await scanTranscriptsAsync();
+    await layoutReady;
+    applyTranscriptScan({ source: 'write-through', result, reason: 'legacy-load', silent: true });
+    const scan = scanViewFromResult(result);
     noteScan(scan);
     const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
     for (const [id, session] of loadedSessions) {
-      if (existsSync(session.file)) continue;
+      if (await pathExistsAsync(session.file)) continue;
       // `existsSync` is false under an unreadable project directory too; that
       // is an outage, not evidence the session was deleted.
       if (!scan.readableBackends.has(session.backend)) continue;
@@ -2596,15 +2660,21 @@ function installLegacyPersisted(): void {
     ignored.set(id, record);
   }
   // The persisted text is only trusted for projects the *current* config
-  // still shows; a removed or hidden project must not keep searchable text.
-  const visible = knownProjectPaths();
+  // still shows; hidden projects drop it, unresolved ones keep it intact.
   let truncatedLoaded = 0;
   for (const [id, units] of loaded.units) {
     const session = loadedSessions.get(id);
-    if (!session || !visible.has(session.summary.projectPath)) {
+    if (!session) continue;
+    const pathClass = classifyProjectPath(session.summary.projectPath);
+    if (pathClass === 'hidden') {
       // The config changed while this copy sat on disk; do not serve text the
       // sidebar no longer shows, and rewrite the file without it.
       dirtyTouch = true;
+      continue;
+    }
+    if (pathClass === 'pending') {
+      session.units = units;
+      addProjectionUnits(units);
       continue;
     }
     const availableChars = Math.max(0, projectionUnitBudget.chars - projectionUnitChars);
@@ -2653,7 +2723,11 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
   // A projection can outlive a move or deletion. Drop rows whose file is gone,
   // and repoint the ones that still exist under another cwd, before serving
   // them: a stale `file` makes every detail read fail.
-  const scan = scanTranscripts();
+  const layoutReady = ensureLayoutReady();
+  const result = await scanTranscriptsAsync();
+  await layoutReady;
+  applyTranscriptScan({ source: 'write-through', result, reason: 'finalize-load', silent: true });
+  const scan = scanViewFromResult(result);
   noteScan(scan);
   const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
   let processed = 0;
@@ -2661,7 +2735,7 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
     if (bootCanceled) return;
     const session = loadedSessions.get(id);
     if (!session) continue;
-    if (!existsSync(session.file)) {
+    if (!(await pathExistsAsync(session.file))) {
       if (!scan.readableBackends.has(session.backend)) continue;
       if (inUnreadableDir(session.file, scan.unreadableDirs)) continue;
       const entry = byId.get(id);
@@ -2690,8 +2764,8 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
     ignored.set(id, record);
   }
   // The persisted text is only trusted for projects the *current* config
-  // still shows; a removed or hidden project must not keep searchable text.
-  const visible = knownProjectPaths();
+  // still shows; hidden projects drop it without writing SQLite, unresolved
+  // projects keep it intact until the layout is authoritative.
   let truncatedLoaded = 0;
   processed = 0;
   for (const session of loadedSessions.values()) {
@@ -2699,17 +2773,24 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
     const units = session.units;
     if (!units) {
       if (session.unitsTruncated || session.unitsDropped !== undefined) {
-        delete session.unitsTruncated;
-        delete session.unitsDropped;
-        markSessionDirty(session.id);
+        const pathClass = classifyProjectPath(session.summary.projectPath);
+        if (pathClass === 'visible' || pathClass === 'hidden') {
+          delete session.unitsTruncated;
+          delete session.unitsDropped;
+          if (pathClass === 'visible') markSessionDirty(session.id);
+        }
       }
       continue;
     }
-    if (!visible.has(session.summary.projectPath)) {
+    const pathClass = classifyProjectPath(session.summary.projectPath);
+    if (pathClass === 'pending') {
+      addProjectionUnits(units);
+      continue;
+    }
+    if (pathClass === 'hidden') {
       session.units = undefined;
       delete session.unitsTruncated;
       delete session.unitsDropped;
-      markSessionDirty(session.id);
       continue;
     }
     const availableChars = Math.max(0, projectionUnitBudget.chars - projectionUnitChars);
@@ -2739,11 +2820,12 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
   if (truncatedLoaded > 0) {
     console.warn('[read-model] 已加载的会话搜索文本被截断', { sessions: truncatedLoaded });
   }
-  // Loaded tails are valid only for still-visible, listable sessions. Clear
-  // hidden/archived rows from memory and queue SQLite deletion.
+  // Internal cleanup only clears explicitly hidden/archived tails; pending or
+  // not-ready projects keep their projection until the layout resolves.
   for (const session of loadedSessions.values()) {
     if (!session.tail && !session.tailMetaVersion && !session.tailContentOrder) continue;
-    if (!isListableTail(session)) {
+    const pathClass = classifyProjectPath(session.summary.projectPath);
+    if (pathClass === 'hidden' || getSessionState(session.id).archivedAt) {
       clearSessionTail(session.id, true);
       dirtyTailMetaKeys.add(`${session.id}\u0000*`);
       detailVersions().forget(session.id);
@@ -2948,7 +3030,7 @@ function startSqliteBoot(): void {
       loading = false;
       resetLoadedProjectionState();
       await fallbackToLegacyJson('boot-failed', error);
-      installLegacyPersisted();
+      await installLegacyPersisted();
       if (bootCanceled || !started) return;
       building = true;
       void schedulePass1();
@@ -2964,6 +3046,33 @@ function startSqliteBoot(): void {
  * Load the persisted projection and start the background passes. Idempotent.
  * `notify` is how a finished batch reaches WebSocket clients.
  */
+function onIndexChanged(change: {
+  sessionId: string;
+  backend: AgentBackend;
+  reason: string;
+  fileChanged: boolean;
+}): void {
+  if (!started) return;
+  const indexed = currentIndexedFile(change.sessionId, change.backend);
+  const session = getSnapshot().sessions.get(change.sessionId);
+  if (!indexed) {
+    if (!session || session.backend !== change.backend) return;
+    if (inUnreadableDir(session.file, lastScanUnreadableDirs)) return;
+    if (removeSession(change.sessionId)) {
+      scheduleBroadcast();
+      if (hasPendingPersist()) schedulePersist();
+    }
+    return;
+  }
+  if (session && session.file === indexed.file) {
+    const key = fileKey(indexed.mtimeMs, indexed.size);
+    if (session.key === key) return;
+  }
+  dirty.set(change.sessionId, indexed.file);
+  clearRetry(change.sessionId);
+  scheduleDirtyFlush();
+}
+
 export function startReadModel(options: {
   notifySessionsChanged: (ids: string[]) => void;
   onConfigExternalChange?: () => void;
@@ -2971,6 +3080,7 @@ export function startReadModel(options: {
   if (started) return;
   started = true;
   resetSnapshot();
+  onSessionIndexChange(onIndexChanged);
   notifySessions = options.notifySessionsChanged;
   onConfigExternalChange = options.onConfigExternalChange ?? null;
   onLayoutRebuilt(() => {
@@ -2978,12 +3088,15 @@ export function startReadModel(options: {
     scheduleBroadcast();
   });
   startConfigWatch();
-  reconcileTimer = setInterval(() => void reconcile(), RECONCILE_MS);
+  reconcileTimer = setInterval(reconcileTick, RECONCILE_MS);
   reconcileTimer.unref?.();
   if (forcedJsonStore) {
-    installLegacyPersisted();
-    building = true;
-    void schedulePass1();
+    void (async () => {
+      await installLegacyPersisted();
+      if (bootCanceled || !started) return;
+      building = true;
+      void schedulePass1();
+    })();
     return;
   }
   startSqliteBoot();
@@ -3208,7 +3321,7 @@ export function readModelTail(id: string): ReadModelTailView | null {
 
 function isListableTail(session: ReadModelSession): boolean {
   if (session.summary.messageCount <= 0 || !session.substantive) return false;
-  if (!knownProjectPaths().has(session.summary.projectPath)) return false;
+  if (classifyProjectPath(session.summary.projectPath) !== 'visible') return false;
   if (getSessionState(session.id).archivedAt) return false;
   return true;
 }
@@ -3762,8 +3875,13 @@ export function __prunePendingTextForTests(): string[] {
 }
 
 /** Test hook: drive the real retry path without waiting out the backoff. */
-export function __scheduleRetryForTests(id: string, file: string, key: string): void {
-  scheduleRetry(id, file, key);
+export function __scheduleRetryForTests(
+  id: string,
+  file: string,
+  key: string,
+  backend: AgentBackend = 'claude-code',
+): void {
+  scheduleRetry(id, file, key, backend);
 }
 
 /** Test hook: the bytes an id was abandoned on, if any. */

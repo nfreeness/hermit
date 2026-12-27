@@ -5,8 +5,8 @@ import { registerHarness } from '../agent/registry.js';
 import { startClaudeRun } from '../agent/claude-runner.js';
 import { executableMissReason, resolveExecutable } from '../process/executable.js';
 import { warmCapabilities } from './capabilities.js';
-import { findSessionFile, sessionScan, sessionsRootReadable } from './parser.js';
-import { snapshotSessionFile } from '../read-model/model.js';
+import { sessionScan, sessionsRootReadable } from './parser.js';
+import { currentIndexedFile, requestSessionProbe } from '../read-model/session-index.js';
 import { CLAUDE_READ_MODEL } from './read-model-profile.js';
 import { claudeTranscript } from './store.js';
 import { getSubagent, listSubagents } from './subagents.js';
@@ -73,17 +73,26 @@ const claudeHarness: Harness = {
   transcript: claudeTranscript,
   scan() {
     if (!sessionsRootReadable()) {
-      return { files: [], unreadableDirs: new Set<string>(), readable: false };
+      return { files: [], candidates: [], unreadableDirs: new Set<string>(), readable: false };
     }
     const scan = sessionScan();
-    return { files: scan.files, unreadableDirs: scan.unreadableDirs, readable: true };
+    return { files: scan.files, candidates: scan.allFiles, unreadableDirs: scan.unreadableDirs, readable: true };
   },
   rootReadable: sessionsRootReadable,
-  // Backend-local file discovery, with a read-model snapshot fast path: once a
-  // transcript is indexed, every detail/watch probe must not rescan all project
-  // directories. A snapshot miss still falls back to discovery for new ids.
-  hasSession: (id) => snapshotSessionFile(id) !== null || findSessionFile(id) !== null,
-  transcriptFile: (id) => snapshotSessionFile(id) ?? findSessionFile(id),
+  // Backend-local file lookup reads the shared transcript index only; a miss
+  // schedules an async targeted probe and never walks the corpus on the main
+  // thread.
+  hasSession: (id) => {
+    if (currentIndexedFile(id, 'claude-code')) return true;
+    if (id) void requestSessionProbe(id, 'claude-code', { reason: 'has-session', throttle: true });
+    return false;
+  },
+  transcriptFile: (id) => {
+    const indexed = currentIndexedFile(id, 'claude-code');
+    if (indexed) return indexed.file;
+    if (id) void requestSessionProbe(id, 'claude-code', { reason: 'transcript-file', throttle: true });
+    return null;
+  },
   // The one subagent implementation the product started with: each agent is
   // an `agent-*.jsonl` under the session's `subagents/` directory, and its
   // status is reconstructed from the parent transcript plus that file. The

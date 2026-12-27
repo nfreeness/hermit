@@ -23,6 +23,7 @@ const { readSkillFile, scanExtensions, scanExtensionsOverview, toggleExtension, 
   './extensions.js'
 );
 const { reloadConfigFromDisk } = await import('../config.js');
+const { ensureLayoutReady } = await import('../read-model/model.js');
 
 const HOME = process.env.HOME;
 const CONFIG = process.env.CLAUDE_CONFIG_DIR;
@@ -184,7 +185,7 @@ test('an array-valued enabledPlugins entry counts as enabled', () => {
   assert.equal(skill?.enabled, true);
 });
 
-test('a project install stays in its project and out of the global scan', () => {
+test('a project install stays in its project and out of the global scan', async () => {
   resetConfig();
   const first = project();
   const second = project();
@@ -224,6 +225,7 @@ test('a project install stays in its project and out of the global scan', () => 
   assert.equal(inProject?.installs[0]?.enabled, true);
   assert.equal(inProject?.description, 'project plugin');
 
+  await ensureLayoutReady();
   const overview = scanExtensionsOverview();
   assert.equal(
     overview.plugins.some((plugin) => plugin.id === 'demo@market'),
@@ -242,7 +244,7 @@ test('a project install stays in its project and out of the global scan', () => 
   assert.equal(firstGroup?.plugins[0]?.installs[0]?.enabled, true);
 });
 
-test('the overview keeps global installs global and only project installs in the project view', () => {
+test('the overview keeps global installs global and only project installs in the project view', async () => {
   resetConfig();
   const cwd = project();
   const userInstall = path.join(root, 'plugin-user');
@@ -275,6 +277,7 @@ test('the overview keeps global installs global and only project installs in the
     projects: [{ path: cwd, name: 'Project', addedAt: new Date().toISOString() }],
   });
 
+  await ensureLayoutReady();
   const overview = scanExtensionsOverview();
   const global = overview.plugins.find((plugin) => plugin.id === 'shared@market');
   assert.equal(global?.installs.length, 1);
@@ -302,7 +305,7 @@ test('the overview keeps global installs global and only project installs in the
   );
 });
 
-test('a user install switched by project settings appears in the project group', () => {
+test('a user install switched by project settings appears in the project group', async () => {
   resetConfig();
   const cwd = project();
   const install = path.join(root, 'plugin-user-override');
@@ -328,6 +331,7 @@ test('a user install switched by project settings appears in the project group',
     projects: [{ path: cwd, name: 'Project', addedAt: new Date().toISOString() }],
   });
 
+  await ensureLayoutReady();
   const overview = scanExtensionsOverview();
   const group = overview.projects.find((entry) => entry.path === cwd);
   const plugin = group?.plugins.find((item) => item.id === 'shared@market');
@@ -352,7 +356,7 @@ test('a user install switched by project settings appears in the project group',
   );
 });
 
-test('a project group carries the components of project-installed plugins', () => {
+test('a project group carries the components of project-installed plugins', async () => {
   resetConfig();
   const cwd = project();
   const second = project();
@@ -383,6 +387,7 @@ test('a project group carries the components of project-installed plugins', () =
     ],
   });
 
+  await ensureLayoutReady();
   const overview = scanExtensionsOverview();
   const group = overview.projects.find((entry) => entry.path === cwd);
   assert.equal(
@@ -411,7 +416,7 @@ test('a project group carries the components of project-installed plugins', () =
   assert.equal(other?.hooks.length, 0);
 });
 
-test('a builtin enabled only by project settings appears only in that project', () => {
+test('a builtin enabled only by project settings appears only in that project', async () => {
   resetConfig();
   const cwd = project();
   writeJson(path.join(CONFIG, 'settings.json'), {
@@ -424,6 +429,7 @@ test('a builtin enabled only by project settings appears only in that project', 
     projects: [{ path: cwd, name: 'Project', addedAt: new Date().toISOString() }],
   });
 
+  await ensureLayoutReady();
   const overview = scanExtensionsOverview();
   assert.equal(
     overview.plugins.some((plugin) => plugin.id === 'cc-plugin-demo@builtin'),
@@ -441,7 +447,7 @@ test('a builtin enabled only by project settings appears only in that project', 
   );
 });
 
-test('the overview ignores projects that only appear in install records', () => {
+test('the overview ignores projects that only appear in install records', async () => {
   resetConfig();
   const registered = project();
   const orphan = project();
@@ -456,6 +462,7 @@ test('the overview ignores projects that only appear in install records', () => 
     projects: [{ path: registered, name: 'Registered', addedAt: new Date().toISOString() }],
   });
 
+  await ensureLayoutReady();
   const overview = scanExtensionsOverview();
   assert.deepEqual(
     overview.projects.map((entry) => entry.path),
@@ -467,7 +474,7 @@ test('the overview ignores projects that only appear in install records', () => 
   );
 });
 
-test('a local copy of a project install is the one the scan reads', () => {
+test('a local copy of a project install is the one the scan reads', async () => {
   resetConfig();
   const cwd = project();
   const projectInstall = path.join(root, 'plugin-project');
@@ -495,6 +502,7 @@ test('a local copy of a project install is the one the scan reads', () => {
   assert.equal(plugin?.installs[0]?.version, '2.0.0');
   assert.equal(plugin?.installs[1]?.installScope, 'project');
 
+  await ensureLayoutReady();
   const group = scanExtensionsOverview().projects.find((entry) => entry.path === cwd);
   assert.equal(group?.plugins[0]?.installs[0]?.installScope, 'local');
   assert.equal(group?.plugins[0]?.installs[0]?.enabled, true);
@@ -833,7 +841,7 @@ test('enabling a project skill over a restricting default writes explicit on', a
   assert.equal(disabled?.enabled, false);
 });
 
-test('hooks are listed under the project whose settings define them', () => {
+test('hooks are listed under the project whose settings define them', async () => {
   resetConfig();
   const first = project();
   const second = project();
@@ -853,6 +861,7 @@ test('hooks are listed under the project whose settings define them', () => {
     ],
   });
 
+  await ensureLayoutReady();
   const hooks = scanExtensions(first).hooks;
   // User hooks are global; project hooks carry the project they belong to.
   assert.equal(hooks.find((hook) => hook.command === 'user-hook')?.projectPath, null);

@@ -14,7 +14,9 @@ import {
 } from 'node:fs';
 import {
   mkdir as mkdirAsync,
+  readFile as readFileAsync,
   rename as renameAsync,
+  stat as statAsync,
   unlink as unlinkAsync,
   writeFile as writeFileAsync,
 } from 'node:fs/promises';
@@ -610,11 +612,51 @@ interface RawConfigFile {
   readError?: string;
 }
 
+function parseRawConfigText(text: string, mtime: string): RawConfigFile {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return {
+      exists: true,
+      text,
+      valid: false,
+      parsed: null,
+      semanticHash: null,
+      rawHash: rawTextHash(text),
+      mtime,
+    };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      exists: true,
+      text,
+      valid: false,
+      parsed: null,
+      semanticHash: null,
+      rawHash: rawTextHash(text),
+      mtime,
+    };
+  }
+  const obj = parsed as Record<string, unknown>;
+  return {
+    exists: true,
+    text,
+    valid: true,
+    parsed: obj,
+    semanticHash: semanticHash(obj),
+    rawHash: rawTextHash(text),
+    mtime,
+  };
+}
+
+function missingRawConfig(): RawConfigFile {
+  return { exists: false, text: '', valid: false, parsed: null, semanticHash: null, rawHash: null, mtime: '' };
+}
+
 function readRawConfig(): RawConfigFile {
   const exists = existsSync(CONFIG_FILE);
-  if (!exists) {
-    return { exists: false, text: '', valid: false, parsed: null, semanticHash: null, rawHash: null, mtime: '' };
-  }
+  if (!exists) return missingRawConfig();
   let mtime = EMPTY_DETECTED_AT;
   try {
     mtime = statSync(CONFIG_FILE).mtime.toISOString();
@@ -623,41 +665,42 @@ function readRawConfig(): RawConfigFile {
   }
   try {
     const text = readFileSync(CONFIG_FILE, 'utf8');
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return {
-        exists: true,
-        text,
-        valid: false,
-        parsed: null,
-        semanticHash: null,
-        rawHash: rawTextHash(text),
-        mtime,
-      };
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {
-        exists: true,
-        text,
-        valid: false,
-        parsed: null,
-        semanticHash: null,
-        rawHash: rawTextHash(text),
-        mtime,
-      };
-    }
-    const obj = parsed as Record<string, unknown>;
+    return parseRawConfigText(text, mtime);
+  } catch (error) {
     return {
       exists: true,
-      text,
-      valid: true,
-      parsed: obj,
-      semanticHash: semanticHash(obj),
-      rawHash: rawTextHash(text),
+      text: '',
+      valid: false,
+      parsed: null,
+      semanticHash: null,
+      rawHash: rawTextHash(''),
       mtime,
+      readError: error instanceof Error ? error.message : String(error),
     };
+  }
+}
+
+async function readRawConfigAsync(): Promise<RawConfigFile> {
+  let mtime = EMPTY_DETECTED_AT;
+  try {
+    mtime = (await statAsync(CONFIG_FILE)).mtime.toISOString();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return missingRawConfig();
+    return {
+      exists: true,
+      text: '',
+      valid: false,
+      parsed: null,
+      semanticHash: null,
+      rawHash: rawTextHash(''),
+      mtime,
+      readError: error instanceof Error ? error.message : String(error),
+    };
+  }
+  try {
+    const text = await readFileAsync(CONFIG_FILE, 'utf8');
+    return parseRawConfigText(text, mtime);
   } catch (error) {
     return {
       exists: true,
@@ -700,10 +743,9 @@ function emptyConfig(): AppConfig {
   return { projects: [] };
 }
 
-function readLastGood(): LastGoodState | null {
+function parseLastGoodText(rawText: string): LastGoodState | null {
   try {
-    if (!existsSync(LAST_GOOD_FILE)) return null;
-    const raw = JSON.parse(readFileSync(LAST_GOOD_FILE, 'utf8')) as Partial<LastGood>;
+    const raw = JSON.parse(rawText) as Partial<LastGood>;
     if (!raw || typeof raw.text !== 'string' || typeof raw.hash !== 'string' || typeof raw.savedAt !== 'string') {
       return null;
     }
@@ -721,6 +763,23 @@ function readLastGood(): LastGoodState | null {
       parsed: obj,
       config: normalizeConfigObject(obj),
     };
+  } catch {
+    return null;
+  }
+}
+
+function readLastGood(): LastGoodState | null {
+  try {
+    if (!existsSync(LAST_GOOD_FILE)) return null;
+    return parseLastGoodText(readFileSync(LAST_GOOD_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function readLastGoodAsync(): Promise<LastGoodState | null> {
+  try {
+    return parseLastGoodText(await readFileAsync(LAST_GOOD_FILE, 'utf8'));
   } catch {
     return null;
   }
@@ -746,10 +805,9 @@ function tryWriteLastGood(text: string, hash: string): LastGoodState | null {
   }
 }
 
-function readIntent(): WriteIntent | null {
+function parseIntentText(rawText: string): WriteIntent | null {
   try {
-    if (!existsSync(CONFIG_INTENT_FILE)) return null;
-    const raw = JSON.parse(readFileSync(CONFIG_INTENT_FILE, 'utf8')) as Partial<WriteIntent>;
+    const raw = JSON.parse(rawText) as Partial<WriteIntent>;
     if (
       !raw ||
       typeof raw.targetHash !== 'string' ||
@@ -764,16 +822,49 @@ function readIntent(): WriteIntent | null {
   }
 }
 
+function readIntent(): WriteIntent | null {
+  try {
+    if (!existsSync(CONFIG_INTENT_FILE)) return null;
+    return parseIntentText(readFileSync(CONFIG_INTENT_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+async function readIntentAsync(): Promise<WriteIntent | null> {
+  try {
+    return parseIntentText(await readFileAsync(CONFIG_INTENT_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 function sameIntent(left: WriteIntent | null, right: WriteIntent | null): boolean {
   if (!left || !right) return left === right;
   return left.targetHash === right.targetHash && left.previousHash === right.previousHash && left.at === right.at;
 }
 
+function parseFloorText(rawText: string): number {
+  try {
+    const raw = JSON.parse(rawText) as { revision?: unknown };
+    return normalizeStoredRevision(raw?.revision);
+  } catch {
+    return 0;
+  }
+}
+
 function readFloorFile(): number {
   try {
     if (!existsSync(CONFIG_FLOOR_FILE)) return 0;
-    const raw = JSON.parse(readFileSync(CONFIG_FLOOR_FILE, 'utf8')) as { revision?: unknown };
-    return normalizeStoredRevision(raw?.revision);
+    return parseFloorText(readFileSync(CONFIG_FLOOR_FILE, 'utf8'));
+  } catch {
+    return 0;
+  }
+}
+
+async function readFloorFileAsync(): Promise<number> {
+  try {
+    return parseFloorText(await readFileAsync(CONFIG_FLOOR_FILE, 'utf8'));
   } catch {
     return 0;
   }
@@ -841,6 +932,14 @@ function orphanBackupPath(rawHex: string): string {
 function isRegularFile(file: string): boolean {
   try {
     return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function isRegularFileAsync(file: string): Promise<boolean> {
+  try {
+    return (await statAsync(file)).isFile();
   } catch {
     return false;
   }
@@ -993,15 +1092,14 @@ function makeNormalState(
   };
 }
 
-function makePendingState(raw: RawConfigFile, lastGood: LastGoodState): ConfigReadState {
+function makePendingState(raw: RawConfigFile, lastGood: LastGoodState, backup: string | undefined): ConfigReadState {
   const externalHash = externalHashOf(raw);
   const detectedAt = raw.exists ? raw.mtime || EMPTY_DETECTED_AT : lastGood.entry.savedAt || EMPTY_DETECTED_AT;
   const externalRevision = raw.valid && raw.parsed ? normalizeExternalRevision(raw.parsed.preferencesRevision) : 0;
   const lastGoodRevision = normalizeStoredRevision(lastGood.parsed.preferencesRevision);
   const projectCount = Array.isArray(lastGood.parsed.projects) ? lastGood.parsed.projects.length : 0;
   const sectionCount = normalizeSidebarSections(lastGood.parsed.sidebarSections).length;
-  const backup = externalBackupPath(externalHash);
-  const backupPath = backup && isRegularFile(backup) ? backup : undefined;
+  const backupPath = backup;
   const adoptable = raw.exists && raw.valid && !raw.readError;
   const reason: ConfigRecoveryInfo['reason'] = raw.readError ? 'unreadable' : 'external_change';
   const recovery: ConfigRecoveryInfo = {
@@ -1042,11 +1140,10 @@ function makePendingState(raw: RawConfigFile, lastGood: LastGoodState): ConfigRe
   };
 }
 
-function makeUnreadableState(raw: RawConfigFile): ConfigReadState {
+function makeUnreadableState(raw: RawConfigFile, backup: string | undefined): ConfigReadState {
   const externalHash = externalHashOf(raw);
   const detectedAt = raw.exists ? raw.mtime || EMPTY_DETECTED_AT : EMPTY_DETECTED_AT;
-  const orphan = raw.exists && raw.rawHash && !raw.readError ? orphanBackupPath(raw.rawHash) : null;
-  const backupPath = orphan && isRegularFile(orphan) ? orphan : undefined;
+  const backupPath = backup;
   const recovery: ConfigRecoveryInfo = {
     detectedAt,
     externalHash,
@@ -1073,14 +1170,32 @@ function makeUnreadableState(raw: RawConfigFile): ConfigReadState {
   };
 }
 
+function pendingBackupFor(raw: RawConfigFile): string | undefined {
+  const backup = externalBackupPath(externalHashOf(raw));
+  return backup && isRegularFile(backup) ? backup : undefined;
+}
+
+function unreadableBackupFor(raw: RawConfigFile): string | undefined {
+  const orphan = raw.exists && raw.rawHash && !raw.readError ? orphanBackupPath(raw.rawHash) : null;
+  return orphan && isRegularFile(orphan) ? orphan : undefined;
+}
+
+function makePendingStateSync(raw: RawConfigFile, lastGood: LastGoodState): ConfigReadState {
+  return makePendingState(raw, lastGood, pendingBackupFor(raw));
+}
+
+function makeUnreadableStateSync(raw: RawConfigFile): ConfigReadState {
+  return makeUnreadableState(raw, unreadableBackupFor(raw));
+}
+
 function classifyConfig(
   raw: RawConfigFile,
   lastGood: LastGoodState | null,
   intent: WriteIntent | null,
 ): ConfigReadState {
   if (!raw.valid || !raw.parsed || !raw.semanticHash) {
-    if (lastGood) return makePendingState(raw, lastGood);
-    return makeUnreadableState(raw);
+    if (lastGood) return makePendingStateSync(raw, lastGood);
+    return makeUnreadableStateSync(raw);
   }
   const currentHash = raw.semanticHash;
   const config = normalizeConfigObject(raw.parsed);
@@ -1092,7 +1207,7 @@ function classifyConfig(
     if (intent && currentHash === intent.targetHash) {
       return makeNormalState(config, true, currentHash, raw, lastGood);
     }
-    return makePendingState(raw, lastGood);
+    return makePendingStateSync(raw, lastGood);
   }
   return makeNormalState(config, false, currentHash, raw, null);
 }
@@ -1105,7 +1220,7 @@ function computeConfigState(): ConfigReadState {
     return makeNormalState(config, Boolean(lastGood), raw.semanticHash, raw, lastGood);
   }
   if (!raw.valid || !raw.semanticHash) {
-    return lastGood ? makePendingState(raw, lastGood) : makeUnreadableState(raw);
+    return lastGood ? makePendingStateSync(raw, lastGood) : makeUnreadableStateSync(raw);
   }
   const intent = readIntent();
   const fast = classifyConfig(raw, lastGood, intent);
@@ -1144,7 +1259,93 @@ function computeConfigState(): ConfigReadState {
       null,
     );
   }
-  return makeUnreadableState(fallbackRaw);
+  return makeUnreadableStateSync(fallbackRaw);
+}
+
+async function makePendingStateAsync(raw: RawConfigFile, lastGood: LastGoodState): Promise<ConfigReadState> {
+  const backup = externalBackupPath(externalHashOf(raw));
+  return makePendingState(raw, lastGood, backup && (await isRegularFileAsync(backup)) ? backup : undefined);
+}
+
+async function makeUnreadableStateAsync(raw: RawConfigFile): Promise<ConfigReadState> {
+  const orphan = raw.exists && raw.rawHash && !raw.readError ? orphanBackupPath(raw.rawHash) : null;
+  return makeUnreadableState(raw, orphan && (await isRegularFileAsync(orphan)) ? orphan : undefined);
+}
+
+async function classifyConfigAsync(
+  raw: RawConfigFile,
+  lastGood: LastGoodState | null,
+  intent: WriteIntent | null,
+): Promise<ConfigReadState> {
+  if (!raw.valid || !raw.parsed || !raw.semanticHash) {
+    if (lastGood) return makePendingStateAsync(raw, lastGood);
+    return makeUnreadableStateAsync(raw);
+  }
+  const currentHash = raw.semanticHash;
+  const config = normalizeConfigObject(raw.parsed);
+  if (lastGood) {
+    if (currentHash === lastGood.entry.hash) return makeNormalState(config, true, currentHash, raw, lastGood);
+    if (intent && currentHash === intent.targetHash) {
+      return makeNormalState(config, true, currentHash, raw, lastGood);
+    }
+    return makePendingStateAsync(raw, lastGood);
+  }
+  return makeNormalState(config, false, currentHash, raw, null);
+}
+
+async function computeConfigStateAsync(): Promise<ConfigReadState> {
+  const raw = await readRawConfigAsync();
+  const lastGood = await readLastGoodAsync();
+  if (raw.valid && raw.semanticHash && (!lastGood || raw.semanticHash === lastGood.entry.hash)) {
+    const config = raw.parsed ? normalizeConfigObject(raw.parsed) : emptyConfig();
+    return makeNormalState(config, Boolean(lastGood), raw.semanticHash, raw, lastGood);
+  }
+  if (!raw.valid || !raw.semanticHash) {
+    return lastGood ? makePendingStateAsync(raw, lastGood) : makeUnreadableStateAsync(raw);
+  }
+  const intent = await readIntentAsync();
+  const fast = await classifyConfigAsync(raw, lastGood, intent);
+  if (fast.state !== 'pending') return fast;
+
+  let previousSignature = '';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const intentBefore = await readIntentAsync();
+    const configRaw = await readRawConfigAsync();
+    const lastGoodNow = await readLastGoodAsync();
+    const intentAfter = await readIntentAsync();
+    if (!sameIntent(intentBefore, intentAfter)) continue;
+    const state = await classifyConfigAsync(configRaw, lastGoodNow, intentBefore);
+    if (state.state !== 'pending') return state;
+    const signature = JSON.stringify([
+      configRaw.exists,
+      configRaw.readError ?? '',
+      configRaw.text,
+      lastGoodNow?.entry.text ?? null,
+      intentBefore,
+    ]);
+    if (signature === previousSignature) return state;
+    previousSignature = signature;
+  }
+  const fallbackLastGood = await readLastGoodAsync();
+  if (fallbackLastGood) {
+    return makeNormalState(fallbackLastGood.config, true, fallbackLastGood.entry.hash, raw, fallbackLastGood);
+  }
+  const fallbackRaw = await readRawConfigAsync();
+  if (fallbackRaw.valid && fallbackRaw.parsed && fallbackRaw.semanticHash) {
+    return makeNormalState(
+      normalizeConfigObject(fallbackRaw.parsed),
+      false,
+      fallbackRaw.semanticHash,
+      fallbackRaw,
+      null,
+    );
+  }
+  return makeUnreadableStateAsync(fallbackRaw);
+}
+
+async function refreshFloorFromDiskAsync(): Promise<void> {
+  const disk = await readFloorFileAsync();
+  if (disk > memoryFloor) memoryFloor = disk;
 }
 
 let cachedConfigState: ConfigReadState | null = null;
@@ -1154,8 +1355,7 @@ let publishedConfigFingerprint: string | null = null;
  * Publish a freshly read disk state into the in-process snapshot. Layout and
  * read-model caches watch the commit counter; a changed state advances it.
  */
-function publishConfigState(state: ConfigReadState): ConfigReadState {
-  refreshFloorFromDisk();
+function publishResolvedState(state: ConfigReadState): ConfigReadState {
   const previous = cachedConfigState;
   cachedConfigState = state;
   if (previous === null || previous.fingerprint !== state.fingerprint) {
@@ -1167,6 +1367,16 @@ function publishConfigState(state: ConfigReadState): ConfigReadState {
   return state;
 }
 
+function publishConfigState(state: ConfigReadState): ConfigReadState {
+  refreshFloorFromDisk();
+  return publishResolvedState(state);
+}
+
+async function publishConfigStateAsync(state: ConfigReadState): Promise<ConfigReadState> {
+  await refreshFloorFromDiskAsync();
+  return publishResolvedState(state);
+}
+
 /** Authoritative disk read; write/recovery/watcher/startup paths use this. */
 export function readConfigState(): ConfigReadState {
   return publishConfigState(computeConfigState());
@@ -1175,6 +1385,11 @@ export function readConfigState(): ConfigReadState {
 /** Re-read and publish the config snapshot (watcher and test helpers). */
 export function reloadConfigFromDisk(): ConfigReadState {
   return readConfigState();
+}
+
+/** Async disk reload for watcher/timer callbacks (no main-thread sync fs). */
+export async function reloadConfigFromDiskAsync(): Promise<ConfigReadState> {
+  return publishConfigStateAsync(await computeConfigStateAsync());
 }
 
 /** Current in-memory snapshot; lazily initializes once at startup. */

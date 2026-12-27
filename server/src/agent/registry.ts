@@ -17,6 +17,7 @@ import type { StartRun, RunHandle, RunOptions, BuiltinPromptDeclaration, Capabil
 import type { SubagentProvider } from './subagents.js';
 import type { GoalTranscriptSnapshot, SessionModeInfo, TranscriptSource } from './transcript.js';
 import type { SessionPulse } from './turn-pulse.js';
+import { currentIndexedFile, indexedBackendOf, requestSessionProbe } from '../read-model/session-index.js';
 
 /**
  * The registry every harness plugs into.
@@ -40,13 +41,10 @@ export interface ScannedFile {
   size: number;
 }
 
-/** One transcript file the read model should index, with its owner. */
-export interface ScannedTranscript extends ScannedFile {
-  backend: AgentBackend;
-}
-
 export interface ScanResult {
   files: ScannedFile[];
+  /** Every physical copy seen, including copies superseded by a newer one. */
+  candidates?: ScannedFile[];
   /** Directories that exist but could not be listed; not evidence of deletion. */
   unreadableDirs: Set<string>;
   /** This backend's root could be listed at all. */
@@ -390,11 +388,14 @@ export function setRecordedBackendSource(source: (id: string) => AgentBackend | 
 }
 
 function harnessForSession(id: string, recorded?: AgentBackend | null): Harness | null {
-  const known = harnessForBackend(recorded ?? recordedBackendOf(id));
+  const known = harnessForBackend(recorded ?? recordedBackendOf(id) ?? indexedBackendOf(id));
   if (known) return known;
+  // In-memory harness lookups are index/snapshot reads (production harnesses
+  // schedule an async probe on a miss); they never walk the corpus here.
   for (const harness of harnesses.values()) {
     if (harness.hasSession(id)) return harness;
   }
+  if (id) void requestSessionProbe(id, undefined, { reason: 'backend-lookup', throttle: true });
   return null;
 }
 
@@ -411,29 +412,17 @@ export function subagentProviderForSession(id: string, recorded?: AgentBackend |
   return harnessForSession(id, recorded)?.subagents ?? null;
 }
 
-/** Every transcript file, across backends, plus which roots were listable. */
-interface TranscriptScan {
-  files: ScannedTranscript[];
-  unreadableDirs: Set<string>;
-  readable: boolean;
-  readableBackends: Set<AgentBackend>;
-}
-
-export function scanTranscripts(): TranscriptScan {
-  const files: ScannedTranscript[] = [];
-  const unreadableDirs = new Set<string>();
-  const readableBackends = new Set<AgentBackend>();
-  for (const harness of harnesses.values()) {
-    const scan = harness.scan();
-    if (scan.readable) readableBackends.add(harness.backend);
-    for (const file of scan.files) files.push({ ...file, backend: harness.backend });
-    for (const dir of scan.unreadableDirs) unreadableDirs.add(dir);
-  }
-  return { files, unreadableDirs, readable: readableBackends.size > 0, readableBackends };
-}
-
+/**
+ * Indexed transcript lookup for the read side. Never walks the corpus on the
+ * main thread: a miss schedules one coalesced async probe and answers null
+ * until the index learns the file.
+ */
 export function findTranscriptFile(id: string, recorded?: AgentBackend | null): string | null {
-  return harnessForSession(id, recorded)?.transcriptFile(id) ?? null;
+  const backend = recorded ?? recordedBackendOf(id) ?? indexedBackendOf(id) ?? undefined;
+  const indexed = currentIndexedFile(id, backend ?? null);
+  if (indexed) return indexed.file;
+  if (id) void requestSessionProbe(id, backend, { reason: 'transcript-file', throttle: true });
+  return null;
 }
 
 /**
@@ -537,12 +526,11 @@ export const transcripts: TranscriptSource = {
   },
   hasSession(id: string): boolean {
     spyTranscriptPort('hasSession', [id]);
-    const harness = harnessForSession(id);
-    return harness ? harness.hasSession(id) : false;
+    return harnessForSession(id)?.hasSession(id) ?? false;
   },
   transcriptFile(id: string): string | null {
     spyTranscriptPort('transcriptFile', [id]);
-    return findTranscriptFile(id);
+    return harnessForSession(id)?.transcriptFile(id) ?? null;
   },
   listProjects(): ProjectInfo[] {
     spyTranscriptPort('listProjects', []);

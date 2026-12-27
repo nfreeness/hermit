@@ -45,9 +45,10 @@ test.after(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function setConfig(value: unknown): void {
+async function setConfig(value: unknown): Promise<void> {
   fs.writeFileSync(configFile, JSON.stringify(value));
   reloadConfigFromDisk();
+  await model.ensureLayoutReady();
 }
 
 function summary(id: string, projectPath: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -80,19 +81,20 @@ function record(item: SessionSummary, overrides: Partial<ReadModelSession> = {})
   } as ReadModelSession;
 }
 
-function install(records: ReturnType<typeof record>[]): void {
+async function install(records: ReturnType<typeof record>[]): Promise<void> {
   model.replaceSnapshot({
     sessions: new Map(records.map((item) => [item.id, item])),
     discoveredPaths: new Set(),
     builtAt: null,
   });
+  await model.ensureLayoutReady();
 }
 
-test('source versions advance on summary changes, base order is lazy and builds once', () => {
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+test('source versions advance on summary changes, base order is lazy and builds once', async () => {
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
   const s1 = summary('s1', projA, { updatedAt: '2026-01-02T00:00:00.000Z' });
   const s2 = summary('s2', projA, { updatedAt: '2026-01-03T00:00:00.000Z' });
-  install([record(s1), record(s2)]);
+  await install([record(s1), record(s2)]);
   model.__resetProjectionCountersForTests();
   const startStats = model.projectionCacheStats();
 
@@ -145,8 +147,8 @@ test('source versions advance on summary changes, base order is lazy and builds 
 });
 
 test('project statistics update incrementally without rebuilding layout or stats cache', async () => {
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
-  install([
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+  await install([
     record(summary('a1', projA, { updatedAt: '2026-01-02T00:00:00.000Z' })),
     record(summary('a2', projA, { updatedAt: '2026-01-03T00:00:00.000Z' })),
     record(summary('b1', projB, { updatedAt: '2026-01-01T00:00:00.000Z' })),
@@ -215,8 +217,8 @@ test('project statistics update incrementally without rebuilding layout or stats
 });
 
 test('moving a session between projects rebuilds the layout once and refreshes stats', async () => {
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
-  install([record(summary('m1', projA)), record(summary('m2', projB))]);
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+  await install([record(summary('m1', projA)), record(summary('m2', projB))]);
   model.listProjects();
   const before = model.projectionCacheStats();
   model.getSnapshot().sessions.set('m2', record(summary('m2', projA, { updatedAt: '2026-01-04T00:00:00.000Z' })));
@@ -231,12 +233,12 @@ test('moving a session between projects rebuilds the layout once and refreshes s
 });
 
 test('hidden rules and config changes invalidate the layout; exists is live', async () => {
-  setConfig({
+  await setConfig({
     projects: [{ path: projC, name: 'C', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([record(summary('h1', projA)), record(summary('h2', projB))]);
+  await install([record(summary('h1', projA)), record(summary('h2', projB))]);
   const initial = model.listProjects();
   assert.equal(initial.find((project) => project.path === projC)?.exists, false);
   const beforeConfig = model.projectionCacheStats();
@@ -252,7 +254,7 @@ test('hidden rules and config changes invalidate the layout; exists is live', as
   assert.equal(model.projectionCacheStats().builds.layout, beforeConfig.builds.layout);
 
   // Hiding all discovered projects changes layout membership and rebuilds.
-  setConfig({
+  await setConfig({
     projects: [{ path: projC, name: 'C', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'all',
     hiddenProjects: [projB],
@@ -273,12 +275,12 @@ test('worktree invalidation re-resolves candidates; auth hot path does no fs wor
   fs.mkdirSync(gitWorktree, { recursive: true });
   fs.mkdirSync(worktree, { recursive: true });
   fs.writeFileSync(path.join(worktree, '.git'), `gitdir: ${gitWorktree}\n`);
-  setConfig({
+  await setConfig({
     projects: [{ path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([record(summary('r1', repo)), record(summary('w1', worktree))]);
+  await install([record(summary('r1', repo)), record(summary('w1', worktree))]);
   const folded = model.listProjects();
   assert.equal(folded.length, 1);
   assert.equal(folded[0]?.sessionCount, 2);
@@ -324,7 +326,7 @@ test('layout TTL expiry rebuild refreshes worktree grouping and statistics', asy
   fs.mkdirSync(gitWorktree, { recursive: true });
   fs.mkdirSync(worktree, { recursive: true });
   fs.writeFileSync(path.join(worktree, '.git'), `gitdir: ${gitWorktree}\n`);
-  setConfig({
+  await setConfig({
     projects: [
       { path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' },
       { path: projB, name: 'B', addedAt: '2026-01-01T00:00:00.000Z' },
@@ -332,7 +334,7 @@ test('layout TTL expiry rebuild refreshes worktree grouping and statistics', asy
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([
+  await install([
     record(summary('tr1', repo, { updatedAt: '2026-01-02T00:00:00.000Z' })),
     record(summary('tw1', worktree, { updatedAt: '2026-01-05T00:00:00.000Z' })),
     record(summary('tb1', projB, { updatedAt: '2026-01-03T00:00:00.000Z' })),
@@ -376,8 +378,8 @@ test('layout TTL expiry rebuild refreshes worktree grouping and statistics', asy
 });
 
 test('layout TTL is injectable and cache stats expose budgets', async () => {
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
-  install([record(summary('t1', projA))]);
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+  await install([record(summary('t1', projA))]);
   model.listProjects();
   model.__setLayoutTtlForTests(0);
   const before = model.projectionCacheStats().builds.layout;
@@ -399,13 +401,13 @@ test('layout TTL is injectable and cache stats expose budgets', async () => {
   assert.equal(typeof stats.versions.layout, 'string');
 });
 
-test('removing or demoting the newest member recomputes project lastActiveAt and order', () => {
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+test('removing or demoting the newest member recomputes project lastActiveAt and order', async () => {
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
   const b1 = record(summary('b1', projB, { updatedAt: '2026-01-01T00:00:00.000Z' }));
   const b2 = record(summary('b2', projB, { updatedAt: '2026-01-05T00:00:00.000Z' }));
 
   // Delete the newest member: the remaining older member decides the time.
-  install([b1, b2]);
+  await install([b1, b2]);
   assert.deepEqual(
     model.listProjects().map((project) => [project.path, project.sessionCount, project.lastActiveAt]),
     [[projB, 2, '2026-01-05T00:00:00.000Z']],
@@ -417,7 +419,7 @@ test('removing or demoting the newest member recomputes project lastActiveAt and
   );
 
   // Move the newest member to another project: both projects' times follow.
-  install([record(summary('a1', projA, { updatedAt: '2026-01-02T00:00:00.000Z' })), b1, b2]);
+  await install([record(summary('a1', projA, { updatedAt: '2026-01-02T00:00:00.000Z' })), b1, b2]);
   model.listProjects();
   model.getSnapshot().sessions.set('b2', record(summary('b2', projA, { updatedAt: '2026-01-05T00:00:00.000Z' })));
   const moved = model.listProjects();
@@ -430,7 +432,7 @@ test('removing or demoting the newest member recomputes project lastActiveAt and
   );
 
   // substantive=false on the newest member recomputes the remaining member's time.
-  install([
+  await install([
     record(summary('a1', projA, { updatedAt: '2026-01-02T00:00:00.000Z' })),
     record(summary('a2', projA, { updatedAt: '2026-01-04T00:00:00.000Z' })),
     b1,
@@ -452,7 +454,7 @@ test('removing or demoting the newest member recomputes project lastActiveAt and
   );
 
   // messageCount=0 drops the conversation the same way.
-  install([
+  await install([
     record(summary('a1', projA, { updatedAt: '2026-01-02T00:00:00.000Z' })),
     record(summary('a2', projA, { updatedAt: '2026-01-04T00:00:00.000Z' })),
     b1,
@@ -471,12 +473,12 @@ test('removing or demoting the newest member recomputes project lastActiveAt and
 });
 
 test('multiple scopes and the composite registry share cached layouts with zero probes', async () => {
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
   const records = [
     record(summary('sc-c', projA, { updatedAt: '2026-01-03T00:00:00.000Z' })),
     record(summary('sc-x', projB, { updatedAt: '2026-01-04T00:00:00.000Z' }), { backend: 'codex' }),
   ];
-  install(records);
+  await install(records);
   const registry = await import('../agent/registry.js');
   const fakeHarness = (backend: 'claude-code' | 'codex') =>
     ({
@@ -499,9 +501,11 @@ test('multiple scopes and the composite registry share cached layouts with zero 
   registry.registerHarness(fakeHarness('codex'));
 
   // Warm every scope once; each scope's first build probes its candidates.
-  model.knownProjectPaths();
-  model.knownProjectPathsForBackend('claude-code');
-  model.knownProjectPathsForBackend('codex');
+  await Promise.all([
+    model.ensureLayoutReady(),
+    model.ensureLayoutReady('claude-code'),
+    model.ensureLayoutReady('codex'),
+  ]);
   const warmed = model.projectionCacheStats().builds.layout;
 
   fsutil.resetFsProbeStatsForTests();
@@ -518,23 +522,26 @@ test('multiple scopes and the composite registry share cached layouts with zero 
   assert.equal(worktreeRoot.worktreeProbeStats().resolveCalls, 0);
 });
 
-test('layout and base-order caches evict past budget and keep recently used entries', () => {
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+test('layout and base-order caches evict past budget and keep recently used entries', async () => {
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
   const scopeA = 'scope-a' as never;
   const scopeB = 'scope-b' as never;
   const scopeC = 'scope-c' as never;
-  install([record(summary('l1', projA, { updatedAt: '2026-01-03T00:00:00.000Z' }))]);
+  await install([record(summary('l1', projA, { updatedAt: '2026-01-03T00:00:00.000Z' }))]);
+  // Start from an empty layout cache so only the two test scopes are counted.
+  model.resetSnapshot();
 
   // Layout: three empty scopes each cost the same base bytes, so a budget of
   // two entries exercises LRU ordering. Touching A before building C evicts B.
-  model.knownProjectPathsForBackend(scopeA);
-  model.knownProjectPathsForBackend(scopeB);
+  await model.ensureLayoutReady(scopeA);
+  await model.ensureLayoutReady(scopeB);
   const twoLayouts = model.projectionCacheStats().layout;
   assert.equal(twoLayouts.entries, 2);
   model.__setProjectionCacheBudgetsForTests({ layoutBytes: twoLayouts.bytes });
   model.knownProjectPathsForBackend(scopeA); // touch A (hit)
   const beforeLayoutBuild = model.projectionCacheStats().builds.layout;
   model.knownProjectPathsForBackend(scopeC);
+  await model.ensureLayoutReady(scopeC);
   const afterLayout = model.projectionCacheStats();
   assert.equal(afterLayout.builds.layout, beforeLayoutBuild + 1);
   assert.equal(afterLayout.layout.entries, 2);
@@ -543,6 +550,7 @@ test('layout and base-order caches evict past budget and keep recently used entr
   model.knownProjectPathsForBackend(scopeA); // still cached
   assert.equal(model.projectionCacheStats().builds.layout, afterLayoutBuilds);
   model.knownProjectPathsForBackend(scopeB); // evicted, rebuilt
+  await model.ensureLayoutReady(scopeB);
   assert.equal(model.projectionCacheStats().builds.layout, afterLayoutBuilds + 1);
 
   // Base order: one conversation per backend scope with equal-sized id lists.
@@ -550,7 +558,7 @@ test('layout and base-order caches evict past budget and keep recently used entr
   const backendA = 'backend-a' as never;
   const backendB = 'backend-b' as never;
   const backendC = 'backend-c' as never;
-  install([
+  await install([
     record(summary('s1', projA), { backend: backendA }),
     record(summary('s2', projA), { backend: backendB }),
     record(summary('s3', projA), { backend: backendC }),

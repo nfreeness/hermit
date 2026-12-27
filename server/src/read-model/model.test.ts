@@ -35,6 +35,7 @@ fs.symlinkSync(projA, projLink);
 fs.symlinkSync(projWt, projWtLink);
 
 const {
+  ensureLayoutReady,
   getSnapshot,
   knownProjectPaths,
   listProjects,
@@ -55,9 +56,10 @@ test.after(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function setConfig(value: unknown): void {
+async function setConfig(value: unknown): Promise<void> {
   fs.writeFileSync(configFile, JSON.stringify(value));
   reloadConfigFromDisk();
+  await ensureLayoutReady();
 }
 
 function summary(id: string, projectPath: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
@@ -79,7 +81,7 @@ function summary(id: string, projectPath: string, overrides: Partial<SessionSumm
   };
 }
 
-function install(sessions: SessionSummary[], discovered: string[] = []): void {
+async function install(sessions: SessionSummary[], discovered: string[] = []): Promise<void> {
   replaceSnapshot({
     sessions: new Map(
       sessions.map((item) => [
@@ -98,13 +100,14 @@ function install(sessions: SessionSummary[], discovered: string[] = []): void {
     discoveredPaths: new Set(discovered),
     builtAt: null,
   });
+  await ensureLayoutReady();
 }
 
-test('a backend-scoped list sees only its own conversations', () => {
+test('a backend-scoped list sees only its own conversations', async () => {
   // One projection holds every backend. A harness asking for "its" list must
   // get its own rows only, and a project's count must not be doubled by two
   // harnesses reporting the same conversation.
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
   const entry = (id: string, backend: 'claude-code' | 'codex') => ({
     id,
     backend,
@@ -122,6 +125,8 @@ test('a backend-scoped list sees only its own conversations', () => {
     discoveredPaths: new Set([projA]),
     builtAt: null,
   });
+  await ensureLayoutReady();
+  await ensureLayoutReady('codex');
 
   assert.deepEqual(
     listSessions().map((session) => session.id),
@@ -139,13 +144,13 @@ test('a backend-scoped list sees only its own conversations', () => {
   assert.equal(listProjects(undefined, 'codex').find((project) => project.path === projA)?.sessionCount, 1);
 });
 
-test('manual visibility shows claimed projects only, minus tombstones', () => {
-  setConfig({
+test('manual visibility shows claimed projects only, minus tombstones', async () => {
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([summary('s1', projA), summary('s2', projB)]);
+  await install([summary('s1', projA), summary('s2', projB)]);
 
   const projects = listProjects();
   assert.deepEqual(
@@ -155,7 +160,7 @@ test('manual visibility shows claimed projects only, minus tombstones', () => {
   assert.equal(projects[0]?.sessionCount, 1);
   assert.equal(knownProjectPaths().has(projA), true);
 
-  setConfig({
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [projA],
@@ -163,13 +168,13 @@ test('manual visibility shows claimed projects only, minus tombstones', () => {
   assert.deepEqual(listProjects(), []);
 });
 
-test('discovery mode adds unclaimed projects but a tombstone still wins', () => {
-  setConfig({
+test('discovery mode adds unclaimed projects but a tombstone still wins', async () => {
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'all',
     hiddenProjects: [],
   });
-  install([summary('s1', projA), summary('s2', projB)]);
+  await install([summary('s1', projA), summary('s2', projB)]);
   assert.deepEqual(
     listProjects()
       .map((project) => project.path)
@@ -177,7 +182,7 @@ test('discovery mode adds unclaimed projects but a tombstone still wins', () => 
     [projA, projB].sort(),
   );
 
-  setConfig({
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'all',
     hiddenProjects: [projB],
@@ -188,18 +193,18 @@ test('discovery mode adds unclaimed projects but a tombstone still wins', () => 
   );
 });
 
-test('a hidden project stays hidden under its other symlink spelling', () => {
+test('a hidden project stays hidden under its other symlink spelling', async () => {
   // The transcript records the physical path; the tombstone names the link.
-  setConfig({
+  await setConfig({
     projects: [],
     projectVisibility: 'all',
     hiddenProjects: [projLink],
   });
-  install([summary('s1', projA)]);
+  await install([summary('s1', projA)]);
   assert.deepEqual(listProjects(), []);
 
   // Claiming the link and the transcript's physical path are one project.
-  setConfig({
+  await setConfig({
     projects: [{ path: projLink, name: 'Link', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
@@ -210,17 +215,17 @@ test('a hidden project stays hidden under its other symlink spelling', () => {
   assert.equal(projects[0]?.sessionCount, 1);
 });
 
-test('a persisted candidate never becomes a project on its own', () => {
-  setConfig({ projects: [], projectVisibility: 'manual', hiddenProjects: [] });
-  install([], [projB]);
+test('a persisted candidate never becomes a project on its own', async () => {
+  await setConfig({ projects: [], projectVisibility: 'manual', hiddenProjects: [] });
+  await install([], [projB]);
   assert.deepEqual(listProjects(), []);
   assert.equal(knownProjectPaths().size, 0);
 });
 
-test('listSessions drops command-only transcripts and sorts by last prompt', () => {
+test('listSessions drops command-only transcripts and sorts by last prompt', async () => {
   // Creation time must not outrank a newer prompt: the second session was
   // created earlier but prompted more recently.
-  install([
+  await install([
     summary('newer-created-older-prompt', projA, {
       createdAt: '2026-03-01T00:00:00.000Z',
       updatedAt: '2026-01-01T00:00:00.000Z',
@@ -246,13 +251,13 @@ test('listSessions drops command-only transcripts and sorts by last prompt', () 
   );
 });
 
-test('a project sorts by its latest prompt, not its latest creation', () => {
-  setConfig({
+test('a project sorts by its latest prompt, not its latest creation', async () => {
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([
+  await install([
     summary('s1', projA, {
       createdAt: '2026-03-01T00:00:00.000Z',
       updatedAt: '2026-01-01T00:00:00.000Z',
@@ -261,8 +266,8 @@ test('a project sorts by its latest prompt, not its latest creation', () => {
   assert.equal(listProjects()[0]?.lastActiveAt, '2026-01-01T00:00:00.000Z');
 });
 
-test('sessionsForProject falls back to canonical matching', () => {
-  install([summary('s1', projA)]);
+test('sessionsForProject falls back to canonical matching', async () => {
+  await install([summary('s1', projA)]);
   assert.deepEqual(
     sessionsForProject(projLink).map((item) => item.id),
     ['s1'],
@@ -274,13 +279,13 @@ test('sessionsForProject falls back to canonical matching', () => {
 });
 
 test('the async project filter matches merged and symlinked grouping', async () => {
-  setConfig({
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
     projectMerges: [{ from: projWt, to: projA }],
   });
-  install([summary('a1', projA), summary('w1', projWt), summary('b1', projB)]);
+  await install([summary('a1', projA), summary('w1', projWt), summary('b1', projB)]);
   const syncIds = sessionsForProject(projA)
     .map((item) => item.id)
     .sort();
@@ -291,14 +296,14 @@ test('the async project filter matches merged and symlinked grouping', async () 
   assert.deepEqual([...matching].sort(), [projA, projWt, projLink].sort());
 });
 
-test('a merged source disappears as a project but its sessions join the target', () => {
-  setConfig({
+test('a merged source disappears as a project but its sessions join the target', async () => {
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
     projectMerges: [{ from: projWt, to: projA }],
   });
-  install([summary('a1', projA), summary('w1', projWt), summary('w2', projWt)]);
+  await install([summary('a1', projA), summary('w1', projWt), summary('w2', projWt)]);
 
   const projects = listProjects();
   assert.equal(projects.length, 1);
@@ -328,20 +333,20 @@ test('a merged source disappears as a project but its sessions join the target',
   );
 });
 
-test('a merge target is an implicit root, but a tombstone still hides the group', () => {
-  setConfig({
+test('a merge target is an implicit root, but a tombstone still hides the group', async () => {
+  await setConfig({
     projects: [],
     projectVisibility: 'manual',
     hiddenProjects: [],
     projectMerges: [{ from: projWt, to: projB }],
   });
-  install([summary('w1', projWt)]);
+  await install([summary('w1', projWt)]);
   const projects = listProjects();
   assert.equal(projects.length, 1);
   assert.equal(projects[0]?.path, projB);
   assert.equal(projects[0]?.sessionCount, 1);
 
-  setConfig({
+  await setConfig({
     projects: [],
     projectVisibility: 'manual',
     hiddenProjects: [projB],
@@ -351,15 +356,15 @@ test('a merge target is an implicit root, but a tombstone still hides the group'
   assert.equal(knownProjectPaths().size, 0);
 });
 
-test('a deleted source still groups its transcript under the target', () => {
+test('a deleted source still groups its transcript under the target', async () => {
   fs.rmSync(projGone, { recursive: true, force: true });
-  setConfig({
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
     projectMerges: [{ from: projGone, to: projA }],
   });
-  install([summary('a1', projA), summary('g1', projGone)]);
+  await install([summary('a1', projA), summary('g1', projGone)]);
   const projects = listProjects();
   assert.equal(projects.length, 1);
   assert.equal(projects[0]?.sessionCount, 2);
@@ -369,14 +374,14 @@ test('a deleted source still groups its transcript under the target', () => {
   assert.deepEqual(projects[0]?.missingPaths, [projGone]);
 });
 
-test('mergedSources carries every spelling of the source folder', () => {
-  setConfig({
+test('mergedSources carries every spelling of the source folder', async () => {
+  await setConfig({
     projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
     projectMerges: [{ from: projWt, to: projA }],
   });
-  install([summary('a1', projA), summary('w1', projWt), summary('w2', projWtLink)]);
+  await install([summary('a1', projA), summary('w1', projWt), summary('w2', projWtLink)]);
 
   const project = listProjects()[0];
   const sources = project?.mergedSources ?? [];
@@ -389,10 +394,10 @@ test('mergedSources carries every spelling of the source folder', () => {
   assert.equal(project?.mergedSourceCount, 1);
 });
 
-test('sessionFilePath uses the snapshot and falls back to a targeted lookup', () => {
+test('sessionFilePath uses the snapshot and falls back to a targeted lookup', async () => {
   const file = path.join(claude, 'projects', '-tmp-a', 's1.jsonl');
   fs.writeFileSync(file, '');
-  install([summary('s1', projA)]);
+  await install([summary('s1', projA)]);
   assert.equal(sessionFilePath('s1'), file);
 
   // The snapshot pointer is trusted until the worker reports the file missing;
@@ -402,6 +407,11 @@ test('sessionFilePath uses the snapshot and falls back to a targeted lookup', ()
 
   const other = path.join(claude, 'projects', '-tmp-a', 'outside.jsonl');
   fs.writeFileSync(other, '');
+  // A session index miss schedules one async probe and returns null; it never
+  // scans the corpus synchronously on the request path.
+  assert.equal(sessionFilePath('outside'), null);
+  const { requestSessionProbe } = await import('./session-index.js');
+  await requestSessionProbe('outside', 'claude-code', { reason: 'test' });
   assert.equal(sessionFilePath('outside'), other);
   assert.equal(sessionFilePath('missing'), null);
 });
@@ -416,8 +426,8 @@ function linkedWorktree(name: string): { repo: string; worktree: string } {
   return { repo, worktree };
 }
 
-test('a merge source claim does not rename the target', () => {
-  setConfig({
+test('a merge source claim does not rename the target', async () => {
+  await setConfig({
     projects: [
       { path: projWt, name: 'Worktree', addedAt: '2026-01-01T00:00:00.000Z' },
       { path: projA, name: 'Main', addedAt: '2026-01-01T00:00:00.000Z' },
@@ -426,7 +436,7 @@ test('a merge source claim does not rename the target', () => {
     hiddenProjects: [],
     projectMerges: [{ from: projWt, to: projA }],
   });
-  install([summary('w1', projWt)]);
+  await install([summary('w1', projWt)]);
 
   const projects = listProjects();
   assert.equal(projects.length, 1);
@@ -434,14 +444,14 @@ test('a merge source claim does not rename the target', () => {
   assert.equal(projects[0]?.name, 'Main');
 });
 
-test('a linked worktree joins the main checkout as one project', () => {
+test('a linked worktree joins the main checkout as one project', async () => {
   const { repo, worktree } = linkedWorktree('join');
-  setConfig({
+  await setConfig({
     projects: [{ path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([summary('m1', repo), summary('w1', worktree)]);
+  await install([summary('m1', repo), summary('w1', worktree)]);
 
   const projects = listProjects();
   assert.equal(projects.length, 1);
@@ -460,14 +470,14 @@ test('a linked worktree joins the main checkout as one project', () => {
   );
 });
 
-test('a removed worktree does not remove the main checkout', () => {
+test('a removed worktree does not remove the main checkout', async () => {
   const { repo, worktree } = linkedWorktree('hidden');
-  setConfig({
+  await setConfig({
     projects: [{ path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [worktree],
   });
-  install([summary('m1', repo), summary('w1', worktree)]);
+  await install([summary('m1', repo), summary('w1', worktree)]);
 
   const projects = listProjects();
   assert.equal(projects.length, 1);
@@ -475,27 +485,27 @@ test('a removed worktree does not remove the main checkout', () => {
   assert.equal(projects[0]?.sessionCount, 2);
 });
 
-test('a hidden main checkout hides its worktrees too', () => {
+test('a hidden main checkout hides its worktrees too', async () => {
   const { repo, worktree } = linkedWorktree('hidden-root');
-  setConfig({
+  await setConfig({
     projects: [{ path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [repo],
   });
-  install([summary('m1', repo), summary('w1', worktree)]);
+  await install([summary('m1', repo), summary('w1', worktree)]);
 
   assert.deepEqual(listProjects(), []);
   assert.equal(knownProjectPaths().has(worktree), false);
 });
 
-test('a worktree claim alone shows the main checkout', () => {
+test('a worktree claim alone shows the main checkout', async () => {
   const { repo, worktree } = linkedWorktree('claim-only');
-  setConfig({
+  await setConfig({
     projects: [{ path: worktree, name: 'Feature', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([]);
+  await install([]);
 
   const projects = listProjects();
   assert.equal(projects.length, 1);
@@ -505,9 +515,9 @@ test('a worktree claim alone shows the main checkout', () => {
   assert.equal(knownProjectPaths().has(worktree), true);
 });
 
-test('a worktree claim does not rename or replace the main checkout', () => {
+test('a worktree claim does not rename or replace the main checkout', async () => {
   const { repo, worktree } = linkedWorktree('claim');
-  setConfig({
+  await setConfig({
     projects: [
       { path: worktree, name: 'Feature', addedAt: '2026-01-01T00:00:00.000Z' },
       { path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' },
@@ -515,7 +525,7 @@ test('a worktree claim does not rename or replace the main checkout', () => {
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([summary('w1', worktree)]);
+  await install([summary('w1', worktree)]);
 
   const projects = listProjects();
   assert.equal(projects.length, 1);
@@ -525,15 +535,15 @@ test('a worktree claim does not rename or replace the main checkout', () => {
   assert.equal(knownProjectPaths().has(worktree), true);
 });
 
-test('a deleted worktree spelling is reported missing but stays in the project', () => {
+test('a deleted worktree spelling is reported missing but stays in the project', async () => {
   const { repo } = linkedWorktree('missing');
   const gone = path.join(repo, '.claude', 'worktrees', 'gone');
-  setConfig({
+  await setConfig({
     projects: [{ path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([summary('m1', repo), summary('g1', gone)]);
+  await install([summary('m1', repo), summary('g1', gone)]);
 
   const project = listProjects()[0];
   assert.equal(project?.sessionCount, 2);
@@ -543,10 +553,10 @@ test('a deleted worktree spelling is reported missing but stays in the project',
   assert.equal(project?.missingPaths?.includes(gone), true);
 });
 
-test('a worktree-only project is named by the main checkout', () => {
+test('a worktree-only project is named by the main checkout', async () => {
   const { repo, worktree } = linkedWorktree('only');
-  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
-  install([summary('w1', worktree)]);
+  await setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+  await install([summary('w1', worktree)]);
 
   const projects = listProjects();
   assert.equal(projects.length, 1);
@@ -557,16 +567,16 @@ test('a worktree-only project is named by the main checkout', () => {
   assert.equal(projects[0]?.exists, true);
 });
 
-test('a legacy worktree merge does not move the main checkout', () => {
+test('a legacy worktree merge does not move the main checkout', async () => {
   const { repo, worktree } = linkedWorktree('legacy');
-  setConfig({
+  await setConfig({
     projects: [],
     projectVisibility: 'all',
     hiddenProjects: [],
     // Recorded before automatic folding: the worktree was its own project.
     projectMerges: [{ from: worktree, to: projB }],
   });
-  install([summary('m1', repo), summary('w1', worktree), summary('b1', projB)]);
+  await install([summary('m1', repo), summary('w1', worktree), summary('b1', projB)]);
 
   const projects = listProjects();
   const repoProject = projects.find((project) => project.path === repo);
@@ -576,31 +586,31 @@ test('a legacy worktree merge does not move the main checkout', () => {
   assert.equal(other?.sessionCount, 1);
 });
 
-test('merging a worktree into its main checkout is a no-op', () => {
+test('merging a worktree into its main checkout is a no-op', async () => {
   const { repo, worktree } = linkedWorktree('self');
-  setConfig({
+  await setConfig({
     projects: [{ path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
     projectMerges: [{ from: worktree, to: repo }],
   });
-  install([summary('m1', repo), summary('w1', worktree)]);
+  await install([summary('m1', repo), summary('w1', worktree)]);
 
   const project = listProjects()[0];
   assert.equal(project?.sessionCount, 2);
   assert.equal(project?.mergedSources, undefined);
 });
 
-test('a repository subdirectory stays its own project', () => {
+test('a repository subdirectory stays its own project', async () => {
   const { repo } = linkedWorktree('subdir');
   const sub = path.join(repo, 'packages', 'app');
   fs.mkdirSync(sub, { recursive: true });
-  setConfig({
+  await setConfig({
     projects: [{ path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' }],
     projectVisibility: 'manual',
     hiddenProjects: [],
   });
-  install([summary('m1', repo), summary('s1', sub)]);
+  await install([summary('m1', repo), summary('s1', sub)]);
 
   const projects = listProjects();
   assert.equal(projects.length, 1);

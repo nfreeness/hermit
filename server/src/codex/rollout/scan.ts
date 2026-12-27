@@ -1,14 +1,8 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { ScanResult, ScannedFile } from '../../agent/registry.js';
-import {
-  archivedSessionsDir,
-  currentRollout,
-  findRolloutFile,
-  parseRolloutFileName,
-  preferPlain,
-  sessionsDir,
-} from './io.js';
+import { currentIndexedFile, requestSessionProbe } from '../../read-model/session-index.js';
+import { archivedSessionsDir, currentRollout, parseRolloutFileName, preferPlain, sessionsDir } from './io.js';
 
 /**
  * Enumerating rollout files.
@@ -36,7 +30,7 @@ function rolloutRoots(): string[] {
   return [sessionsDir(), archivedSessionsDir()];
 }
 
-export function scanCodex(): ScanResult {
+export function scanCodex(): ScanResult & { candidates: ScannedFile[] } {
   const unreadableDirs = new Set<string>();
   const byId = new Map<
     string,
@@ -94,13 +88,22 @@ export function scanCodex(): ScanResult {
     walk(root, 1);
   }
   const files: ScannedFile[] = [];
+  const candidates: ScannedFile[] = [];
   for (const [id, group] of byId) {
+    for (const candidate of group) {
+      candidates.push({
+        file: candidate.file,
+        id,
+        mtimeMs: candidate.mtimeMs,
+        size: candidate.size,
+      });
+    }
     // A copied or moved thread leaves two physical files under the same id;
     // an edit adds replacement files. The chain head is the current branch.
     const current = currentRollout(preferPlain(group));
     if (current) files.push({ file: current.file, id, mtimeMs: current.mtimeMs, size: current.size });
   }
-  return { files, unreadableDirs, readable };
+  return { files, candidates, unreadableDirs, readable };
 }
 
 function listDir(dir: string, unreadableDirs: Set<string>) {
@@ -130,5 +133,8 @@ export function rootReadable(): boolean {
  * the reader because a fork's history is read from the same corpus.
  */
 export function codexTranscriptFile(id: string): string | null {
-  return findRolloutFile(id);
+  const indexed = currentIndexedFile(id, 'codex');
+  if (indexed) return indexed.file;
+  if (id) void requestSessionProbe(id, 'codex', { reason: 'codex-transcript-file', throttle: true });
+  return null;
 }

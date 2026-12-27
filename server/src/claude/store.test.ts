@@ -18,12 +18,19 @@ const { readSessionMessageCount, resolveForkPoint, claudeTranscript } = await im
 await import('./backend.js');
 const { replaceSnapshot, resetSnapshot } = await import('../read-model/model.js');
 const { shutdownScanPool } = await import('../costs/worker-pool.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(async () => {
   // Parked workers are unref'd, but terminate them so the runner exits clean.
   await shutdownScanPool();
   fs.rmSync(root, { recursive: true, force: true });
 });
+
+function writeIndexedTranscript(id: string, content: string): void {
+  const file = path.join(projectDir, `${id}.jsonl`);
+  fs.writeFileSync(file, content);
+  __seedSessionIndexForTests([{ backend: 'claude-code', id, file }]);
+}
 
 function transcript(id: string): void {
   const rows = [
@@ -49,7 +56,7 @@ function transcript(id: string): void {
       },
     },
   ];
-  fs.writeFileSync(path.join(projectDir, `${id}.jsonl`), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  writeIndexedTranscript(id, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 }
 
 /**
@@ -179,7 +186,7 @@ function compactedTranscript(id: string, options: { summaryFirst?: boolean } = {
     );
   }
   rows.push({ type: 'last-prompt', sessionId: id, leafUuid: summary ? 'ca2' : 'ca3' });
-  fs.writeFileSync(path.join(projectDir, `${id}.jsonl`), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  writeIndexedTranscript(id, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 }
 
 /** The reader rewound to the first reply and asked again: a sibling branch. */
@@ -228,7 +235,7 @@ function rewoundTranscript(id: string): void {
     },
     { type: 'last-prompt', sessionId: id, leafUuid: 'ra3' },
   ];
-  fs.writeFileSync(path.join(projectDir, `${id}.jsonl`), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  writeIndexedTranscript(id, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 }
 
 /** A turn that ends on a tool result, with no reply after it. */
@@ -260,7 +267,7 @@ function toolTailTranscript(id: string): void {
     },
     { type: 'last-prompt', sessionId: id, leafUuid: 'tt1' },
   ];
-  fs.writeFileSync(path.join(projectDir, `${id}.jsonl`), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  writeIndexedTranscript(id, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 }
 
 test('message count comes from the worker parse', async () => {
@@ -329,6 +336,7 @@ test('mode facts are read only from a Claude-owned session, never another runtim
       timestamp: '2026-10-31T10:00:00.000Z',
     })}\n`,
   );
+  __seedSessionIndexForTests([{ backend: 'claude-code', id, file }]);
   const summary = {
     id,
     projectId: 'tmp-count',

@@ -77,6 +77,7 @@ test('a fresh snapshot tracks set/delete/clear without a replace or reset', asyn
   assert.equal(model.getSnapshot().sessions.size, 0);
 
   model.getSnapshot().sessions.set('c1', record(summary('c1', projA, { updatedAt: '2026-01-02T00:00:00.000Z' })));
+  await model.ensureLayoutReady();
   const afterOne = model.projectionCacheStats();
   assert.ok(afterOne.versions.transcript > initial.versions.transcript);
   assert.ok(afterOne.versions.projection > initial.versions.projection);
@@ -93,8 +94,7 @@ test('a fresh snapshot tracks set/delete/clear without a replace or reset', asyn
 
   const second = record(summary('c2', projB, { updatedAt: '2026-01-03T00:00:00.000Z' }));
   model.getSnapshot().sessions.set('c2', second);
-  model.listProjects();
-  await model.whenLayoutRebuilt();
+  await model.ensureLayoutReady();
   assert.deepEqual(
     model.listSessions().map((item) => item.id),
     ['c2', 'c1'],
@@ -122,8 +122,7 @@ test('a fresh snapshot tracks set/delete/clear without a replace or reset', asyn
 
   // Deleting the only member of projB drops its path from discovery/known paths.
   model.getSnapshot().sessions.delete('c2');
-  model.listProjects();
-  await model.whenLayoutRebuilt();
+  await model.ensureLayoutReady();
   assert.deepEqual(
     model.listSessions().map((item) => item.id),
     ['c1'],
@@ -140,13 +139,12 @@ test('a fresh snapshot tracks set/delete/clear without a replace or reset', asyn
   const afterClear = model.projectionCacheStats();
   assert.ok(afterClear.versions.projection > beforeClear.versions.projection);
   assert.deepEqual(model.listSessions(), []);
-  model.listProjects();
-  await model.whenLayoutRebuilt();
+  await model.ensureLayoutReady();
   assert.deepEqual(model.listProjects(), []);
   assert.equal(model.knownProjectPaths().size, 0);
 });
 
-test('replaceSnapshot and resetSnapshot keep tracking enabled like the initial snapshot', () => {
+test('replaceSnapshot and resetSnapshot keep tracking enabled like the initial snapshot', async () => {
   model.replaceSnapshot({
     sessions: new Map([['r1', record(summary('r1', projA))]]),
     discoveredPaths: new Set(),
@@ -173,5 +171,6 @@ test('replaceSnapshot and resetSnapshot keep tracking enabled like the initial s
     model.listSessions().map((item) => item.id),
     ['r3'],
   );
+  await model.ensureLayoutReady();
   assert.equal(model.knownProjectPaths().has(projB), true);
 });

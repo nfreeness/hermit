@@ -32,7 +32,7 @@ export interface SubagentProvider {
    * runtime's layout. `file` is the already-resolved transcript path when the
    * caller has one.
    */
-  ownerOf?(threadId: string, file?: string | null): string | null;
+  ownerOf?(threadId: string, file?: string | null, options?: { allowSyncLookup?: boolean }): string | null;
   /**
    * Subscribe to this provider's incremental events. Returns an unsubscribe
    * function. Backends whose writes already reach the transcript watcher leave

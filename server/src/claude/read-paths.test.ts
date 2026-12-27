@@ -16,6 +16,7 @@ const { listSubagents, __setSubagentReadHookForTests } = await import('./subagen
 const { resolveForkPoint, __setForkPointHookForTests } = await import('./store.js');
 const { TranscriptChangedError } = await import('../transcript/read.js');
 await import('./backend.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(() => {
   __setTranscriptReadHookForTests(null);
@@ -53,6 +54,7 @@ function writeTranscript(name: string, rows: unknown[]): string {
   const file = path.join(projectDir, `${name}.jsonl`);
   fs.writeFileSync(file, jsonRows(rows));
   fs.utimesSync(file, FIXED, FIXED);
+  __seedSessionIndexForTests([{ backend: 'claude-code', id: name, file }]);
   return file;
 }
 
@@ -65,6 +67,7 @@ function agentSession(sessionId: string, agentId: string, parentRows: unknown[],
   const parent = path.join(projectDir, `${sessionId}.jsonl`);
   fs.writeFileSync(parent, jsonRows(parentRows));
   fs.utimesSync(parent, FIXED, FIXED);
+  __seedSessionIndexForTests([{ backend: 'claude-code', id: sessionId, file: parent }]);
   const dir = path.join(projectDir, sessionId, 'subagents');
   fs.mkdirSync(dir, { recursive: true });
   const agentFile = path.join(dir, `agent-${agentId}.jsonl`);
@@ -185,6 +188,7 @@ test('transcriptEdits propagates persistent snapshot changes and still throws re
 
 test('transcriptEdits skips an overlong line, warns, and keeps the other edits', async () => {
   const file = path.join(projectDir, 'changes-overlong.jsonl');
+  __seedSessionIndexForTests([{ backend: 'claude-code', id: 'changes-overlong', file }]);
   const rowA = JSON.stringify(editRow('u1', '2026-01-01T00:00:01.000Z', '/tmp/a.txt'));
   const rowB = JSON.stringify(editRow('u2', '2026-01-01T00:00:02.000Z', '/tmp/b.txt'));
   const big = `{"type":"user","message":"${'x'.repeat(16 * 1024 * 1024 + 16)}"}`;
@@ -289,6 +293,7 @@ test('subagent scans skip an overlong line with a warning', async () => {
   const big = `{"type":"assistant","message":"${'y'.repeat(16 * 1024 * 1024 + 16)}"}`;
   const parent = path.join(projectDir, `${session}.jsonl`);
   fs.writeFileSync(parent, `${big}\n${jsonRows([launchRow('l1', '2026-01-01T00:00:01.000Z', 'agent-a')])}`);
+  __seedSessionIndexForTests([{ backend: 'claude-code', id: session, file: parent }]);
   const dir = path.join(projectDir, session, 'subagents');
   fs.mkdirSync(dir, { recursive: true });
   const agentFile = path.join(dir, `agent-${agent}.jsonl`);

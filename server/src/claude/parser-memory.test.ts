@@ -15,6 +15,7 @@ const moduleUrls = {
   store: pathToFileURL(path.join(serverRoot, 'src/claude/store.ts')).href,
   subagents: pathToFileURL(path.join(serverRoot, 'src/claude/subagents.ts')).href,
   backend: pathToFileURL(path.join(serverRoot, 'src/claude/backend.ts')).href,
+  sessionIndex: pathToFileURL(path.join(serverRoot, 'src/read-model/session-index.ts')).href,
 };
 
 function runNode(args: string[], timeoutMs = 60_000) {
@@ -408,6 +409,8 @@ process.env.HOME = path.join(root, 'home');
 process.env.HERMIT_STATE_DIR = path.join(root, 'state');
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
 await import(${JSON.stringify(moduleUrls.backend)});
+const { __seedSessionIndexForTests } = await import(${JSON.stringify(moduleUrls.sessionIndex)});
+__seedSessionIndexForTests([{ backend: 'claude-code', id, file }]);
 const { agentFileChanges } = await import(${JSON.stringify(moduleUrls.changes)});
 const { resolveForkPoint } = await import(${JSON.stringify(moduleUrls.store)});
 const { listSubagents } = await import(${JSON.stringify(moduleUrls.subagents)});

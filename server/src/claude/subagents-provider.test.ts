@@ -15,6 +15,7 @@ process.env.CLAUDE_CONFIG_DIR = configDir;
 // at server boot.
 await import('./backend.js');
 const { subagentProviderForSession } = await import('../agent/registry.js');
+const { __seedSessionIndexForTests } = await import('../read-model/session-index.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -32,8 +33,9 @@ function row(sessionId: string, value: Record<string, unknown>): string {
   })}\n`;
 }
 
+const sessionFile = path.join(projectDir, `${SESSION}.jsonl`);
 fs.writeFileSync(
-  path.join(projectDir, `${SESSION}.jsonl`),
+  sessionFile,
   row(SESSION, {
     type: 'user',
     uuid: 'u1',
@@ -41,6 +43,7 @@ fs.writeFileSync(
     message: { role: 'user', content: 'go' },
   }),
 );
+__seedSessionIndexForTests([{ backend: 'claude-code', id: SESSION, file: sessionFile }]);
 const subagentsDir = path.join(projectDir, SESSION, 'subagents');
 fs.mkdirSync(subagentsDir, { recursive: true });
 fs.writeFileSync(

@@ -229,6 +229,45 @@ export function createProjectResolver(value: unknown, worktrees: WorktreeResolve
 }
 
 /**
+ * Pure resolver from already-resolved canonical/worktree mappings. Used by the
+ * async layout builder and by the synchronous provisional view applied right
+ * after an explicit config change: an endpoint without a known canonical or
+ * worktree root is left unresolved (fail-closed), never probed with sync fs.
+ */
+export function createProjectResolverFromResolved(
+  value: unknown,
+  resolveCanonical: (raw: string) => string | null,
+  rootOfCanonical: (canonical: string) => string | null,
+): ProjectGroupIndex {
+  const merges: ProjectMerge[] = [];
+  const spelling = new Map<string, string>();
+  for (const merge of normalizeProjectMerges(value)) {
+    const fromCanonical = resolveCanonical(merge.from);
+    const toCanonical = resolveCanonical(merge.to);
+    if (!fromCanonical || !toCanonical) continue;
+    const from = rootOfCanonical(fromCanonical);
+    const to = rootOfCanonical(toCanonical);
+    if (!from || !to) continue;
+    if (from !== fromCanonical || to !== toCanonical) continue;
+    if (from === to) continue;
+    merges.push({ from, to });
+    if (!spelling.has(from)) spelling.set(from, merge.from);
+    if (!spelling.has(to)) spelling.set(to, merge.to);
+  }
+  const index = createProjectGroupIndex(merges);
+  return {
+    ...index,
+    groupOf: (raw) => {
+      const canonical = resolveCanonical(raw);
+      if (!canonical) return raw;
+      return index.groupOfCanonical(rootOfCanonical(canonical) ?? canonical);
+    },
+    groupOfCanonical: (canonical) => index.groupOfCanonical(rootOfCanonical(canonical) ?? canonical),
+    spellingOfCanonical: (target) => spelling.get(target) ?? index.spellingOfCanonical(target),
+  };
+}
+
+/**
  * Async main-thread counterpart of {@link createProjectResolver}. Callers
  * must canonicalize and warm candidate paths through the async worktree
  * resolver before asking the returned index about them, so its sync lookups

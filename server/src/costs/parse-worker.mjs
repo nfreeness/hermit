@@ -30,7 +30,10 @@ parentPort.on('message', async (message) => {
   const started = performance.now();
   try {
     let data;
-    if (message.kind === 'index' || message.kind === 'tail') {
+    if (message.task) {
+      const { runReadModelTask } = await import('../read-model/worker-task.ts');
+      data = await runReadModelTask(message.task, { threadId: message.threadId, file: message.file });
+    } else if (message.kind === 'index' || message.kind === 'tail') {
       // Each parser never touches another session's caches, so one file's
       // parsed objects are released when this handler returns.
       if (message.kind === 'tail' && message.metaOnly === true) {
