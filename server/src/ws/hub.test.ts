@@ -24,7 +24,7 @@ const { Hub } = await import('./hub.js');
 const { Logger } = await import('../logging/logger.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const promptStore = new PromptStore();
-const { openConnection } = await import('../state/connections.js');
+const { hasVisibleViewer, openConnection } = await import('../state/connections.js');
 const { registerHarness } = await import('../agent/registry.js');
 
 /**
@@ -1148,4 +1148,140 @@ test('switching away or closing the last viewer cancels the previous session poo
   assert.deepEqual(canceled, ['session-a', 'session-b']);
   (hub as unknown as { dropClient: (socket: unknown) => void }).dropClient(a.ws);
   assert.deepEqual(canceled, ['session-a', 'session-b', 'session-c']);
+});
+
+test('a visible unfocused window keeps its live subscription but is not a viewer', async () => {
+  const { hub, addClient } = syncHarness({
+    sessionForRun: (runId) => (runId === 'run-focus' ? 'focused-session' : null),
+  });
+  const client = addClient();
+  await client.deliver({
+    type: 'client_state',
+    visible: true,
+    sessionId: 'focused-session',
+    focused: false,
+    viewingOnly: true,
+    capabilities: ['resync', 'frame_chunks', 'session_tail', 'view_subscription'],
+  });
+  assert.equal(hasVisibleViewer('focused-session'), false, 'focus gates reading, not visibility');
+  hub.broadcast({
+    type: 'block_delta',
+    runId: 'run-focus',
+    itemId: 'item-1',
+    blockId: 'item-1:0',
+    channel: 'text',
+    text: 'live while unfocused',
+  } as never);
+  assert.equal(
+    client.sent.some((message) => message.type === 'block_delta'),
+    true,
+    'a visible unfocused window still receives its session stream',
+  );
+
+  await client.deliver({
+    type: 'client_state',
+    visible: true,
+    sessionId: 'focused-session',
+    focused: true,
+    viewingOnly: true,
+    capabilities: ['resync', 'frame_chunks', 'session_tail', 'view_subscription'],
+  });
+  assert.equal(hasVisibleViewer('focused-session'), true);
+});
+
+test('a hidden view_subscription connection skips high-frequency globals but keeps decisions and lifecycle frames', async () => {
+  const snapshot = {
+    runId: 'run-hidden-resume',
+    sessionId: 'hidden-session',
+    cwd: projectDir,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    status: 'running',
+    events: [],
+    seq: 1,
+  };
+  const { hub, addClient } = syncHarness({
+    sessionForRun: (runId) => (runId === 'run-hidden-resume' ? 'hidden-session' : null),
+    liveSnapshots: (sessionId) => (sessionId === 'hidden-session' ? [snapshot] : []),
+  });
+  const hidden = addClient();
+  const legacyHidden = addClient();
+  await hidden.deliver({
+    type: 'client_state',
+    visible: false,
+    sessionId: null,
+    viewingOnly: true,
+    capabilities: ['resync', 'frame_chunks', 'session_tail', 'view_subscription'],
+  });
+  await legacyHidden.deliver({ type: 'client_state', visible: false, sessionId: null, viewingOnly: true });
+  hidden.sent.length = 0;
+  legacyHidden.sent.length = 0;
+
+  hub.broadcast({ type: 'sessions_changed', revision: 2, ids: ['hidden-session'] });
+  hub.broadcast({
+    type: 'session_activity',
+    sessionId: 'hidden-session',
+    activity: { kind: 'waiting', reason: 'model' },
+  });
+  hub.broadcast({ type: 'subagents_changed', sessionId: 'hidden-session' });
+  const skipped = ['sessions_changed', 'session_activity', 'subagents_changed'];
+  assert.deepEqual(
+    hidden.sent.map((message) => message.type),
+    [],
+  );
+  assert.deepEqual(
+    legacyHidden.sent.map((message) => message.type),
+    skipped,
+    'clients without the negotiated capability keep the old broadcast behavior',
+  );
+
+  hub.broadcast({
+    type: 'permission_request',
+    runId: 'run-hidden-resume',
+    requestId: 'p-1',
+    toolName: 'Bash',
+    toolUseId: null,
+    input: {},
+  });
+  hub.broadcast({
+    type: 'question_request',
+    runId: 'run-hidden-resume',
+    requestId: 'q-1',
+    questions: [],
+  } as never);
+  hub.broadcast({
+    type: 'approval_request',
+    runId: 'run-hidden-resume',
+    requestId: 'a-1',
+    kind: 'plan',
+    detail: 'plan',
+  } as never);
+  hub.broadcast({ type: 'session_attention', sessionId: 'hidden-session', key: 'k', kind: 'done' } as never);
+  hub.broadcast({ type: 'turn_end', runId: 'run-hidden-resume', sessionId: 'hidden-session' });
+  hub.broadcast({ type: 'run_status', runId: 'run-hidden-resume', status: 'ended' } as never);
+  hub.broadcast({ type: 'error', runId: 'run-hidden-resume', code: 'x', message: 'boom' } as never);
+  hub.broadcast({ type: 'session_deleted', sessionId: 'hidden-session' } as never);
+  const delivered = hidden.sent.map((message) => message.type);
+  for (const type of [
+    'permission_request',
+    'question_request',
+    'approval_request',
+    'session_attention',
+    'turn_end',
+    'run_status',
+    'error',
+    'session_deleted',
+  ]) {
+    assert.ok(delivered.includes(type), `hidden decisions/lifecycle frames must not be dropped: ${type}`);
+  }
+
+  await hidden.deliver({
+    type: 'client_state',
+    visible: true,
+    sessionId: 'hidden-session',
+    focused: true,
+    viewingOnly: true,
+    capabilities: ['resync', 'frame_chunks', 'session_tail', 'view_subscription'],
+  });
+  const snapshots = hidden.sent.filter((message) => message.type === 'run_snapshot');
+  assert.equal(snapshots.length, 1, 'becoming visible catches the live run up from a snapshot');
 });

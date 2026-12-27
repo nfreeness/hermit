@@ -2594,9 +2594,20 @@ export type ClientMsg =
       visible: boolean;
       /**
        * The conversation this page has on screen, or null when it is not
-       * reading one. Absent from older clients, which only report visibility.
+       * reading one. With `view_subscription`, a visible page keeps reporting
+       * its conversation while unfocused so live content stays subscribed;
+       * older clients/negotiations report it only while focused. Absent from
+       * older clients, which only report visibility.
        */
       sessionId?: string | null;
+      /**
+       * Whether this visible page currently has the user's attention (focus).
+       * Only read intent — unread/attention coverage — depends on it; content
+       * subscription follows `visible` and `sessionId`. Absent means true so
+       * older clients keep their semantics. The new split is negotiated via
+       * `view_subscription`; without it `sessionId` stays focus-gated.
+       */
+      focused?: boolean;
       /**
        * Opt into session-scoped streaming frames. The server only forwards
        * high-frequency run/session updates while this page is viewing that

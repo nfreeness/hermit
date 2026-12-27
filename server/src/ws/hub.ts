@@ -23,6 +23,7 @@ import {
   RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION,
   SESSION_TAIL_CAPABILITY,
   SERVER_CAPABILITIES,
+  VIEW_SUBSCRIPTION_CAPABILITY,
   type RunResyncErrorCode,
 } from '@hermit/protocol';
 import type { RunResyncSink } from '../agent/run-spool.js';
@@ -85,6 +86,7 @@ import {
   closeConnection,
   isLiveConnection,
   openConnection,
+  setConnectionFocused,
   setConnectionViewing,
   setConnectionVisible,
   touchConnection,
@@ -92,7 +94,7 @@ import {
 } from '../state/connections.js';
 import { takeInterruptedRuns } from '../state/run-state.js';
 import { errorMessage } from '../coded-error.js';
-import { scopeOfFrame, isTrimmableRunFrame } from './session-scope.js';
+import { scopeOfFrame, isHiddenSkippableFrame, isTrimmableRunFrame } from './session-scope.js';
 import { sameSessionActivity } from '../agent/run-activity.js';
 import {
   DEFAULT_WS_OUTBOUND_LIMITS,
@@ -741,6 +743,14 @@ export class Hub {
         const runId = (message as { runId?: unknown }).runId;
         if (typeof runId === 'string') state.ownedRuns?.delete(runId);
       }
+      if (
+        state.viewingOnly &&
+        !state.record.visible &&
+        state.capabilities?.has(VIEW_SUBSCRIPTION_CAPABILITY) === true &&
+        isHiddenSkippableFrame(message.type)
+      ) {
+        continue;
+      }
       if (scope && state.viewingOnly) {
         const viewing = state.record.viewingSessionId;
         const inSession = scope.sessionId !== null && viewing === scope.sessionId;
@@ -964,7 +974,7 @@ export class Hub {
     const now = Date.now();
     for (const state of this.clients.values()) {
       const record = state.record;
-      if (!record.visible || record.viewingSessionId !== sessionId) continue;
+      if (!record.visible || !record.focused || record.viewingSessionId !== sessionId) continue;
       if (now - record.lastSeen > CONNECTION_TIMEOUT_MS) continue;
       const coverage = state.viewedCoverage;
       if (!coverage || coverage.sessionId !== sessionId) continue;
@@ -981,7 +991,7 @@ export class Hub {
    */
   private recordTailCoverage(ws: WebSocket, state: ClientState, sessionId: string, order: Order): void {
     if (this.clients.get(ws) !== state) return;
-    if (!state.record.visible || state.record.viewingSessionId !== sessionId) return;
+    if (!state.record.visible || !state.record.focused || state.record.viewingSessionId !== sessionId) return;
     const epoch = currentDetailEpoch();
     if (epoch && order.epoch !== epoch) return;
     const previous = state.viewedCoverage;
@@ -2771,6 +2781,7 @@ export class Hub {
         const becameVisible = !previousVisible && message.visible === true;
         const previousCapabilities = [...(state.capabilities ?? [])].sort().join(',');
         setConnectionVisible(state.record, message.visible === true);
+        if (typeof message.focused === 'boolean') setConnectionFocused(state.record, message.focused);
         if (typeof message.viewingOnly === 'boolean') state.viewingOnly = message.viewingOnly;
         if (Array.isArray(message.capabilities)) {
           // The wire parser already whitelists capabilities; keep the direct

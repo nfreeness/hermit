@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ServerMsg } from '@hermit/protocol';
-import { isTrimmableRunFrame, scopeOfFrame } from './session-scope.js';
+import { isHiddenSkippableFrame, isTrimmableRunFrame, scopeOfFrame } from './session-scope.js';
 
 const sessionForRun = (runId: string) => (runId === 'run-a' ? 'session-a' : runId === 'run-b' ? 'session-b' : null);
 
@@ -84,5 +84,40 @@ test('only restorable run frames are trimmable; local_output and other scopes st
     'session_tail_state',
   ] as const satisfies ServerMsg['type'][]) {
     assert.equal(isTrimmableRunFrame(type), false, type);
+  }
+});
+
+test('hidden connections may skip only restorable high-frequency global frames', () => {
+  for (const type of [
+    'sessions_changed',
+    'session_activity',
+    'subagents_changed',
+    'session_tail_ack',
+    'session_tail',
+    'session_tail_skip',
+    'session_tail_state',
+  ] as const satisfies ServerMsg['type'][]) {
+    assert.equal(isHiddenSkippableFrame(type), true, type);
+  }
+  for (const type of [
+    'permission_request',
+    'permission_resolved',
+    'question_request',
+    'question_resolved',
+    'approval_request',
+    'approval_resolved',
+    'session_attention',
+    'turn_end',
+    'run_status',
+    'run_interrupted',
+    'error',
+    'session_deleted',
+    'run_removed',
+    'local_output',
+    'subagent_event',
+    'run_snapshot',
+    'hello',
+  ] as const satisfies ServerMsg['type'][]) {
+    assert.equal(isHiddenSkippableFrame(type), false, type);
   }
 });

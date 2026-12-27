@@ -121,3 +121,25 @@ const TRIMMABLE_RUN_FRAMES = new Set<ServerMsg['type']>([
 export function isTrimmableRunFrame(type: ServerMsg['type']): boolean {
   return FRAME_SCOPE[type] === 'run' && TRIMMABLE_RUN_FRAMES.has(type);
 }
+
+/**
+ * High-frequency global frames a hidden `viewingOnly` connection may skip when
+ * it negotiated `view_subscription`. Their state is restored on return by the
+ * list catch-up (ETag/revision), tail watch reconfirmation and subagent refetch.
+ * Decision surfaces (permission/question/approval), attention, turn/run life
+ * cycle, deletions, config and resync/snapshot frames are deliberately absent.
+ * Tail frames are listed defensively: delivery already requires a visible page.
+ */
+const HIDDEN_SKIPPABLE_FRAMES = new Set<ServerMsg['type']>([
+  'sessions_changed',
+  'session_activity',
+  'subagents_changed',
+  'session_tail_ack',
+  'session_tail',
+  'session_tail_state',
+  'session_tail_skip',
+]);
+
+export function isHiddenSkippableFrame(type: ServerMsg['type']): boolean {
+  return HIDDEN_SKIPPABLE_FRAMES.has(type);
+}

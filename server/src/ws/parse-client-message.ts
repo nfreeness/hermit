@@ -311,6 +311,7 @@ function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
     case 'client_state':
       return (
         isBool(message.visible) &&
+        isOptBool(message.focused) &&
         isOptBool(message.viewingOnly) &&
         (message.sessionId === undefined || isSessionRef(ctx, message.sessionId)) &&
         isClientCapabilities(message.capabilities)

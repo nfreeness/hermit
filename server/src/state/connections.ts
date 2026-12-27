@@ -47,10 +47,14 @@ export interface ConnectionRecord {
    */
   visible: boolean;
   /**
-   * The conversation this page is reading, or null. Together with `visible`
-   * it tells the server whether a finished turn needs an unread mark.
+   * The conversation this page is subscribed to and reading, or null. Together
+   * with `visible` and `focused` it tells the server whether a finished turn
+   * needs an unread mark: a visible but unfocused window still gets live
+   * content, but does not count as reading.
    */
   viewingSessionId: string | null;
+  /** Whether the visible page has the user's attention; absent means true. */
+  focused: boolean;
   /** Closes the socket; the registry calls it when it has to evict. */
   close?: () => void;
 }
@@ -138,6 +142,7 @@ export function openConnection(input: {
     // Until the page says otherwise, a socket that just opened is in front.
     visible: true,
     viewingSessionId: null,
+    focused: true,
     ...(input.close ? { close: input.close } : {}),
   };
   records.set(record.id, record);
@@ -193,14 +198,20 @@ export function setConnectionViewing(record: ConnectionRecord, sessionId: string
   record.viewingSessionId = sessionId;
 }
 
+/** Whether the visible page has focus; only read intent depends on it. */
+export function setConnectionFocused(record: ConnectionRecord, focused: boolean): void {
+  record.focused = focused;
+}
+
 /**
- * Whether any foreground page is reading this conversation. Used to decide if
- * a finished turn is news: a mark for something already on screen is noise.
+ * Whether any foreground, focused page is reading this conversation. Used to
+ * decide if a finished turn is news: a visible window that lost focus is still
+ * subscribed to live updates, but the turn still deserves an unread mark.
  */
 export function hasVisibleViewer(sessionId: string): boolean {
   const now = Date.now();
   for (const record of records.values()) {
-    if (!record.visible || record.viewingSessionId !== sessionId) continue;
+    if (!record.visible || !record.focused || record.viewingSessionId !== sessionId) continue;
     // A half-dead socket (phone lost network) still has a record until the
     // hub's heartbeat drops it; its last report no longer proves anyone is
     // looking.

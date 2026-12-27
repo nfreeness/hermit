@@ -20,6 +20,7 @@ const harness = await createHubTailHarness({
     'other-pending',
     'covered-ack',
     'covered-skip',
+    'unfocused-watcher',
   ],
 });
 const { state, connections, unreadTail, readModel, hub } = harness;
@@ -33,11 +34,13 @@ function clientState(message: {
   visible: boolean;
   viewingOnly?: boolean;
   sessionId: string | null;
+  focused?: boolean;
   capabilities?: string[];
 }): Record<string, unknown> {
   return {
     type: 'client_state',
     visible: message.visible,
+    ...(message.focused !== undefined ? { focused: message.focused } : {}),
     viewingOnly: message.viewingOnly ?? true,
     sessionId: message.sessionId,
     capabilities: message.capabilities ?? CAPABILITIES,
@@ -189,6 +192,36 @@ test('a hidden viewer does not cancel a pending unread', async () => {
     harness.setDeliverGate(null);
     gate.release();
   }
+});
+
+test('a visible unfocused watcher keeps getting the tail but does not cancel a pending unread', async () => {
+  const id = 'unfocused-watcher';
+  const client = harness.addClient({
+    visible: true,
+    viewing: id,
+    watchIds: [id],
+    capabilities: [...CAPABILITIES, 'view_subscription'],
+  });
+  await client.deliver(
+    clientState({
+      visible: true,
+      sessionId: id,
+      focused: false,
+      capabilities: [...CAPABILITIES, 'view_subscription'],
+    }),
+  );
+  assert.equal(connections.hasVisibleViewer(id), false);
+  client.sent.length = 0;
+  const notifiedBefore = harness.notified.length;
+
+  await unreadTail.noteTurnEndUnread(id, {});
+  await harness.waitFor(() => Boolean(state.getSessionState(id).unreadAt), 2500);
+  assert.equal(state.getSessionState(id).unreadPending, undefined);
+  assert.ok(harness.notified.slice(notifiedBefore).includes(id), 'unread must be exposed while unfocused');
+  assert.ok(
+    harness.tailMessages(client.sent).some((frame) => frame.type === 'session_tail'),
+    'the unfocused visible watcher still receives live tail content',
+  );
 });
 
 test('disconnecting the last visible viewer exposes pending unread instead of cancelling it', async () => {

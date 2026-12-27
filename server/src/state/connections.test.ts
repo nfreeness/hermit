@@ -15,6 +15,7 @@ const {
   isLiveConnection,
   onlineDevices,
   openConnection,
+  setConnectionFocused,
   setConnectionViewing,
   setConnectionVisible,
   visibleDevices,
@@ -126,6 +127,13 @@ test('a viewer only counts while its page is visible and on that conversation', 
   setConnectionVisible(record, true);
   setConnectionViewing(record, 'session-b');
   assert.equal(hasVisibleViewer('session-a'), false);
+  assert.equal(hasVisibleViewer('session-b'), true);
+
+  // A visible window that lost focus is still subscribed, but it is no longer
+  // reading the conversation: a finished turn must still become unread.
+  setConnectionFocused(record, false);
+  assert.equal(hasVisibleViewer('session-b'), false);
+  setConnectionFocused(record, true);
   assert.equal(hasVisibleViewer('session-b'), true);
 
   closeConnection(record);
