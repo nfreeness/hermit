@@ -101,7 +101,7 @@ test('forced JSON mode uses the legacy file and never creates a SQLite store', a
 
   const session = getSnapshot().sessions.get('json-1');
   assert.ok(session);
-  assert.equal(session.parserVersion, 2);
+  assert.equal(session.parserVersion, 3);
   await __flushReadModelPersistForTests();
   assert.equal(fs.existsSync(READ_MODEL_FILE), true);
   const loaded = loadPersisted();

@@ -222,7 +222,7 @@ test('an ai-title before any envelope is accepted even after a later referenced 
   assert.equal(detail.summary.title, '运行时标题');
 });
 
-test('an ai-title generated after the first prompt saw an envelope is ignored and falls back to filtered user text', () => {
+test('an ai-title after a first prompt with a reference envelope is accepted and the first one wins', () => {
   const id = 'title-after-envelope';
   const file = writeTranscript(id, [
     user('u1', `真实问题\n${ENVELOPE}`),
@@ -231,10 +231,11 @@ test('an ai-title generated after the first prompt saw an envelope is ignored an
     assistant('a1', 'reply', 'u1'),
   ]);
   const detail = parseSessionFile(file, id, true);
-  assert.equal(detail.summary.title, '真实问题');
+  assert.equal(detail.summary.title, 'AI 标题');
+  assert.ok(!JSON.stringify(detail).includes('SECRET_SNAPSHOT'));
 });
 
-test('custom-title still overrides both envelope fallback and ai-title', () => {
+test('custom-title still overrides envelope fallback and ai-title', () => {
   const id = 'title-custom';
   const file = writeTranscript(id, [
     user('u1', `真实问题\n${ENVELOPE}`),

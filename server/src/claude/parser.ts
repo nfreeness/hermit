@@ -994,10 +994,8 @@ interface ParseState {
   assistantMessageIds: Set<string>;
   /** User-chosen title; always outranks the runtime-generated one. */
   customTitle: string;
-  /** Runtime `ai-title` accepted while no reference envelope preceded it. */
+  /** First runtime `ai-title` accepted for the title. */
   generatedTitle: string;
-  /** An active user row or queued command carried a complete reference envelope. */
-  sawReferenceEnvelope: boolean;
   firstUserText: string;
   cwd: string | null;
   model: string | null;
@@ -1169,7 +1167,6 @@ function createParseState(
     assistantMessageIds: new Set(),
     customTitle: '',
     generatedTitle: '',
-    sawReferenceEnvelope: false,
     firstUserText: '',
     cwd: null,
     model: null,
@@ -2028,7 +2025,7 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
     return;
   }
   if (type === 'ai-title' && typeof row.aiTitle === 'string' && row.aiTitle.trim()) {
-    if (!state.customTitle && !state.generatedTitle && !state.sawReferenceEnvelope) {
+    if (!state.customTitle && !state.generatedTitle) {
       state.generatedTitle = row.aiTitle.trim();
     }
     return;
@@ -2062,7 +2059,6 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
     // which is why the live bubble and the transcript row share an id.
     if (attachment.type === 'queued_command' && active) {
       const hadEnvelope = hasSessionReferenceContext(attachment.prompt);
-      if (hadEnvelope) state.sawReferenceEnvelope = true;
       const prompt = stripPromptContent(attachment.prompt);
       const text = contentToText(prompt).trim();
       const sourceUuid = typeof attachment.source_uuid === 'string' ? attachment.source_uuid : null;
@@ -2511,7 +2507,6 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
   // user rows: real prompts, slash commands, images or tool results
   const parentId = typeof row.parentUuid === 'string' && row.parentUuid ? row.parentUuid : undefined;
   if (typeof content === 'string') {
-    if (hasSessionReferenceContext(content)) state.sawReferenceEnvelope = true;
     const filtered = stripSessionReferenceContent(content);
     // A stopped turn writes this row in place of a prompt. It is not
     // something the user said: mark the open turn cancelled and keep it out
@@ -2585,7 +2580,6 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
   }
 
   if (!Array.isArray(content)) return;
-  if (hasSessionReferenceContext(content)) state.sawReferenceEnvelope = true;
   const filteredBlocks = stripSessionReferenceContent(content);
   const texts: string[] = [];
   const images: ImageRef[] = [];
@@ -3528,7 +3522,6 @@ export function buildCompactEntry(input: {
   const stateMeta: Partial<ParseState> = {
     customTitle: input.state.customTitle,
     generatedTitle: input.state.generatedTitle,
-    sawReferenceEnvelope: input.state.sawReferenceEnvelope,
     firstUserText: input.state.firstUserText,
     cwd: input.state.cwd,
     model: input.state.model,
