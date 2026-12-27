@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
 import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import type {
   AgentBackend,
@@ -13,9 +12,10 @@ import {
   aggregateBackgroundJobs,
   jobSnapshotKey,
   jobsForSession,
+  getBackgroundJobsSnapshot,
+  readBackgroundJobsForSessionAsync,
   refreshBackgroundJobs,
   runBackgroundJobAction,
-  scanBackgroundJobsCached,
   type BackgroundActionFailure,
   type BackgroundActionJobResult,
   type BackgroundJobAction,
@@ -24,7 +24,7 @@ import {
   type SessionJobAggregate,
 } from '../claude/background-jobs.js';
 import { createLogger, type Logger } from '../logging/index.js';
-import { externalSessionsState, type ExternalSession } from '../claude/session-registry.js';
+import { externalSessionsState, externalSessionsStateAsync, type ExternalSession } from '../claude/session-registry.js';
 import {
   hashRawFull,
   hashRawPrefix,
@@ -32,16 +32,17 @@ import {
   summarizeForkContent,
   summarizeForkFile,
 } from '../claude/fork-content.js';
-import { readTaskTailEvidence } from '../claude/parser.js';
+import { readTaskTailEvidenceAsync } from '../claude/parser.js';
 import { backendOfSession, findTranscriptFile, readModelProfileFor } from './registry.js';
+import { currentIndexedFile } from '../read-model/session-index.js';
 import { readTranscriptPulse } from './transcript-pulse.js';
 import type { LiveTaskPulse, SessionPulse } from './turn-pulse.js';
 import { getInteractivePool } from '../transcript/interactive-pool.js';
 import { ownsLoadedThread as defaultOwnsLoadedThread } from '../codex/connection.js';
 import {
+  currentWriterLocks,
   probeThreadLock,
-  readCodexRolloutState,
-  writerLockFileExists,
+  readCodexRolloutStateAsync,
   type CodexRolloutState,
   type WriterLockProbe,
 } from '../codex/control.js';
@@ -137,6 +138,8 @@ interface Entry {
   unknown: UnknownState | null;
   unknownTimer?: ReturnType<typeof setTimeout> | null;
   pulse: PulseCacheEntry | null;
+  /** Live-task candidates computed from the async pulse/tail snapshot. */
+  pulseLive: { key: string; candidates: LiveTaskPulse[] } | null;
   tailCache: Map<string, { key: string; exited: boolean }>;
   tailTimer?: ReturnType<typeof setTimeout> | null;
   tailCandidates: boolean;
@@ -159,8 +162,16 @@ export interface SessionControlDeps {
   backendFor?(sessionId: string): AgentBackend | null;
   fileFor?(sessionId: string): string | null;
   readPulse?(input: { sessionId: string; file: string; backend: AgentBackend }): Promise<SessionPulse | null>;
-  scanJobs?(force: boolean): BackgroundJobScan;
-  registryState?(fresh?: boolean): { ok: boolean; rows: Map<string, ExternalSession>; reason?: string };
+  scanJobs?(force: boolean, sessionId?: string): BackgroundJobScan;
+  registryState?(
+    fresh?: boolean,
+    sessionId?: string,
+  ): { ok: boolean; rows: Map<string, ExternalSession>; reason?: string };
+  registryStateAsync?(
+    sessionId?: string,
+  ): Promise<{ ok: boolean; rows: Map<string, ExternalSession>; reason?: string }>;
+  codexRolloutStateAsync?(threadId: string): Promise<CodexRolloutState>;
+  taskTailEvidence?(file: string): Promise<{ exited: boolean }>;
   readFile?(file: string): Buffer;
   statFile?(file: string): { mtimeMs: number; size: number } | null;
   forkPlan?(input: ControlForkPlanInput): Promise<ControlForkPlanResult>;
@@ -242,6 +253,7 @@ export class SessionControlService {
   private readonly log: Logger;
   private jobsUnavailable: { reason: string; since: number } | null = null;
   private lastJobs: JobSnapshot[] | null = null;
+  private readonly guardDegradedLog = new Map<string, { sig: string; at: number }>();
 
   constructor(private readonly deps: SessionControlDeps = {}) {
     this.ttlMs = deps.unknownTtlMs ?? UNKNOWN_TTL_MS;
@@ -258,8 +270,8 @@ export class SessionControlService {
     return this.deps.localHold?.(sessionId) ?? false;
   }
 
-  private backendOf(sessionId: string): AgentBackend {
-    return this.deps.backendFor?.(sessionId) ?? backendOfSession(sessionId) ?? 'claude-code';
+  private backendOf(sessionId: string): AgentBackend | null {
+    return this.deps.backendFor?.(sessionId) ?? backendOfSession(sessionId);
   }
 
   private fileOf(sessionId: string, backend?: AgentBackend): string | null {
@@ -267,23 +279,32 @@ export class SessionControlService {
     return findTranscriptFile(sessionId, backend ?? backendOfSession(sessionId));
   }
 
-  private scanJobs(force: boolean): BackgroundJobScan {
-    if (this.deps.scanJobs) return this.deps.scanJobs(force);
-    return force ? refreshBackgroundJobs() : scanBackgroundJobsCached();
+  private scanJobs(force: boolean, sessionId?: string): BackgroundJobScan {
+    if (this.deps.scanJobs) return this.deps.scanJobs(force, sessionId);
+    if (!force) return getBackgroundJobsSnapshot();
+    return refreshBackgroundJobs(sessionId ?? '');
   }
 
-  private registryState(fresh = false): { ok: boolean; rows: Map<string, ExternalSession>; reason?: string } {
-    return this.deps.registryState ? this.deps.registryState(fresh) : externalSessionsState(fresh);
+  private async scanJobsAsync(sessionId: string): Promise<BackgroundJobScan> {
+    if (this.deps.scanJobs) return this.deps.scanJobs(true, sessionId);
+    return readBackgroundJobsForSessionAsync(sessionId);
   }
 
-  private statFile(file: string): { mtimeMs: number; size: number } | null {
-    if (this.deps.statFile) return this.deps.statFile(file);
-    try {
-      const stat = statSync(file);
-      return { mtimeMs: stat.mtimeMs, size: stat.size };
-    } catch {
-      return null;
-    }
+  private registryState(
+    fresh = false,
+    sessionId?: string,
+  ): { ok: boolean; rows: Map<string, ExternalSession>; reason?: string } {
+    return this.deps.registryState
+      ? this.deps.registryState(fresh, sessionId)
+      : externalSessionsState(fresh, fresh ? sessionId : undefined);
+  }
+
+  private async registryStateAsync(
+    sessionId: string,
+  ): Promise<{ ok: boolean; rows: Map<string, ExternalSession>; reason?: string }> {
+    if (this.deps.registryStateAsync) return this.deps.registryStateAsync(sessionId);
+    if (this.deps.registryState) return this.deps.registryState(true, sessionId);
+    return externalSessionsStateAsync(sessionId);
   }
 
   private async statFileAsync(file: string): Promise<{ mtimeMs: number; size: number } | null> {
@@ -305,8 +326,39 @@ export class SessionControlService {
     return this.deps.codexProbe ? this.deps.codexProbe(threadId, force) : probeThreadLock(threadId, { force });
   }
 
-  private codexRolloutState(threadId: string): CodexRolloutState {
-    return this.deps.codexRolloutState ? this.deps.codexRolloutState(threadId) : readCodexRolloutState(threadId);
+  private async codexRolloutState(threadId: string): Promise<CodexRolloutState> {
+    if (this.deps.codexRolloutState) return await this.deps.codexRolloutState(threadId);
+    if (this.deps.codexRolloutStateAsync) return await this.deps.codexRolloutStateAsync(threadId);
+    return (await readCodexRolloutStateAsync(threadId)).state;
+  }
+
+  private async taskTailExited(file: string): Promise<boolean> {
+    if (this.deps.taskTailEvidence) return (await this.deps.taskTailEvidence(file)).exited;
+    return (await readTaskTailEvidenceAsync(file)).exited;
+  }
+
+  private logGuardDegraded(
+    sessionId: string,
+    backend: AgentBackend | null,
+    outcome: 'held' | 'unknown' | 'rejected',
+    reason: string,
+    source: 'fresh-check' | 'fail-closed',
+  ): void {
+    try {
+      const sig = `${backend ?? 'unknown'}:${outcome}:${reason}:${source}`;
+      const previous = this.guardDegradedLog.get(sessionId);
+      const now = this.now();
+      if (previous && previous.sig === sig && now - previous.at < 30_000) return;
+      this.guardDegradedLog.set(sessionId, { sig, at: now });
+      this.log.child({ sessionId }).warn('occupancy_guard_degraded', {
+        backend: backend ?? 'unknown',
+        outcome,
+        reason: reason.slice(0, 160),
+        source,
+      });
+    } catch {
+      /* logging must never fail a guard */
+    }
   }
 
   private ownsLoadedThread(threadId: string): boolean {
@@ -328,6 +380,7 @@ export class SessionControlService {
         unknown: null,
         unknownTimer: null,
         pulse: null,
+        pulseLive: null,
         tailCache: new Map(),
         tailTimer: null,
         tailCandidates: false,
@@ -361,7 +414,11 @@ export class SessionControlService {
     return null;
   }
 
-  private claudeLiveCandidates(entry: Entry, pulse: SessionPulse, externalStartedAt: number | null): LiveTaskPulse[] {
+  private async claudeLiveCandidates(
+    entry: Entry,
+    pulse: SessionPulse,
+    externalStartedAt: number | null,
+  ): Promise<LiveTaskPulse[]> {
     const now = this.now();
     const tasks = pulse.liveTasks ?? [];
     const live: LiveTaskPulse[] = [];
@@ -372,14 +429,14 @@ export class SessionControlService {
       if (typeof task.expiresAt === 'number' && Number.isFinite(task.expiresAt) && task.expiresAt <= now) continue;
       if (typeof task.outputPath === 'string' && task.outputPath) {
         let key = 'missing';
-        const stat = this.statFile(task.outputPath);
+        const stat = await this.statFileAsync(task.outputPath);
         if (stat) key = `${stat.mtimeMs}:${stat.size}`;
         const cached = entry.tailCache.get(task.outputPath);
         let exited = false;
         if (cached && cached.key === key) {
           exited = cached.exited;
         } else {
-          exited = readTaskTailEvidence(task.outputPath).exited;
+          exited = await this.taskTailExited(task.outputPath);
           entry.tailCache.set(task.outputPath, { key, exited });
         }
         if (exited) continue;
@@ -413,13 +470,15 @@ export class SessionControlService {
         delay = Math.min(delay, Math.max(50, task.expiresAt - now));
       }
     }
-    const timer = setTimeout(() => {
-      entry.tailTimer = null;
-      if (this.entries.get(sessionId) !== entry || !entry.tailCandidates || this.localHold(sessionId)) return;
-      void this.refresh(sessionId).catch(() => {});
-    }, delay);
+    const timer = setTimeout(() => this.tailPollTick(sessionId, entry), delay);
     timer.unref?.();
     entry.tailTimer = timer;
+  }
+
+  private tailPollTick(sessionId: string, entry: Entry): void {
+    entry.tailTimer = null;
+    if (this.entries.get(sessionId) !== entry || !entry.tailCandidates || this.localHold(sessionId)) return;
+    void this.refresh(sessionId).catch(() => {});
   }
 
   private async fetchPulse(
@@ -427,14 +486,14 @@ export class SessionControlService {
     entry: Entry,
     file: string,
     externalStartedAt: number | null,
-  ): Promise<{ pulse: SessionPulse; fileKey: string; externalStartedAt: number | null } | null> {
-    const backend = this.backendOf(sessionId);
+  ): Promise<{ pulse: SessionPulse; fileKey: string; externalStartedAt: number | null; key: string } | null> {
+    const backend = this.backendOf(sessionId) ?? 'claude-code';
     const stat = await this.statFileAsync(file);
     if (!stat) return null;
     const fileKey = `${stat.mtimeMs}:${stat.size}`;
     const key = `${sessionId}|${fileKey}|${externalStartedAt ?? 'none'}`;
     if (entry.pulse?.key === key) {
-      return { pulse: entry.pulse.pulse, fileKey, externalStartedAt };
+      return { pulse: entry.pulse.pulse, fileKey, externalStartedAt, key };
     }
     let pulse: SessionPulse | null = null;
     try {
@@ -444,7 +503,8 @@ export class SessionControlService {
     }
     if (!pulse) return null;
     entry.pulse = { key, fileKey, externalStartedAt, pulse };
-    return { pulse, fileKey, externalStartedAt };
+    entry.pulseLive = null;
+    return { pulse, fileKey, externalStartedAt, key };
   }
 
   private async refreshClaudeOccupancy(
@@ -453,10 +513,10 @@ export class SessionControlService {
     generation: number,
     freshRegistry: boolean,
   ): Promise<ControlGuard> {
-    const scan = this.scanJobs(true);
+    const scan = await this.scanJobsAsync(sessionId);
     if (!scan.ok) return this.applyClaudeUnknown(sessionId, entry, `jobs: ${scan.reason}`, 'refresh');
     if (this.jobsUnavailable) this.jobsUnavailable = null;
-    const registry = this.registryState(freshRegistry);
+    const registry = freshRegistry ? await this.registryStateAsync(sessionId) : this.registryState(false, sessionId);
     if (!registry.ok) {
       return this.applyClaudeUnknown(sessionId, entry, `registry: ${registry.reason ?? 'unavailable'}`, 'refresh');
     }
@@ -474,7 +534,11 @@ export class SessionControlService {
           return this.guardSync(sessionId);
         }
         if (!fetched) return this.applyClaudeUnknown(sessionId, entry, 'pulse unavailable', 'refresh');
-        const candidates = this.claudeLiveCandidates(entry, fetched.pulse, row.startedAt);
+        const candidates = await this.claudeLiveCandidates(entry, fetched.pulse, row.startedAt);
+        if (generation !== entry.generation || this.entries.get(sessionId) !== entry) {
+          return this.guardSync(sessionId);
+        }
+        entry.pulseLive = { key: fetched.key, candidates };
         this.scheduleTailPoll(sessionId, entry, candidates);
         if (candidates.length > 0) {
           occ = makeExternal('background', row.source, row.startedAt);
@@ -482,6 +546,7 @@ export class SessionControlService {
           occ = null;
         }
       } else {
+        entry.pulseLive = null;
         this.scheduleTailPoll(sessionId, entry, []);
       }
     }
@@ -496,7 +561,7 @@ export class SessionControlService {
       entry.codexRollout = null;
       return this.applyKnownOccupancy(sessionId, entry, null);
     }
-    const probe = this.codexProbe(sessionId);
+    const probe = this.codexProbe(sessionId, true);
     if (generation !== entry.generation || this.entries.get(sessionId) !== entry) {
       return this.guardSync(sessionId);
     }
@@ -509,10 +574,13 @@ export class SessionControlService {
     }
     let rollout: CodexRolloutState;
     try {
-      rollout = this.codexRolloutState(sessionId);
+      rollout = await this.codexRolloutState(sessionId);
     } catch {
       entry.codexRollout = null;
       return this.applyCodexUnknown(sessionId, entry, 'rollout unavailable');
+    }
+    if (generation !== entry.generation || this.entries.get(sessionId) !== entry) {
+      return this.guardSync(sessionId);
     }
     entry.codexRollout = rollout;
     const occ = makeExternal(rollout.running ? 'running' : 'idle', 'codex', null);
@@ -533,26 +601,28 @@ export class SessionControlService {
     if (!unknown || !entry.occupancy) return;
     const remaining = this.ttlMs - (this.now() - unknown.since);
     if (remaining <= 0) return;
-    const timer = setTimeout(() => {
-      entry.unknownTimer = null;
-      if (this.entries.get(sessionId) !== entry) return;
-      const current = entry.unknown;
-      if (!current) return;
-      const still = this.ttlMs - (this.now() - current.since);
-      if (still > 0) {
-        this.scheduleUnknownTimer(sessionId, entry);
-        return;
-      }
-      if (entry.occupancy) {
-        entry.occupancy = null;
-        this.resetForkState(entry);
-        this.clearPulse(entry);
-        this.publishControl(sessionId, entry);
-      }
-      if (current.kind === 'codex') entry.unknown = null;
-    }, remaining);
+    const timer = setTimeout(() => this.unknownTimerTick(sessionId, entry), remaining);
     timer.unref?.();
     entry.unknownTimer = timer;
+  }
+
+  private unknownTimerTick(sessionId: string, entry: Entry): void {
+    entry.unknownTimer = null;
+    if (this.entries.get(sessionId) !== entry) return;
+    const current = entry.unknown;
+    if (!current) return;
+    const still = this.ttlMs - (this.now() - current.since);
+    if (still > 0) {
+      this.scheduleUnknownTimer(sessionId, entry);
+      return;
+    }
+    if (entry.occupancy) {
+      entry.occupancy = null;
+      this.resetForkState(entry);
+      this.clearPulse(entry);
+      this.publishControl(sessionId, entry);
+    }
+    if (current.kind === 'codex') entry.unknown = null;
   }
 
   private applyClaudeUnknown(sessionId: string, entry: Entry, reason: string, mode: 'refresh' | 'guard'): ControlGuard {
@@ -569,15 +639,21 @@ export class SessionControlService {
         this.resetForkState(entry);
         this.clearPulse(entry);
         this.publishControl(sessionId, entry);
+        this.logGuardDegraded(sessionId, 'claude-code', 'unknown', reason, 'fail-closed');
         return { status: 'unknown', reason };
       }
       this.scheduleUnknownTimer(sessionId, entry);
-      if (mode === 'refresh') return { status: 'unknown', reason };
+      if (mode === 'refresh') {
+        this.logGuardDegraded(sessionId, 'claude-code', 'unknown', reason, 'fail-closed');
+        return { status: 'unknown', reason };
+      }
+      this.logGuardDegraded(sessionId, 'claude-code', 'held', reason, 'fresh-check');
       return {
         status: 'held',
         control: entry.control ?? this.buildControl(sessionId, entry.occupancy, entry.forkState),
       };
     }
+    this.logGuardDegraded(sessionId, 'claude-code', 'unknown', reason, 'fail-closed');
     return { status: 'unknown', reason };
   }
 
@@ -606,6 +682,7 @@ export class SessionControlService {
       };
     }
     if (entry.unknown?.kind === 'codex') this.clearUnknown(entry);
+    this.logGuardDegraded(sessionId, 'codex', 'unknown', reason, 'fail-closed');
     return { status: 'clear' };
   }
 
@@ -619,6 +696,7 @@ export class SessionControlService {
 
   private clearPulse(entry: Entry): void {
     entry.pulse = null;
+    entry.pulseLive = null;
     entry.tailCache.clear();
     entry.tailCandidates = false;
     this.clearTailTimer(entry);
@@ -650,19 +728,23 @@ export class SessionControlService {
     return entry.control ? { status: 'held', control: entry.control } : { status: 'clear' };
   }
 
-  /** Sync guard: re-reads cheap sources; never checks localHold. */
+  /** Sync guard: fresh targeted reads only; never checks localHold. */
   guardSync(sessionId: string): ControlGuard {
     const entry = this.ensureEntry(sessionId);
     const backend = this.backendOf(sessionId);
+    if (backend === null) {
+      this.logGuardDegraded(sessionId, null, 'unknown', 'backend unknown', 'fail-closed');
+      return { status: 'unknown', reason: 'backend unknown' };
+    }
     if (backend === 'codex') return this.guardSyncCodex(sessionId, entry);
     return this.guardSyncClaude(sessionId, entry);
   }
 
   private guardSyncClaude(sessionId: string, entry: Entry): ControlGuard {
-    const scan = this.scanJobs(true);
+    const scan = this.scanJobs(true, sessionId);
     if (!scan.ok) return this.applyClaudeUnknown(sessionId, entry, `jobs: ${scan.reason}`, 'guard');
     if (this.jobsUnavailable) this.jobsUnavailable = null;
-    const registry = this.registryState();
+    const registry = this.registryState(true, sessionId);
     if (!registry.ok) {
       return this.applyClaudeUnknown(sessionId, entry, `registry: ${registry.reason ?? 'unavailable'}`, 'guard');
     }
@@ -671,18 +753,29 @@ export class SessionControlService {
     if (!occ && row?.alive && !row.busy && !waitCondition(row)) {
       const file = this.fileOf(sessionId, 'claude-code');
       if (file) {
-        const stat = this.statFile(file);
-        if (!stat) return this.applyClaudeUnknown(sessionId, entry, 'transcript unavailable', 'guard');
-        const fileKey = `${stat.mtimeMs}:${stat.size}`;
+        let fileKey: string | null = null;
+        if (this.deps.statFile) {
+          const stat = this.deps.statFile(file);
+          if (stat) fileKey = `${stat.mtimeMs}:${stat.size}`;
+        } else {
+          const indexed = currentIndexedFile(sessionId, 'claude-code');
+          if (indexed && indexed.file === file) fileKey = `${indexed.mtimeMs}:${indexed.size}`;
+        }
+        if (!fileKey) {
+          void this.refreshOccupancy(sessionId, { freshRegistry: true }).catch(() => undefined);
+          return this.applyClaudeUnknown(sessionId, entry, 'transcript unavailable', 'guard');
+        }
         const key = `${sessionId}|${fileKey}|${row.startedAt ?? 'none'}`;
-        if (!entry.pulse || entry.pulse.key !== key) {
+        if (!entry.pulse || entry.pulse.key !== key || !entry.pulseLive || entry.pulseLive.key !== key) {
+          void this.refreshOccupancy(sessionId, { freshRegistry: true }).catch(() => undefined);
           return this.applyClaudeUnknown(sessionId, entry, 'pulse pending', 'guard');
         }
-        const candidates = this.claudeLiveCandidates(entry, entry.pulse.pulse, row.startedAt);
+        const candidates = entry.pulseLive.candidates;
         this.scheduleTailPoll(sessionId, entry, candidates);
         if (candidates.length > 0) occ = makeExternal('background', row.source, row.startedAt);
       } else {
-        this.scheduleTailPoll(sessionId, entry, []);
+        void this.refreshOccupancy(sessionId, { freshRegistry: true }).catch(() => undefined);
+        return this.applyClaudeUnknown(sessionId, entry, 'transcript index pending', 'guard');
       }
     }
     return this.applyKnownOccupancy(sessionId, entry, occ);
@@ -693,7 +786,7 @@ export class SessionControlService {
       entry.codexRollout = null;
       return this.applyKnownOccupancy(sessionId, entry, null);
     }
-    const probe = this.codexProbe(sessionId);
+    const probe = this.codexProbe(sessionId, true);
     if (probe === 'unknown') return this.applyCodexUnknown(sessionId, entry, 'writer lock probe unavailable');
     if (probe !== 'held') {
       entry.codexRollout = null;
@@ -701,8 +794,7 @@ export class SessionControlService {
     }
     const rollout = entry.codexRollout;
     if (!rollout) {
-      // Probe held but the rollout phase has not been loaded by an async
-      // refresh yet. Stay fail-closed without guessing running or idle.
+      this.logGuardDegraded(sessionId, 'codex', 'unknown', 'rollout pending', 'fail-closed');
       return { status: 'unknown', reason: 'rollout pending' };
     }
     const occ = makeExternal(rollout.running ? 'running' : 'idle', 'codex', null);
@@ -739,6 +831,10 @@ export class SessionControlService {
     }
     const generation = ++entry.generation;
     const backend = this.backendOf(sessionId);
+    if (backend === null) {
+      this.logGuardDegraded(sessionId, null, 'unknown', 'backend unknown', 'fail-closed');
+      return { status: 'unknown', reason: 'backend unknown' };
+    }
     if (backend === 'codex') return this.refreshCodexOccupancy(sessionId, entry, generation);
     return this.refreshClaudeOccupancy(sessionId, entry, generation, options.freshRegistry === true);
   }
@@ -757,7 +853,7 @@ export class SessionControlService {
 
   async assertWritable(sessionId: string): Promise<ControlGuard> {
     if (this.localHold(sessionId)) return { status: 'clear' };
-    await this.refreshOccupancy(sessionId);
+    await this.refreshOccupancy(sessionId, { freshRegistry: true });
     return this.guardSync(sessionId);
   }
 
@@ -778,14 +874,17 @@ export class SessionControlService {
     const registry = this.registryState();
     if (registry.ok) for (const id of registry.rows.keys()) ids.add(id);
     for (const id of ids) {
-      if (this.backendOf(id) === 'codex') continue;
+      const backend = this.backendOf(id);
+      if (backend !== 'claude-code') continue;
       await this.refresh(id).catch(() => undefined);
     }
   }
 
-  /** Poll Codex writer locks and rollout state for known threads. */
+  /** Poll Codex writer locks and rollout state for known/locked threads. */
   async pollCodex(sessionIds: Iterable<string>): Promise<void> {
+    const locks = currentWriterLocks();
     const ids = new Set<string>(sessionIds);
+    for (const id of locks) ids.add(id);
     for (const [id, entry] of this.entries) {
       if (this.backendOf(id) === 'codex' && (entry.occupancy || entry.unknown || entry.control)) ids.add(id);
     }
@@ -794,7 +893,7 @@ export class SessionControlService {
       const entry = this.entries.get(id);
       const tracked =
         entry !== undefined && (entry.occupancy !== null || entry.unknown !== null || entry.control !== null);
-      if (!tracked && !this.ownsLoadedThread(id) && !writerLockFileExists(id)) continue;
+      if (!tracked && !this.ownsLoadedThread(id) && !locks.has(id)) continue;
       await this.refresh(id).catch(() => undefined);
     }
   }
@@ -806,6 +905,7 @@ export class SessionControlService {
       this.clearTailTimer(entry);
     }
     this.entries.clear();
+    this.guardDegradedLog.clear();
   }
 
   current(sessionId: string): SessionControl | null {
@@ -814,6 +914,7 @@ export class SessionControlService {
     if (entry?.unknown && this.now() - entry.unknown.since >= this.ttlMs) return null;
     if (entry?.control) return entry.control;
     const backend = this.backendOf(sessionId);
+    if (backend === null) return null;
     if (backend === 'codex') {
       if (this.ownsLoadedThread(sessionId)) return null;
       let probe: WriterLockProbe;
@@ -830,9 +931,9 @@ export class SessionControlService {
       const occ = makeExternal(rollout.running ? 'running' : 'idle', 'codex', null);
       return this.buildControl(sessionId, occ, { status: 'pending' });
     }
-    const scan = this.scanJobs(false);
+    const scan = this.scanJobs(false, sessionId);
     if (!scan.ok) return null;
-    const registry = this.registryState();
+    const registry = this.registryState(false, sessionId);
     if (!registry.ok) return null;
     const occ = this.cheapClaudeOccupancy(sessionId, scan.jobs, registry.rows);
     if (!occ) return null;
@@ -923,13 +1024,15 @@ export class SessionControlService {
   private scheduleForkDebounced(sessionId: string): void {
     const entry = this.ensureEntry(sessionId);
     this.cancelForkDebounce(entry);
-    const timer = setTimeout(() => {
-      entry.forkDebounceTimer = null;
-      if (this.entries.get(sessionId) !== entry) return;
-      void this.refreshFork(sessionId).catch(() => {});
-    }, this.forkDebounceMs);
+    const timer = setTimeout(() => this.forkDebounceTick(sessionId, entry), this.forkDebounceMs);
     timer.unref?.();
     entry.forkDebounceTimer = timer;
+  }
+
+  private forkDebounceTick(sessionId: string, entry: Entry): void {
+    entry.forkDebounceTimer = null;
+    if (this.entries.get(sessionId) !== entry) return;
+    void this.refreshFork(sessionId).catch(() => {});
   }
 
   private drainForkQueue(sessionId: string, entry: Entry): Promise<void> {
@@ -998,6 +1101,10 @@ export class SessionControlService {
     if (this.localHold(sessionId) || !entry.occupancy) return;
     const occupancy = entry.occupancy;
     const backend = this.backendOf(sessionId);
+    if (backend === null) {
+      this.setForkError(sessionId, entry, 'backend unknown');
+      return;
+    }
     const stale = (): boolean =>
       generation !== entry.forkGeneration ||
       this.entries.get(sessionId) !== entry ||
@@ -1008,7 +1115,7 @@ export class SessionControlService {
     let allowFull = false;
     let liveTasks: ControlForkLiveTask[] = [];
     let externalStartedAt: number | null = null;
-    let backendForWorker: AgentBackend = backend;
+    const backendForWorker: AgentBackend = backend;
 
     if (backend === 'codex') {
       file = this.fileOf(sessionId, 'codex');
@@ -1049,7 +1156,7 @@ export class SessionControlService {
         this.setForkError(sessionId, entry, 'pulse unavailable');
         return;
       }
-      const candidates = this.claudeLiveCandidates(entry, fetched.pulse, externalStartedAt);
+      const candidates = await this.claudeLiveCandidates(entry, fetched.pulse, externalStartedAt);
       this.scheduleTailPoll(sessionId, entry, candidates);
       liveTasks = candidates.map((task) => ({
         taskId: task.taskId,
@@ -1402,7 +1509,7 @@ export class SessionControlService {
     }
     if (wasUnavailable) {
       for (const [sessionId, entry] of this.entries) {
-        if (this.backendOf(sessionId) === 'codex') continue;
+        if (this.backendOf(sessionId) !== 'claude-code') continue;
         if (entry.unknown?.kind === 'claude') affected.add(sessionId);
       }
     }
@@ -1417,6 +1524,7 @@ export class SessionControlService {
     const entry = this.entries.get(sessionId);
     if (!entry) return;
     entry.pulse = null;
+    entry.pulseLive = null;
     entry.tailCache.clear();
     this.clearTailTimer(entry);
   }
@@ -1426,6 +1534,7 @@ export class SessionControlService {
     if (!entry) return;
     this.invalidatePulse(sessionId);
     const backend = this.backendOf(sessionId);
+    if (backend === null) return;
     if (backend === 'codex') {
       if (entry.occupancy) this.scheduleForkDebounced(sessionId);
       return;
@@ -1501,8 +1610,11 @@ export class SessionControlService {
       this.logControlAction(sessionId, action, actor, startedAt, 'rejected', { code });
       return { ok: false, code };
     };
-    const guard = await this.refreshOccupancy(sessionId);
-    if (guard.status === 'unknown') return reject('session_state_unknown');
+    const guard = await this.refreshOccupancy(sessionId, { freshRegistry: true });
+    if (guard.status === 'unknown') {
+      this.logGuardDegraded(sessionId, this.backendOf(sessionId), 'rejected', guard.reason, 'fail-closed');
+      return reject('session_state_unknown');
+    }
     const control = this.current(sessionId);
     if (
       !control ||
@@ -1518,7 +1630,7 @@ export class SessionControlService {
     if (action === 'stop' && control.phase === 'finished') {
       return reject('session_job_state_changed');
     }
-    const scan = this.scanJobs(true);
+    const scan = await this.scanJobsAsync(sessionId);
     if (!scan.ok) return reject('session_state_unknown');
     const jobs = jobsForSession(scan.jobs, sessionId);
     const aggregate = aggregateBackgroundJobs(jobs);
@@ -1536,7 +1648,7 @@ export class SessionControlService {
         : aggregate.jobs.filter((job) => job.phase === 'finished');
     if (targets.length === 0) return reject('session_job_state_changed');
     const targetSignature = jobSnapshotKey(targets);
-    const recheck = this.scanJobs(true);
+    const recheck = await this.scanJobsAsync(sessionId);
     if (!recheck.ok) return reject('session_state_unknown');
     const recheckJobs = jobsForSession(recheck.jobs, sessionId);
     const recheckAggregate = aggregateBackgroundJobs(recheckJobs);

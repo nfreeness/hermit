@@ -5,22 +5,31 @@ import path from 'node:path';
 import test from 'node:test';
 import type { TurnInfo } from '@hermit/protocol';
 import {
+  clearCodexRolloutStateCacheForTests,
   clearWriterLockProbeCache,
   codexControlErrorCode,
+  currentWriterLocks,
   lastCompletedTurnId,
   probeThreadLock,
   readCodexRolloutState,
+  readCodexRolloutStateAsync,
+  refreshWriterLocks,
   setWriterLockProbeForTests,
+  setWriterLockSetForTests,
   writerLockFileExists,
   writerLockFilePath,
   writerLocksDir,
 } from './control.js';
+import { __seedSessionIndexForTests, resetSessionIndex } from '../read-model/session-index.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-codex-control-'));
 const previousHome = process.env.CODEX_HOME;
 process.env.CODEX_HOME = path.join(root, 'codex');
 test.after(() => {
   setWriterLockProbeForTests(null);
+  setWriterLockSetForTests([]);
+  clearCodexRolloutStateCacheForTests();
+  resetSessionIndex();
   if (previousHome === undefined) delete process.env.CODEX_HOME;
   else process.env.CODEX_HOME = previousHome;
   fs.rmSync(root, { recursive: true, force: true });
@@ -182,4 +191,100 @@ test('readCodexRolloutState reports running, completed turn and missing rollouts
   const aborted = readCodexRolloutState(threadId);
   assert.equal(aborted.running, false);
   assert.equal(aborted.lastCompletedTurnId, null);
+});
+
+test('writer-lock set refresh follows lock files appearing and disappearing', async () => {
+  const locksDir = path.join(root, 'locks-refresh');
+  const one = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const two = 'bbbbbbbb-2222-4222-8222-222222222222';
+  await refreshWriterLocks(locksDir);
+  assert.equal(currentWriterLocks().size, 0);
+
+  fs.mkdirSync(locksDir, { recursive: true });
+  fs.writeFileSync(path.join(locksDir, `${one}.lock`), '');
+  await refreshWriterLocks(locksDir);
+  assert.deepEqual([...currentWriterLocks()], [one]);
+
+  fs.writeFileSync(path.join(locksDir, `${two}.lock`), '');
+  fs.writeFileSync(path.join(locksDir, 'not-a-lock.txt'), '');
+  await refreshWriterLocks(locksDir);
+  assert.deepEqual([...currentWriterLocks()].sort(), [one, two]);
+
+  fs.rmSync(path.join(locksDir, `${one}.lock`));
+  await refreshWriterLocks(locksDir);
+  assert.deepEqual([...currentWriterLocks()], [two]);
+
+  fs.rmSync(locksDir, { recursive: true, force: true });
+  await refreshWriterLocks(locksDir);
+  assert.equal(currentWriterLocks().size, 0);
+});
+
+test('async rollout state caches by path and fileKey and stays fail-closed', async () => {
+  resetSessionIndex();
+  clearCodexRolloutStateCacheForTests();
+  const threadId = 'cccccccc-3333-4333-8333-333333333333';
+  const times = ['2026-01-02T03:04:05.000Z', '2026-01-02T03:04:06.000Z'];
+  const file = writeRollout(threadId, [
+    meta(threadId),
+    { timestamp: times[0], type: 'turn_context', payload: { turn_id: 'turn-1', cwd: '/work/app', model: 'gpt' } },
+    { timestamp: times[0], type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+    { timestamp: times[1], type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+  ]);
+  const seed = () => {
+    const info = fs.statSync(file);
+    __seedSessionIndexForTests([{ backend: 'codex', id: threadId, file, mtimeMs: info.mtimeMs, size: info.size }]);
+  };
+  seed();
+
+  let parses = 0;
+  const reader = async (id: string) => {
+    parses += 1;
+    return readCodexRolloutState(id);
+  };
+
+  const first = await readCodexRolloutStateAsync(threadId, { reader });
+  assert.equal(first.result, 'parsed');
+  assert.equal(first.state.running, false);
+  assert.equal(first.state.lastCompletedTurnId, 'turn-1');
+  assert.equal(parses, 1);
+
+  // Same path and fileKey: a held writer lock must hit the cache without
+  // parsing the rollup again.
+  const cached = await readCodexRolloutStateAsync(threadId, { reader });
+  assert.equal(cached.result, 'cache-hit');
+  assert.equal(cached.state.lastCompletedTurnId, 'turn-1');
+  assert.equal(parses, 1);
+
+  // Once the rollout bytes change the fileKey changes and parsing reruns.
+  writeRollout(threadId, [
+    meta(threadId),
+    { timestamp: times[0], type: 'turn_context', payload: { turn_id: 'turn-1', cwd: '/work/app', model: 'gpt' } },
+    { timestamp: times[0], type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-1' } },
+    { timestamp: times[1], type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } },
+    { timestamp: times[1], type: 'turn_context', payload: { turn_id: 'turn-2', cwd: '/work/app', model: 'gpt' } },
+    { timestamp: times[1], type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-2' } },
+  ]);
+  seed();
+  const changed = await readCodexRolloutStateAsync(threadId, { reader });
+  assert.equal(changed.result, 'parsed');
+  assert.equal(changed.state.running, true);
+  assert.equal(parses, 2);
+
+  // A reader failure never reports clear: the state stays fail-closed running.
+  clearCodexRolloutStateCacheForTests();
+  const failed = await readCodexRolloutStateAsync(threadId, {
+    reader: async () => {
+      throw new Error('parser unavailable');
+    },
+  });
+  assert.equal(failed.result, 'failed');
+  assert.equal(failed.state.running, true);
+
+  // An index miss is a missing result without synchronous filesystem lookup.
+  resetSessionIndex();
+  clearCodexRolloutStateCacheForTests();
+  const missing = await readCodexRolloutStateAsync('dddddddd-4444-4444-8444-444444444444', { reader });
+  assert.equal(missing.result, 'missing');
+  assert.equal(missing.state.exists, false);
+  assert.equal(missing.state.running, true);
 });

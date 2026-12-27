@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
+import { readdir as readdirAsync, readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import { CLAUDE_CONFIG_DIR } from '../config.js';
 import { processAlive } from '../process/alive.js';
-import { list as ownProcesses } from '../process/registry.js';
+import { list as ownProcesses, listAsync as ownProcessesAsync } from '../process/registry.js';
 import { childProcessEnv } from '../process/host-env.js';
 import { bumpRuntimeVersion } from '../state/runtime-version.js';
 
@@ -186,43 +187,205 @@ function ownPids(): Set<number> {
   );
 }
 
-function readRegistryEntries(): { entries: RegistryEntry[]; ok: boolean; reason?: string } {
-  const entries: RegistryEntry[] = [];
-  if (!existsSync(REGISTRY_DIR)) return { entries, ok: true };
-  let files: string[] = [];
+async function ownPidsAsync(): Promise<Set<number>> {
+  return new Set((await ownProcessesAsync()).filter((record) => record.kind === 'claude').map((record) => record.pid));
+}
+
+// Single textual call sites for the reviewed sync census. Targeted reads reuse
+// the per-file cache so the write guard re-reads only the session's files or
+// newly appeared files.
+function syncRegistryExists(dir: string): boolean {
+  return existsSync(dir);
+}
+
+function syncRegistryReaddir(dir: string): string[] {
+  return readdirSync(dir);
+}
+
+function syncRegistryRead(file: string): string {
+  return readFileSync(file, 'utf8');
+}
+
+function syncRegistryStat(file: string): Stats {
+  return statSync(file);
+}
+
+function parseRegistryEntry(raw: string, fallbackMtime: number): RegistryEntry | null {
   try {
-    files = readdirSync(REGISTRY_DIR).filter((file) => file.endsWith('.json'));
-  } catch (error) {
-    return { entries, ok: false, reason: error instanceof Error ? error.message : String(error) };
+    const row = JSON.parse(raw) as RegistryRow;
+    if (typeof row.sessionId !== 'string' || !row.sessionId) return null;
+    const pid = Number(row.pid);
+    const updatedAt = Number(row.updatedAt) || fallbackMtime;
+    const startedAt = Number(row.startedAt);
+    return {
+      sessionId: row.sessionId,
+      cwd: typeof row.cwd === 'string' ? row.cwd : '',
+      pid,
+      status: typeof row.status === 'string' ? row.status : '',
+      entrypoint: typeof row.entrypoint === 'string' ? row.entrypoint : '',
+      kind: typeof row.kind === 'string' ? row.kind : null,
+      jobId: typeof row.jobId === 'string' && row.jobId.trim() ? row.jobId.trim() : null,
+      waitingFor:
+        typeof row.waitingFor === 'string' && row.waitingFor.trim() ? row.waitingFor.trim().slice(0, 128) : null,
+      updatedAt,
+      startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : null,
+      // Older rows predate `statusUpdatedAt`; falling back to `updatedAt`
+      // keeps them working, at the cost of a heartbeat looking like a new
+      // prompt.
+      statusUpdatedAt: Number(row.statusUpdatedAt) || updatedAt,
+    };
+  } catch {
+    return null;
   }
+}
+
+interface CachedRegistryFile {
+  mtimeMs: number;
+  size: number;
+  entry: RegistryEntry | null;
+}
+
+const fileCache = new Map<string, CachedRegistryFile>();
+let lastRegistryFiles = new Set<string>();
+
+function refreshRegistryFileSync(file: string, useCache: boolean): RegistryEntry | null {
+  const full = path.join(REGISTRY_DIR, file);
+  let info: Stats | null = null;
+  try {
+    info = syncRegistryStat(full);
+  } catch {
+    fileCache.delete(file);
+    return null;
+  }
+  const cached = fileCache.get(file);
+  if (useCache && cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.entry;
+  let raw: string;
+  try {
+    raw = syncRegistryRead(full);
+  } catch {
+    // A registry file can be mid-write.
+    fileCache.delete(file);
+    return null;
+  }
+  const entry = parseRegistryEntry(raw, info.mtimeMs);
+  fileCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, entry });
+  return entry;
+}
+
+async function refreshRegistryFileAsync(file: string): Promise<RegistryEntry | null> {
+  const full = path.join(REGISTRY_DIR, file);
+  let info: Stats | null = null;
+  try {
+    info = await statAsync(full);
+  } catch {
+    fileCache.delete(file);
+    return null;
+  }
+  const cached = fileCache.get(file);
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.entry;
+  let raw: string;
+  try {
+    raw = await readFileAsync(full, 'utf8');
+  } catch {
+    fileCache.delete(file);
+    return null;
+  }
+  const entry = parseRegistryEntry(raw, info.mtimeMs);
+  fileCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, entry });
+  return entry;
+}
+
+function listRegistryFilesSync(): { files: string[]; ok: boolean; reason?: string } {
+  if (!syncRegistryExists(REGISTRY_DIR)) return { files: [], ok: true };
+  try {
+    return {
+      files: syncRegistryReaddir(REGISTRY_DIR).filter((file) => file.endsWith('.json')),
+      ok: true,
+    };
+  } catch (error) {
+    return { files: [], ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function readRegistryEntries(): { entries: RegistryEntry[]; ok: boolean; reason?: string } {
+  const listed = listRegistryFilesSync();
+  if (!listed.ok) return { entries: [], ok: false, reason: listed.reason };
+  const entries: RegistryEntry[] = [];
+  for (const file of listed.files) {
+    const entry = refreshRegistryFileSync(file, false);
+    if (entry) entries.push(entry);
+  }
+  const current = new Set(listed.files);
+  for (const file of [...fileCache.keys()]) {
+    if (!current.has(file)) fileCache.delete(file);
+  }
+  lastRegistryFiles = current;
+  return { entries, ok: true };
+}
+
+/**
+ * Fresh read limited to one session's registry rows: known files are re-read
+ * only when their stat changed, and newly appeared files are parsed once.
+ */
+function readRegistryEntriesForSessionSync(sessionId: string): {
+  entries: RegistryEntry[];
+  ok: boolean;
+  reason?: string;
+} {
+  const listed = listRegistryFilesSync();
+  if (!listed.ok) return { entries: [], ok: false, reason: listed.reason };
+  const candidates = new Set<string>();
+  for (const file of listed.files) {
+    const cached = fileCache.get(file);
+    if (cached?.entry?.sessionId === sessionId || !lastRegistryFiles.has(file)) candidates.add(file);
+  }
+  for (const file of candidates) refreshRegistryFileSync(file, true);
+  const current = new Set(listed.files);
+  for (const file of [...fileCache.keys()]) {
+    if (!current.has(file)) fileCache.delete(file);
+  }
+  lastRegistryFiles = current;
+  const entries: RegistryEntry[] = [];
+  for (const cached of fileCache.values()) {
+    if (cached.entry?.sessionId === sessionId) entries.push(cached.entry);
+  }
+  return { entries, ok: true };
+}
+
+async function readRegistryEntriesForSessionAsync(
+  sessionId?: string,
+): Promise<{ entries: RegistryEntry[]; ok: boolean; reason?: string }> {
+  let files: string[];
+  try {
+    files = (await readdirAsync(REGISTRY_DIR)).filter((file) => file.endsWith('.json'));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { entries: [], ok: true };
+    return { entries: [], ok: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+  const candidates = new Set<string>();
   for (const file of files) {
-    const full = path.join(REGISTRY_DIR, file);
-    try {
-      const row = JSON.parse(readFileSync(full, 'utf8')) as RegistryRow;
-      if (typeof row.sessionId !== 'string' || !row.sessionId) continue;
-      const pid = Number(row.pid);
-      const updatedAt = Number(row.updatedAt) || statSync(full).mtimeMs;
-      const startedAt = Number(row.startedAt);
-      entries.push({
-        sessionId: row.sessionId,
-        cwd: typeof row.cwd === 'string' ? row.cwd : '',
-        pid,
-        status: typeof row.status === 'string' ? row.status : '',
-        entrypoint: typeof row.entrypoint === 'string' ? row.entrypoint : '',
-        kind: typeof row.kind === 'string' ? row.kind : null,
-        jobId: typeof row.jobId === 'string' && row.jobId.trim() ? row.jobId.trim() : null,
-        waitingFor:
-          typeof row.waitingFor === 'string' && row.waitingFor.trim() ? row.waitingFor.trim().slice(0, 128) : null,
-        updatedAt,
-        startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : null,
-        // Older rows predate `statusUpdatedAt`; falling back to `updatedAt`
-        // keeps them working, at the cost of a heartbeat looking like a new
-        // prompt.
-        statusUpdatedAt: Number(row.statusUpdatedAt) || updatedAt,
-      });
-    } catch {
-      // A registry file can be mid-write.
+    const cached = fileCache.get(file);
+    if (sessionId === undefined) {
+      if (!cached) candidates.add(file);
+      else {
+        // Full async refresh still checks changed files.
+        candidates.add(file);
+      }
+    } else if (cached?.entry?.sessionId === sessionId || !lastRegistryFiles.has(file)) {
+      candidates.add(file);
     }
+  }
+  await Promise.all([...candidates].map((file) => refreshRegistryFileAsync(file)));
+  const current = new Set(files);
+  for (const file of [...fileCache.keys()]) {
+    if (!current.has(file)) fileCache.delete(file);
+  }
+  lastRegistryFiles = current;
+  const entries: RegistryEntry[] = [];
+  for (const cached of fileCache.values()) {
+    if (!cached.entry) continue;
+    if (sessionId === undefined || cached.entry.sessionId === sessionId) entries.push(cached.entry);
   }
   return { entries, ok: true };
 }
@@ -246,15 +409,21 @@ function outranks(candidate: ExternalSession, current: ExternalSession): boolean
 export function externalSessions(): Map<string, ExternalSession> {
   const now = Date.now();
   if (cached && now - cached.at < CACHE_MS) return cached.rows;
-  const rows = new Map<string, ExternalSession>();
   // A registry row for a CLI this server spawned is Hermit itself. `sdk-ts`
   // cannot tell its own child from another SDK app, but the process
   // breadcrumb can: without this, a run that just ended (or is paused on
   // background work) would be reported as an external writer, and the UI
   // would label its turns "由外部会话发起".
-  const own = ownPids();
   const read = readRegistryEntries();
-  for (const entry of read.entries) {
+  const rows = buildExternalRows(read.entries, ownPids());
+  cached = { at: now, rows, ok: read.ok, reason: read.reason };
+  bumpRuntimeVersion();
+  return rows;
+}
+
+function buildExternalRows(entries: readonly RegistryEntry[], own: ReadonlySet<number>): Map<string, ExternalSession> {
+  const rows = new Map<string, ExternalSession>();
+  for (const entry of entries) {
     if (own.has(entry.pid)) continue;
     const alive = processAlive(entry.pid);
     const baseSource = externalSource(entry.entrypoint);
@@ -290,8 +459,6 @@ export function externalSessions(): Map<string, ExternalSession> {
     const existing = rows.get(candidate.sessionId);
     if (!existing || outranks(candidate, existing)) rows.set(candidate.sessionId, candidate);
   }
-  cached = { at: now, rows, ok: read.ok, reason: read.reason };
-  bumpRuntimeVersion();
   return rows;
 }
 
@@ -307,11 +474,24 @@ export interface ExternalSessionsState {
  * caller reacting to an action sees rows that changed right after it returned,
  * while still reporting read failures.
  */
-export function externalSessionsState(fresh = false): ExternalSessionsState {
+export function externalSessionsState(fresh = false, sessionId?: string): ExternalSessionsState {
+  if (fresh && sessionId) {
+    const read = readRegistryEntriesForSessionSync(sessionId);
+    if (!read.ok) return { ok: false, rows: new Map(), reason: read.reason };
+    return { ok: true, rows: buildExternalRows(read.entries, ownPids()) };
+  }
   if (fresh) cached = null;
   externalSessions();
   if (!cached) return { ok: true, rows: new Map() };
   return { ok: cached.ok, rows: cached.rows, reason: cached.reason };
+}
+
+/** Async fresh registry read for async occupancy/guard refreshes (no sync fs). */
+export async function externalSessionsStateAsync(sessionId?: string): Promise<ExternalSessionsState> {
+  const read = await readRegistryEntriesForSessionAsync(sessionId);
+  if (!read.ok) return { ok: false, rows: new Map(), reason: read.reason };
+  const own = await ownPidsAsync();
+  return { ok: true, rows: buildExternalRows(read.entries, own) };
 }
 
 interface TtyProbe {
@@ -343,7 +523,7 @@ export function probeInteractiveTty(deps: TtyProbe = {}): Promise<boolean> {
 
 async function runTtyProbe(deps: TtyProbe): Promise<boolean> {
   try {
-    const own = ownPids();
+    const own = await ownPidsAsync();
     const read = readRegistryEntries();
     if (!read.ok) return false;
     const candidates = read.entries.flatMap((entry) => {

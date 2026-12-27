@@ -1,11 +1,17 @@
 import { existsSync, statSync } from 'node:fs';
+import { readdir as readdirAsync, stat as statAsync } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { TurnInfo } from '@hermit/protocol';
+import { runReadModelTaskInPool } from '../costs/worker-pool.js';
+import { createLogger } from '../logging/index.js';
+import { currentIndexedFile, requestSessionProbe } from '../read-model/session-index.js';
 import { codexHome } from './rollout/io.js';
 import { findRolloutFile } from './rollout/io.js';
 import { readCodexRollout } from './rollout/view.js';
+
+const logger = createLogger({}, 'codex');
 
 export type WriterLockProbe = 'held' | 'free' | 'absent' | 'unknown';
 
@@ -19,6 +25,43 @@ export function writerLockFilePath(threadId: string, locksDir = writerLocksDir()
 
 export function writerLockFileExists(threadId: string, locksDir = writerLocksDir()): boolean {
   return existsSync(writerLockFilePath(threadId, locksDir));
+}
+
+/**
+ * Published writer-lock set maintained by the locks-dir watcher plus async
+ * enumeration. Poll/display paths read this set instead of probing each
+ * thread's lock file synchronously.
+ */
+let writerLocks = new Set<string>();
+
+export function currentWriterLocks(): ReadonlySet<string> {
+  return writerLocks;
+}
+
+export function setWriterLockSetForTests(threadIds: Iterable<string>): void {
+  writerLocks = new Set(threadIds);
+}
+
+export async function refreshWriterLocks(locksDir = writerLocksDir()): Promise<Set<string>> {
+  let entries: string[];
+  try {
+    entries = await readdirAsync(locksDir);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      writerLocks = new Set();
+      return writerLocks;
+    }
+    throw error;
+  }
+  const next = new Set<string>();
+  for (const name of entries) {
+    if (!name.endsWith('.lock')) continue;
+    const threadId = name.slice(0, -'.lock'.length);
+    if (/^[0-9a-f-]{1,96}$/i.test(threadId)) next.add(threadId);
+  }
+  writerLocks = next;
+  return writerLocks;
 }
 
 type NativeProbe = (locksDir: string, threadId: string) => string;
@@ -122,8 +165,8 @@ export interface CodexRolloutState {
   fileKey: string | null;
 }
 
-export function readCodexRolloutState(threadId: string): CodexRolloutState {
-  const file = findRolloutFile(threadId);
+export function readCodexRolloutState(threadId: string, fileOverride?: string | null): CodexRolloutState {
+  const file = fileOverride === undefined ? findRolloutFile(threadId) : fileOverride;
   if (!file) return { exists: false, running: true, lastCompletedTurnId: null, fileKey: null };
   let fileKey: string | null = null;
   try {
@@ -143,6 +186,125 @@ export function readCodexRolloutState(threadId: string): CodexRolloutState {
     lastCompletedTurnId: lastCompletedTurnId(rollout.turns),
     fileKey,
   };
+}
+
+export interface CodexRolloutReadResult {
+  state: CodexRolloutState;
+  result: 'cache-hit' | 'parsed' | 'missing' | 'failed' | 'stale';
+  durationMs: number;
+  reason?: string;
+}
+
+const rolloutCache = new Map<string, { file: string; fileKey: string; state: CodexRolloutState }>();
+const rolloutLogState = new Map<string, string>();
+
+export function clearCodexRolloutStateCacheForTests(): void {
+  rolloutCache.clear();
+  rolloutLogState.clear();
+}
+
+function logRolloutState(
+  threadId: string,
+  result: CodexRolloutReadResult['result'],
+  durationMs: number,
+  fileKey: string | null,
+  reason?: string,
+): void {
+  const key = `${result}:${fileKey ?? '-'}:${reason ?? ''}`;
+  if (result === 'cache-hit' && rolloutLogState.get(threadId) === key) return;
+  rolloutLogState.set(threadId, key);
+  const log = logger.child({ sessionId: threadId });
+  if (result === 'failed') {
+    log.warn('codex_rollout_state', {
+      result,
+      durationMs,
+      ...(reason ? { reason } : {}),
+    });
+  } else {
+    log.info('codex_rollout_state', {
+      result,
+      durationMs,
+      ...(reason ? { reason } : {}),
+    });
+  }
+}
+
+/**
+ * Async rollout state with a `path + fileKey (mtimeMs:size)` cache. The
+ * parsed state only changes when the selected rollout file changes, so a held
+ * writer lock with an unchanged rollout never reparses the file.
+ */
+export async function readCodexRolloutStateAsync(
+  threadId: string,
+  options: { reader?: (threadId: string) => Promise<CodexRolloutState> } = {},
+): Promise<CodexRolloutReadResult> {
+  const startedAt = Date.now();
+  const indexed = currentIndexedFile(threadId, 'codex');
+  if (!indexed) {
+    void requestSessionProbe(threadId, 'codex', { reason: 'codex-rollout-state', throttle: true });
+    const durationMs = Date.now() - startedAt;
+    logRolloutState(threadId, 'missing', durationMs, null, 'index miss');
+    return {
+      state: { exists: false, running: true, lastCompletedTurnId: null, fileKey: null },
+      result: 'missing',
+      durationMs,
+      reason: 'index miss',
+    };
+  }
+  let fileKey: string;
+  try {
+    const info = await statAsync(indexed.file);
+    if (!info.isFile()) throw Object.assign(new Error('not a file'), { code: 'ENOENT' });
+    fileKey = `${info.mtimeMs}:${info.size}`;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    rolloutCache.delete(threadId);
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      void requestSessionProbe(threadId, 'codex', { reason: 'codex-rollout-state', throttle: true });
+    }
+    const durationMs = Date.now() - startedAt;
+    const reason = code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'stat failed';
+    logRolloutState(threadId, 'missing', durationMs, null, reason);
+    return {
+      state: { exists: false, running: true, lastCompletedTurnId: null, fileKey: null },
+      result: 'missing',
+      durationMs,
+      reason,
+    };
+  }
+  const cached = rolloutCache.get(threadId);
+  if (cached && cached.file === indexed.file && cached.fileKey === fileKey) {
+    const durationMs = Date.now() - startedAt;
+    logRolloutState(threadId, 'cache-hit', durationMs, fileKey);
+    return { state: cached.state, result: 'cache-hit', durationMs };
+  }
+  let state: CodexRolloutState;
+  try {
+    const reader =
+      options.reader ??
+      ((id: string) =>
+        runReadModelTaskInPool<CodexRolloutState>(
+          'codex-rollout-state',
+          { threadId: id, file: indexed.file },
+          'foreground',
+        ));
+    state = await reader(threadId);
+  } catch (error) {
+    const durationMs = Date.now() - startedAt;
+    const reason = (error as NodeJS.ErrnoException)?.code ?? 'read failed';
+    logRolloutState(threadId, 'failed', durationMs, fileKey, reason);
+    return {
+      state: { exists: true, running: true, lastCompletedTurnId: null, fileKey },
+      result: 'failed',
+      durationMs,
+      reason,
+    };
+  }
+  rolloutCache.set(threadId, { file: indexed.file, fileKey, state });
+  const durationMs = Date.now() - startedAt;
+  const result = state.exists ? 'parsed' : 'missing';
+  logRolloutState(threadId, result, durationMs, state.fileKey ?? fileKey);
+  return { state, result, durationMs };
 }
 
 export type CodexControlErrorCode = 'session_controlled' | 'session_fork_changed' | 'session_fork_unavailable';

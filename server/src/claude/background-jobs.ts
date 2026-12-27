@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
+import { readdir as readdirAsync, readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
+import { createLogger } from '../logging/index.js';
 import { CLAUDE_CONFIG_DIR } from '../config.js';
 import { sanitizeEnv } from '../process/claude-spawn.js';
 import { claudeBinary } from './extensions.js';
@@ -13,8 +15,12 @@ import { claudeBinary } from './extensions.js';
  * resume, instead of spawning a CLI that exits with code 1.
  */
 const JOBS_DIR = path.join(CLAUDE_CONFIG_DIR, 'jobs');
-const CACHE_MS = 400;
+
+export function backgroundJobsDir(): string {
+  return JOBS_DIR;
+}
 const SHORT_ID = /^[0-9a-f]{8}$/i;
+const logger = createLogger({}, 'state');
 
 export type BackgroundJobStateClass = 'working' | 'blocked' | 'done' | 'stopped' | 'unreadable';
 export type BackgroundJobPhase = 'running' | 'blocked' | 'finished';
@@ -74,11 +80,132 @@ function hasActiveBackgroundTasks(state: Record<string, unknown>): boolean {
   return positive(tasks) || positive(queued);
 }
 
+function parsedJob(shortId: string, parsed: Record<string, unknown> | null): JobSnapshot {
+  if (!parsed) {
+    return {
+      shortId,
+      sessionId: shortId,
+      stateClass: 'unreadable',
+      phase: 'running',
+      action: 'stop',
+      blocked: false,
+      unreadable: true,
+      cwd: null,
+    };
+  }
+  const sessionIdRaw =
+    typeof parsed.sessionId === 'string' && parsed.sessionId.trim()
+      ? parsed.sessionId.trim()
+      : typeof parsed.resumeSessionId === 'string' && parsed.resumeSessionId.trim()
+        ? parsed.resumeSessionId.trim()
+        : null;
+  const cwd = payloadCwd(parsed);
+  const rawState = typeof parsed.state === 'string' ? parsed.state : '';
+  const knownState = rawState === 'working' || rawState === 'blocked' || rawState === 'done' || rawState === 'stopped';
+  if (!sessionIdRaw || !knownState) {
+    return {
+      shortId,
+      sessionId: sessionIdRaw ?? shortId,
+      stateClass: 'unreadable',
+      phase: 'running',
+      action: 'stop',
+      blocked: false,
+      unreadable: true,
+      cwd,
+    };
+  }
+  if (rawState === 'stopped') {
+    return {
+      shortId,
+      sessionId: sessionIdRaw,
+      stateClass: 'stopped',
+      phase: null,
+      action: null,
+      blocked: false,
+      unreadable: false,
+      cwd,
+    };
+  }
+  if (rawState === 'done') {
+    const active = hasActiveBackgroundTasks(parsed);
+    return {
+      shortId,
+      sessionId: sessionIdRaw,
+      stateClass: 'done',
+      phase: active ? 'running' : 'finished',
+      action: active ? 'stop' : 'release',
+      blocked: false,
+      unreadable: false,
+      cwd,
+    };
+  }
+  const blocked =
+    rawState === 'blocked' ||
+    parsed.tempo === 'blocked' ||
+    nonEmptyValue(parsed.needs) ||
+    nonEmptyValue(parsed.needsAsk) ||
+    nonEmptyValue(parsed.block);
+  return {
+    shortId,
+    sessionId: sessionIdRaw,
+    stateClass: blocked ? 'blocked' : 'working',
+    phase: blocked ? 'blocked' : 'running',
+    action: 'stop',
+    blocked,
+    unreadable: false,
+    cwd,
+  };
+}
+
+function parseStateText(raw: string | null): Record<string, unknown> | null {
+  if (raw === null) return null;
+  try {
+    const parsedValue: unknown = JSON.parse(raw);
+    if (parsedValue && typeof parsedValue === 'object' && !Array.isArray(parsedValue)) {
+      return parsedValue as Record<string, unknown>;
+    }
+  } catch {
+    // Missing, mid-write or unreadable state: the job directory still exists.
+  }
+  return null;
+}
+
+// Single textual call sites for the reviewed sync census. The full sync scan
+// remains for tests and backgroundOwnedIds; request/guard paths use the
+// targeted `refreshBackgroundJobs(sessionId)` below.
+function syncStat(file: string): Stats | null {
+  try {
+    return statSync(file);
+  } catch {
+    return null;
+  }
+}
+
+function syncReaddir(dir: string): string[] {
+  return readdirSync(dir);
+}
+
+function syncReadText(file: string): string | null {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function readJobDirSync(jobsDir: string, shortId: string): JobSnapshot | null {
+  const dir = path.join(jobsDir, shortId);
+  const dirStat = syncStat(dir);
+  if (!dirStat || !dirStat.isDirectory()) return null;
+  const raw = syncReadText(path.join(dir, 'state.json'));
+  return parsedJob(shortId, parseStateText(raw));
+}
+
 /** Raw scan of the jobs directory; never creates or modifies files. */
 export function scanBackgroundJobs(jobsDir: string): BackgroundJobScan {
   let names: string[];
   try {
-    names = readdirSync(jobsDir);
+    names = syncReaddir(jobsDir);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { ok: true, jobs: [] };
     return { ok: false, reason: error instanceof Error ? error.message : String(error) };
@@ -87,100 +214,8 @@ export function scanBackgroundJobs(jobsDir: string): BackgroundJobScan {
   for (const name of names) {
     if (!SHORT_ID.test(name)) continue;
     const shortId = name.toLowerCase();
-    const dir = path.join(jobsDir, name);
-    try {
-      if (!statSync(dir).isDirectory()) continue;
-    } catch {
-      continue;
-    }
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      const parsedValue: unknown = JSON.parse(readFileSync(path.join(dir, 'state.json'), 'utf8'));
-      if (parsedValue && typeof parsedValue === 'object' && !Array.isArray(parsedValue)) {
-        parsed = parsedValue as Record<string, unknown>;
-      }
-    } catch {
-      // Missing, mid-write or unreadable state: the job directory still exists.
-    }
-    if (!parsed) {
-      jobs.push({
-        shortId,
-        sessionId: shortId,
-        stateClass: 'unreadable',
-        phase: 'running',
-        action: 'stop',
-        blocked: false,
-        unreadable: true,
-        cwd: null,
-      });
-      continue;
-    }
-    const sessionIdRaw =
-      typeof parsed.sessionId === 'string' && parsed.sessionId.trim()
-        ? parsed.sessionId.trim()
-        : typeof parsed.resumeSessionId === 'string' && parsed.resumeSessionId.trim()
-          ? parsed.resumeSessionId.trim()
-          : null;
-    const cwd = payloadCwd(parsed);
-    const rawState = typeof parsed.state === 'string' ? parsed.state : '';
-    const knownState =
-      rawState === 'working' || rawState === 'blocked' || rawState === 'done' || rawState === 'stopped';
-    if (!sessionIdRaw || !knownState) {
-      jobs.push({
-        shortId,
-        sessionId: sessionIdRaw ?? shortId,
-        stateClass: 'unreadable',
-        phase: 'running',
-        action: 'stop',
-        blocked: false,
-        unreadable: true,
-        cwd,
-      });
-      continue;
-    }
-    if (rawState === 'stopped') {
-      jobs.push({
-        shortId,
-        sessionId: sessionIdRaw,
-        stateClass: 'stopped',
-        phase: null,
-        action: null,
-        blocked: false,
-        unreadable: false,
-        cwd,
-      });
-      continue;
-    }
-    if (rawState === 'done') {
-      const active = hasActiveBackgroundTasks(parsed);
-      jobs.push({
-        shortId,
-        sessionId: sessionIdRaw,
-        stateClass: 'done',
-        phase: active ? 'running' : 'finished',
-        action: active ? 'stop' : 'release',
-        blocked: false,
-        unreadable: false,
-        cwd,
-      });
-      continue;
-    }
-    const blocked =
-      rawState === 'blocked' ||
-      parsed.tempo === 'blocked' ||
-      nonEmptyValue(parsed.needs) ||
-      nonEmptyValue(parsed.needsAsk) ||
-      nonEmptyValue(parsed.block);
-    jobs.push({
-      shortId,
-      sessionId: sessionIdRaw,
-      stateClass: blocked ? 'blocked' : 'working',
-      phase: blocked ? 'blocked' : 'running',
-      action: 'stop',
-      blocked,
-      unreadable: false,
-      cwd,
-    });
+    const job = readJobDirSync(jobsDir, shortId);
+    if (job) jobs.push(job);
   }
   jobs.sort((a, b) => a.shortId.localeCompare(b.shortId));
   return { ok: true, jobs };
@@ -232,19 +267,196 @@ export function aggregateBackgroundJobs(jobs: readonly JobSnapshot[]): SessionJo
   return { phase: 'finished', action: 'release', blocked: false, jobs: finished };
 }
 
-let cached: { at: number; jobsDir: string; result: BackgroundJobScan } | null = null;
+let publishedSnapshot: BackgroundJobScan = { ok: false, reason: 'jobs snapshot not initialized' };
+let publishedJobsDir: string | null = null;
+let lastLoggedJobsState: string | null = null;
+let lastTargetedDegradedLogAt = 0;
 
-export function scanBackgroundJobsCached(jobsDir = JOBS_DIR): BackgroundJobScan {
-  const now = Date.now();
-  if (cached && cached.jobsDir === jobsDir && now - cached.at < CACHE_MS) return cached.result;
-  cached = { at: now, jobsDir, result: scanBackgroundJobs(jobsDir) };
-  return cached.result;
+interface AsyncJobCacheEntry {
+  dir: string;
+  key: string;
+  job: JobSnapshot;
 }
 
-/** Rescan now, so a caller that reacts to an ownership change sees it. */
-export function refreshBackgroundJobs(jobsDir = JOBS_DIR): BackgroundJobScan {
-  cached = { at: Date.now(), jobsDir, result: scanBackgroundJobs(jobsDir) };
-  return cached.result;
+const asyncJobCache = new Map<string, AsyncJobCacheEntry>();
+const asyncRefreshInFlight = new Map<string, Promise<BackgroundJobScan>>();
+
+/** Latest published jobs snapshot; display/read paths only read this memory value. */
+export function getBackgroundJobsSnapshot(): BackgroundJobScan {
+  return publishedSnapshot;
+}
+
+function jobStateKey(jobs: readonly JobSnapshot[]): string {
+  return `${jobSnapshotKey(jobs)}|${jobs.map((job) => job.cwd ?? '').join(',')}`;
+}
+
+function snapshotState(result: BackgroundJobScan): 'ok' | 'degraded' | 'unavailable' {
+  if (!result.ok) return 'unavailable';
+  return result.jobs.some((job) => job.unreadable) ? 'degraded' : 'ok';
+}
+
+function publishJobsSnapshot(
+  result: BackgroundJobScan,
+  source: 'watcher' | 'poll' | 'targeted',
+  jobsDir: string,
+): void {
+  const previous = publishedSnapshot;
+  const changed =
+    previous.ok !== result.ok || (previous.ok && result.ok && jobStateKey(previous.jobs) !== jobStateKey(result.jobs));
+  publishedSnapshot = result;
+  publishedJobsDir = jobsDir;
+  const state = snapshotState(result);
+  if (state !== lastLoggedJobsState || changed) {
+    logger.info('jobs_snapshot_refresh', {
+      state,
+      source,
+      changed,
+      ...(result.ok ? {} : { reason: result.reason.slice(0, 120) }),
+    });
+    if (state !== 'ok' && state !== lastLoggedJobsState) {
+      logger.warn('jobs_snapshot_degraded', {
+        state,
+        source,
+        ...(result.ok ? { reason: 'unreadable_job' } : { reason: result.reason.slice(0, 120) }),
+      });
+    }
+    lastLoggedJobsState = state;
+  }
+}
+
+async function readJobDirAsync(jobsDir: string, shortId: string): Promise<JobSnapshot | null> {
+  const dir = path.join(jobsDir, shortId);
+  try {
+    if (!(await statAsync(dir)).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  const stateFile = path.join(dir, 'state.json');
+  let key = 'missing';
+  try {
+    const info = await statAsync(stateFile);
+    key = `${info.mtimeMs}:${info.size}`;
+  } catch {
+    key = 'missing';
+  }
+  const cacheKey = `${jobsDir}\0${shortId}`;
+  const cached = asyncJobCache.get(cacheKey);
+  if (cached && cached.dir === jobsDir && cached.key === key) return cached.job;
+  let raw: string | null = null;
+  if (key !== 'missing') {
+    try {
+      raw = await readFileAsync(stateFile, 'utf8');
+    } catch {
+      raw = null;
+    }
+  }
+  const job = parsedJob(shortId, parseStateText(raw));
+  asyncJobCache.set(cacheKey, { dir: jobsDir, key, job });
+  return job;
+}
+
+/**
+ * Incrementally refresh the shared jobs snapshot off the hot path. Only job
+ * entries whose state.json mtime/size changed are re-read; missing directories
+ * drop out of the snapshot.
+ */
+export function refreshBackgroundJobsAsync(
+  jobsDir = JOBS_DIR,
+  source: 'watcher' | 'poll' | 'targeted' = 'poll',
+): Promise<BackgroundJobScan> {
+  const inFlight = asyncRefreshInFlight.get(jobsDir);
+  if (inFlight) return inFlight;
+  const run = (async (): Promise<BackgroundJobScan> => {
+    let names: string[];
+    try {
+      names = await readdirAsync(jobsDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        const empty: BackgroundJobScan = { ok: true, jobs: [] };
+        publishJobsSnapshot(empty, source, jobsDir);
+        return empty;
+      }
+      const reason = (error as NodeJS.ErrnoException)?.code ?? 'jobs directory unreadable';
+      const failed: BackgroundJobScan = { ok: false, reason };
+      publishJobsSnapshot(failed, source, jobsDir);
+      return failed;
+    }
+    const seen = new Set<string>();
+    const jobs: JobSnapshot[] = [];
+    for (const name of names) {
+      if (!SHORT_ID.test(name)) continue;
+      const shortId = name.toLowerCase();
+      seen.add(shortId);
+      const job = await readJobDirAsync(jobsDir, shortId);
+      if (job) jobs.push(job);
+    }
+    for (const key of [...asyncJobCache.keys()]) {
+      if (!key.startsWith(`${jobsDir}\0`)) continue;
+      const shortId = key.slice(jobsDir.length + 1);
+      if (!seen.has(shortId)) asyncJobCache.delete(key);
+    }
+    jobs.sort((a, b) => a.shortId.localeCompare(b.shortId));
+    const result: BackgroundJobScan = { ok: true, jobs };
+    publishJobsSnapshot(result, source, jobsDir);
+    return result;
+  })().finally(() => {
+    if (asyncRefreshInFlight.get(jobsDir) === run) asyncRefreshInFlight.delete(jobsDir);
+  });
+  asyncRefreshInFlight.set(jobsDir, run);
+  return run;
+}
+
+/**
+ * Targeted synchronous fresh read for the Claude write guard: reads only the
+ * deterministic shortId directory plus shortIds the shared snapshot mapped to
+ * this session, one state.json each; never lists the jobs directory.
+ */
+export function refreshBackgroundJobs(sessionId: string, jobsDir = JOBS_DIR): BackgroundJobScan {
+  const candidates = new Set<string>();
+  const short = sessionId.toLowerCase().slice(0, 8);
+  if (SHORT_ID.test(short)) candidates.add(short);
+  if (publishedJobsDir === jobsDir && publishedSnapshot.ok) {
+    for (const job of publishedSnapshot.jobs) {
+      if (job.sessionId.toLowerCase() === sessionId.toLowerCase() && SHORT_ID.test(job.shortId)) {
+        candidates.add(job.shortId);
+      }
+    }
+  }
+  const jobs: JobSnapshot[] = [];
+  for (const shortId of candidates) {
+    const job = readJobDirSync(jobsDir, shortId);
+    if (job) jobs.push(job);
+  }
+  jobs.sort((a, b) => a.shortId.localeCompare(b.shortId));
+  if (jobs.some((job) => job.unreadable) && Date.now() - lastTargetedDegradedLogAt > 30_000) {
+    lastTargetedDegradedLogAt = Date.now();
+    logger.warn('jobs_snapshot_degraded', { state: 'degraded', source: 'targeted', reason: 'unreadable_job' });
+  }
+  return { ok: true, jobs };
+}
+
+/** Targeted async fresh read for async occupancy/guard refreshes. */
+export async function readBackgroundJobsForSessionAsync(
+  sessionId: string,
+  jobsDir = JOBS_DIR,
+): Promise<BackgroundJobScan> {
+  const candidates = new Set<string>();
+  const short = sessionId.toLowerCase().slice(0, 8);
+  if (SHORT_ID.test(short)) candidates.add(short);
+  if (publishedJobsDir === jobsDir && publishedSnapshot.ok) {
+    for (const job of publishedSnapshot.jobs) {
+      if (job.sessionId.toLowerCase() === sessionId.toLowerCase() && SHORT_ID.test(job.shortId)) {
+        candidates.add(job.shortId);
+      }
+    }
+  }
+  const jobs: JobSnapshot[] = [];
+  for (const shortId of candidates) {
+    const job = await readJobDirAsync(jobsDir, shortId);
+    if (job) jobs.push(job);
+  }
+  jobs.sort((a, b) => a.shortId.localeCompare(b.shortId));
+  return { ok: true, jobs };
 }
 
 /** Short ids of background jobs that still own their conversation. */
@@ -281,18 +493,23 @@ export interface BackgroundActionOptions {
   timeoutMs?: number;
 }
 
-function runClaudeCli(
+async function runClaudeCli(
   binary: string,
   args: string[],
   options: { cwd?: string | null; configDir: string; timeoutMs: number },
 ): Promise<{ code: number | null; stdout: string; stderr: string; error?: string }> {
-  return new Promise((resolve) => {
-    let cwd = options.cwd ?? undefined;
-    if (cwd && !existsSync(cwd)) {
-      resolve({ code: null, stdout: '', stderr: '', error: 'job cwd does not exist' });
-      return;
+  let cwd = options.cwd ?? undefined;
+  if (cwd) {
+    try {
+      if (!(await statAsync(cwd)).isDirectory()) {
+        return { code: null, stdout: '', stderr: '', error: 'job cwd does not exist' };
+      }
+    } catch {
+      return { code: null, stdout: '', stderr: '', error: 'job cwd does not exist' };
     }
-    if (!cwd) cwd = undefined;
+  }
+  if (!cwd) cwd = undefined;
+  return new Promise((resolve) => {
     const env = sanitizeEnv({ ...process.env, CLAUDE_CONFIG_DIR: options.configDir });
     execFile(
       binary,
@@ -394,10 +611,9 @@ export async function runBackgroundJobAction(
       }
       continue;
     }
-    const after = scanBackgroundJobs(jobsDir);
-    const entry = after.ok ? after.jobs.find((job) => job.shortId === target.shortId) : undefined;
+    const entry = (await readJobDirAsync(jobsDir, target.shortId)) ?? undefined;
     if (remove) {
-      const ok = after.ok && entry === undefined;
+      const ok = entry === undefined;
       results.push(
         ok
           ? { shortId: target.shortId, ok: true, ...executed }
@@ -405,7 +621,7 @@ export async function runBackgroundJobAction(
       );
       if (!ok) sawFailed = true;
     } else {
-      const ok = after.ok && (entry === undefined || entry.stateClass === 'stopped');
+      const ok = entry === undefined || entry.stateClass === 'stopped';
       results.push(
         ok
           ? { shortId: target.shortId, ok: true, ...executed }

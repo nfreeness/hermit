@@ -50,11 +50,6 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     reason: 'spool 目录首次创建与孤儿 spool 清理（启动/worker 恢复路径）',
     owner: 'worker/启动路径',
   },
-  'agent/session-control.ts': {
-    sinks: { statSync: 1 },
-    reason: 'guardSync/旧同步路径使用的 stat 辅助；主线程 fork/刷新已走 statFileAsync',
-    owner: '阶段 3 后续评估（现有同步 API 保留）',
-  },
   'agent/system-prompts.ts': {
     sinks: {
       copyFileSync: 1,
@@ -75,8 +70,8 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     owner: 'worker 模块（不迁移到主线程）',
   },
   'claude/background-jobs.ts': {
-    sinks: { existsSync: 1, readdirSync: 1, readFileSync: 1, statSync: 1 },
-    reason: 'Claude 后台任务 jobs 目录 400ms 短缓存扫描；缓存 miss 时同步扫描 state.json',
+    sinks: { readdirSync: 1, readFileSync: 1, statSync: 1 },
+    reason: 'Claude 后台任务 jobs 目录共享快照异步刷新；同步定点读只服务既有 guardSync boundary',
     owner: '后续异步刷新（与 session-registry 同批）',
   },
   'claude/backups.ts': {
@@ -123,14 +118,14 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
   },
   'claude/parser.ts': {
     sinks: {
-      closeSync: 8,
+      closeSync: 7,
       existsSync: 1,
       fstatSync: 4,
-      openSync: 8,
+      openSync: 7,
       readdirSync: 3,
       readFileSync: 1,
-      readSync: 7,
-      statSync: 8,
+      readSync: 6,
+      statSync: 7,
     },
     reason: 'worker 线程内的解析/读取/SQLite 访问，主线程不调用（主线程走异步端口或 worker 结果）',
     owner: 'worker 模块（不迁移到主线程）',
@@ -381,11 +376,6 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     reason: 'watcher 事件主线程同步增量 open/read/stat；不是请求/广播直达路径',
     owner: '后续 watcher 读取异步化',
   },
-  'read-model/index.ts': {
-    sinks: { existsSync: 2 },
-    reason: '启动、配置写锁/恢复、进程锁、watcher 或一次性清理路径；请求/广播主路径已读内存快照或异步结果',
-    owner: '启动/写路径维护者（后续只单独评估异步锁与 watcher 读取）',
-  },
   'read-model/persist.ts': {
     sinks: { existsSync: 1, mkdirSync: 1, readFileSync: 1, unlinkSync: 1 },
     reason: 'worker 线程内的解析/读取/SQLite 访问，主线程不调用（主线程走异步端口或 worker 结果）',
@@ -519,10 +509,6 @@ const BOUNDARY: Record<string, { reason: string; owner: string }> = {
   'claude/session-registry.ts#externalSessionsState': {
     reason: '同 externalSessions，向 session-control 暴露读取失败语义（400ms 短缓存）',
     owner: '后续异步刷新（与 externalSessions 同批）',
-  },
-  'claude/background-jobs.ts#scanBackgroundJobsCached': {
-    reason: '后台任务 jobs 目录 400ms 短缓存扫描；缓存 miss 时同步 readdir/stat/read',
-    owner: '后续异步刷新（与 session-registry 同批）',
   },
   'claude/background-jobs.ts#refreshBackgroundJobs': {
     reason: '刷新 jobs 快照给 session-control；缓存 miss/强制刷新时同步扫描',
@@ -925,6 +911,32 @@ test('reviewed boundary helpers stay explicit and exist', () => {
 });
 
 const HOT_IDS = [
+  'agent/session-control.ts#guardSync',
+  'agent/session-control.ts#guardSyncClaude',
+  'agent/session-control.ts#guardSyncCodex',
+  'agent/session-control.ts#current',
+  'agent/session-control.ts#pollCodex',
+  'agent/session-control.ts#refreshExternal',
+  'agent/session-control.ts#refreshClaudeOccupancy',
+  'agent/session-control.ts#refreshCodexOccupancy',
+  'agent/session-control.ts#assertWritable',
+  'agent/session-control.ts#controlAction',
+  'agent/session-control.ts#onJobsSnapshot',
+  'agent/session-control.ts#tailPollTick',
+  'agent/session-control.ts#unknownTimerTick',
+  'agent/session-control.ts#forkDebounceTick',
+  'read-model/index.ts#reconcile',
+  'read-model/index.ts#reconcileTick',
+  'read-model/index.ts#configRefreshTick',
+  'read-model/index.ts#configRefreshApplied',
+  'read-model/model.ts#layoutTtlTick',
+  'index.ts#controlPollTick',
+  'index.ts#jobsPollTick',
+  'index.ts#refreshLocksAndPoll',
+  'index.ts#pollCodexAfterLocksChanged',
+  'index.ts#refreshPublishedJobsSnapshot',
+  'index.ts#scheduleWriterLocksRefresh',
+  'index.ts#scheduleJobsWatcherRefresh',
   'http/auth.ts#authenticate',
   'http/auth.ts#checkHttpAccess',
   'http/auth.ts#checkUpgrade',

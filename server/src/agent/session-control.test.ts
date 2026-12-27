@@ -450,6 +450,25 @@ test('controlAction refuses stop on a done job without active tasks', async () =
   assert.deepEqual(actions, []);
 });
 
+test('guard degradation logs minimal bindings once per throttle window', async () => {
+  const capture = captureLogger('control-guard-degraded');
+  const h = harness({
+    log: capture.log,
+    backendFor: () => null,
+  });
+  assert.equal(h.service.guardSync('sess-unknown').status, 'unknown');
+  assert.equal(h.service.guardSync('sess-unknown').status, 'unknown');
+  const lines = (await capture.lines()).filter((line) => line.msg === 'occupancy_guard_degraded');
+  assert.equal(lines.length, 1);
+  const [line] = lines;
+  assert.equal(line?.level, 'warn');
+  assert.equal(line?.bindings.sessionId, 'sess-unknown');
+  assert.equal(line?.data?.backend, 'unknown');
+  assert.equal(line?.data?.outcome, 'unknown');
+  assert.equal(line?.data?.reason, 'backend unknown');
+  assert.equal(line?.data?.source, 'fail-closed');
+});
+
 test('controlAction logs a successful CLI stop with actor, command facts and no CLI output text', async () => {
   const jobsDir = path.join(tmp, 'log-success', 'jobs');
   writeJobState(jobsDir, 'aaaaaaaa', activeDoneJob());
@@ -645,7 +664,7 @@ test('stop and release force a fresh registry read and never publish external oc
         action === 'stop' ? [job()] : [job({ stateClass: 'done', phase: 'finished', action: 'release' })];
       let jobs = initialJobs;
       let cached = new Map<string, ExternalSession>([[bgRow.sessionId, bgRow]]);
-      let fresh = lingering
+      const fresh = lingering
         ? new Map<string, ExternalSession>([[bgRow.sessionId, bgRow]])
         : new Map<string, ExternalSession>();
       let freshReads = 0;
@@ -678,7 +697,9 @@ test('stop and release force a fresh registry read and never publish external oc
       const result = await h.service.controlAction('sess-bg', action, before.revision);
       assert.equal(result.ok, true, `${action} lingering=${lingering}`);
       assert.equal(result.ok && result.control, null);
-      assert.equal(freshReads, 1);
+      // One fresh registry read before deciding the action, one after it so a
+      // pre-action daemon row cannot briefly reappear as external occupancy.
+      assert.equal(freshReads, 2);
       assert.equal(h.service.current('sess-bg'), null);
       assert.equal(h.service.guardSync('sess-bg').status, 'clear');
       assert.deepEqual(emitted, [[null]]);
@@ -1277,7 +1298,7 @@ test('Codex sync reads use only the cached rollout phase; held with a cold cache
   let running = true;
   let owns = false;
   let rolloutCalls = 0;
-  let now = 1_000;
+  const now = 1_000;
   const h = harness({
     backendFor: () => 'codex',
     codexProbe: () => probe,
@@ -1350,10 +1371,10 @@ test('Codex sync reads use only the cached rollout phase; held with a cold cache
 test('Codex fork plan validation and revalidation', async () => {
   const file = path.join(tmp, 'codex-rollout.jsonl');
   fs.writeFileSync(file, '');
-  let probe: 'held' | 'free' = 'held';
-  let rolloutRunning = false;
+  const probe: 'held' | 'free' = 'held';
+  const rolloutRunning = false;
   let lastCompleted: string | null = 'turn-1';
-  let now = Date.now();
+  const now = Date.now();
   const h = harness({
     backendFor: () => 'codex',
     fileFor: () => file,
@@ -1374,7 +1395,7 @@ test('Codex fork plan validation and revalidation', async () => {
     snapshotKey: 'snap',
   }));
   await h.service.refresh('thread-1');
-  let control = h.service.current('thread-1');
+  const control = h.service.current('thread-1');
   assert.equal(control?.holder === 'external' && control.fork?.mode, 'last-completed-turn');
   const token = control!.fork!.token;
 

@@ -22,7 +22,8 @@ import {
 // list that could drift from the implementations.
 import './claude/backend.js';
 import './codex/backend.js';
-import { refreshBackgroundJobs } from './claude/background-jobs.js';
+import { backgroundJobsDir, getBackgroundJobsSnapshot, refreshBackgroundJobsAsync } from './claude/background-jobs.js';
+import { noteSessionFileEvent } from './read-model/session-index.js';
 import { SessionControlService } from './agent/session-control.js';
 import { RunManager } from './agent/run-manager.js';
 import { SideQuestionManager } from './agent/side-question.js';
@@ -69,6 +70,7 @@ import {
 import { generateCodexSessionTitle } from './codex/title.js';
 import { scheduleCodexNamesRefresh, setCodexNamesChangeListener } from './codex/rollout/names.js';
 import { watchCodexSessions } from './codex/watch.js';
+import { refreshWriterLocks, writerLocksDir } from './codex/control.js';
 import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
 import {
   clearSessionOrigin,
@@ -923,6 +925,9 @@ function onProjectWatchEvent(filename: string | null): void {
   if (String(filename).endsWith('.jsonl')) notifyCostsChanged();
   const id = sessionIdFromProjectFile(String(filename));
   if (!id) return;
+  if (!isSubagentProjectFile(String(filename))) {
+    void noteSessionFileEvent('claude-code', id, path.join(CLAUDE_PROJECTS_DIR, String(filename)));
+  }
   // A subagent transcript changes only its parent's agent list, and the
   // backend's provider names that parent from the file it wrote. Asking the
   // provider keeps the owner out of this watcher's file-layout knowledge.
@@ -1147,28 +1152,138 @@ function ensureConfigWatcher(): void {
  */
 const BACKGROUND_OWNED_POLL_MS = 2_000;
 let controlPoll: NodeJS.Timeout | null = null;
+let jobsRefreshTimer: NodeJS.Timeout | null = null;
+let jobsWatcher: FSWatcher | null = null;
+let jobsWatchDebounce: NodeJS.Timeout | null = null;
+let writerLocksWatcher: FSWatcher | null = null;
+let writerLocksDebounce: NodeJS.Timeout | null = null;
+let writerLocksReconcile: NodeJS.Timeout | null = null;
+
+function codexSnapshotIds(): string[] {
+  const ids: string[] = [];
+  for (const [id, session] of getSnapshot().sessions) {
+    const backend = getSessionState(id).backend ?? session.backend;
+    if (backend === 'codex') ids.push(id);
+  }
+  return ids;
+}
+
+/** Control tick: reads only published memory snapshots, then polls Codex. */
+function controlPollTick(): void {
+  if (shuttingDown) return;
+  const scan = getBackgroundJobsSnapshot();
+  void controls
+    .onJobsSnapshot(scan)
+    .then(() => {
+      if (shuttingDown) return;
+      return controls.pollCodex(codexSnapshotIds());
+    })
+    .catch(() => undefined);
+}
+
+function refreshPublishedJobsSnapshot(source: 'watcher' | 'poll'): void {
+  if (shuttingDown) return;
+  void refreshBackgroundJobsAsync(backgroundJobsDir(), source)
+    .then((scan) => {
+      if (shuttingDown) return;
+      return controls.onJobsSnapshot(scan).then(() => {
+        if (shuttingDown) return;
+        return controls.pollCodex(codexSnapshotIds());
+      });
+    })
+    .catch(() => undefined);
+}
+
+function scheduleJobsWatcherRefresh(): void {
+  if (jobsWatchDebounce) return;
+  jobsWatchDebounce = setTimeout(() => {
+    jobsWatchDebounce = null;
+    refreshPublishedJobsSnapshot('watcher');
+  }, 100);
+  jobsWatchDebounce.unref?.();
+}
+
+function ensureJobsWatcher(): void {
+  if (shuttingDown || jobsWatcher) return;
+  try {
+    const instance = watch(backgroundJobsDir(), { recursive: true }, () => scheduleJobsWatcherRefresh());
+    jobsWatcher = instance;
+    const drop = (): void => {
+      if (jobsWatcher !== instance) return;
+      jobsWatcher = null;
+      try {
+        instance.close();
+      } catch {
+        /* ignore */
+      }
+    };
+    instance.on('error', drop);
+    instance.on('close', drop);
+  } catch {
+    jobsWatcher = null;
+  }
+}
+
+function pollCodexAfterLocksChanged(): void {
+  if (shuttingDown) return;
+  void controls.pollCodex(codexSnapshotIds()).catch(() => undefined);
+}
+
+function refreshLocksAndPoll(): void {
+  if (shuttingDown) return;
+  void refreshWriterLocks()
+    .then(() => pollCodexAfterLocksChanged())
+    .catch(() => undefined);
+}
+
+function scheduleWriterLocksRefresh(): void {
+  if (writerLocksDebounce) return;
+  writerLocksDebounce = setTimeout(() => {
+    writerLocksDebounce = null;
+    refreshLocksAndPoll();
+  }, 100);
+  writerLocksDebounce.unref?.();
+}
+
+function ensureWriterLocksWatcher(): void {
+  if (shuttingDown || writerLocksWatcher) return;
+  try {
+    const instance = watch(writerLocksDir(), { recursive: false }, () => scheduleWriterLocksRefresh());
+    writerLocksWatcher = instance;
+    const drop = (): void => {
+      if (writerLocksWatcher !== instance) return;
+      writerLocksWatcher = null;
+      try {
+        instance.close();
+      } catch {
+        /* ignore */
+      }
+    };
+    instance.on('error', drop);
+    instance.on('close', drop);
+  } catch {
+    writerLocksWatcher = null;
+  }
+}
+
+function jobsPollTick(): void {
+  ensureJobsWatcher();
+  ensureWriterLocksWatcher();
+  refreshPublishedJobsSnapshot('poll');
+}
 
 function startControlWatcher(): void {
   if (shuttingDown || controlPoll) return;
-  const poll = () => {
-    if (shuttingDown) return;
-    const scan = refreshBackgroundJobs();
-    void controls
-      .onJobsSnapshot(scan)
-      .then(() => {
-        if (shuttingDown) return;
-        const ids: string[] = [];
-        for (const [id, session] of getSnapshot().sessions) {
-          const backend = getSessionState(id).backend ?? session.backend;
-          if (backend === 'codex') ids.push(id);
-        }
-        return controls.pollCodex(ids);
-      })
-      .catch(() => undefined);
-  };
-  poll();
-  controlPoll = setInterval(poll, BACKGROUND_OWNED_POLL_MS);
+  ensureJobsWatcher();
+  ensureWriterLocksWatcher();
+  refreshPublishedJobsSnapshot('poll');
+  refreshLocksAndPoll();
+  controlPoll = setInterval(controlPollTick, BACKGROUND_OWNED_POLL_MS);
   controlPoll.unref?.();
+  jobsRefreshTimer = setInterval(jobsPollTick, BACKGROUND_OWNED_POLL_MS);
+  jobsRefreshTimer.unref?.();
+  writerLocksReconcile = setInterval(refreshLocksAndPoll, 60_000);
+  writerLocksReconcile.unref?.();
 }
 
 function startWatching(): void {
@@ -1199,6 +1314,7 @@ function startCodexWatcher(): void {
     // The usage ledger indexes Codex rollouts too; a transcript write must
     // reach it before the session-id filter, exactly like the Claude watcher.
     notifyCostsChanged();
+    void noteSessionFileEvent('codex', id, file);
     // A subagent thread is a child rollout. Its writes change only the
     // parent's agent list: flushing the child as a session would add a
     // conversation nobody asked for. The provider owns the layout, so the
@@ -1361,6 +1477,25 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (registryRetryTimer) clearTimeout(registryRetryTimer);
   if (registryNotifyTimer) clearTimeout(registryNotifyTimer);
   if (controlPoll) clearInterval(controlPoll);
+  controlPoll = null;
+  if (jobsRefreshTimer) clearInterval(jobsRefreshTimer);
+  jobsRefreshTimer = null;
+  if (writerLocksReconcile) clearInterval(writerLocksReconcile);
+  writerLocksReconcile = null;
+  if (jobsWatchDebounce) clearTimeout(jobsWatchDebounce);
+  jobsWatchDebounce = null;
+  if (writerLocksDebounce) clearTimeout(writerLocksDebounce);
+  writerLocksDebounce = null;
+  for (const watcher of [jobsWatcher, writerLocksWatcher]) {
+    if (!watcher) continue;
+    try {
+      watcher.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  jobsWatcher = null;
+  writerLocksWatcher = null;
   controls.shutdown();
   if (settingsNotifyTimer) clearTimeout(settingsNotifyTimer);
   externalTracker.shutdown();

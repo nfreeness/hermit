@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { readFile as readFileAsync } from 'node:fs/promises';
 import { PROCESSES_FILE, readJson, writeJsonAtomic } from '../config.js';
 import {
   executableOf,
@@ -56,10 +57,22 @@ function isRecord(value: unknown): value is ProcessRecord {
   );
 }
 
-function read(): ProcessRecord[] {
-  const file = readJson<RegistryFile>(PROCESSES_FILE, { processes: [] });
+function recordsOf(file: RegistryFile): ProcessRecord[] {
   const list = Array.isArray(file.processes) ? file.processes : [];
   return list.filter(isRecord);
+}
+
+function read(): ProcessRecord[] {
+  return recordsOf(readJson<RegistryFile>(PROCESSES_FILE, { processes: [] }));
+}
+
+async function readAsync(): Promise<ProcessRecord[]> {
+  try {
+    const file = JSON.parse(await readFileAsync(PROCESSES_FILE, 'utf8')) as RegistryFile;
+    return recordsOf(file);
+  } catch {
+    return [];
+  }
 }
 
 function write(records: ProcessRecord[]): void {
@@ -73,6 +86,10 @@ function write(records: ProcessRecord[]): void {
 
 export function list(): ProcessRecord[] {
   return read();
+}
+
+export async function listAsync(): Promise<ProcessRecord[]> {
+  return readAsync();
 }
 
 export function add(entry: ProcessRecord): void {
