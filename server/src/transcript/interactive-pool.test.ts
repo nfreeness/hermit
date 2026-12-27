@@ -776,7 +776,9 @@ test('pool aggregates live cache residency across workers and keeps oversized co
   const pool = new InteractivePool({
     workerCount: 2,
     route: (id) => (id.startsWith('agg-compact') ? 0 : 1),
-    idleMs: 1000,
+    // Keep worker 0's cache from being reclaimed while worker 1 starts up
+    // under load; the test asserts aggregate residency, not idle reclaim.
+    idleMs: 60_000,
   });
   try {
     const compactRes = await pool.detail({
