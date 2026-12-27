@@ -146,6 +146,28 @@ test('T22: request failure, empty no-progress and conflict stop without automati
   }
 });
 
+test('T22: a consumed page with no net progress stops the episode as a retryable failure', () => {
+  let state = sync('s1');
+  state = reduceOlderPrefetch(state, request('s1'));
+  state = reduceOlderPrefetch(state, result('s1', { added: 400, hasMoreBefore: true }));
+  assert.equal(state.stopReason, null);
+  assert.equal(gate(state, { stick: false, nearEdge: true }), true);
+  state = reduceOlderPrefetch(state, { type: 'stalled', sessionId: 's1' });
+  assert.equal(state.stopReason, 'failure');
+  assert.equal(state.requesting, false);
+  assert.equal(gate(state, { stick: false, nearEdge: true }), false);
+  // Automatic syncs/gestures keep it stopped; only manual retry reopens.
+  state = reduceOlderPrefetch(state, { type: 'gesture', sessionId: 's1' });
+  assert.equal(state.stopReason, 'failure');
+  state = reduceOlderPrefetch(state, { type: 'manual', sessionId: 's1' });
+  assert.equal(state.stopReason, null);
+  assert.equal(state.pages, 0);
+  assert.equal(gate(state, { stick: false, nearEdge: true }), true);
+  // A stalled event for another session is ignored.
+  const other = reduceOlderPrefetch(sync('s1'), { type: 'stalled', sessionId: 's2' });
+  assert.equal(other.stopReason, null);
+});
+
 test('T22: completeness is terminal without an entry; empty window also completes', () => {
   let state = sync('s1');
   state = reduceOlderPrefetch(state, request('s1'));

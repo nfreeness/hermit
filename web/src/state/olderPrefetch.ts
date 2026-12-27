@@ -39,6 +39,7 @@ export type OlderPrefetchEvent =
       hasMoreBefore: boolean;
     }
   | { type: 'gesture'; sessionId: string }
+  | { type: 'stalled'; sessionId: string }
   | { type: 'manual'; sessionId: string };
 
 export const INITIAL_OLDER_PREFETCH: OlderPrefetchState = {
@@ -92,6 +93,16 @@ export function reduceOlderPrefetch(state: OlderPrefetchState, event: OlderPrefe
     case 'gesture': {
       // Position-driven: leaving and re-entering the top threshold asks the
       // evaluator again. A gesture never clears a failed episode.
+      return state;
+    }
+    case 'stalled': {
+      // The fetched page connected but the capped window could not advance
+      // (for example every safe newest row was trimmed and the rest was cut
+      // from the freshly prepended end). Stop automatic retries on the same
+      // cursor and let the manual entry retry.
+      if (state.requesting || state.stopReason === null) {
+        return { ...state, requesting: false, stopReason: 'failure' };
+      }
       return state;
     }
     case 'manual': {

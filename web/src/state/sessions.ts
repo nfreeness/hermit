@@ -60,6 +60,7 @@ import {
   mergeForwardPage,
   mergeOlderPage,
   mergeTailWindowResult,
+  sameLoadedWindow,
   selectTailMergeBase,
   slideOlderWindow,
   tailReplacementInvalidatesHistory,
@@ -257,6 +258,13 @@ export interface OlderLoadResult {
   hasMoreBefore: boolean;
 }
 
+export interface ConsumeOlderResult {
+  /** Rows or cursor metadata actually changed and were applied. */
+  applied: boolean;
+  /** The page connected but left the loaded window and cursor unchanged. */
+  noProgress: boolean;
+}
+
 export interface ForwardLoadResult {
   ok: boolean;
   added: number;
@@ -415,7 +423,7 @@ interface SessionsData {
    * rows are dropped first (limited by `newestTrimLimit` to rows at least one
    * viewport away) and the local forward boundary is recorded.
    */
-  consumeOlder: (id?: string | null, options?: { newestTrimLimit?: number }) => boolean;
+  consumeOlder: (id?: string | null, options?: { newestTrimLimit?: number }) => ConsumeOlderResult;
   /**
    * Local forward boundary after a detached window slid at the cap: the first
    * newest-side row that was trimmed. Null when the window still reaches the
@@ -1750,17 +1758,17 @@ export function useSessionsData(
    * replaced the window while the page was waiting.
    */
   const consumeOlder = useCallback(
-    (id?: string | null, options: { newestTrimLimit?: number } = {}): boolean => {
+    (id?: string | null, options: { newestTrimLimit?: number } = {}): ConsumeOlderResult => {
       const pending = pendingOlderRef.current;
-      if (!pending) return false;
+      if (!pending) return { applied: false, noProgress: false };
       const target = id === undefined ? activeRef.current : id;
-      if (target !== pending.id) return false;
+      if (target !== pending.id) return { applied: false, noProgress: false };
       pendingOlderRef.current = null;
       setPendingOlder(null);
       const current = materializeCurrent();
       if (!current || current.summary.id !== pending.id || activeRef.current !== pending.id) {
         setLoadingOlder(false);
-        return false;
+        return { applied: false, noProgress: false };
       }
       let detail: SessionDetail;
       let prepended: boolean;
@@ -1768,7 +1776,7 @@ export function useSessionsData(
         const merged = mergeOlderPage(current, pending.page, pending.cursor);
         if (!merged) {
           setLoadingOlder(false);
-          return false;
+          return { applied: false, noProgress: false };
         }
         detail = merged.detail;
         prepended = merged.prepended;
@@ -1779,11 +1787,15 @@ export function useSessionsData(
         const slid = slideOlderWindow(current, pending.page, pending.cursor, WINDOW_ROWS, options);
         if (!slid) {
           setLoadingOlder(false);
-          return false;
+          return { applied: false, noProgress: false };
         }
         detail = slid.detail;
         prepended = slid.prepended;
         if (slid.boundaryId) setForwardBoundary(pending.id, slid.boundaryId);
+      }
+      if (sameLoadedWindow(current, detail)) {
+        setLoadingOlder(false);
+        return { applied: false, noProgress: true };
       }
       if (prepended) {
         scheduleCachedTranscript(pending.id, detail, null);
@@ -1792,7 +1804,7 @@ export function useSessionsData(
       }
       apply(detail);
       setLoadingOlder(false);
-      return prepended;
+      return { applied: true, noProgress: false };
     },
     [apply, materializeCurrent, setForwardBoundary],
   );

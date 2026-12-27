@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  bindRevealLatestRow,
   createTurnViewStore,
   questionItemKey,
   questionRowKey,
+  revealLatestMatches,
   thinkingRowKey,
   toolRowKey,
   turnViewKeys,
@@ -105,4 +107,23 @@ test('a manual turn fold choice survives row regeneration and wins over auto rev
   store.setTurnChoiceFor(regenerated, 'open');
   assert.equal(store.turnChoiceFor(keys), 'open');
   assert.equal(store.turnChoiceFor(turnViewKeys('T2', 'm-other')), null);
+});
+
+test('a reveal intent binds to the requested turn and does not follow later turns', () => {
+  const unbound = { sessionId: 's1', seq: 1, rowKey: null };
+  // Before the latest row has rendered, the newest turn entry receives it.
+  assert.equal(revealLatestMatches(unbound, 's1', 'turn:T1', 1, 1), true);
+  assert.equal(revealLatestMatches(unbound, 's1', 'turn:T2', 2, 2), true);
+  assert.equal(revealLatestMatches(unbound, 's2', 'turn:T1', 1, 1), false);
+
+  const bound = bindRevealLatestRow(unbound, 's1', 'turn:T1');
+  assert.equal(bound?.rowKey, 'turn:T1');
+  assert.equal(revealLatestMatches(bound, 's1', 'turn:T1', 1, 1), true);
+  // T2 later completes and becomes the newest turn; the old visit must not
+  // expand its process.
+  assert.equal(revealLatestMatches(bound, 's1', 'turn:T2', 2, 2), false);
+  // A bound intent keeps its row and never rebinds to a newer latest row.
+  assert.equal(bindRevealLatestRow(bound, 's1', 'turn:T2')?.rowKey, 'turn:T1');
+  assert.equal(bindRevealLatestRow(unbound, 's2', 'turn:T1'), unbound);
+  assert.equal(bindRevealLatestRow(unbound, 's1', null), unbound);
 });

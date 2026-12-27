@@ -218,9 +218,16 @@ import {
   WINDOW_ROWS,
 } from './state/memoryBudget';
 import type { HistoryLoadOutcome } from './state/historyLoad';
-import { TurnViewContext, createTurnViewStore, turnViewStoreForScope } from './state/turnView';
+import {
+  TurnViewContext,
+  bindRevealLatestRow,
+  createTurnViewStore,
+  revealLatestMatches,
+  turnViewStoreForScope,
+  type RevealLatestIntent,
+} from './state/turnView';
 import { KeyedRowMetrics, type KeyedAnchor } from './utils/virtualRows';
-import { isLocalRow, lastServerRow } from './state/transcriptPage';
+import { isLocalRow, lastServerRow, newestTrimLimitFor } from './state/transcriptPage';
 import {
   clearComposerDraft,
   draftSessionIds as listDraftSessionIds,
@@ -1823,12 +1830,12 @@ export default function App() {
    * its closing answer is visible. Ordinary bottom returns and streaming never
    * set this, and a manual fold choice still wins.
    */
-  const [revealLatestIntent, setRevealLatestIntent] = useState<{ sessionId: string; seq: number } | null>(null);
+  const [revealLatestIntent, setRevealLatestIntent] = useState<RevealLatestIntent | null>(null);
   const revealLatestSeqRef = useRef(0);
   const markRevealLatest = useCallback((sessionId: string | null) => {
     if (!sessionId) return;
     revealLatestSeqRef.current += 1;
-    setRevealLatestIntent({ sessionId, seq: revealLatestSeqRef.current });
+    setRevealLatestIntent({ sessionId, seq: revealLatestSeqRef.current, rowKey: null });
   }, []);
   useEffect(() => {
     setRevealLatestIntent((current) => (current && current.sessionId !== activeSessionId ? null : current));
@@ -2313,6 +2320,8 @@ export default function App() {
   /** The transcript state an anchor is captured against. */
   const sessionDetailRef = useRef(sessionDetail);
   sessionDetailRef.current = sessionDetail;
+  /** Item id -> rendered row key for virtual-offset and trim calculations. */
+  const rowKeyByItemIdRef = useRef(new Map<string, string>());
   const transcriptStructureRef = useRef(transcriptStructure);
   transcriptStructureRef.current = transcriptStructure;
   /** Source of the page waiting to be consumed, readable from stable callbacks. */
@@ -2730,21 +2739,55 @@ export default function App() {
         else releaseOlderAnchor();
       }
       // Sliding the newest end at the cap must not remove content the reader
-      // can still see: count DOM rows at least one viewport below the top.
-      const scrollerTop = element.getBoundingClientRect().top;
-      const safeThreshold = scrollerTop + element.clientHeight * 2;
-      const newestTrimLimit = [
-        ...element.querySelectorAll<HTMLElement>(
-          '.message-list > [data-turn-id], .message-list > [data-item-id], .message-list > [data-message-id]',
-        ),
-      ].filter((row) => row.getBoundingClientRect().top >= safeThreshold).length;
-      if (!consumeOlder(id, { newestTrimLimit })) {
+      // can still see: trim only trailing rows at least one viewport below the
+      // viewport. Virtualized lists mount only the visible slice, so derive
+      // the safe count from row metrics instead of counting DOM nodes.
+      const rows = transcriptStructureRef.current?.rows ?? null;
+      const list = listRef.current ?? element.querySelector<HTMLElement>('.message-list');
+      const listTop = list
+        ? list.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop
+        : virtualListTopRef.current;
+      if (list) virtualListTopRef.current = listTop;
+      const localThreshold = element.scrollTop - listTop + element.clientHeight * 2;
+      const rowTopByItemId = new Map<string, number | null>();
+      if (rows) {
+        if (virtualActiveRef.current) {
+          const metrics = virtualMetricsRef.current!;
+          for (const row of rows) {
+            const key = rowKeyByItemIdRef.current.get(row.id);
+            rowTopByItemId.set(row.id, key ? metrics.offsetOfKey(key) : null);
+          }
+        } else if (list) {
+          const listRect = list.getBoundingClientRect();
+          const topByRowKey = new Map<string, number>();
+          for (const rowElement of list.querySelectorAll<HTMLElement>(':scope > [data-transcript-row]')) {
+            const key = rowElement.dataset.transcriptRow;
+            if (key) topByRowKey.set(key, rowElement.getBoundingClientRect().top - listRect.top);
+          }
+          for (const row of rows) {
+            const key = rowKeyByItemIdRef.current.get(row.id);
+            rowTopByItemId.set(row.id, key ? (topByRowKey.get(key) ?? null) : null);
+          }
+        }
+      }
+      const newestTrimLimit = rows ? newestTrimLimitFor(rows, rowTopByItemId, localThreshold) : 0;
+      const outcome = consumeOlder(id, { newestTrimLimit });
+      if (!outcome.applied) {
+        if (outcome.noProgress) dispatchOlderPrefetch({ type: 'stalled', sessionId: id });
         releaseOlderAnchor();
         return;
       }
       if (stickRef.current) pinToBottom(element);
     },
-    [armOlderAnchor, captureOlderAnchor, pinToBottom, releaseOlderAnchor, consumeOlder, discardOlder],
+    [
+      armOlderAnchor,
+      captureOlderAnchor,
+      dispatchOlderPrefetch,
+      pinToBottom,
+      releaseOlderAnchor,
+      consumeOlder,
+      discardOlder,
+    ],
   );
 
   /**
@@ -5414,6 +5457,19 @@ export default function App() {
     return out;
   }, [renderEntries]);
 
+  const latestTurnRowKey = useMemo(() => {
+    for (const row of renderRows) {
+      if (row.kind === 'entry' && row.index === latestTurnEntryIndex && row.entry.kind === 'turn') return row.key;
+    }
+    return null;
+  }, [renderRows, latestTurnEntryIndex]);
+
+  // Pin the reveal intent to the turn that was newest when it was requested,
+  // so a later turn completing in the same session cannot inherit it.
+  useEffect(() => {
+    setRevealLatestIntent((current) => bindRevealLatestRow(current, activeSessionId, latestTurnRowKey));
+  }, [activeSessionId, latestTurnRowKey]);
+
   /** Row key of every transcript/run item id and turn id, for jumps and reveals. */
   const rowKeyByItemId = useMemo(() => {
     const map = new Map<string, string>();
@@ -5443,6 +5499,7 @@ export default function App() {
     }
     return map;
   }, [renderRows]);
+  rowKeyByItemIdRef.current = rowKeyByItemId;
 
   const turnKeyByTurnId = useMemo(() => {
     const map = new Map<string, string>();
@@ -12104,8 +12161,13 @@ export default function App() {
                         onFork: controlled || optimisticDraft ? undefined : forkFromMessage,
                         onManualToggle: detachFromBottom,
                         onViewportWrite: acknowledgeViewport,
-                        revealLatest:
-                          revealLatestIntent?.sessionId === activeSessionId && entryIndex === latestTurnEntryIndex,
+                        revealLatest: revealLatestMatches(
+                          revealLatestIntent,
+                          activeSessionId,
+                          row.key,
+                          entryIndex,
+                          latestTurnEntryIndex,
+                        ),
                         onPreviewImage: previewImages,
                         onPreviewFile: previewFile,
                         onUsePrompt: usePrompt,

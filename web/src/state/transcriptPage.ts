@@ -217,6 +217,54 @@ export interface SlidingOlderMerge {
   prepended: boolean;
   /** First row removed from the newest end, for local forward recovery. */
   boundaryId: string | null;
+  /** True when merging and trimming left the window and cursor unchanged. */
+  noProgress: boolean;
+}
+
+/** Whether two loaded windows carry the same rows and paging cursor. */
+export function sameLoadedWindow(current: SessionDetail, next: SessionDetail): boolean {
+  if (current === next) return true;
+  if (
+    current.items.length !== next.items.length ||
+    current.before !== next.before ||
+    (current.hasMoreBefore === true) !== (next.hasMoreBefore === true)
+  ) {
+    return false;
+  }
+  for (let index = 0; index < current.items.length; index += 1) {
+    if (current.items[index] !== next.items[index]) return false;
+  }
+  return true;
+}
+
+/**
+ * Count how many trailing server items may be trimmed from the newest end
+ * without touching rows the reader can see. `rowTopByItemId` holds each
+ * item's row top in list-local coordinates; missing internal rows are hidden
+ * and safe to trim, while any other unmapped row stops the count. `threshold`
+ * is the first safe local offset (at least one viewport below the viewport).
+ */
+export function newestTrimLimitFor(
+  items: readonly { id: string; kind: string }[],
+  rowTopByItemId: ReadonlyMap<string, number | null>,
+  threshold: number,
+): number {
+  let limit = 0;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (!item) break;
+    const top = rowTopByItemId.get(item.id);
+    if (top === null || top === undefined) {
+      if (item.kind === 'internal') {
+        limit += 1;
+        continue;
+      }
+      break;
+    }
+    if (!Number.isFinite(top) || top < threshold) break;
+    limit += 1;
+  }
+  return limit;
 }
 
 /**
@@ -239,7 +287,14 @@ export function slideOlderWindow(
 ): SlidingOlderMerge | null {
   const merged = mergeOlderPage(current, page, cursor);
   if (!merged) return null;
-  if (!merged.prepended) return { detail: merged.detail, prepended: false, boundaryId: null };
+  if (!merged.prepended) {
+    return {
+      detail: merged.detail,
+      prepended: false,
+      boundaryId: null,
+      noProgress: sameLoadedWindow(current, merged.detail),
+    };
+  }
   let items = merged.detail.items;
   let before = merged.detail.before;
   let hasMoreBefore = merged.detail.hasMoreBefore === true;
@@ -260,10 +315,13 @@ export function slideOlderWindow(
       hasMoreBefore = true;
     }
   }
+  const detail: SessionDetail = { ...merged.detail, items, before, hasMoreBefore };
+  const noProgress = sameLoadedWindow(current, detail);
   return {
-    detail: { ...merged.detail, items, before, hasMoreBefore },
-    prepended: true,
-    boundaryId,
+    detail,
+    prepended: !noProgress,
+    boundaryId: noProgress ? null : boundaryId,
+    noProgress,
   };
 }
 

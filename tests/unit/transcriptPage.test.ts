@@ -8,6 +8,7 @@ import {
   lastServerRow,
   mergeForwardPage,
   mergeOlderPage,
+  newestTrimLimitFor,
   slideOlderWindow,
   trimOldestWindow,
   trimTailWindow,
@@ -412,6 +413,67 @@ test('a detached window at the cap slides older rows and records the forward bou
   assert.ok(roomy);
   assert.equal(roomy.boundaryId, null);
   assert.equal(roomy.detail.items.length, 4);
+  assert.equal(partial.noProgress, false);
+  assert.equal(roomy.noProgress, false);
+});
+
+test('newestTrimLimitFor counts only trailing virtual rows at least a viewport below', () => {
+  const items = Array.from({ length: 2000 }, (_, index) => user(`u${index + 1}`, 'row'));
+  const tops = new Map(items.map((item, index) => [item.id, index * 120]));
+  assert.equal(newestTrimLimitFor(items, tops, 2000 * 120), 0);
+  assert.equal(newestTrimLimitFor(items, tops, 1980 * 120), 20);
+  assert.equal(newestTrimLimitFor(items, tops, 0), 2000);
+  // An unmapped visible row stops the trailing count; a hidden internal row
+  // has no rendered height and is safe to trim.
+  const mixed = [
+    user('a', 'a'),
+    { id: 'hidden', kind: 'internal', timestamp: null, type: 'system', text: 'x' } as Item,
+    user('b', 'b'),
+  ];
+  const mixedTops = new Map<string, number | null>([
+    ['a', 0],
+    ['hidden', null],
+    ['b', 300],
+  ]);
+  assert.equal(newestTrimLimitFor(mixed, mixedTops, 240), 2);
+  const unmapped = new Map<string, number | null>([
+    ['a', 0],
+    ['hidden', null],
+  ]);
+  assert.equal(newestTrimLimitFor(mixed, unmapped, 240), 0);
+});
+
+test('a virtualized full window slides older pages and reports zero net progress', () => {
+  const currentItems = Array.from({ length: 2000 }, (_, index) => user(`u${index + 1}`, 'row'));
+  const olderItems = Array.from({ length: 400 }, (_, index) => user(`o${index + 1}`, 'old'));
+  const current = session('s1', currentItems, { hasMoreBefore: true, before: 'u1' });
+  const page = session('s1', olderItems, { hasMoreBefore: true, before: 'o1' });
+
+  // A small safe newest trim advances the window by that many older rows.
+  const slid = slideOlderWindow(current, page, 'u1', 2000, { newestTrimLimit: 5 });
+  assert.ok(slid);
+  assert.equal(slid.prepended, true);
+  assert.equal(slid.noProgress, false);
+  assert.equal(slid.boundaryId, 'u1996');
+  assert.equal(slid.detail.items.length, 2000);
+  assert.deepEqual(
+    slid.detail.items.slice(0, 6).map((item) => item.id),
+    ['o396', 'o397', 'o398', 'o399', 'o400', 'u1'],
+  );
+  assert.equal(slid.detail.items.at(-1)?.id, 'u1995');
+  assert.equal(slid.detail.before, 'o396');
+
+  // No safe newest rows means every prepended row is cut back off the oldest
+  // end: the window is unchanged and must not be reported as progress.
+  const stalled = slideOlderWindow(current, page, 'u1', 2000, { newestTrimLimit: 0 });
+  assert.ok(stalled);
+  assert.equal(stalled.prepended, false);
+  assert.equal(stalled.noProgress, true);
+  assert.equal(stalled.boundaryId, null);
+  assert.equal(stalled.detail.items.length, 2000);
+  assert.equal(stalled.detail.items[0]?.id, 'u1');
+  assert.equal(stalled.detail.items.at(-1)?.id, 'u2000');
+  assert.equal(stalled.detail.before, 'u1');
 });
 
 test('a forward page around the boundary appends new rows and trims the oldest end', () => {

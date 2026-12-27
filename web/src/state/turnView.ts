@@ -122,6 +122,40 @@ export function turnViewKeys(turnId: string | null | undefined, messageId: strin
   return keys;
 }
 
+/**
+ * A one-shot request to open the closing answer of the turn that was newest
+ * when the reader entered an unread session or explicitly jumped to latest.
+ * Binding to its rendered row key keeps later turns from inheriting it.
+ */
+export interface RevealLatestIntent {
+  sessionId: string;
+  seq: number;
+  rowKey: string | null;
+}
+
+/** Bind an unbound intent to the current latest turn row once it renders. */
+export function bindRevealLatestRow(
+  intent: RevealLatestIntent | null,
+  sessionId: string | null,
+  latestTurnRowKey: string | null,
+): RevealLatestIntent | null {
+  if (!intent || intent.sessionId !== sessionId || intent.rowKey !== null || !latestTurnRowKey) return intent;
+  return { ...intent, rowKey: latestTurnRowKey };
+}
+
+/** Whether this rendered turn row is the one the reveal intent targets. */
+export function revealLatestMatches(
+  intent: RevealLatestIntent | null,
+  sessionId: string | null,
+  rowKey: string,
+  entryIndex: number,
+  latestTurnEntryIndex: number,
+): boolean {
+  if (!intent || intent.sessionId !== sessionId) return false;
+  if (intent.rowKey !== null) return intent.rowKey === rowKey;
+  return entryIndex === latestTurnEntryIndex;
+}
+
 export const TurnViewContext = createContext<TurnViewStore | null>(null);
 
 export function useTurnViewStore(): TurnViewStore | null {
