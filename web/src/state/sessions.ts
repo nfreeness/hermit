@@ -57,10 +57,13 @@ import { descFromItem, lastServerDesc, type RowDesc } from './rowDesc';
 import type { TranscriptMeta, TranscriptStructure } from './transcriptStore';
 import {
   foldLocalNotices,
+  mergeForwardPage,
   mergeOlderPage,
   mergeTailWindowResult,
   selectTailMergeBase,
+  slideOlderWindow,
   tailReplacementInvalidatesHistory,
+  trimOldestWindow,
   trimTailWindow,
 } from './transcriptPage';
 import {
@@ -254,6 +257,12 @@ export interface OlderLoadResult {
   hasMoreBefore: boolean;
 }
 
+export interface ForwardLoadResult {
+  ok: boolean;
+  added: number;
+  empty: boolean;
+}
+
 /** Metadata half of a transcript window (no item array). */
 function metaOfDetail(detail: SessionDetail): TranscriptMeta {
   const { items: _items, ...meta } = detail;
@@ -348,6 +357,13 @@ interface SessionsData {
   windowEpoch: number;
   unauthorized: boolean;
   missingSessionId: string | null;
+  /**
+   * The active window could not merge an incoming same-branch tail update
+   * without dropping loaded history. The old window stays on screen; the
+   * reader can retry an incremental refresh instead of losing their place.
+   */
+  contentGap: { sessionId: string; reason: string } | null;
+  retryContentGap: () => void;
   refreshList: (options?: ListRefreshOptions) => Promise<ListResult>;
   /**
    * Apply a `sessions_changed` broadcast. Named ids are fetched incrementally
@@ -395,9 +411,24 @@ interface SessionsData {
    * Prepend the page fetched by `loadOlder` to the window as it stands now.
    * Returns whether rows were actually added; false when the cursor is gone or
    * the page was entirely overlap, in which case the caller must drop its
-   * scroll anchor.
+   * scroll anchor. A detached window at the cap slides instead: the newest
+   * rows are dropped first (limited by `newestTrimLimit` to rows at least one
+   * viewport away) and the local forward boundary is recorded.
    */
-  consumeOlder: (id?: string | null) => boolean;
+  consumeOlder: (id?: string | null, options?: { newestTrimLimit?: number }) => boolean;
+  /**
+   * Local forward boundary after a detached window slid at the cap: the first
+   * newest-side row that was trimmed. Null when the window still reaches the
+   * newest row or was replaced.
+   */
+  forwardBoundary: string | null;
+  loadingForward: boolean;
+  /**
+   * Fetch the page around the local forward boundary and append it, trimming
+   * the oldest end symmetrically so the materialized window stays bounded.
+   */
+  loadForward: (explicit?: boolean) => Promise<ForwardLoadResult>;
+  cancelForwardLoad: () => void;
   /** Drop the fetched page and abort anything in flight. */
   discardOlder: (id?: string | null) => void;
   /**
@@ -556,6 +587,7 @@ export function useSessionsData(
   const tailConnectionRef = useRef(tailConnection);
   tailConnectionRef.current = tailConnection;
   const [unreadGateVersion, setUnreadGateVersion] = useState(0);
+  const [contentGap, setContentGap] = useState<{ sessionId: string; reason: string } | null>(null);
   const [openState, setOpenState] = useState<SessionOpenState>(INITIAL_SESSION_OPEN);
   const openStateRef = useRef(openState);
   openStateRef.current = openState;
@@ -826,6 +858,13 @@ export function useSessionsData(
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [pendingOlder, setPendingOlder] = useState<{ source: OlderPageSource } | null>(null);
+  const [forwardBoundary, setForwardBoundaryState] = useState<{ sessionId: string; itemId: string } | null>(null);
+  const forwardBoundariesRef = useRef(new Map<string, string>());
+  const forwardAbort = useRef<AbortController | null>(null);
+  const forwardSeq = useRef(0);
+  const forwardInFlight = useRef(false);
+  const forwardRetryAt = useRef(0);
+  const [loadingForward, setLoadingForward] = useState(false);
   const [windowEpoch, setWindowEpoch] = useState(0);
   const [unauthorized, setUnauthorized] = useState(false);
   const [missingSessionId, setMissingSessionId] = useState<string | null>(null);
@@ -1654,6 +1693,31 @@ export function useSessionsData(
     setLoadingOlder(false);
   }, []);
 
+  const cancelForwardLoad = useCallback(() => {
+    forwardSeq.current += 1;
+    forwardAbort.current?.abort();
+    forwardAbort.current = null;
+    forwardInFlight.current = false;
+    forwardRetryAt.current = 0;
+    setLoadingForward(false);
+  }, []);
+
+  const setForwardBoundary = useCallback((id: string, itemId: string | null) => {
+    if (itemId) forwardBoundariesRef.current.set(id, itemId);
+    else forwardBoundariesRef.current.delete(id);
+    if (activeRef.current === id) {
+      setForwardBoundaryState(itemId ? { sessionId: id, itemId } : null);
+    }
+  }, []);
+
+  const clearForwardBoundary = useCallback(
+    (id?: string | null) => {
+      const target = id ?? activeRef.current;
+      if (target) setForwardBoundary(target, null);
+    },
+    [setForwardBoundary],
+  );
+
   const cancelLoadToTarget = useCallback((reason: HistoryCancelReason = 'reader', id?: string | null) => {
     const flight = historyFlightRef.current;
     if (!flight) return;
@@ -1686,7 +1750,7 @@ export function useSessionsData(
    * replaced the window while the page was waiting.
    */
   const consumeOlder = useCallback(
-    (id?: string | null): boolean => {
+    (id?: string | null, options: { newestTrimLimit?: number } = {}): boolean => {
       const pending = pendingOlderRef.current;
       if (!pending) return false;
       const target = id === undefined ? activeRef.current : id;
@@ -1698,21 +1762,39 @@ export function useSessionsData(
         setLoadingOlder(false);
         return false;
       }
-      const merged = mergeOlderPage(current, pending.page, pending.cursor);
-      if (!merged) {
-        setLoadingOlder(false);
-        return false;
+      let detail: SessionDetail;
+      let prepended: boolean;
+      if (followTail.current) {
+        const merged = mergeOlderPage(current, pending.page, pending.cursor);
+        if (!merged) {
+          setLoadingOlder(false);
+          return false;
+        }
+        detail = merged.detail;
+        prepended = merged.prepended;
+        if (prepended && detail.items.length > WINDOW_ROWS) {
+          detail = trimOldestWindow(detail, WINDOW_ROWS);
+        }
+      } else {
+        const slid = slideOlderWindow(current, pending.page, pending.cursor, WINDOW_ROWS, options);
+        if (!slid) {
+          setLoadingOlder(false);
+          return false;
+        }
+        detail = slid.detail;
+        prepended = slid.prepended;
+        if (slid.boundaryId) setForwardBoundary(pending.id, slid.boundaryId);
       }
-      if (merged.prepended) {
-        scheduleCachedTranscript(pending.id, merged.detail, null);
+      if (prepended) {
+        scheduleCachedTranscript(pending.id, detail, null);
         // The cold-start cache paint reads a copy that predates this page.
         windowVersion.current += 1;
       }
-      apply(merged.detail);
+      apply(detail);
       setLoadingOlder(false);
-      return merged.prepended;
+      return prepended;
     },
-    [apply, materializeCurrent],
+    [apply, materializeCurrent, setForwardBoundary],
   );
 
   const discardOlder = useCallback(
@@ -2169,6 +2251,7 @@ export function useSessionsData(
                 invalidateRestoreOnReplace(target, page);
                 resetOlder();
                 setMissingSessionId(null);
+                setContentGap((gap) => (gap?.sessionId === target ? null : gap));
                 const applied = apply(page);
                 if (goalStamp) {
                   goalDetail?.current?.commit(target, page.summary.goal ?? null, goalStamp, page.summary.backend);
@@ -2189,6 +2272,7 @@ export function useSessionsData(
               invalidateRestoreOnReplace(target, page);
               resetOlder();
               setMissingSessionId(null);
+              setContentGap((gap) => (gap?.sessionId === target ? null : gap));
               scheduleCachedTranscript(target, page, null);
               const applied = apply(page);
               if (goalStamp) {
@@ -2200,6 +2284,7 @@ export function useSessionsData(
             invalidateRestoreOnReplace(target, page);
             resetOlder();
             setMissingSessionId(null);
+            setContentGap((gap) => (gap?.sessionId === target ? null : gap));
             scheduleCachedTranscript(target, page, null);
             const applied = apply(page);
             if (goalStamp) {
@@ -2370,6 +2455,7 @@ export function useSessionsData(
             // the delta copy-on-write per item; a reader following the tail also
             // gets the same window cap as `trimTailWindow`.
             const shouldTrim = target === activeRef.current && followTail.current;
+            if (shouldTrim) clearForwardBoundary(target);
             transcript.applyDelta({
               summary: delta.summary,
               items: delta.items,
@@ -2387,6 +2473,7 @@ export function useSessionsData(
             });
             const next = transcript.getMeta() ?? base;
             detailRef.current = next;
+            setContentGap((gap) => (gap?.sessionId === target ? null : gap));
             if (delta.items.some((item) => item.kind === 'compact')) {
               invalidateOutline(target);
             }
@@ -2447,6 +2534,7 @@ export function useSessionsData(
     [
       apply,
       beginDetailRequest,
+      clearForwardBoundary,
       dispatchOpen,
       goalDetail,
       handleOpen404,
@@ -2458,6 +2546,13 @@ export function useSessionsData(
       transcript,
     ],
   );
+
+  const retryContentGap = useCallback(() => {
+    if (!contentGap) return;
+    const target = contentGap.sessionId;
+    setContentGap(null);
+    void refreshDetail(target, true);
+  }, [contentGap, refreshDetail]);
 
   const keepRunNotices = useCallback(
     (sessionId: string, runItems: Item[]) => {
@@ -2489,10 +2584,11 @@ export function useSessionsData(
     const next = trimTailWindow(current, WINDOW_ROWS, liveRowIds?.current());
     if (next === current) return;
     const applied = apply(next);
+    clearForwardBoundary(applied.summary.id);
     if (!(applied.hasMoreBefore && !applied.before)) {
       scheduleCachedTranscript(applied.summary.id, next, null);
     }
-  }, [apply, followTail, liveRowIds, materializeCurrent]);
+  }, [apply, clearForwardBoundary, followTail, liveRowIds, materializeCurrent]);
 
   const loadOlder = useCallback(
     async (source: OlderPageSource = 'reader', explicit = false): Promise<OlderLoadResult> => {
@@ -2635,6 +2731,7 @@ export function useSessionsData(
             runtime.observeDetailResponse(result.data);
             invalidateRestoreOnReplace(target, result.data);
             resetOlder();
+            clearForwardBoundary(target);
             setMissingSessionId(null);
             const applied = apply(result.data);
             if (goalStamp) {
@@ -2657,6 +2754,7 @@ export function useSessionsData(
           scheduleCachedTranscript(target, result.data, result.etag);
           invalidateRestoreOnReplace(target, result.data);
           resetOlder();
+          clearForwardBoundary(target);
           setMissingSessionId(null);
           const applied = apply(result.data);
           if (goalStamp) {
@@ -2673,6 +2771,7 @@ export function useSessionsData(
         scheduleCachedTranscript(target, result.data, result.etag);
         invalidateRestoreOnReplace(target, result.data);
         resetOlder();
+        clearForwardBoundary(target);
         setMissingSessionId(null);
         const applied = apply(result.data);
         if (goalStamp) {
@@ -2692,6 +2791,7 @@ export function useSessionsData(
     [
       apply,
       beginDetailRequest,
+      clearForwardBoundary,
       dispatchOpen,
       goalDetail,
       invalidateRestoreOnReplace,
@@ -2851,6 +2951,7 @@ export function useSessionsData(
         detailAbort.current = null;
         resetOlder();
         cancelLoadToTarget('reader', target);
+        clearForwardBoundary(target);
         setMissingSessionId(null);
         setLoadingDetail(false);
         const applied = apply(page);
@@ -2879,7 +2980,92 @@ export function useSessionsData(
         if (aroundFlightRef.current === flight) aroundFlightRef.current = null;
       }
     },
-    [apply, cancelLoadToTarget, resetOlder, scheduleCachedTranscript, supersedeDetailFlights, transcript],
+    [
+      apply,
+      cancelLoadToTarget,
+      clearForwardBoundary,
+      resetOlder,
+      scheduleCachedTranscript,
+      supersedeDetailFlights,
+      transcript,
+    ],
+  );
+
+  /**
+   * Recover newer rows trimmed by a detached sliding window. The local forward
+   * boundary is not a protocol cursor: the server page is requested with
+   * `around` the boundary row, rows after the last overlap are appended, and
+   * the oldest end is trimmed symmetrically to keep the hard window cap.
+   */
+  const loadForward = useCallback(
+    async (explicit = false): Promise<ForwardLoadResult> => {
+      const target = activeRef.current;
+      const boundary = target ? forwardBoundariesRef.current.get(target) : undefined;
+      if (!target || !boundary || activeRef.current !== target) {
+        return { ok: true, added: 0, empty: true };
+      }
+      if (forwardInFlight.current) return { ok: false, added: 0, empty: false };
+      if (!olderRetryAllowed(forwardRetryAt.current, Date.now(), explicit)) {
+        return { ok: false, added: 0, empty: false };
+      }
+      if (explicit) forwardRetryAt.current = 0;
+      const current = materializeCurrent();
+      if (!current || current.summary.id !== target) return { ok: false, added: 0, empty: false };
+      const seq = ++forwardSeq.current;
+      const controller = new AbortController();
+      forwardAbort.current = controller;
+      forwardInFlight.current = true;
+      setLoadingForward(true);
+      const budget = pageBudget();
+      try {
+        const page = await api.sessionPage(target, {
+          around: boundary,
+          limit: budget.limit,
+          maxBytes: budget.maxBytes,
+          signal: controller.signal,
+        });
+        if (seq !== forwardSeq.current || activeRef.current !== target) {
+          return { ok: false, added: 0, empty: false };
+        }
+        if (page.reset) {
+          clearForwardBoundary(target);
+          return { ok: false, added: 0, empty: false };
+        }
+        if (page.items.length === 0) {
+          clearForwardBoundary(target);
+          return { ok: true, added: 0, empty: true };
+        }
+        const latest = materializeCurrent();
+        if (!latest || latest.summary.id !== target || forwardBoundariesRef.current.get(target) !== boundary) {
+          return { ok: false, added: 0, empty: false };
+        }
+        const merged = mergeForwardPage(latest, page, WINDOW_ROWS);
+        if (!merged) {
+          clearForwardBoundary(target);
+          return { ok: false, added: 0, empty: false };
+        }
+        if (merged.appended === 0) {
+          clearForwardBoundary(target);
+          return { ok: true, added: 0, empty: true };
+        }
+        scheduleCachedTranscript(target, merged.detail, null);
+        windowVersion.current += 1;
+        apply(merged.detail);
+        const tail = lastServerDesc(transcript.getStructure()?.rows ?? []);
+        setForwardBoundary(target, tail?.id ?? null);
+        return { ok: true, added: merged.appended, empty: false };
+      } catch {
+        if (!controller.signal.aborted) forwardRetryAt.current = Date.now() + OLDER_RETRY_COOLDOWN_MS;
+        return { ok: false, added: 0, empty: false };
+      } finally {
+        if (seq === forwardSeq.current) {
+          forwardInFlight.current = false;
+          if (forwardAbort.current === controller) forwardAbort.current = null;
+          setLoadingForward(false);
+        }
+      }
+    },
+    [apply, clearForwardBoundary, materializeCurrent, scheduleCachedTranscript, setForwardBoundary, transcript],
   );
 
   const tailWaitRef = useRef<{ id: string; timer: number } | null>(null);
@@ -2940,6 +3126,28 @@ export function useSessionsData(
       const merge = mergeTailWindowResult(base, detail);
       const historyInvalidated =
         base !== null && merge.kind === 'replaced' && tailReplacementInvalidatesHistory(base, detail);
+      // A same-branch merge that lost its anchor (or cannot prove the prefix)
+      // keeps the loaded window and leaves a retryable gap instead of dropping
+      // the reader's history. Only a proven reset, branch switch, or deleted
+      // history may replace the window here.
+      if (
+        base !== null &&
+        merge.kind === 'replaced' &&
+        detail.reset !== true &&
+        detail.historyTruncated !== true &&
+        !historyInvalidated
+      ) {
+        const gapReason =
+          detail.metadataPartial === true
+            ? 'metadata-partial'
+            : detail.turns === undefined
+              ? 'turns-missing'
+              : 'anchor-missing';
+        logClientEvent('warn', 'session_content_gap', { reason: gapReason, result: 'kept-window' });
+        setContentGap({ sessionId: id, reason: gapReason });
+        setLoadingDetail(false);
+        return;
+      }
       if (historyInvalidated) {
         cancelLoadToTarget('reset');
         invalidateOutline(id);
@@ -2957,6 +3165,8 @@ export function useSessionsData(
         supersedeDetailFlights();
       }
       if (tailRuntimeRef.current?.isConfirmed(id)) clearTailWait(id);
+      setContentGap((gap) => (gap?.sessionId === id ? null : gap));
+      if (merge.kind !== 'merged' || followTail.current) clearForwardBoundary(id);
       const applied = apply(merge.detail);
       detailRef.current = applied;
       if (!(applied.hasMoreBefore && !applied.before)) {
@@ -2983,6 +3193,7 @@ export function useSessionsData(
       cancelLoadToTarget,
       clearTailWait,
       dispatchOpen,
+      clearForwardBoundary,
       invalidateOutline,
       resetOlder,
       scheduleCachedTranscript,
@@ -3045,11 +3256,90 @@ export function useSessionsData(
       if (runtime.isConfirmed(id)) return;
       if (!runtime.claimFallback(id, reason)) return;
       clearTailWait(id);
+      // With an existing server-backed window, refresh incrementally from its
+      // last server row so loaded older pages and the reader's position stay.
+      // Only a cold/missing window or one without a delta cursor reloads whole.
+      const meta = transcript.getMeta();
+      const structure = meta?.summary.id === id ? transcript.getStructure() : null;
+      const current = detailRef.current;
+      const canDelta =
+        current?.summary.id === id &&
+        !!structure &&
+        structure.rows.length > 0 &&
+        Boolean(lastServerDesc(structure.rows));
+      if (canDelta) {
+        void refreshDetail(id);
+        return;
+      }
       setLoadingDetail(true);
       dispatchOpen({ type: 'request-start', sessionId: id });
       void reloadDetail(id, true);
     },
-    [clearTailWait, dispatchOpen, reloadDetail],
+    [clearTailWait, dispatchOpen, refreshDetail, reloadDetail, transcript],
+  );
+
+  const handleTailUnavailable = useCallback(
+    (id: string, reason: string) => {
+      if (id !== activeRef.current) return;
+      const meta = transcript.getMeta();
+      const structure = meta?.summary.id === id ? transcript.getStructure() : null;
+      const current = detailRef.current;
+      const hasWindow = current?.summary.id === id && !!structure && structure.rows.length > 0;
+      if (hasWindow) {
+        // Capability/mode signal only: record legacy mode and clear wait, but
+        // never request, clear, or scroll the loaded window.
+        clearTailWait(id);
+        return;
+      }
+      triggerTailFallback(id, reason);
+    },
+    [clearTailWait, triggerTailFallback],
+  );
+
+  /**
+   * A switch-back whose memory copy was evicted paints the newest window
+   * first, then restores the persisted full cache (including older pages) and
+   * merges the newer tail into it. A different branch or a reset keeps the
+   * tail window instead of resurrecting an anchor that no longer connects.
+   */
+  const hydrateCachedHistory = useCallback(
+    async (id: string, isCurrent: () => boolean) => {
+      const detailSeq = detailReq.current;
+      const version = windowVersion.current;
+      const cached = await readCachedTranscript(id);
+      if (!isCurrent() || activeRef.current !== id) return;
+      if (detailSeq !== detailReq.current || version !== windowVersion.current) return;
+      if (!cached || cached.detail.summary.id !== id) return;
+      const storedMeta = transcript.getMeta();
+      const stored = storedMeta?.summary.id === id ? transcript.getDetail() : null;
+      let next = cached.detail;
+      if (stored) {
+        const merge = mergeTailWindowResult(cached.detail, stored);
+        next = merge.kind === 'merged' ? merge.detail : stored;
+        if (next === stored) {
+          remember(stored);
+          return;
+        }
+      }
+      if (!stored) {
+        remember(next);
+        transcript.replace(next);
+        detailRef.current = metaOfDetail(next);
+        dispatchOpen({
+          type: 'content',
+          sessionId: id,
+          source: 'cache',
+          unconfirmed: tailRuntimeRef.current?.isConfirmed(id) !== true,
+        });
+        return;
+      }
+      const applied = apply(next);
+      detailRef.current = applied;
+      if (!(applied.hasMoreBefore && !applied.before)) {
+        scheduleCachedTranscript(id, next, null);
+      }
+    },
+    [apply, dispatchOpen, remember, scheduleCachedTranscript, transcript],
   );
 
   const setTailConnection = useCallback(
@@ -3093,10 +3383,10 @@ export function useSessionsData(
         }
       }
       for (const id of result.skipped) {
-        if (id === activeRef.current) triggerTailFallback(id, 'ack-skipped');
+        if (id === activeRef.current) handleTailUnavailable(id, 'ack-skipped');
       }
     },
-    [applyTailRecordToActive, clearTailWait, requestTailMetadata, triggerTailFallback],
+    [applyTailRecordToActive, clearTailWait, handleTailUnavailable, requestTailMetadata],
   );
 
   const applyTailFrame = useCallback(
@@ -3134,10 +3424,10 @@ export function useSessionsData(
         const orderKey = result.releaseOrder
           ? `${result.releaseOrder.epoch}:${result.releaseOrder.ms}:${result.releaseOrder.seq}`
           : '';
-        triggerTailFallback(message.sessionId, `skip:${message.reason}:${orderKey}`);
+        handleTailUnavailable(message.sessionId, `skip:${message.reason}:${orderKey}`);
       }
     },
-    [triggerTailFallback],
+    [handleTailUnavailable],
   );
 
   const applyTailState = useCallback((message: TailStateMessage) => {
@@ -3240,12 +3530,18 @@ export function useSessionsData(
 
   useEffect(() => {
     activeRef.current = activeSessionId;
+    setContentGap(null);
     // A page request for the previous session must not land in this one, and
     // its bytes must stop competing for the link.
     cancelLoadToTarget('session');
     cancelLoadAround();
+    cancelForwardLoad();
     abortOutlineFlight();
     resetOlder();
+    const retainedBoundary = activeSessionId ? (forwardBoundariesRef.current.get(activeSessionId) ?? null) : null;
+    setForwardBoundaryState(
+      activeSessionId && retainedBoundary ? { sessionId: activeSessionId, itemId: retainedBoundary } : null,
+    );
     detailAbort.current?.abort();
     supersedeDetailFlights();
     clearTailWait();
@@ -3271,7 +3567,22 @@ export function useSessionsData(
     }
     if (runtime?.active) {
       // Tail mode: an unconfirmed persisted record paints first, then watch
-      // confirmation reconciles it. A confirmed window is used as is.
+      // confirmation reconciles it. A confirmed window is used as is, after
+      // the persisted full cache restores older pages when memory was evicted.
+      let cancelled = false;
+      const hadMemory = memoryRef.current.has(id);
+      let hydration: Promise<void> | null = null;
+      const startHydration = (): Promise<void> => {
+        if (hadMemory) return Promise.resolve();
+        if (hydration) return hydration;
+        const promise = hydrateCachedHistory(id, () => !cancelled).catch(() => {});
+        hydration = promise;
+        paintRef.current = promise;
+        void promise.then(() => {
+          if (paintRef.current === promise) paintRef.current = null;
+        });
+        return promise;
+      };
       const confirmed = runtime.getConfirmedRecord(id);
       if (confirmed) {
         clearTailWait(id);
@@ -3281,7 +3592,10 @@ export function useSessionsData(
         if (!confirmed.updatedItemsComplete && runtime.claimFallback(id, `updated:${confirmed.metaVersion}`)) {
           void refreshDetail(id);
         }
+        startHydration();
         return () => {
+          cancelled = true;
+          if (hydration && paintRef.current === hydration) paintRef.current = null;
           const stored = transcript.getMeta();
           if (stored && stored.summary.id === id) {
             const full = transcript.getDetail();
@@ -3299,34 +3613,37 @@ export function useSessionsData(
         detailRef.current = null;
         setLoadingDetail(true);
       }
-      let cancelled = false;
       let cacheRead: Promise<void> | null = null;
-      if (!existing) {
-        cacheRead = readCachedTailSegment(id)
-          .then((cached) => {
-            if (cancelled || activeRef.current !== id) return;
-            if (!cached) {
-              dispatchOpen({ type: 'cache-miss', sessionId: id });
-              return;
-            }
-            runtime.loadRecord(cached);
-            const currentRecord = runtime.getRecord(id);
-            if (!currentRecord) return;
-            dispatchOpen({ type: 'cache-hit', sessionId: id });
-            applyTailRecordToActive(currentRecord);
-            if (runtime.isConfirmed(id) && !currentRecord.metadataComplete) requestTailMetadata(currentRecord);
-          })
-          .catch(() => {
-            if (!cancelled && activeRef.current === id) dispatchOpen({ type: 'cache-miss', sessionId: id });
-          });
-        // A hello- or broadcast-triggered refresh must wait for this cache
-        // read: reloading while it is pending would flip the open state to
-        // `waiting` and paint the centre loading hint over a hit about to land.
-        paintRef.current = cacheRead;
-        void cacheRead.then(() => {
-          if (paintRef.current === cacheRead) paintRef.current = null;
-        });
-      }
+      const tailRead = existing
+        ? Promise.resolve()
+        : readCachedTailSegment(id)
+            .then((cached) => {
+              if (cancelled || activeRef.current !== id) return;
+              if (!cached) {
+                dispatchOpen({ type: 'cache-miss', sessionId: id });
+                return;
+              }
+              runtime.loadRecord(cached);
+              const currentRecord = runtime.getRecord(id);
+              if (!currentRecord) return;
+              dispatchOpen({ type: 'cache-hit', sessionId: id });
+              applyTailRecordToActive(currentRecord);
+              if (runtime.isConfirmed(id) && !currentRecord.metadataComplete) requestTailMetadata(currentRecord);
+            })
+            .catch(() => {
+              if (!cancelled && activeRef.current === id) dispatchOpen({ type: 'cache-miss', sessionId: id });
+            });
+      cacheRead = tailRead.then(() => {
+        if (cancelled || activeRef.current !== id) return;
+        return startHydration();
+      });
+      // A hello- or broadcast-triggered refresh must wait for this cache
+      // read: reloading while it is pending would flip the open state to
+      // `waiting` and paint the centre loading hint over a hit about to land.
+      paintRef.current = cacheRead;
+      void cacheRead.then(() => {
+        if (paintRef.current === cacheRead) paintRef.current = null;
+      });
       const timer = window.setTimeout(() => {
         if (cancelled || activeRef.current !== id) return;
         if (runtime.getConfirmedRecord(id)) return;
@@ -3336,6 +3653,7 @@ export function useSessionsData(
       return () => {
         cancelled = true;
         if (cacheRead && paintRef.current === cacheRead) paintRef.current = null;
+        if (hydration && paintRef.current === hydration) paintRef.current = null;
         clearTailWait(id);
         const stored = transcript.getMeta();
         if (stored && stored.summary.id === id) {
@@ -3418,10 +3736,12 @@ export function useSessionsData(
     activeSessionId,
     abortOutlineFlight,
     applyTailRecordToActive,
+    cancelForwardLoad,
     cancelLoadAround,
     cancelLoadToTarget,
     clearTailWait,
     dispatchOpen,
+    hydrateCachedHistory,
     refreshDetail,
     reloadDetail,
     remember,
@@ -3637,6 +3957,8 @@ export function useSessionsData(
     windowEpoch,
     unauthorized,
     missingSessionId,
+    contentGap,
+    retryContentGap,
     refreshList,
     sessionsChanged,
     observeServerHello,
@@ -3647,6 +3969,10 @@ export function useSessionsData(
     loadOlder,
     consumeOlder,
     discardOlder,
+    forwardBoundary: forwardBoundary?.sessionId === activeSessionId ? forwardBoundary.itemId : null,
+    loadingForward,
+    loadForward,
+    cancelForwardLoad,
     loadToTarget,
     cancelLoadToTarget,
     loadAround,

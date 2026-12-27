@@ -3337,6 +3337,18 @@ img.welcome-icon {
   color: var(--text-primary);
 }
 
+.older-entry .older-status {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
 /* A failed background refresh keeps painted rows on screen and reports itself
    here instead of covering them with a terminal panel. */
 .transcript-status {

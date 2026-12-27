@@ -401,6 +401,7 @@ test('switching sessions with shared node ids keeps their reader placements sepa
       [
         { type: 'tool_use', id: 'tool-scope-1', name: 'Bash', input: { command: 'echo one' } },
         { type: 'tool_use', id: 'tool-scope-2', name: 'Bash', input: { command: 'echo two' } },
+        { type: 'text', text: `${label} 的回答` },
       ],
       sharedMessageId,
     );

@@ -290,7 +290,7 @@ test('T24: worst legal frames fit the 12MiB single-segment bound and are accepte
   assert.notEqual(await readTailSegment(budgetName, 'nested2'), null);
 });
 
-test('T24: schema 7 tail records are ignored and the 7 -> 8 upgrade rebuilds only tail stores', async () => {
+test('T24: schema 7 tail records are ignored and the 7 -> current upgrade rebuilds only tail stores', async () => {
   const name = scope();
   const oldRecord = { ...input('s1'), schema: 7, savedAt: Date.now(), bytes: 1, usedAt: Date.now() };
   const history = {
@@ -317,12 +317,12 @@ test('T24: schema 7 tail records are ignored and the 7 -> 8 upgrade rebuilds onl
   await rawTransactionDone(seed);
   v7.close();
 
-  // Opening at DB_VERSION 8 deletes and recreates the tail stores only.
+  // Opening at DB_VERSION deletes and recreates the tail stores only.
   assert.equal(await readTailSegment(name, 's1'), null);
   assert.deepEqual(await readTailIndex(name), []);
 
   const after = await rawOpen(name);
-  assert.equal(after.version, 8);
+  assert.equal(after.version, 9);
   const keptHistory = await rawRequest(after.transaction('lists', 'readonly').objectStore('lists').get('sentinel'));
   assert.deepEqual(keptHistory, history);
   // A schema-7 record written into the new database is still ignored.

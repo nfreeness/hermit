@@ -36,6 +36,9 @@ interface TurnViewStore {
   /** The newest placement recorded on any of the group's stable node keys. */
   groupChoiceFor(keys: readonly string[]): GroupChoice | null;
   setGroupChoiceFor(keys: readonly string[], choice: GroupChoice): void;
+  /** The newest turn-level fold/open choice recorded on its stable turn keys. */
+  turnChoiceFor(keys: readonly string[]): GroupChoice | null;
+  setTurnChoiceFor(keys: readonly string[], choice: GroupChoice): void;
   /** The newest inner-body scroll state recorded on any of the node keys. */
   bodyPositionFor(keys: readonly string[]): BodyPosition | undefined;
   setBodyPositionFor(keys: readonly string[], position: BodyPosition): void;
@@ -46,6 +49,7 @@ interface TurnViewStore {
 
 export function createTurnViewStore(): TurnViewStore {
   const groups = new Map<string, Entry<GroupChoice>>();
+  const turns = new Map<string, Entry<GroupChoice>>();
   const bodies = new Map<string, Entry<BodyPosition>>();
   const rows = new Map<string, boolean>();
   let seq = 0;
@@ -65,6 +69,8 @@ export function createTurnViewStore(): TurnViewStore {
   return {
     groupChoiceFor: (keys) => latest(groups, keys)?.value ?? null,
     setGroupChoiceFor: (keys, choice) => write(groups, keys, choice),
+    turnChoiceFor: (keys) => latest(turns, keys)?.value ?? null,
+    setTurnChoiceFor: (keys, choice) => write(turns, keys, choice),
     bodyPositionFor: (keys) => latest(bodies, keys)?.value,
     setBodyPositionFor: (keys, position) => write(bodies, keys, position),
     rowOpen: (key) => rows.get(key),
@@ -106,6 +112,14 @@ export function questionRowKey(itemId: string): string {
  */
 export function questionItemKey(item: { id: string; toolUseId?: string }): string {
   return item.toolUseId ?? item.id;
+}
+
+/** Stable turn-level keys: the native turn id first, the first-row id as fallback. */
+export function turnViewKeys(turnId: string | null | undefined, messageId: string | undefined): string[] {
+  const keys: string[] = [];
+  if (typeof turnId === 'string' && turnId) keys.push(`turn:${turnId}`);
+  if (typeof messageId === 'string' && messageId) keys.push(`turn-row:${messageId}`);
+  return keys;
 }
 
 export const TurnViewContext = createContext<TurnViewStore | null>(null);

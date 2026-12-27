@@ -502,33 +502,52 @@ test('mergeTailWindow replaces the window when turns cannot prove the same branc
   );
   assert.equal(branch.detail.before, 'u2');
 
-  // Partial metadata or missing turns cannot be trusted to keep a prefix.
+  // Partial metadata or missing turns cannot prove the branch, but an
+  // anchorable `before` still connects the incoming window to the loaded prefix.
   const partial = mergeTailWindowResult(current, {
     ...baseIncoming,
     turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
     metadataPartial: true,
   });
-  assert.equal(partial.kind, 'replaced');
+  assert.equal(partial.kind, 'merged');
   assert.deepEqual(
     partial.detail.items.map((item) => item.id),
-    ['u2', 'a2'],
+    ['u0', 'u1', 'u2', 'a2'],
   );
   const noTurns = mergeTailWindowResult(current, baseIncoming);
-  assert.equal(noTurns.kind, 'replaced');
+  assert.equal(noTurns.kind, 'merged');
+  assert.deepEqual(
+    noTurns.detail.items.map((item) => item.id),
+    ['u0', 'u1', 'u2', 'a2'],
+  );
 
-  // An explicit reset/truncation replaces even with a matching turn list.
+  // An explicit reset always replaces, even with a matching turn list.
   const reset = mergeTailWindowResult(current, {
     ...baseIncoming,
     turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
     reset: true,
   });
   assert.equal(reset.kind, 'replaced');
+  // A repeated tail carrying historyTruncated still keeps an anchorable prefix.
   const truncated = mergeTailWindowResult(current, {
     ...baseIncoming,
     turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
     historyTruncated: true,
   });
-  assert.equal(truncated.kind, 'replaced');
+  assert.equal(truncated.kind, 'merged');
+  assert.deepEqual(
+    truncated.detail.items.map((item) => item.id),
+    ['u0', 'u1', 'u2', 'a2'],
+  );
+  // Without an overlapping anchor the same update replaces the window instead
+  // of showing a hole.
+  const unanchored = mergeTailWindowResult(current, {
+    ...baseIncoming,
+    before: 'u-new',
+    turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
+    historyTruncated: true,
+  });
+  assert.equal(unanchored.kind, 'replaced');
 });
 
 test('tail replacement invalidates history only when the branch or reset is proven', () => {

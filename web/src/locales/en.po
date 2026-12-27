@@ -3011,10 +3011,6 @@ msgstr "Couldn't load subagent details"
 msgid "加载提示"
 msgstr "Loading hint"
 
-#: src/App.tsx
-msgid "加载更早消息"
-msgstr "Load earlier messages"
-
 #: src/components/MessageNav.tsx
 msgid "加载更早用户消息（还有 {remaining} 条）"
 msgstr "Load earlier user messages ({remaining} remaining)"
@@ -4471,6 +4467,10 @@ msgstr "Forked session created"
 #: src/App.tsx
 msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
 msgstr "Created a forked session, but its prompt binding was not written; the new session may keep the original session's prompt."
+
+#: src/App.tsx
+msgid "已到最早消息"
+msgstr "Start of conversation reached"
 
 #: src/utils/processActivity.ts
 msgid "已协调子代理"
@@ -6491,6 +6491,10 @@ msgstr "{0} plugin marketplaces could not be loaded:"
 msgid "有多个同名文件，请用完整路径"
 msgstr "Several files share this name; use the full path"
 
+#: src/App.tsx
+msgid "有新内容尚未合并"
+msgstr "New content couldn't be merged"
+
 #: src/components/settings/AboutSection.tsx
 #: src/components/settings/SettingsView.tsx
 msgid "有新版本"
@@ -7109,6 +7113,10 @@ msgstr "Loading extensions…"
 #: src/components/extensions/CodexPluginDetail.tsx
 msgid "正在加载插件详情…"
 msgstr "Loading plugin details…"
+
+#: src/App.tsx
+msgid "正在加载更早消息…"
+msgstr "Loading earlier messages…"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "正在加载设置…"

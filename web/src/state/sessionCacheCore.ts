@@ -40,13 +40,18 @@ import { weighValue } from '@hermit/protocol/weigh';
 // 8: tail records carry a single-segment bound sized for the worst legal frame
 // (12 MiB); an upgrade from 7 rebuilds only the tail stores, so history rows
 // stay at schema 7.
+// 9: reading anchors live in their own small bounded store. Upgrading from 8
+// creates only that store and leaves history (schema 7) and tail (schema 8)
+// records untouched, so an upgrade or a downgrade never forces a re-download.
 const SCHEMA = 7;
 const LEGACY_SCHEMA = 6;
-const DB_VERSION = 8;
+const DB_VERSION = 9;
 export const TAIL_RECORD_SCHEMA = 8;
 export const TAIL_SEGMENT_MAX_SESSIONS = 80;
 export const TAIL_SEGMENT_MAX_BYTES = 16 * 1024 * 1024;
 export const TAIL_SEGMENT_SINGLE_BYTES = 12 * 1024 * 1024;
+/** Small bounded reading-anchor store; the newest entries win by use time. */
+export const MAX_SESSION_VIEWS = 200;
 // The list cache changed from "live state stripped but full-body ETag kept"
 // (which made a 304 paint without spinners) to "live state kept while the
 // snapshot is fresh, then stripped together with the ETag". A dedicated
@@ -61,6 +66,7 @@ const STORE_INDEX = 'transcript-index';
 const STORE_TAILS = 'tail-segments';
 const STORE_TAIL_INDEX = 'tail-index';
 const STORE_TAIL_STATE = 'tail-state';
+const STORE_VIEWS = 'session-views';
 
 export const MAX_TRANSCRIPTS = 10;
 const MAX_TOTAL_BYTES = 80 * 1024 * 1024;
@@ -113,6 +119,17 @@ export interface CachedTailRecord {
 }
 
 export type TailSegmentInput = Omit<CachedTailRecord, 'schema' | 'savedAt' | 'bytes' | 'usedAt'>;
+
+/** A persisted reading anchor; only transcript-local position, no live state. */
+export interface CachedSessionView {
+  id: string;
+  anchorId: string;
+  anchorOffset: number;
+  innerId?: string;
+  innerOffset?: number;
+  savedAt: number;
+  usedAt: number;
+}
 
 export interface TailSegmentWriteResult {
   accepted: boolean;
@@ -208,6 +225,9 @@ function openDatabase(name: string): Promise<IDBDatabase | null> {
         }
         if (!db.objectStoreNames.contains(STORE_TAIL_STATE)) {
           db.createObjectStore(STORE_TAIL_STATE, { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains(STORE_VIEWS)) {
+          db.createObjectStore(STORE_VIEWS, { keyPath: 'id' });
         }
         // Only pre-6 shapes (JSON strings, then one object per transcript)
         // are unreadable. A 6 -> 7 upgrade preserves history records and keeps
@@ -820,6 +840,91 @@ export async function deleteTranscript(name: string, id: string): Promise<void> 
     await deleteTranscriptById(db, id);
   } catch {
     // Ignore: a stale entry is harmless, the server remains authoritative.
+  }
+}
+
+function validViewKey(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+/** Read one persisted reading anchor, or null when missing, invalid, or stale. */
+export async function readSessionView(name: string, id: string): Promise<CachedSessionView | null> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return null;
+    const record = (await readRequest(db.transaction(STORE_VIEWS, 'readonly').objectStore(STORE_VIEWS).get(id))) as
+      | CachedSessionView
+      | undefined;
+    if (!record || record.id !== id || !validViewKey(record.anchorId)) return null;
+    if (!Number.isFinite(record.anchorOffset)) return null;
+    if (Date.now() - record.savedAt > MAX_AGE_MS) return null;
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persist a reading anchor. The record set stays small (newest use wins), so
+ * a long-lived device does not keep an anchor for every conversation ever
+ * opened. Identical anchors are updates of their use time.
+ */
+export async function writeSessionView(
+  name: string,
+  input: Omit<CachedSessionView, 'savedAt' | 'usedAt'>,
+): Promise<boolean> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return false;
+    const now = Date.now();
+    const transaction = db.transaction(STORE_VIEWS, 'readwrite');
+    const store = transaction.objectStore(STORE_VIEWS);
+    const record: CachedSessionView = {
+      id: input.id,
+      anchorId: input.anchorId,
+      anchorOffset: input.anchorOffset,
+      ...(input.innerId !== undefined ? { innerId: input.innerId } : {}),
+      ...(input.innerOffset !== undefined ? { innerOffset: input.innerOffset } : {}),
+      savedAt: now,
+      usedAt: now,
+    };
+    store.put(record);
+    const rows = (await readRequest(store.getAll())) as CachedSessionView[];
+    if (rows.length > MAX_SESSION_VIEWS) {
+      rows.sort((a, b) => a.usedAt - b.usedAt);
+      for (const stale of rows.slice(0, rows.length - MAX_SESSION_VIEWS)) {
+        if (stale.id !== record.id) store.delete(stale.id);
+      }
+    }
+    await transactionDone(transaction);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteSessionView(name: string, id: string): Promise<void> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return;
+    const transaction = db.transaction(STORE_VIEWS, 'readwrite');
+    transaction.objectStore(STORE_VIEWS).delete(id);
+    await transactionDone(transaction);
+  } catch {
+    // best effort
+  }
+}
+
+/** Test/debug view of the bounded view store. */
+export async function readSessionViewIndex(name: string): Promise<CachedSessionView[]> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return [];
+    return (await readRequest(
+      db.transaction(STORE_VIEWS, 'readonly').objectStore(STORE_VIEWS).getAll(),
+    )) as CachedSessionView[];
+  } catch {
+    return [];
   }
 }
 

@@ -282,6 +282,7 @@ import {
   moveSessionTabsToPanel,
 } from './state/terminalTabs';
 import { sendTermMessage } from './components/terminal/useTerminalSocket';
+import { deleteCachedSessionView, readCachedSessionView, scheduleCachedSessionView } from './state/sessionCache';
 import {
   captureAnchor,
   captureView,
@@ -294,6 +295,17 @@ import {
   writeSessionView,
   type SessionView,
 } from './state/viewState';
+
+/** Reading position memory + its small persisted copy travel together. */
+function forgetSessionView(id: string): void {
+  clearSessionView(id);
+  void deleteCachedSessionView(id);
+}
+
+function rememberSessionView(id: string, view: SessionView): void {
+  writeSessionView(id, view);
+  scheduleCachedSessionView(id, view);
+}
 import {
   contentTopOf,
   rebaseOlderAnchor,
@@ -1806,6 +1818,21 @@ export default function App() {
   /** Bumped when a paired device appeared, left, or changed its name. */
   const [devicesRevision, setDevicesRevision] = useState(0);
   const [sessionsRevision, setSessionsRevision] = useState(0);
+  /**
+   * An unread entry or explicit jump-to-latest asks the newest turn to open so
+   * its closing answer is visible. Ordinary bottom returns and streaming never
+   * set this, and a manual fold choice still wins.
+   */
+  const [revealLatestIntent, setRevealLatestIntent] = useState<{ sessionId: string; seq: number } | null>(null);
+  const revealLatestSeqRef = useRef(0);
+  const markRevealLatest = useCallback((sessionId: string | null) => {
+    if (!sessionId) return;
+    revealLatestSeqRef.current += 1;
+    setRevealLatestIntent({ sessionId, seq: revealLatestSeqRef.current });
+  }, []);
+  useEffect(() => {
+    setRevealLatestIntent((current) => (current && current.sessionId !== activeSessionId ? null : current));
+  }, [activeSessionId]);
   const [tailHelloVersion, setTailHelloVersion] = useState(0);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [filePreview, setFilePreview] = useState<FileTarget | null>(null);
@@ -1884,6 +1911,8 @@ export default function App() {
     windowEpoch,
     unauthorized,
     missingSessionId,
+    contentGap,
+    retryContentGap,
     refreshList,
     sessionsChanged,
     observeServerHello,
@@ -1894,6 +1923,10 @@ export default function App() {
     loadOlder,
     consumeOlder,
     discardOlder,
+    forwardBoundary,
+    loadingForward,
+    loadForward,
+    cancelForwardLoad,
     loadToTarget,
     cancelLoadToTarget,
     loadAround,
@@ -2248,6 +2281,10 @@ export default function App() {
   const restoreTokenRef = useRef(0);
   const restoreSeqRef = useRef(0);
   const restoreLoggedRef = useRef<number | null>(null);
+  /** Invalidates an async persisted-view lookup when the reader takes over. */
+  const viewLookupGenRef = useRef(0);
+  /** Session whose persisted anchor is being read from IndexedDB, if any. */
+  const viewLookupIdRef = useRef<string | null>(null);
   const cancelRestoreRef = useRef<(reason?: 'reader' | 'session') => void>(() => {});
   // The scrollport position the remembered view was captured at. A scroll after
   // that capture has not updated the view yet, so the view no longer describes
@@ -2684,7 +2721,7 @@ export default function App() {
       if (pin) {
         releaseOlderAnchor();
         stickRef.current = true;
-        clearSessionView(id);
+        forgetSessionView(id);
       } else if (stickRef.current) {
         releaseOlderAnchor();
       } else {
@@ -2692,7 +2729,16 @@ export default function App() {
         if (anchor) armOlderAnchor(anchor);
         else releaseOlderAnchor();
       }
-      if (!consumeOlder(id)) {
+      // Sliding the newest end at the cap must not remove content the reader
+      // can still see: count DOM rows at least one viewport below the top.
+      const scrollerTop = element.getBoundingClientRect().top;
+      const safeThreshold = scrollerTop + element.clientHeight * 2;
+      const newestTrimLimit = [
+        ...element.querySelectorAll<HTMLElement>(
+          '.message-list > [data-turn-id], .message-list > [data-item-id], .message-list > [data-message-id]',
+        ),
+      ].filter((row) => row.getBoundingClientRect().top >= safeThreshold).length;
+      if (!consumeOlder(id, { newestTrimLimit })) {
         releaseOlderAnchor();
         return;
       }
@@ -2729,7 +2775,8 @@ export default function App() {
     setNewContentCount(0);
     cancelDestination();
     const id = activeSessionRef.current;
-    if (id) clearSessionView(id);
+    if (id) forgetSessionView(id);
+    cancelForwardLoad();
     releaseOlderAnchor();
     // A page already on the wire follows the same rule as the scheduler: a
     // short-window fill is applied and pinned, a reader page is dropped — the
@@ -2739,7 +2786,7 @@ export default function App() {
     else if (source === 'reader') {
       discardOlder();
     }
-  }, [cancelDestination, commitOlder, releaseOlderAnchor, discardOlder]);
+  }, [cancelDestination, cancelForwardLoad, commitOlder, releaseOlderAnchor, discardOlder]);
 
   /**
    * Remember where the reader is, as a row anchor rather than a pixel offset.
@@ -2750,13 +2797,13 @@ export default function App() {
     if (!element) return;
     if (activeSessionRef.current !== id || detailIdRef.current !== id) return;
     if (stickRef.current) {
-      clearSessionView(id);
+      forgetSessionView(id);
       return;
     }
     if (pendingBottomRef.current || restoreRef.current) return;
     const view = captureView(element);
     if (!view) return;
-    writeSessionView(id, view);
+    rememberSessionView(id, view);
     rememberedTopRef.current = element.scrollTop;
   }, []);
 
@@ -2787,6 +2834,8 @@ export default function App() {
   /** Stop the visible restore: clear the gating/prompt and drop the temp anchor. */
   const cancelRestore = useCallback(
     (reason: 'reader' | 'session' = 'reader') => {
+      viewLookupGenRef.current += 1;
+      viewLookupIdRef.current = null;
       const active = restoreRef.current !== null || restoreLoadingRef.current;
       setRestorePrompt(null);
       if (!active) return;
@@ -2825,7 +2874,7 @@ export default function App() {
       releaseOlderAnchor();
       stickRef.current = true;
       if (!id || activeSessionRef.current !== id) return;
-      clearSessionView(id);
+      forgetSessionView(id);
       const element = scrollRef.current;
       if (element) pinToBottom(element, true);
     },
@@ -2863,6 +2912,13 @@ export default function App() {
           // window; the reader can retry or switch away and back later.
           restoreRef.current = null;
           restoreTriedRef.current = null;
+          logClientEvent('warn', 'session_restore_degraded', {
+            reason: outcome.result === 'budget' ? 'budget' : 'failed',
+            pages: outcome.pages,
+            rows: outcome.rows,
+            budgetPages: outcome.budgetPages,
+            budgetRows: outcome.budgetRows,
+          });
           setRestorePrompt({
             sessionId: id,
             reason: outcome.result === 'budget' ? 'budget' : 'failed',
@@ -4833,6 +4889,7 @@ export default function App() {
   }, [activeSessionId, hasLiveRows, markLiveContent]);
 
   const evaluateOlderRef = useRef<(gesture?: boolean) => void>(() => {});
+  const evaluateForwardRef = useRef<() => void>(() => {});
 
   /** Start one page request if the episode and transcript allow it. */
   const beginOlderFetch = useCallback(
@@ -4920,6 +4977,60 @@ export default function App() {
   );
   evaluateOlderRef.current = evaluateOlder;
 
+  /**
+   * The detached window slid at the cap and recorded a local forward boundary.
+   * Scrolling down near the loaded end fetches a page around that boundary,
+   * appends its newer rows and trims the oldest end symmetrically. The anchor
+   * captured before the fetch keeps the visible row still while the top trim
+   * changes content above it.
+   */
+  const evaluateForward = useCallback(() => {
+    const id = activeSessionId;
+    if (!id || !transcriptVisible || !forwardBoundary) return;
+    const element = scrollRef.current;
+    const view = sessionDetailRef.current;
+    if (!element || !view || view.summary.id !== id) return;
+    if (loading || loadingDetail || loadingOlder || pendingOlder || loadingForward) return;
+    if (restoreRef.current || restoreLoading || pendingBottomRef.current) return;
+    if (restorePrompt?.sessionId === id) return;
+    if (openState.sessionId !== id || openState.phase !== 'paintable' || openState.unconfirmed === true) return;
+    if (stickRef.current) return;
+    const metrics = viewportMetrics(element);
+    if (distanceFromBottom(metrics) > metrics.height * OLDER_PREFETCH_SCREENS) return;
+    const anchor = captureOlderAnchor(element, 5_000);
+    if (anchor) armOlderAnchor(anchor, 5_000);
+    void loadForward().then(
+      (result) => {
+        if (!result.ok || result.added === 0) {
+          releaseOlderAnchor();
+          return;
+        }
+        compensateOlderAnchor();
+      },
+      () => releaseOlderAnchor(),
+    );
+  }, [
+    activeSessionId,
+    armOlderAnchor,
+    captureOlderAnchor,
+    compensateOlderAnchor,
+    forwardBoundary,
+    loadForward,
+    loading,
+    loadingDetail,
+    loadingForward,
+    loadingOlder,
+    openState.phase,
+    openState.sessionId,
+    openState.unconfirmed,
+    pendingOlder,
+    releaseOlderAnchor,
+    restoreLoading,
+    restorePrompt,
+    transcriptVisible,
+  ]);
+  evaluateForwardRef.current = evaluateForward;
+
   /** An upward reader gesture may reopen a budget stop, never a failure. */
   const noteOlderGesture = useCallback(
     (sessionId: string | null = activeSessionRef.current) => {
@@ -4961,17 +5072,33 @@ export default function App() {
     evaluateOlder();
   }, [evaluateOlder]);
 
-  const showOlderEntry =
+  const olderSurfaceReady =
     activeSessionId !== null &&
     detail?.summary.id === activeSessionId &&
-    detail.hasMoreBefore === true &&
     openState.sessionId === activeSessionId &&
     openState.phase === 'paintable' &&
     openState.unconfirmed !== true &&
     !restoreLoading &&
-    restorePrompt?.sessionId !== activeSessionId &&
+    restorePrompt?.sessionId !== activeSessionId;
+  const showOlderEntry =
+    olderSurfaceReady &&
+    detail?.hasMoreBefore === true &&
     olderPrefetch.sessionId === activeSessionId &&
-    (olderPrefetch.stopReason === 'budget' || olderPrefetch.stopReason === 'failure');
+    olderPrefetch.stopReason === 'failure';
+  // Lightweight top feedback: a fetch in flight, and the start of history once
+  // the loaded top is reached with nothing older on the server.
+  const showOlderLoading =
+    olderSurfaceReady &&
+    detail?.hasMoreBefore === true &&
+    (loadingOlder || pendingOlder !== null || loadingForward) &&
+    !stickRef.current;
+  const showOlderStart =
+    olderSurfaceReady &&
+    detail?.hasMoreBefore !== true &&
+    scrolledFromTop &&
+    !stickRef.current &&
+    !loadingOlder &&
+    !loadingForward;
 
   const questionTools = useMemo(() => viewRowQuestionTools(mergedRows), [mergedRows]);
 
@@ -5050,11 +5177,42 @@ export default function App() {
       cancelAnimationFrame(captureFrameRef.current);
       captureFrameRef.current = null;
     }
+    viewLookupGenRef.current += 1;
+    const lookupGen = viewLookupGenRef.current;
+    viewLookupIdRef.current = null;
     const saved = activeSessionId ? readSessionView(activeSessionId) : undefined;
     // Absence means the reader was following the newest row; presence is a
     // real reading position saved only after a gesture left the bottom.
     restoreRef.current = saved ?? null;
     restoreTokenRef.current = saved ? ++restoreSeqRef.current : 0;
+    // Memory evicted this conversation's copy: its small persisted anchor is
+    // read next. Until it answers, the resize observer must not treat a short
+    // transcript as "reader at the bottom" and erase the saved position.
+    if (activeSessionId && !saved) {
+      viewLookupIdRef.current = activeSessionId;
+      void readCachedSessionView(activeSessionId)
+        .then((cached) => {
+          if (viewLookupIdRef.current === activeSessionId) viewLookupIdRef.current = null;
+          if (!cached) return;
+          if (viewLookupGenRef.current !== lookupGen || activeSessionRef.current !== activeSessionId) return;
+          if (restoreRef.current || !pendingBottomRef.current || !stickRef.current) return;
+          const view: SessionView = {
+            anchorId: cached.anchorId,
+            anchorOffset: cached.anchorOffset,
+            ...(cached.innerId !== undefined ? { innerId: cached.innerId } : {}),
+            ...(cached.innerOffset !== undefined ? { innerOffset: cached.innerOffset } : {}),
+          };
+          writeSessionView(activeSessionId, view);
+          restoreRef.current = view;
+          restoreTokenRef.current = ++restoreSeqRef.current;
+          pendingBottomRef.current = false;
+          stickRef.current = false;
+          setRestoreTick((value) => value + 1);
+        })
+        .catch(() => {
+          if (viewLookupIdRef.current === activeSessionId) viewLookupIdRef.current = null;
+        });
+    }
     // The previous conversation's new-content count says nothing about this one.
     newSinceRef.current = null;
     setNewContentCount(0);
@@ -5174,6 +5332,13 @@ export default function App() {
   }, [openRight, rightVisible]);
 
   const renderEntries = useMemo(() => groupRowTurns(visibleRows, turnsById), [visibleRows, turnsById]);
+  const latestTurnEntryIndex = useMemo(() => {
+    let latest = -1;
+    for (let index = 0; index < renderEntries.length; index += 1) {
+      if (renderEntries[index]?.kind === 'turn') latest = index;
+    }
+    return latest;
+  }, [renderEntries]);
   // The running turn is identified by the run's current turn id, not by the
   // last rendered group: a trailing CLI notice or optimistic question without
   // a turn id must not demote the live turn to a completed summary.
@@ -5681,6 +5846,7 @@ export default function App() {
       const sessionId = activeSessionRef.current;
       if (!sessionId) return;
       const entry = navEntriesRef.current.find((candidate) => candidate.id === clicked.id) ?? clicked;
+      if (clicked.id === navEntriesRef.current.at(-1)?.id) markRevealLatest(sessionId);
       cancelActiveNavJump('superseded');
       cancelDestination();
       cancelRestoreRef.current('reader');
@@ -5842,7 +6008,7 @@ export default function App() {
         // pinned to the newest row, and a lingering anchor would compensate
         // later layout changes back to the pre-jump position.
         releaseOlderAnchor();
-        clearSessionView(sessionId);
+        forgetSessionView(sessionId);
         stickRef.current = true;
         const scrollElement = scrollRef.current;
         if (scrollElement) pinToBottom(scrollElement, true);
@@ -7567,14 +7733,11 @@ export default function App() {
         setSessionsRevision((value) => value + 1);
         sessionsChanged(message.ids, message.revision);
         const active = activeSessionRef.current;
-        // Empty ids mean the server saw an external write it cannot attribute
-        // to one session (a terminal CLI): refresh whatever is open. Otherwise
-        // only the listed sessions changed, and only the open one is displayed.
-        if (
-          active &&
-          (message.ids.length === 0 || message.ids.includes(active)) &&
-          !(isTailActive() && isTailConfirmed(active))
-        ) {
+        // Named ids are confirmed transcript content changes; empty ids are a
+        // list/runtime-state signal only. Never fetch content for empty ids:
+        // the open window stays as is until the reader asks or a real change
+        // names its session.
+        if (active && message.ids.includes(active) && !(isTailActive() && isTailConfirmed(active))) {
           void refreshDetail(active);
         }
         return;
@@ -8465,9 +8628,9 @@ export default function App() {
         // position was saved for this session, meaning the reader deliberately
         // left the tail.
         const id = activeSessionRef.current;
-        if (!(id && readSessionView(id))) {
+        if (!(id && (readSessionView(id) || viewLookupIdRef.current === id))) {
           stickRef.current = true;
-          if (id && detailIdRef.current === id) clearSessionView(id);
+          if (id && detailIdRef.current === id) forgetSessionView(id);
         }
       }
       // Content arriving and size changes (a phone keyboard) can settle the
@@ -8560,6 +8723,13 @@ export default function App() {
   };
 
   const selectSession = (session: SessionSummary, source: 'candidate' | 'sidebar' = 'sidebar') => {
+    const enteringUnread = session.id !== activeSessionRef.current && Boolean(session.unreadAt);
+    if (enteringUnread) {
+      // An unread conversation opens at its newest reply, not a stale saved
+      // anchor, and asks the last turn to show its closing answer.
+      forgetSessionView(session.id);
+      markRevealLatest(session.id);
+    }
     setView('chat');
     if (isMobile) setMobileChatOpen(true);
     pushSessionPath(session.id);
@@ -8605,7 +8775,8 @@ export default function App() {
    * dropped before the switch so the mount effect cannot restore it instead.
    */
   const revealLatestInSession = (id: string) => {
-    clearSessionView(id);
+    forgetSessionView(id);
+    markRevealLatest(id);
     if (!transcriptVisibleRef.current) {
       // The conversation stays the same; only bring its pane back without
       // re-applying the draft or pushing a second copy of its URL.
@@ -8635,7 +8806,8 @@ export default function App() {
         revealLatestInSession(id);
         return;
       }
-      clearSessionView(id);
+      forgetSessionView(id);
+      markRevealLatest(id);
     }
     // An open for the conversation already on screen must not re-apply it:
     // that reloads the draft. A notification still has to scroll, so it took
@@ -8793,10 +8965,13 @@ export default function App() {
         (row) => row.desc.id === pending.itemId || row.detailId === pending.itemId || row.liveItemId === pending.itemId,
       )
     ) {
-      // The hit lives above the loaded page. A jump is an explicit request for
-      // one exact row, so load the whole transcript rather than paging up one
-      // screen at a time; scrolling never takes this path.
-      if (sessionDetailRef.current.hasMoreBefore && searchJumpFullRef.current !== pending.itemId) {
+      // The hit is absent from the loaded window. A jump is an explicit
+      // request for one exact row, so load the whole transcript once rather
+      // than paging up one screen at a time; scrolling never takes this path.
+      // Even a window that looks complete may be stale cache (an older page
+      // was evicted or the search index saw a rewrite the cache missed), so
+      // the explicit jump still asks once.
+      if (searchJumpFullRef.current !== pending.itemId) {
         searchJumpFullRef.current = pending.itemId;
         void loadFull(pending.sessionId);
       }
@@ -11734,6 +11909,7 @@ export default function App() {
               // is a reader gesture and gets the same near-edge treatment as a
               // wheel; programmatic scrolls stay on the automatic floor rule.
               evaluateOlder(upwardDrag);
+              evaluateForwardRef.current();
             }}
           >
             {loading ? null : openState.phase === 'reading-cache' && !hasVisibleContent ? (
@@ -11928,6 +12104,8 @@ export default function App() {
                         onFork: controlled || optimisticDraft ? undefined : forkFromMessage,
                         onManualToggle: detachFromBottom,
                         onViewportWrite: acknowledgeViewport,
+                        revealLatest:
+                          revealLatestIntent?.sessionId === activeSessionId && entryIndex === latestTurnEntryIndex,
                         onPreviewImage: previewImages,
                         onPreviewFile: previewFile,
                         onUsePrompt: usePrompt,
@@ -11993,6 +12171,15 @@ export default function App() {
             </div>
           )}
 
+          {contentGap && contentGap.sessionId === activeSessionId && (
+            <div className="transcript-status" role="status" aria-live="polite" data-content-gap={contentGap.reason}>
+              <span>{t`有新内容尚未合并`}</span>
+              <button type="button" className="btn-ghost small" onClick={retryContentGap}>
+                {t`刷新`}
+              </button>
+            </div>
+          )}
+
           {outlineShowError && activeSessionId && (
             <div className="transcript-status" role="status" aria-live="polite" data-outline-status="error">
               <span>{t`消息导航加载失败`}</span>
@@ -12024,22 +12211,24 @@ export default function App() {
             </div>
           )}
 
-          {/* The manual history entry replaces the old in-flow loading chip.
-          It overlays the top of the pane, pointer events only on the button,
-          and appears only after automatic prefetch stopped on a budget or a
-          failure. */}
-          {showOlderEntry && (
-            <div className="older-entry">
-              <button
-                type="button"
-                className="btn-ghost small"
-                aria-label={olderPrefetch.stopReason === 'failure' ? t`加载失败，重试` : t`加载更早消息`}
-                onClick={retryOlder}
-              >
-                {olderPrefetch.stopReason === 'failure' ? t`加载失败，重试` : t`加载更早消息`}
+          {/* Top history feedback overlays the pane without taking layout
+          space: loading is a quiet status, a failure is the manual retry
+          button, and reaching the start is a subtle end marker. */}
+          {showOlderLoading ? (
+            <div className="older-entry" role="status" aria-live="polite" data-older-state="loading">
+              <span className="older-status">{t`正在加载更早消息…`}</span>
+            </div>
+          ) : showOlderEntry ? (
+            <div className="older-entry" data-older-state="failure">
+              <button type="button" className="btn-ghost small" aria-label={t`加载失败，重试`} onClick={retryOlder}>
+                {t`加载失败，重试`}
               </button>
             </div>
-          )}
+          ) : showOlderStart ? (
+            <div className="older-entry" role="status" data-older-state="start">
+              <span className="older-status">{t`已到最早消息`}</span>
+            </div>
+          ) : null}
 
           {findOpen && activeSessionId && (
             <FindBar
@@ -12099,6 +12288,12 @@ export default function App() {
                   onClick={() => {
                     const element = scrollRef.current;
                     cancelNavJumpRef.current('reader');
+                    // An explicit return owns the viewport and resumes
+                    // following: a selection left in the old text must not
+                    // make the layout change from revealing the last answer
+                    // (or a late row measure) detach again.
+                    window.getSelection()?.removeAllRanges();
+                    markRevealLatest(activeSessionRef.current);
                     followBottomIntent();
                     if (element) pinToBottom(element, true);
                   }}

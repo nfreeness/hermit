@@ -570,9 +570,10 @@ test('closing a folded turn at the bottom keeps following', async ({ page }) => 
 });
 
 /**
- * Older pages load silently: no flow row and no loading chip changes the
- * transcript layout while a page is on the wire. The list exposes only the
- * data attribute for tests.
+ * Older pages load with a quiet top-edge status that overlays the transcript:
+ * no flow row and no layout change while a page is on the wire. The list still
+ * exposes the data attribute, and the overlay has no failure button while
+ * loading.
  */
 test('the older-page loading state does not change the transcript layout', async ({ page }) => {
   const held = await holdOlderPages(page);
@@ -591,7 +592,8 @@ test('the older-page loading state does not change the transcript layout', async
   await page.waitForTimeout(400);
   const before = await listHeight();
   await expect(page.locator('.older-loading')).toHaveCount(0);
-  await expect(page.locator('.older-entry')).toHaveCount(0);
+  await expect(page.locator('.older-entry[data-older-state="loading"]')).toBeVisible();
+  await expect(page.locator('.older-entry button')).toHaveCount(0);
   expect(await listHeight()).toBe(before);
 
   held.release();

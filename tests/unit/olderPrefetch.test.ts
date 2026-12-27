@@ -4,8 +4,6 @@ import test from 'node:test';
 import {
   INITIAL_OLDER_PREFETCH,
   OLDER_AUTO_FLOOR_PX,
-  OLDER_PREFETCH_MAX_PAGES,
-  OLDER_PREFETCH_MAX_ROWS,
   OLDER_RETRY_COOLDOWN_MS,
   olderRetryAllowed,
   reduceOlderPrefetch,
@@ -83,41 +81,42 @@ test('T22: short pinned windows fill automatically until scrollable or budget', 
   assert.equal(gate(state, { stick: true, short: true }), true);
 });
 
-test('T22: six pages or 1200 rows stop on budget; gestures only reopen budget', () => {
+test('T22: position-driven prefetch has no fixed page or row budget', () => {
   let state = sync('s1');
-  for (let page = 1; page <= OLDER_PREFETCH_MAX_PAGES; page += 1) {
+  for (let page = 1; page <= 20; page += 1) {
     state = reduceOlderPrefetch(state, request('s1'));
     state = reduceOlderPrefetch(state, result('s1', { added: 1 }));
-    if (page < OLDER_PREFETCH_MAX_PAGES) assert.equal(state.stopReason, null);
+    assert.equal(state.stopReason, null, `page ${page} stays open while the reader remains near the top`);
   }
-  assert.equal(state.stopReason, 'budget');
-  assert.equal(gate(state, { stick: true, short: true }), false);
-  // Programmatic syncs never restart a stopped episode.
-  state = reduceOlderPrefetch(state, { type: 'sync', sessionId: 's1', orderKey: 'programmatic' });
-  assert.equal(state.stopReason, 'budget');
-  assert.equal(gate(state, { nearEdge: true }), false);
-
-  state = reduceOlderPrefetch(state, { type: 'gesture', sessionId: 's1' });
-  assert.equal(state.stopReason, null);
-  assert.equal(state.pages, 0);
-  assert.equal(state.rowsAdded, 0);
+  assert.equal(state.pages, 20);
+  assert.equal(gate(state, { stick: true, short: true }), true);
   assert.equal(gate(state), true);
+  // Leaving the near-edge threshold is what stops the automatic prefetch;
+  // the episode itself stays open until completeness or failure.
+  assert.equal(gate(state, { nearEdge: false }), false);
 
+  // Completeness is the natural stop; gestures do not reopen it.
+  state = reduceOlderPrefetch(state, request('s1'));
+  state = reduceOlderPrefetch(state, result('s1', { hasMoreBefore: false }));
+  assert.equal(state.stopReason, 'complete');
+  assert.equal(gate(state), false);
+});
+
+test('T22: a manual redo opens a failed episode once; success resumes automatic filling', () => {
   let byRows = sync('s1');
-  for (let page = 1; page <= 3; page += 1) {
-    byRows = reduceOlderPrefetch(byRows, request('s1'));
-    byRows = reduceOlderPrefetch(byRows, result('s1', { added: 400 }));
-  }
-  assert.equal(byRows.rowsAdded, OLDER_PREFETCH_MAX_ROWS);
-  assert.equal(byRows.stopReason, 'budget');
+  byRows = reduceOlderPrefetch(byRows, request('s1'));
+  byRows = reduceOlderPrefetch(byRows, result('s1', { ok: false }));
+  assert.equal(byRows.stopReason, 'failure');
   assert.equal(gate(byRows), false);
-
-  // A manual redo opens the episode once; success resumes automatic filling.
   byRows = reduceOlderPrefetch(byRows, { type: 'manual', sessionId: 's1' });
   assert.equal(byRows.stopReason, null);
   assert.equal(byRows.pages, 0);
   assert.equal(byRows.rowsAdded, 0);
   assert.equal(gate(byRows), true);
+  byRows = reduceOlderPrefetch(byRows, request('s1'));
+  byRows = reduceOlderPrefetch(byRows, result('s1', { added: 400 }));
+  assert.equal(byRows.stopReason, null);
+  assert.equal(gate(byRows), true, 'success stays position-driven and can fetch another page');
 });
 
 test('T22: request failure, empty no-progress and conflict stop without automatic retries', () => {
@@ -200,17 +199,8 @@ test('T22: an upward gesture reaches near-edge history even in a short room wind
   assert.equal(gate(state, { nearEdge: false, floor: 10, gesture: true }), false);
   assert.equal(gate(state, { stick: true, short: false, nearEdge: true, floor: 900, gesture: true }), false);
   assert.equal(gate(state, { stick: true, short: true, nearEdge: false, floor: 10, gesture: true }), true);
-  // A gesture reopens a budget stop, never a failure.
-  let budget = sync('s1');
-  for (let page = 1; page <= OLDER_PREFETCH_MAX_PAGES; page += 1) {
-    budget = reduceOlderPrefetch(budget, request('s1'));
-    budget = reduceOlderPrefetch(budget, result('s1', { added: 1 }));
-  }
-  assert.equal(budget.stopReason, 'budget');
-  assert.equal(gate(budget, { floor: 200, gesture: true }), false);
-  budget = reduceOlderPrefetch(budget, { type: 'gesture', sessionId: 's1' });
-  assert.equal(gate(budget, { floor: 200, gesture: true }), true);
-
+  // A gesture never reopens a completed or failed episode; only the manual
+  // entry does.
   let failure = sync('s1');
   failure = reduceOlderPrefetch(failure, request('s1'));
   failure = reduceOlderPrefetch(failure, result('s1', { ok: false }));
@@ -230,22 +220,28 @@ test('T23: manual retry bypasses the failure cooldown, automatic retry stays bou
   assert.equal(olderRetryAllowed(retryAt, failedAt + 1, true), true);
 });
 
-test('T23: manual entry copy, accessibility and non-layout overlay are wired', () => {
+test('T23: manual entry copy, loading and start feedback are wired', () => {
   const app = readFileSync(new URL('../../web/src/App.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../../web/src/styles/workspace.css', import.meta.url), 'utf8');
   assert.match(app, /className="older-entry"/);
-  assert.match(app, /aria-label=\{[^}]*加载失败，重试[^}]*加载更早消息/);
+  assert.match(app, /aria-label=\{t`加载失败，重试`\}/);
   assert.match(app, /onClick=\{retryOlder\}/);
   assert.match(app, /beginOlderFetch\(id, 'reader', true\)/);
   assert.match(app, /type="button"/);
+  assert.match(app, /data-older-state="loading"/);
+  assert.match(app, /data-older-state="failure"/);
+  assert.match(app, /data-older-state="start"/);
+  assert.match(app, /正在加载更早消息/);
+  assert.match(app, /已到最早消息/);
   assert.doesNotMatch(app, /older-loading/);
-  assert.doesNotMatch(app, /正在加载更早的消息/);
   assert.match(css, /\.older-entry\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*none;/s);
   assert.match(css, /\.older-entry button\s*\{[^}]*pointer-events:\s*auto;/s);
+  assert.match(css, /\.older-entry \.older-status\s*\{/);
   assert.doesNotMatch(css, /older-loading/);
   for (const locale of ['zh-CN', 'en', 'zh-TW']) {
     const po = readFileSync(new URL(`../../web/src/locales/${locale}.po`, import.meta.url), 'utf8');
-    assert.match(po, /msgid "加载更早消息"/);
     assert.match(po, /msgid "加载失败，重试"/);
+    assert.match(po, /msgid "正在加载更早消息…"/);
+    assert.match(po, /msgid "已到最早消息"/);
   }
 });

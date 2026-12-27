@@ -347,14 +347,18 @@ test('turnSearchBlocks includes TodoWrite rows only when the process body is ope
   const items = [
     {
       itemId: 'a1',
-      item: assistant([
-        {
-          kind: 'tool',
-          id: 't1',
-          name: 'TodoWrite',
-          input: { todos: [{ content: 'todo NEEDLE', status: 'pending' }] },
-        },
-      ]),
+      item: assistant(
+        [
+          { kind: 'text', text: 'answer NEEDLE' },
+          {
+            kind: 'tool',
+            id: 't1',
+            name: 'TodoWrite',
+            input: { todos: [{ content: 'todo NEEDLE', status: 'pending' }] },
+          },
+        ],
+        'a1',
+      ),
     },
   ];
   const folded = turnSearchBlocks(items, { active: false, timeline: 'standard', foldedReplies: 'final' });

@@ -156,6 +156,9 @@ export function foldableGroup(
   foldedAnswerKey: string | null,
   live: boolean,
 ): boolean {
+  // A finished turn with no recognizable answer does not fold: hiding only
+  // its process would leave a digest with nothing to read.
+  if (!live && foldedReplies === 'final' && foldedAnswerKey === null) return false;
   if (group.kind === 'process' || group.kind === 'internal') return true;
   const node = group.node;
   if (node?.kind === 'text') {
@@ -172,25 +175,21 @@ export function foldableGroup(
 
 /**
  * The prose that stays visible in a folded turn when the reader keeps only the
- * final answer: the last text row, provided no process ran after it.
- *
- * A turn that ends on a tool call or a background task has no closing answer;
- * folding then leaves just the digest.
+ * final answer: the last non-commentary text row. Process rows and commentary
+ * after it are skipped, so a turn that ends on a tool call still keeps the
+ * answer the reader was working toward. Returns null only when the turn has no
+ * non-commentary text at all.
  */
 export function closingAnswerKey(
   nodes: readonly { kind: string; key: string; phase?: AssistantPhase }[],
 ): string | null {
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
     const node = nodes[index]!;
-    if (node.kind === 'text') {
-      // A runtime-labelled commentary row is progress, not the turn's answer;
-      // keep looking for the reply it was working toward.
-      if (node.phase === 'commentary') continue;
-      return node.key;
-    }
-    if (node.kind === 'tool' || node.kind === 'thinking' || node.kind === 'activity' || node.kind === 'question') {
-      return null;
-    }
+    if (node.kind !== 'text') continue;
+    // A runtime-labelled commentary row is progress, not the turn's answer;
+    // keep looking for the reply it was working toward.
+    if (node.phase === 'commentary') continue;
+    return node.key;
   }
   return null;
 }

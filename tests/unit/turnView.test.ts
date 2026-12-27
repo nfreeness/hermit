@@ -6,6 +6,7 @@ import {
   questionRowKey,
   thinkingRowKey,
   toolRowKey,
+  turnViewKeys,
   turnViewStoreForScope,
 } from '../../web/src/state/turnView.ts';
 
@@ -89,4 +90,19 @@ test('row keys stay distinct across rows and thinking blocks', () => {
   assert.equal(questionItemKey(disk), 'toolu_q1');
   assert.equal(questionItemKey({ id: 'q1' }), 'q1');
   assert.equal(questionRowKey(questionItemKey(live)), questionRowKey(questionItemKey(disk)));
+});
+
+test('a manual turn fold choice survives row regeneration and wins over auto reveal', () => {
+  const store = createTurnViewStore();
+  const keys = turnViewKeys('T1', 'm-answer');
+  assert.deepEqual(keys, ['turn:T1', 'turn-row:m-answer']);
+  store.setTurnChoiceFor(keys, 'folded');
+  // The live row is later replaced by the transcript copy: another row key,
+  // same turn id. A folded choice on any row of the turn stays folded.
+  const regenerated = turnViewKeys('T1', 'm-copy');
+  assert.equal(store.turnChoiceFor(regenerated), 'folded');
+  // Auto reveal opens a finished turn only when no manual fold exists.
+  store.setTurnChoiceFor(regenerated, 'open');
+  assert.equal(store.turnChoiceFor(keys), 'open');
+  assert.equal(store.turnChoiceFor(turnViewKeys('T2', 'm-other')), null);
 });

@@ -3,17 +3,21 @@ import { getToken, onTokenChange } from '../api';
 import {
   MAX_TRANSCRIPT_BYTES,
   clearScope,
+  deleteSessionView,
   deleteTailSegment,
   deleteTranscript,
   readList,
+  readSessionView,
   readTailSegment,
   setTailCurrentEpoch,
   readTranscript,
   readTranscriptTail,
   writeList,
+  writeSessionView,
   writeTailSegment,
   writeTranscript,
   type CachedList,
+  type CachedSessionView,
   type CachedTailRecord,
   type CachedTranscript,
   type TailSegmentInput,
@@ -58,6 +62,12 @@ let tailFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingList: CachedList | (() => CachedList | null) | null = null;
 let listTimer: ReturnType<typeof setTimeout> | null = null;
 let lastListWriteAt = 0;
+/** Reading anchors are tiny and last-touch wins; coalesce a scroll into one write. */
+const VIEW_WRITE_INTERVAL_MS = 300;
+type ViewInput = Omit<CachedSessionView, 'savedAt' | 'usedAt' | 'id'>;
+const pendingViews = new Map<string, ViewInput>();
+let viewFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let viewWriteChain: Promise<void> = Promise.resolve();
 /**
  * List writes go through one chain: a newer snapshot must land after an older
  * one even when the older worker call is still in flight. Each entry carries
@@ -176,6 +186,13 @@ async function onMainThread<T>(request: CacheRequest): Promise<T | null> {
       return (await setTailCurrentEpoch(request.name, request.epoch)) as T | null;
     case 'deleteTailSegment':
       await deleteTailSegment(request.name, request.key);
+      return null;
+    case 'readSessionView':
+      return (await readSessionView(request.name, request.key)) as T | null;
+    case 'writeSessionView':
+      return (await writeSessionView(request.name, request.value)) as T | null;
+    case 'deleteSessionView':
+      await deleteSessionView(request.name, request.key);
       return null;
     case 'clearScope':
       await clearScope(request.prefix);
@@ -343,6 +360,61 @@ async function flushScheduledTranscripts(): Promise<void> {
   }
 }
 
+export async function readCachedSessionView(id: string): Promise<CachedSessionView | null> {
+  return dispatch<CachedSessionView>({ op: 'readSessionView', name: databaseName(), key: id });
+}
+
+/**
+ * Persist the reading anchor after the reader stops moving. A null entry
+ * coalesces into the same slot: a later follow-to-bottom cancels a pending
+ * write instead of losing the race to it.
+ */
+export function scheduleCachedSessionView(id: string, view: ViewInput | null): void {
+  if (view === null) {
+    pendingViews.delete(id);
+    void deleteCachedSessionView(id);
+    return;
+  }
+  pendingViews.set(id, view);
+  if (viewFlushTimer !== null) return;
+  viewFlushTimer = setTimeout(() => {
+    viewFlushTimer = null;
+    void flushScheduledSessionViews();
+  }, VIEW_WRITE_INTERVAL_MS);
+}
+
+async function flushScheduledSessionViews(): Promise<void> {
+  if (viewFlushTimer !== null) {
+    clearTimeout(viewFlushTimer);
+    viewFlushTimer = null;
+  }
+  if (pendingViews.size === 0) return;
+  const batch = [...pendingViews];
+  pendingViews.clear();
+  const epoch = cacheEpoch;
+  const name = databaseName();
+  for (const [id, view] of batch) {
+    const run = async () => {
+      if (epoch !== cacheEpoch) return;
+      await dispatch<boolean>({ op: 'writeSessionView', name, value: { ...view, id } });
+    };
+    viewWriteChain = viewWriteChain.then(run, run);
+  }
+  await viewWriteChain;
+}
+
+export function deleteCachedSessionView(id: string): Promise<void> {
+  pendingViews.delete(id);
+  const epoch = cacheEpoch;
+  const name = databaseName();
+  const run = async () => {
+    if (epoch !== cacheEpoch) return;
+    await dispatch({ op: 'deleteSessionView', name, key: id });
+  };
+  viewWriteChain = viewWriteChain.then(run, run);
+  return viewWriteChain;
+}
+
 if (typeof window !== 'undefined') {
   // Best effort: writes started on `pagehide` may not land, but a tab going to
   // the background is exactly when a phone stops getting turns.
@@ -350,12 +422,14 @@ if (typeof window !== 'undefined') {
     void flushScheduledTranscripts();
     void flushScheduledList();
     void flushScheduledTailWrites();
+    void flushScheduledSessionViews();
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       void flushScheduledTranscripts();
       void flushScheduledList();
       void flushScheduledTailWrites();
+      void flushScheduledSessionViews();
     }
   });
 }
@@ -424,6 +498,7 @@ async function clearSessionCache(): Promise<void> {
   cachedTranscripts.clear();
   pendingWrites.clear();
   pendingTailWrites.clear();
+  pendingViews.clear();
   oversized.clear();
   listCached = false;
   if (flushTimer !== null) {
@@ -433,6 +508,10 @@ async function clearSessionCache(): Promise<void> {
   if (tailFlushTimer !== null) {
     clearTimeout(tailFlushTimer);
     tailFlushTimer = null;
+  }
+  if (viewFlushTimer !== null) {
+    clearTimeout(viewFlushTimer);
+    viewFlushTimer = null;
   }
   cacheEpoch += 1;
   cancelScheduledList();

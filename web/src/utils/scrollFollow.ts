@@ -141,18 +141,18 @@ export function resolveFollowOnScroll(args: {
   owned: boolean;
 }): boolean {
   if (args.owned) return false;
-  if (!isScrollable(args.metrics)) return true;
   if (args.readerMoved && distanceFromBottom(args.metrics) > REATTACH_DISTANCE_PX) return false;
   if (args.following) return true;
   if (distanceFromBottom(args.metrics) > REATTACH_DISTANCE_PX) return false;
-  // Landing needs real movement. A downward move is an arrival; an upward one
-  // is only a clamp (a shrink lands exactly on the floor and is not reader
-  // movement). The pin's own echo is zero or ±1px and only re-arms following
-  // when the reader really moved; a reader who lands on the floor with a 1px
-  // move still gets the tail back.
+  // Landing needs real downward movement. A shrink clamp lands on the floor
+  // with a negative delta and must not pull a detached reader back to follow;
+  // an unscrollable transcript likewise keeps the reader's detached state.
+  // The pin's own echo is zero or ±1px and only re-arms following when the
+  // reader really moved; a reader who lands on the floor with a 1px move still
+  // gets the tail back.
   if (args.delta > DIRECTION_DEAD_ZONE_PX) return true;
   if (Math.abs(args.delta) <= DIRECTION_DEAD_ZONE_PX) return args.readerMoved;
-  return !args.readerMoved;
+  return false;
 }
 
 /** Whether the viewport sits within `threshold` px of its floor. */

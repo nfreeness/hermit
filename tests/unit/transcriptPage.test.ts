@@ -6,7 +6,10 @@ import {
   applyUpdatedItems,
   foldLocalNotices,
   lastServerRow,
+  mergeForwardPage,
   mergeOlderPage,
+  slideOlderWindow,
+  trimOldestWindow,
   trimTailWindow,
 } from '../../web/src/state/transcriptPage.ts';
 
@@ -360,4 +363,85 @@ test('trimming onto a client-only row moves the cursor to the first server row',
     ['notice-1', 'u2'],
   );
   assert.equal(next.before, 'u2');
+});
+
+test('trimOldestWindow keeps the newest rows and rewinds the before cursor', () => {
+  const detail = session('s1', [notice('local-old', '本地', true), user('u1', 'a'), user('u2', 'b'), user('u3', 'c')], {
+    hasMoreBefore: false,
+    before: null,
+  });
+  const next = trimOldestWindow(detail, 2);
+  assert.deepEqual(
+    next.items.map((item) => item.id),
+    ['u2', 'u3'],
+  );
+  assert.equal(next.before, 'u2');
+  assert.equal(next.hasMoreBefore, true);
+  const same = trimOldestWindow(detail, 9);
+  assert.equal(same, detail);
+});
+
+test('a detached window at the cap slides older rows and records the forward boundary', () => {
+  const current = session('s1', [user('u3', 'c'), user('u4', 'd')], { hasMoreBefore: true, before: 'u3' });
+  const page = session('s1', [user('u1', 'a'), user('u2', 'b')], { hasMoreBefore: true, before: 'u1' });
+  const slid = slideOlderWindow(current, page, 'u3', 3, { newestTrimLimit: 1 });
+  assert.ok(slid);
+  assert.equal(slid.prepended, true);
+  // Prepend u1 u2 gives 4 rows; the newest end drops one at least a viewport away.
+  assert.deepEqual(
+    slid.detail.items.map((item) => item.id),
+    ['u1', 'u2', 'u3'],
+  );
+  assert.equal(slid.boundaryId, 'u4');
+  assert.equal(slid.detail.before, 'u1');
+  assert.equal(slid.detail.hasMoreBefore, true);
+
+  // If the caller's safe newest trim is smaller than the excess, the remaining
+  // excess is cut from the oldest prepended end so the cap still holds.
+  const partial = slideOlderWindow(current, page, 'u3', 3, { newestTrimLimit: 0 });
+  assert.ok(partial);
+  assert.deepEqual(
+    partial.detail.items.map((item) => item.id),
+    ['u2', 'u3', 'u4'],
+  );
+  assert.equal(partial.boundaryId, null);
+  assert.equal(partial.detail.before, 'u2');
+
+  // No trim is needed under the cap: no boundary is recorded.
+  const roomy = slideOlderWindow(current, page, 'u3', 10);
+  assert.ok(roomy);
+  assert.equal(roomy.boundaryId, null);
+  assert.equal(roomy.detail.items.length, 4);
+});
+
+test('a forward page around the boundary appends new rows and trims the oldest end', () => {
+  const current = session('s1', [user('u2', 'b'), user('u3', 'c'), user('u4', 'd')], {
+    hasMoreBefore: true,
+    before: 'u2',
+  });
+  // Around u4: the page overlaps the tail of the window and carries newer rows.
+  const page = session('s1', [user('u3', 'c'), user('u4', 'd'), user('u5', 'e'), user('u6', 'f')], {
+    hasMoreBefore: true,
+    before: 'u3',
+  });
+  const merged = mergeForwardPage(current, page, 3);
+  assert.ok(merged);
+  assert.equal(merged.appended, 2);
+  assert.deepEqual(
+    merged.detail.items.map((item) => item.id),
+    ['u4', 'u5', 'u6'],
+  );
+  assert.equal(merged.detail.before, 'u4');
+  assert.equal(merged.detail.hasMoreBefore, true);
+
+  // A page with no shared row answers a window that no longer exists.
+  const unrelated = session('s1', [user('v5', 'x'), user('v6', 'y')], { hasMoreBefore: true, before: 'v5' });
+  assert.equal(mergeForwardPage(current, unrelated, 10), null);
+
+  // A page that only overlaps adds nothing.
+  const overlapOnly = session('s1', [user('u3', 'c'), user('u4', 'd')], { hasMoreBefore: true, before: 'u3' });
+  const none = mergeForwardPage(current, overlapOnly, 10);
+  assert.ok(none);
+  assert.equal(none.appended, 0);
+  assert.equal(none.detail, current);
 });

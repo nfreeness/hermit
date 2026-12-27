@@ -179,7 +179,7 @@ test('the plan and automatic compaction fold with the process', () => {
   assert.equal(foldableGroup(nodeOf('tool'), 'all', null, false), false);
 });
 
-test('a folded turn keeps only the last prose that no process followed', () => {
+test('a folded turn keeps the last non-process text even when work follows', () => {
   assert.equal(
     closingAnswerKey([
       { kind: 'text', key: 't1' },
@@ -188,14 +188,14 @@ test('a folded turn keeps only the last prose that no process followed', () => {
     ]),
     't2',
   );
-  // The turn ended on work, not on an answer.
+  // Trailing process rows do not cancel the answer the turn already wrote.
   assert.equal(
     closingAnswerKey([
       { kind: 'text', key: 't1' },
       { kind: 'thinking', key: 'h1' },
       { kind: 'tool', key: 'tool1' },
     ]),
-    null,
+    't1',
   );
   // A divider after the answer does not cancel it.
   assert.equal(
@@ -206,13 +206,32 @@ test('a folded turn keeps only the last prose that no process followed', () => {
     ]),
     't1',
   );
-  // Background work is process too.
+  // Background work is process too and is skipped.
   assert.equal(
     closingAnswerKey([
       { kind: 'text', key: 't1' },
       { kind: 'activity', key: 'a1' },
     ]),
+    't1',
+  );
+  // Only process/commentary rows: no recognizable answer, so no fold.
+  assert.equal(
+    closingAnswerKey([
+      { kind: 'text', key: 'c1', phase: 'commentary' },
+      { kind: 'tool', key: 'tool1' },
+      { kind: 'activity', key: 'a1' },
+    ]),
     null,
   );
   assert.equal(closingAnswerKey([]), null);
+});
+
+test('a finished turn with no recognizable answer does not fold', () => {
+  const process: FoldableGroupFacts = { kind: 'process', key: 'p1' };
+  assert.equal(foldableGroup(process, 'final', null, false), false);
+  assert.equal(foldableGroup(text('c1', 'commentary'), 'final', null, false), false);
+  // While the turn is still running its process still folds.
+  assert.equal(foldableGroup(process, 'final', null, true), true);
+  // Other reply preferences keep their existing fold behavior.
+  assert.equal(foldableGroup(process, 'all', null, false), true);
 });

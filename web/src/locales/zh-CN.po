@@ -3011,10 +3011,6 @@ msgstr "加载子代理详情失败"
 msgid "加载提示"
 msgstr "加载提示"
 
-#: src/App.tsx
-msgid "加载更早消息"
-msgstr "加载更早消息"
-
 #: src/components/MessageNav.tsx
 msgid "加载更早用户消息（还有 {remaining} 条）"
 msgstr "加载更早用户消息（还有 {remaining} 条）"
@@ -4471,6 +4467,10 @@ msgstr "已创建分叉会话"
 #: src/App.tsx
 msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
 msgstr "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
+
+#: src/App.tsx
+msgid "已到最早消息"
+msgstr "已到最早消息"
 
 #: src/utils/processActivity.ts
 msgid "已协调子代理"
@@ -6491,6 +6491,10 @@ msgstr "有 {0} 个插件市场未能加载："
 msgid "有多个同名文件，请用完整路径"
 msgstr "有多个同名文件，请用完整路径"
 
+#: src/App.tsx
+msgid "有新内容尚未合并"
+msgstr "有新内容尚未合并"
+
 #: src/components/settings/AboutSection.tsx
 #: src/components/settings/SettingsView.tsx
 msgid "有新版本"
@@ -7109,6 +7113,10 @@ msgstr "正在加载扩展…"
 #: src/components/extensions/CodexPluginDetail.tsx
 msgid "正在加载插件详情…"
 msgstr "正在加载插件详情…"
+
+#: src/App.tsx
+msgid "正在加载更早消息…"
+msgstr "正在加载更早消息…"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "正在加载设置…"

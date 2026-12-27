@@ -3011,10 +3011,6 @@ msgstr "載入子代理詳細資料失敗"
 msgid "加载提示"
 msgstr "載入提示"
 
-#: src/App.tsx
-msgid "加载更早消息"
-msgstr "載入更早訊息"
-
 #: src/components/MessageNav.tsx
 msgid "加载更早用户消息（还有 {remaining} 条）"
 msgstr "載入更早使用者訊息（還有 {remaining} 則）"
@@ -4471,6 +4467,10 @@ msgstr "已建立分岔工作階段"
 #: src/App.tsx
 msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
 msgstr "已建立分叉工作階段，但提示詞繫結未寫入；新工作階段可能沿用原工作階段的提示詞。"
+
+#: src/App.tsx
+msgid "已到最早消息"
+msgstr "已到最早訊息"
 
 #: src/utils/processActivity.ts
 msgid "已协调子代理"
@@ -6491,6 +6491,10 @@ msgstr "有 {0} 個外掛市集未能載入："
 msgid "有多个同名文件，请用完整路径"
 msgstr "有多個同名檔案，請使用完整路徑"
 
+#: src/App.tsx
+msgid "有新内容尚未合并"
+msgstr "有新內容尚未合併"
+
 #: src/components/settings/AboutSection.tsx
 #: src/components/settings/SettingsView.tsx
 msgid "有新版本"
@@ -7109,6 +7113,10 @@ msgstr "正在載入擴充功能…"
 #: src/components/extensions/CodexPluginDetail.tsx
 msgid "正在加载插件详情…"
 msgstr "正在載入插件詳情…"
+
+#: src/App.tsx
+msgid "正在加载更早消息…"
+msgstr "正在載入更早訊息…"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "正在加载设置…"

@@ -186,6 +186,125 @@ export function mergeOlderPage(current: SessionDetail, page: SessionDetail, curs
   };
 }
 
+/** First row the server knows, used as the paging cursor after trimming. */
+function firstServerId(items: Item[]): string | null {
+  for (const item of items) {
+    if (!isLocalRow(item)) return item.id;
+  }
+  return null;
+}
+
+/**
+ * Enforce a hard window cap from the oldest end: keep the newest rows and move
+ * `before` to the first remaining server row so the trimmed rows can be paged
+ * back in later. Used for forward history growth and by the tail-follow path.
+ */
+export function trimOldestWindow(detail: SessionDetail, maxRows: number): SessionDetail {
+  if (detail.items.length <= maxRows) return detail;
+  const cut = detail.items.length - Math.max(0, maxRows);
+  if (cut <= 0) return detail;
+  const items = detail.items.slice(cut);
+  return {
+    ...detail,
+    items,
+    before: firstServerId(items) ?? detail.before ?? null,
+    hasMoreBefore: true,
+  };
+}
+
+export interface SlidingOlderMerge {
+  detail: SessionDetail;
+  prepended: boolean;
+  /** First row removed from the newest end, for local forward recovery. */
+  boundaryId: string | null;
+}
+
+/**
+ * Prepend one older page while keeping the materialized window inside the cap.
+ *
+ * While the reader follows the tail, older rows are not prepended. A detached
+ * reader at the cap slides the window: the newest rows are dropped first so
+ * the anchor stays on screen; `newestTrimLimit` lets the caller restrict that
+ * trim to rows at least one viewport away, and any remaining excess is cut
+ * from the oldest prepended end (still recoverable through `before`). The
+ * returned `boundaryId` is client-local range metadata (not a protocol
+ * cursor): scrolling down to it fetches the forward page with `around`.
+ */
+export function slideOlderWindow(
+  current: SessionDetail,
+  page: SessionDetail,
+  cursor: string,
+  maxRows: number,
+  options: { newestTrimLimit?: number } = {},
+): SlidingOlderMerge | null {
+  const merged = mergeOlderPage(current, page, cursor);
+  if (!merged) return null;
+  if (!merged.prepended) return { detail: merged.detail, prepended: false, boundaryId: null };
+  let items = merged.detail.items;
+  let before = merged.detail.before;
+  let hasMoreBefore = merged.detail.hasMoreBefore === true;
+  let boundaryId: string | null = null;
+  const excess = items.length - Math.max(0, maxRows);
+  if (excess > 0) {
+    const limit = Math.max(0, Math.min(excess, options.newestTrimLimit ?? excess));
+    if (limit > 0) {
+      const kept = items.length - limit;
+      const trimmed = items.slice(kept);
+      boundaryId = trimmed.find((item) => !isLocalRow(item))?.id ?? null;
+      items = items.slice(0, kept);
+    }
+    const remaining = excess - limit;
+    if (remaining > 0) {
+      items = items.slice(remaining);
+      before = firstServerId(items) ?? before;
+      hasMoreBefore = true;
+    }
+  }
+  return {
+    detail: { ...merged.detail, items, before, hasMoreBefore },
+    prepended: true,
+    boundaryId,
+  };
+}
+
+export interface ForwardPageMerge {
+  detail: SessionDetail;
+  appended: number;
+}
+
+/**
+ * Merge a forward page fetched around the local boundary into the window:
+ * rows after the last overlapping row are appended, local notices are kept,
+ * and the oldest end is trimmed symmetrically to stay inside the cap. Returns
+ * null when the page shares no row with the current window (the window was
+ * replaced and the page answers an old range).
+ */
+export function mergeForwardPage(
+  current: SessionDetail,
+  page: SessionDetail,
+  maxRows: number,
+): ForwardPageMerge | null {
+  const known = new Set(current.items.map((item) => item.id));
+  let overlap = -1;
+  for (let index = page.items.length - 1; index >= 0; index -= 1) {
+    const item = page.items[index];
+    if (item && known.has(item.id)) {
+      overlap = index;
+      break;
+    }
+  }
+  if (overlap < 0) return null;
+  const appended = page.items.slice(overlap + 1).filter((item) => !known.has(item.id));
+  if (appended.length === 0) return { detail: current, appended: 0 };
+  const items = [...current.items, ...appended];
+  const next: SessionDetail = {
+    ...current,
+    items,
+    ...(page.branches !== undefined ? { branches: page.branches } : {}),
+  };
+  return { detail: trimOldestWindow(next, maxRows), appended: appended.length };
+}
+
 /** The result of folding one confirmed tail window into the active transcript. */
 export interface TailWindowMerge {
   detail: SessionDetail;
@@ -210,14 +329,15 @@ function lastTurnIdOf(detail: SessionDetail): string | undefined {
 }
 
 function canKeepTailPrefix(current: SessionDetail, incoming: SessionDetail): boolean {
-  // A partial/unknown turn list cannot prove the base and incoming share a
-  // branch. Truncated windows or responses that reset history replace whole.
-  if (current.historyTruncated === true) return false;
-  if (incoming.reset === true || incoming.historyTruncated === true) return false;
-  if (incoming.metadataPartial === true) return false;
-  if (!Array.isArray(incoming.turns)) return false;
+  // An explicit reset always replaces. Otherwise the overlapping `before`
+  // anchor proves the incoming tail connects to the loaded window; a known
+  // turn list that lacks the base's last turn proves a branch switch. Partial
+  // metadata or a missing turn list is not enough to throw away an anchorable
+  // prefix (the caller checks the anchor separately).
+  if (incoming.reset === true) return false;
+  if (!Array.isArray(incoming.turns)) return true;
   const baseLastTurn = lastTurnIdOf(current);
-  if (!baseLastTurn) return false;
+  if (!baseLastTurn) return true;
   return incoming.turns.some((turn) => turn.id === baseLastTurn);
 }
 

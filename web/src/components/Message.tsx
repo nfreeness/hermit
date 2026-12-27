@@ -40,6 +40,7 @@ import {
   questionRowKey,
   thinkingRowKey,
   toolRowKey,
+  turnViewKeys,
   useTurnViewStore,
   type BodyPosition,
 } from '../state/turnView';
@@ -1255,6 +1256,7 @@ function TurnViewImpl({
   onManualToggle,
   onViewportWrite,
   followUpText,
+  revealLatest = false,
 }: {
   parts: FocusPart[];
   durationMs?: number;
@@ -1353,6 +1355,11 @@ function TurnViewImpl({
   onViewportWrite?: (scroller: HTMLElement) => void;
   /** The next user message after this turn; locks an answered wrap-up. */
   followUpText?: string | null;
+  /**
+   * An unread entry or an explicit jump-to-latest asks this (last) turn to
+   * open so its closing answer is visible; a manual fold choice still wins.
+   */
+  revealLatest?: boolean;
 } & MessagePreviewHandlers) {
   // The locale provider activates the catalog in an effect after its context
   // update, so the first render with the new locale still reads the old
@@ -1472,10 +1479,13 @@ function TurnViewImpl({
   const [localStore] = useState(createTurnViewStore);
   const viewStore = inheritedStore ?? localStore;
   // A folded turn keeps only its closing answer when `foldedReplies` is
-  // `final`: the last prose not followed by process. A turn that ends on a
-  // tool call has no closing answer, so folding leaves just the digest.
+  // `final`: the last non-commentary prose, skipping trailing process rows.
   const foldedAnswerKey = useMemo(() => closingAnswerKey(nodes), [nodes]);
-  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const turnKeys = useMemo(() => turnViewKeys(turnId, messageId), [turnId, messageId]);
+  const [manualOpen, setManualOpen] = useState<boolean | null>(() => {
+    const choice = viewStore.turnChoiceFor(turnKeys);
+    return choice === null ? null : choice === 'open';
+  });
   const [copied, setCopied] = useState(false);
   const [forking, setForking] = useState(false);
 
@@ -1541,7 +1551,8 @@ function TurnViewImpl({
   // turn with nothing to fold stays a plain reply.
   const canToggle = hasFoldable && !aborted;
   const defaultOpen = defaultTurnOpen(active, policy.liveOpen, policy.finishedOpen);
-  const open = canToggle ? (manualOpen ?? defaultOpen) : true;
+  const autoRevealOpen = revealLatest && !active && viewStore.turnChoiceFor(turnKeys) !== 'folded';
+  const open = canToggle ? (manualOpen ?? (autoRevealOpen ? true : defaultOpen)) : true;
   // The running status and the finished digest are the same control in the
   // same place. Keeping one button across the transition preserves focus and
   // avoids remounting the row; only its class and contents change.
@@ -1570,6 +1581,9 @@ function TurnViewImpl({
     manualFold.current = open;
     onManualToggle?.(!open);
     setManualOpen(!open);
+    // Persist by stable turn keys so a remount (disk merge, virtualization,
+    // an activity row joining its run) restores the reader's placement.
+    viewStore.setTurnChoiceFor(turnKeys, open ? 'folded' : 'open');
   };
   useLayoutEffect(() => {
     const anchor = anchorRef.current;

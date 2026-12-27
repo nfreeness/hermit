@@ -110,7 +110,8 @@ test('following survives scroll events; other positions need the floor', () => {
     }),
     true,
   );
-  // Collapsing rows clamps onto the floor: that is an arrival too.
+  // Collapsing rows clamps onto the floor: a shrink clamp must not pull a
+  // detached reader back to follow.
   assert.equal(
     resolveFollowOnScroll({
       following: false,
@@ -119,7 +120,7 @@ test('following survives scroll events; other positions need the floor', () => {
       readerMoved: false,
       owned: false,
     }),
-    true,
+    false,
   );
   // A small upward nudge near the floor is not an arrival at the bottom.
   assert.equal(
@@ -132,9 +133,14 @@ test('following survives scroll events; other positions need the floor', () => {
     }),
     false,
   );
-  // A transcript that cannot scroll always follows.
+  // A detached view stays detached when content shrinks below one screen.
   assert.equal(
-    resolveFollowOnScroll({ following: false, metrics: metrics(0, 0), delta: 0, readerMoved: false, owned: false }),
+    resolveFollowOnScroll({ following: false, metrics: metrics(0, 0), delta: -120, readerMoved: false, owned: false }),
+    false,
+  );
+  // Following still follows when the content shrinks below one screen.
+  assert.equal(
+    resolveFollowOnScroll({ following: true, metrics: metrics(0, 0), delta: -120, readerMoved: false, owned: false }),
     true,
   );
   // A real reader move of one pixel onto the floor is still an arrival; only

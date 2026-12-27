@@ -11,14 +11,19 @@ import type { SessionDetail } from '@hermit/protocol';
  */
 
 const {
+  MAX_SESSION_VIEWS,
   MAX_TRANSCRIPT_BYTES,
   MAX_TRANSCRIPTS,
   clearScope,
+  deleteSessionView,
   deleteTranscript,
   readList,
+  readSessionView,
+  readSessionViewIndex,
   readTranscript,
   readTranscriptTail,
   writeList,
+  writeSessionView,
   writeTranscript,
 } = await import('../../web/src/state/sessionCacheCore.ts');
 
@@ -367,4 +372,150 @@ test('a write reports whether it landed', async () => {
   const name = scope();
   assert.equal(await writeTranscript(name, 's1', detail('s1'), null), true);
   assert.equal(await writeTranscript(name, 'big', oversized('big'), null), false);
+});
+
+test('a reading anchor round-trips, updates, and deletes through the bounded view store', async () => {
+  const name = scope();
+  assert.equal(await readSessionView(name, 's1'), null);
+  const saved = await writeSessionView(name, {
+    id: 's1',
+    anchorId: 't:turn-1',
+    anchorOffset: -12,
+    innerId: 'x:block-2',
+    innerOffset: 4,
+  });
+  assert.equal(saved, true);
+  const view = await readSessionView(name, 's1');
+  assert.ok(view);
+  assert.equal(view.id, 's1');
+  assert.equal(view.anchorId, 't:turn-1');
+  assert.equal(view.anchorOffset, -12);
+  assert.equal(view.innerId, 'x:block-2');
+  assert.equal(view.innerOffset, 4);
+  assert.ok(view.savedAt > 0);
+
+  await writeSessionView(name, { id: 's1', anchorId: 'i:item-9', anchorOffset: 20 });
+  const updated = await readSessionView(name, 's1');
+  assert.equal(updated?.anchorId, 'i:item-9');
+  assert.equal(updated?.innerId, undefined);
+
+  await deleteSessionView(name, 's1');
+  assert.equal(await readSessionView(name, 's1'), null);
+});
+
+test('the view store stays bounded by newest use and ignores malformed records', async () => {
+  const name = scope();
+  for (let index = 0; index < MAX_SESSION_VIEWS + 5; index += 1) {
+    await writeSessionView(name, { id: 's' + index, anchorId: 'i:item-' + index, anchorOffset: 0 });
+  }
+  const rows = await readSessionViewIndex(name);
+  assert.equal(rows.length, MAX_SESSION_VIEWS);
+  // The oldest first-written records were evicted; the newest are kept.
+  assert.equal(await readSessionView(name, 's0'), null);
+  assert.ok(await readSessionView(name, 's' + (MAX_SESSION_VIEWS + 4)));
+
+  // Malformed records degrade to "no saved anchor" instead of throwing.
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(name);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction('session-views', 'readwrite');
+    tx.objectStore('session-views').put({
+      id: 'broken',
+      anchorId: '',
+      anchorOffset: Number.NaN,
+      savedAt: Date.now(),
+      usedAt: Date.now(),
+    });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+  assert.equal(await readSessionView(name, 'broken'), null);
+});
+
+test('upgrade from schema 8 adds the view store without clearing history or tail rows', async () => {
+  const name = scope();
+  await new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open(name, 8);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      db.createObjectStore('transcripts', { keyPath: 'id' });
+      db.createObjectStore('transcript-chunks', { keyPath: ['sessionId', 'index'] });
+      db.createObjectStore('lists', { keyPath: 'key' });
+      db.createObjectStore('transcript-index', { keyPath: 'id' });
+      db.createObjectStore('tail-segments', { keyPath: 'sessionId' });
+      db.createObjectStore('tail-index', { keyPath: 'id' });
+      db.createObjectStore('tail-state', { keyPath: 'key' });
+      request.transaction!.objectStore('lists').put({
+        key: 'default',
+        schema: 7,
+        listVersion: 1,
+        list: { projects: [], sessions: [] },
+        etag: '\"old-list\"',
+        savedAt: Date.now(),
+      });
+      request.transaction!.objectStore('tail-segments').put({
+        sessionId: 's1',
+        schema: 8,
+        currentEpoch: 'E1',
+        metaVersion: 'm1',
+        contentOrder: { epoch: 'E1', ms: 1, seq: 1 },
+        metadataComplete: true,
+        updatedItemsComplete: true,
+        summary: detail('s1').summary,
+        items: [],
+        savedAt: Date.now(),
+        bytes: 1,
+        usedAt: Date.now(),
+      });
+    };
+    request.onsuccess = () => {
+      request.result.close();
+      resolve();
+    };
+    request.onerror = () => reject(request.error);
+  });
+
+  // Opening at schema 9 upgrades in place and preserves the old rows.
+  assert.equal((await readList(name))?.etag, '\"old-list\"');
+  const core = await import('../../web/src/state/sessionCacheCore.ts');
+  const tail = await core.readTailSegment(name, 's1');
+  assert.equal(tail?.metaVersion, 'm1');
+  assert.equal(await writeSessionView(name, { id: 's1', anchorId: 't:turn-1', anchorOffset: 3 }), true);
+  assert.equal((await readSessionView(name, 's1'))?.anchorId, 't:turn-1');
+
+  const upgraded = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(name);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  for (const store of [
+    'transcripts',
+    'transcript-chunks',
+    'lists',
+    'transcript-index',
+    'tail-segments',
+    'tail-index',
+    'tail-state',
+    'session-views',
+  ]) {
+    assert.equal(upgraded.objectStoreNames.contains(store), true, store);
+  }
+  upgraded.close();
+});
+
+test('a blocked or unavailable IndexedDB degrades view persistence to no cache', async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  try {
+    Object.defineProperty(globalThis, 'indexedDB', { value: undefined, configurable: true, writable: true });
+    const name = scope();
+    assert.equal(await readSessionView(name, 's1'), null);
+    assert.equal(await writeSessionView(name, { id: 's1', anchorId: 't:1', anchorOffset: 0 }), false);
+    await deleteSessionView(name, 's1');
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'indexedDB', descriptor);
+  }
 });
