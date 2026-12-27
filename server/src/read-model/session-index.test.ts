@@ -10,13 +10,16 @@ const home = path.join(root, 'home');
 const state = path.join(root, 'state');
 const claude = path.join(root, 'claude');
 const projects = path.join(claude, 'projects');
+const codex = path.join(root, 'codex');
 fs.mkdirSync(state, { recursive: true });
 fs.mkdirSync(path.join(projects, '-tmp-a'), { recursive: true });
 process.env.HOME = home;
 process.env.HERMIT_STATE_DIR = state;
 process.env.CLAUDE_CONFIG_DIR = claude;
+process.env.CODEX_HOME = codex;
 
 const {
+  __setCodexProbeExecutorForTests,
   applyTranscriptScan,
   currentIndexedFile,
   forgetSessionFile,
@@ -266,4 +269,165 @@ test('probe after deleting the newest copy selects the older copy, never the del
   assert.equal((probed as { file: string }).file, older);
   assert.equal(currentIndexedFile(id)?.file, older);
   fs.rmSync(older);
+});
+
+async function waitFor(check: () => boolean, timeoutMs = 1_500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test('a hit does not throttle the next probe inside the miss window', async () => {
+  resetSessionIndex();
+  const id = 'probe-hit-window';
+  const file = path.join(projects, '-tmp-a', `${id}.jsonl`);
+  fs.writeFileSync(file, '{}\n');
+  const first = await requestSessionProbe(id, 'claude-code', { reason: 'test' });
+  assert.equal((first as { file: string }).file, file);
+
+  // A newer copy appears inside the 1.5s window; the probe must re-evaluate it.
+  const dirB = path.join(projects, '-tmp-b');
+  fs.mkdirSync(dirB, { recursive: true });
+  const newer = path.join(dirB, `${id}.jsonl`);
+  fs.writeFileSync(newer, '{}\n');
+  const future = new Date(Date.now() + 5_000);
+  fs.utimesSync(newer, future, future);
+  const second = await requestSessionProbe(id, 'claude-code', { reason: 'test' });
+  assert.equal((second as { file: string }).file, newer);
+  assert.equal(currentIndexedFile(id)?.file, newer);
+  fs.rmSync(file);
+  fs.rmSync(newer);
+});
+
+test('a miss stays throttled briefly and retries after the window', async () => {
+  resetSessionIndex();
+  const id = 'probe-miss-window';
+  const file = path.join(projects, '-tmp-a', `${id}.jsonl`);
+  fs.writeFileSync(file, '{}\n');
+  assert.ok(await requestSessionProbe(id, 'claude-code', { reason: 'test' }));
+
+  // Deleting the file and probing again must not be throttled by the prior hit.
+  fs.rmSync(file);
+  assert.equal(await requestSessionProbe(id, 'claude-code', { reason: 'test' }), null);
+  assert.equal(currentIndexedFile(id), null);
+
+  // Recreating the file inside the miss window stays throttled: no probe, no
+  // index change.
+  const changes: string[] = [];
+  onSessionIndexChange((change) => changes.push(change.sessionId));
+  fs.writeFileSync(file, '{}\n');
+  assert.equal(await requestSessionProbe(id, 'claude-code', { reason: 'test' }), null);
+  assert.equal(currentIndexedFile(id), null);
+  assert.deepEqual(changes, []);
+
+  // After the miss window the probe runs and finds the file again.
+  await new Promise((resolve) => setTimeout(resolve, 1_600));
+  const retried = await requestSessionProbe(id, 'claude-code', { reason: 'test' });
+  assert.equal((retried as { file: string }).file, file);
+  assert.equal(currentIndexedFile(id)?.file, file);
+  onSessionIndexChange(null);
+  fs.rmSync(file);
+});
+
+test('a hit does not throttle a codex watcher probe inside the miss window', async () => {
+  resetSessionIndex();
+  const id = '11111111-2222-4333-8444-555555555555';
+  const day = path.join(codex, 'sessions', '2026', '01', '02');
+  fs.mkdirSync(day, { recursive: true });
+  const live = path.join(day, `rollout-2026-01-02T03-04-05-${id}.jsonl`);
+  fs.writeFileSync(live, '{}\n');
+  const liveInfo = fs.statSync(live);
+  apply([entry('codex', id, live, liveInfo.mtimeMs, liveInfo.size)], { readableBackends: ['codex'] });
+  const hit = await requestSessionProbe(id, 'codex', { reason: 'test' });
+  assert.equal((hit as { file: string }).file, live);
+
+  // A revert replacement arrives by watcher while the hit is still fresh.
+  const replacement = path.join(day, `rollout-2026-01-02T04-05-06-${id}_22222222-3333-4444-8555-666666666666.jsonl`);
+  fs.writeFileSync(replacement, '{}\n');
+  await noteSessionFileEvent('codex', id, replacement, 'watcher');
+  await waitFor(() => currentIndexedFile(id, 'codex')?.file === replacement);
+  assert.equal(currentIndexedFile(id, 'codex')?.file, replacement);
+  fs.rmSync(live);
+  fs.rmSync(replacement);
+});
+
+test('concurrent probes without a newer event coalesce into one probe', async () => {
+  resetSessionIndex();
+  const id = '33333333-4444-4555-8666-777777777777';
+  const file = path.join(root, 'concurrent.jsonl');
+  fs.writeFileSync(file, '{}\n');
+  const info = fs.statSync(file);
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  __setCodexProbeExecutorForTests(async () => {
+    calls += 1;
+    await gate;
+    return { file, mtimeMs: info.mtimeMs, size: info.size };
+  });
+  try {
+    const first = requestSessionProbe(id, 'codex', { reason: 'first' });
+    const second = requestSessionProbe(id, 'codex', { reason: 'second' });
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assert.equal((a as { file: string }).file, file);
+    assert.equal((b as { file: string }).file, file);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(calls, 1);
+    assert.equal(currentIndexedFile(id, 'codex')?.file, file);
+  } finally {
+    __setCodexProbeExecutorForTests(null);
+    release();
+    fs.rmSync(file);
+  }
+});
+
+test('a watcher event during an in-flight probe schedules a follow-up probe', async () => {
+  resetSessionIndex();
+  const id = '44444444-5555-4666-8777-888888888888';
+  const day = path.join(codex, 'sessions', '2026', '01', '03');
+  fs.mkdirSync(day, { recursive: true });
+  const live = path.join(day, `rollout-2026-01-03T03-04-05-${id}.jsonl`);
+  const replacement = path.join(day, `rollout-2026-01-03T04-05-06-${id}_33333333-4444-4555-8666-777777777777.jsonl`);
+  fs.writeFileSync(live, '{}\n');
+  fs.writeFileSync(replacement, '{}\n');
+  const liveInfo = fs.statSync(live);
+  apply([entry('codex', id, live, liveInfo.mtimeMs, liveInfo.size)], { readableBackends: ['codex'] });
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  __setCodexProbeExecutorForTests(async () => {
+    calls += 1;
+    if (calls === 1) {
+      await gate;
+      return { file: live, mtimeMs: liveInfo.mtimeMs, size: liveInfo.size };
+    }
+    const info = await fs.promises.stat(replacement);
+    return { file: replacement, mtimeMs: info.mtimeMs, size: info.size };
+  });
+  try {
+    const first = requestSessionProbe(id, 'codex', { reason: 'initial' });
+    // The watcher event lands after the in-flight probe started and before it
+    // finishes; its scheduled probe coalesces into the in-flight promise.
+    await noteSessionFileEvent('codex', id, replacement, 'watcher');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(calls, 1);
+    release();
+    const firstResult = await first;
+    assert.equal((firstResult as { file: string }).file, live);
+    await waitFor(() => calls === 2 && currentIndexedFile(id, 'codex')?.file === replacement);
+    assert.equal(calls, 2);
+    assert.equal(currentIndexedFile(id, 'codex')?.file, replacement);
+  } finally {
+    __setCodexProbeExecutorForTests(null);
+    release();
+    fs.rmSync(live);
+    fs.rmSync(replacement);
+  }
 });

@@ -43,15 +43,45 @@ for (const backend of BACKENDS) {
   selected.set(backend, new Map());
 }
 
+interface ActiveProbe {
+  promise: Promise<IndexedFile | IndexedFile[] | null>;
+  startSeq: number;
+  backend?: AgentBackend;
+  reason?: string;
+}
+
 let lastUnreadableDirs = new Set<string>();
 const listeners = new Set<(change: SessionIndexChange) => void>();
-const probes = new Map<string, Promise<IndexedFile | IndexedFile[] | null>>();
+const probes = new Map<string, ActiveProbe>();
 const probeState = new Map<string, { at: number; result: 'hit' | 'miss' | 'failed'; backend?: AgentBackend }>();
 const PROBE_MISS_THROTTLE_MS = 1_500;
 const pendingCodexProbe = new Map<string, ReturnType<typeof setTimeout>>();
+/** Per-session mutation sequence; a probe started before a change needs a rerun. */
+const changeSeq = new Map<string, number>();
+const pendingRerun = new Map<string, { backend?: AgentBackend; reason?: string }>();
 /** Last change per session, coalesced for the notify loop. */
 const pendingChanges = new Map<string, SessionIndexChange>();
 let pendingChangeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function sessionSeq(id: string): number {
+  return changeSeq.get(id) ?? 0;
+}
+
+/**
+ * Record a watcher/write-through mutation. An in-flight probe may have read
+ * the filesystem before this change, so it gets one follow-up probe once the
+ * current one settles.
+ */
+function noteSessionMutation(id: string, backend?: AgentBackend): void {
+  changeSeq.set(id, sessionSeq(id) + 1);
+  const active = probes.get(id);
+  if (!active) return;
+  const rerunBackend = backend ?? active.backend;
+  pendingRerun.set(id, {
+    ...(rerunBackend ? { backend: rerunBackend } : {}),
+    ...(active.reason ? { reason: active.reason } : {}),
+  });
+}
 
 function candidateMap(backend: AgentBackend, id: string): Map<string, IndexedFile> {
   let byId = candidates.get(backend)!.get(id);
@@ -299,6 +329,7 @@ export function noteSessionRecord(record: { id: string; backend: AgentBackend; f
   const previous = selected.get(record.backend)!.get(record.id);
   if (!previous || previous.file !== entry.file) {
     selected.get(record.backend)!.set(record.id, entry);
+    noteSessionMutation(record.id, record.backend);
     // A parsed record after a fork/rename/delete is an explicit write-through:
     // update the mapping immediately without waiting for the watcher.
     logger.info('session_index_refresh', {
@@ -311,6 +342,7 @@ export function noteSessionRecord(record: { id: string; backend: AgentBackend; f
     emit({ sessionId: record.id, backend: record.backend, reason: 'write-through', fileChanged: true });
   } else if (previous.mtimeMs !== entry.mtimeMs || previous.size !== entry.size) {
     selected.get(record.backend)!.set(record.id, entry);
+    noteSessionMutation(record.id, record.backend);
     emit({ sessionId: record.id, backend: record.backend, reason: 'write-through', fileChanged: false });
   }
 }
@@ -346,6 +378,8 @@ export function resetSessionIndex(): void {
   lastUnreadableDirs = new Set();
   probes.clear();
   probeState.clear();
+  changeSeq.clear();
+  pendingRerun.clear();
   for (const timer of pendingCodexProbe.values()) clearTimeout(timer);
   pendingCodexProbe.clear();
   pendingChanges.clear();
@@ -369,6 +403,7 @@ export async function noteSessionFileEvent(
     if (!info.isFile()) throw Object.assign(new Error('not a file'), { code: 'ENOENT' });
     const entry: IndexedFile = { backend, id, file, mtimeMs: info.mtimeMs, size: info.size };
     candidateMap(backend, id).set(file, entry);
+    noteSessionMutation(id, backend);
     if (backend === 'claude-code') {
       const next = pickClaude(candidateMap(backend, id))!;
       recordSelected(backend, id, next, reason);
@@ -400,8 +435,9 @@ export function removeCandidate(
 ): void {
   const byId = candidates.get(backend)!.get(id);
   if (!byId) return;
-  byId.delete(file);
+  const removed = byId.delete(file);
   if (byId.size === 0) candidates.get(backend)!.delete(id);
+  if (removed) noteSessionMutation(id, backend);
   const current = selected.get(backend)!.get(id);
   if (current?.file !== file) return;
   if (backend === 'claude-code') {
@@ -438,7 +474,7 @@ function scheduleCodexProbe(id: string, reason: SessionIndexChange['reason']): v
 
 export interface ProbeOptions {
   reason?: string;
-  /** Do not start a probe when one recently missed for the same session. */
+  /** Do not start a probe when one recently missed or failed for the same session. */
   throttle?: boolean;
 }
 
@@ -476,12 +512,22 @@ async function probeClaude(id: string): Promise<IndexedFile | IndexedFile[] | nu
   return pickClaude(candidates.get('claude-code')!.get(id)!);
 }
 
+type CodexProbeExecutor = (id: string) => Promise<{ file: string; mtimeMs: number; size: number } | null>;
+let codexProbeExecutorForTests: CodexProbeExecutor | null = null;
+
+/** Test seam: replace the worker probe to control ordering deterministically. */
+export function __setCodexProbeExecutorForTests(executor: CodexProbeExecutor | null): void {
+  codexProbeExecutorForTests = executor;
+}
+
 async function probeCodex(id: string): Promise<IndexedFile | null> {
-  const result = await runReadModelTaskInPool<{ file: string; mtimeMs: number; size: number } | null>(
-    'codex-probe',
-    { threadId: id },
-    'foreground',
-  );
+  const result = await (codexProbeExecutorForTests
+    ? codexProbeExecutorForTests(id)
+    : runReadModelTaskInPool<{ file: string; mtimeMs: number; size: number } | null>(
+        'codex-probe',
+        { threadId: id },
+        'foreground',
+      ));
   if (!result) return null;
   const entry: IndexedFile = { backend: 'codex', id, file: result.file, mtimeMs: result.mtimeMs, size: result.size };
   candidateMap('codex', id).set(entry.file, entry);
@@ -490,8 +536,11 @@ async function probeCodex(id: string): Promise<IndexedFile | null> {
 
 /**
  * Coalesced async targeted probe for one session. Concurrent calls share one
- * promise; a miss is throttled briefly so hot read paths do not scan on every
- * request or flood logs. Completion updates the index and notifies listeners.
+ * promise; a hit is never throttled, while a recent miss/failure is suppressed
+ * briefly so hot read paths do not scan on every request or flood logs.
+ * A watcher/write-through change during an in-flight probe schedules one
+ * follow-up probe after it settles. Completion updates the index and notifies
+ * listeners.
  */
 export function requestSessionProbe(
   id: string,
@@ -501,8 +550,15 @@ export function requestSessionProbe(
   if (!id) return Promise.resolve(null);
   const existing = probes.get(id);
   if (existing) {
+    if (sessionSeq(id) !== existing.startSeq) {
+      const rerunBackend = backend ?? existing.backend;
+      pendingRerun.set(id, {
+        ...(rerunBackend ? { backend: rerunBackend } : {}),
+        ...((options.reason ?? existing.reason) ? { reason: options.reason ?? existing.reason } : {}),
+      });
+    }
     const child = logger.child({ sessionId: id });
-    return existing.then((result) => {
+    return existing.promise.then((result) => {
       const state = probeState.get(id);
       const failed = state?.result === 'failed';
       const fields = {
@@ -521,6 +577,7 @@ export function requestSessionProbe(
   if (
     options.throttle !== false &&
     recent &&
+    recent.result !== 'hit' &&
     Date.now() - recent.at < PROBE_MISS_THROTTLE_MS &&
     (!backend || recent.backend === backend || recent.backend === undefined)
   ) {
@@ -609,9 +666,23 @@ export function requestSessionProbe(
       return null;
     }
   })();
-  probes.set(id, run);
+  const active: ActiveProbe = {
+    promise: run,
+    startSeq: sessionSeq(id),
+    ...(targetBackend ? { backend: targetBackend } : {}),
+    ...(options.reason ? { reason: options.reason } : {}),
+  };
+  probes.set(id, active);
   void run.finally(() => {
-    if (probes.get(id) === run) probes.delete(id);
+    if (probes.get(id) !== active) return;
+    probes.delete(id);
+    const rerun = pendingRerun.get(id);
+    if (!rerun) return;
+    pendingRerun.delete(id);
+    void requestSessionProbe(id, rerun.backend, {
+      ...(rerun.reason ? { reason: rerun.reason } : {}),
+      throttle: false,
+    }).catch(() => undefined);
   });
   return run;
 }
