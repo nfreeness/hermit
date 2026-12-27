@@ -837,13 +837,53 @@ function notReadyLayout(scope: string, version: string, configSignature: string)
  * the rebuild swaps it in; failures keep the previous snapshot and are retried
  * on the next stale read/TTL tick.
  */
+function sameEntries(a: LayoutEntry[], b: LayoutEntry[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.key !== right.key ||
+      left.id !== right.id ||
+      left.path !== right.path ||
+      left.name !== right.name ||
+      left.mergedSourceCount !== right.mergedSourceCount ||
+      (left.paths?.length ?? 0) !== (right.paths?.length ?? 0) ||
+      (left.mergedSources?.length ?? 0) !== (right.mergedSources?.length ?? 0)
+    ) {
+      return false;
+    }
+    if (left.paths && right.paths) {
+      for (let j = 0; j < left.paths.length; j += 1) {
+        if (left.paths[j] !== right.paths[j]) return false;
+      }
+    }
+    if (left.mergedSources && right.mergedSources) {
+      for (let j = 0; j < left.mergedSources.length; j += 1) {
+        if (left.mergedSources[j] !== right.mergedSources[j]) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether a rebuilt layout changes anything observable. Version and config
+ * signature always move after invalidation, so comparing them would make every
+ * periodic worktree invalidation look like a real change and broadcast.
+ */
 function previousChanged(previous: LayoutState, layout: LayoutState): boolean {
   return (
-    previous.version !== layout.version ||
-    previous.configSignature !== layout.configSignature ||
     Boolean(previous.provisional) !== Boolean(layout.provisional) ||
+    !sameEntries(previous.entries, layout.entries) ||
     !sameKnownPaths(previous.knownPaths, layout.knownPaths) ||
-    !samePathGroup(previous.pathGroup, layout.pathGroup)
+    !samePathGroup(previous.pathGroup, layout.pathGroup) ||
+    !samePathGroup(previous.canonicalByRaw, layout.canonicalByRaw) ||
+    !samePathGroup(previous.rootByCanonical, layout.rootByCanonical) ||
+    !samePathGroup(previous.groupByCanonical, layout.groupByCanonical) ||
+    !sameKnownPaths(previous.hiddenPaths, layout.hiddenPaths) ||
+    !sameKnownPaths(previous.visibleGroups, layout.visibleGroups) ||
+    !sameKnownPaths(previous.hiddenGroups, layout.hiddenGroups)
   );
 }
 

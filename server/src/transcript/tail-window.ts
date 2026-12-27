@@ -280,7 +280,9 @@ export function selectTailWindow(
   const end = items.length;
   const ringTruncated = section.ringTruncated === true;
   const sourceHasMoreBefore =
-    options.sourceHasMoreBefore ?? (section as { historyTruncated?: boolean }).historyTruncated === true;
+    options.sourceHasMoreBefore ??
+    ((section as { historyTruncated?: boolean }).historyTruncated === true ||
+      (section as { sourceHasMoreBefore?: boolean }).sourceHasMoreBefore === true);
 
   if (auth.noPrompt) {
     const fail = singleRowCheck(items, 0, end);

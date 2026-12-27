@@ -364,7 +364,7 @@ export function projectTail(input: TailProjectionInput): TailProjectionOutcome {
       start: state.start,
       end: state.end,
       ringTruncated: section.ringTruncated,
-      sourceHasMoreBefore: section.historyTruncated === true,
+      sourceHasMoreBefore: section.historyTruncated === true || section.sourceHasMoreBefore === true,
       dropUpdated: state.dropUpdated,
       updatedProvider,
     });

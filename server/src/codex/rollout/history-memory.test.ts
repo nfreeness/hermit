@@ -185,8 +185,15 @@ test('a plain fork cut above 8MB reports truncation in async and sync reads', as
 
   const indexed = await parseCodexForIndex(fixture.forkFile, fixture.forkId, true);
   assert.ok(indexed);
-  assert.equal(indexed.historyTruncated, true);
+  // A bounded size read keeps older rows on disk; it is not deleted history.
+  assert.equal(indexed.historyTruncated, undefined);
   assert.equal(indexed.summary.title, '修复登录 bug');
+
+  const withTail = await parseCodexForIndex(fixture.forkFile, fixture.forkId, true, 'first-user-message', true);
+  assert.ok(withTail?.tail);
+  assert.equal(withTail.tail.historyTruncated, undefined);
+  assert.equal(withTail.tail.sourceHasMoreBefore, true);
+  assert.equal(withTail.tail.ringTruncated, true);
 });
 
 test('a packed fork cut above 8MB reports truncation without inflating the prefix', async () => {
@@ -216,12 +223,13 @@ const { indexInPool, poolStats, shutdownScanPool } = await import(${JSON.stringi
 const { CODEX_READ_MODEL } = await import(${JSON.stringify(profileUrl)});
 const [file, sessionId] = process.argv.slice(2);
 try {
-  const result = await indexInPool({ file, sessionId, collectText: true, profile: CODEX_READ_MODEL });
+  const result = await indexInPool({ file, sessionId, collectText: true, wantTail: true, profile: CODEX_READ_MODEL });
   console.log(JSON.stringify({
     ok: true,
     title: result?.summary.title ?? null,
     messageCount: result?.summary.messageCount ?? 0,
     historyTruncated: result?.historyTruncated === true,
+    hasTailMore: result?.tail?.sourceHasMoreBefore === true,
     hasForkText: (result?.units ?? []).some((unit) => unit.text.includes('分叉后的新问题')),
     stats: poolStats().index,
     maxRSS: process.resourceUsage().maxRSS,
@@ -247,12 +255,14 @@ await shutdownScanPool();
       title: string | null;
       messageCount: number;
       historyTruncated: boolean;
+      hasTailMore: boolean;
       hasForkText: boolean;
       stats: { contentLimitFailures: number };
     };
     assert.equal(output.ok, true, JSON.stringify(output));
     assert.equal(output.title, '修复登录 bug');
-    assert.equal(output.historyTruncated, true);
+    assert.equal(output.historyTruncated, false);
+    assert.equal(output.hasTailMore, true);
     assert.equal(output.hasForkText, true);
     assert.ok(output.messageCount >= 3);
     assert.equal(output.stats.contentLimitFailures, 0);

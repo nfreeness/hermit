@@ -972,7 +972,13 @@ export interface SessionDetail {
   historyTruncated?: boolean;
   /** The requested page cursor is gone; the caller must reload from the tail. */
   reset?: boolean;
-  /** Content version this response was produced from. */
+  /**
+   * Single content version/cursor contract for detail, tail and delta:
+   * `metaVersion`/`contentOrder` identify content, `before`/`after` identify
+   * pages, and clients keep one per-session loaded range/read anchor. Views
+   * merge by that version; only cold open, switch, explicit reload, around /
+   * target jumps, reset or a proven branch switch may replace a window.
+   */
   metaVersion?: string;
   /** Immutable content order assigned when the version was registered. */
   contentOrder?: ContentOrder;
@@ -2678,6 +2684,12 @@ export type ServerMsg =
     }
   | SessionTailStateMessage
   | {
+      /**
+       * Capability/mode signal: this session uses the legacy detail path in
+       * this epoch, not evidence that its content changed. With a loaded
+       * window the client only clears confirmation state and keeps its window,
+       * scroll position and loaded pages.
+       */
       type: 'session_tail_skip';
       sessionId: string;
       epoch: string;
@@ -3028,6 +3040,15 @@ export type ServerMsg =
       rejected?: boolean;
     }
   | { type: 'run_removed'; runId: string; sessionId: string | null }
+  /**
+   * `ids` non-empty iff transcript content changed for those sessions (parse
+   * or tail result changed, file removed). List/runtime/title/registry/config/
+   * visibility changes carry `ids: []` and refresh the list only; they must
+   * not rebuild a loaded transcript window. Clients use the same single
+   * content version (`contentOrder`/`metaVersion`) and cursor (`before`,
+   * `after`, local range boundaries) for delta merge; subscriptions and
+   * resyncs update dynamic state and the tail only, never drop loaded history.
+   */
   | { type: 'sessions_changed'; revision: number; ids: string[] }
   /**
    * A subagent transcript under `<session>/subagents/` changed. The parent
@@ -3423,6 +3444,8 @@ export const CLIENT_LOG_EVENT_LEVELS = {
   session_open_offline: 'warn',
   older_prefetch_stopped: 'info',
   session_restore_stopped: 'info',
+  session_content_gap: 'warn',
+  session_restore_degraded: 'warn',
   outline_fetch_failed: 'warn',
   outline_jump_stopped: 'info',
 } as const satisfies Record<string, ServerLogLevel>;

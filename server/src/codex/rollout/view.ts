@@ -992,7 +992,10 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     }
     const lastTurnId = stats.lastTurnEnd?.turnId ?? aliasedTurns[aliasedTurns.length - 1]?.id;
     tail = tailSection(items, aliasedTurns, [], tailRing, {
-      ...(truncated ? { historyTruncated: true } : {}),
+      // A bounded size read proves older rows exist on disk; it is not the
+      // runtime deleting history. Keep the evidence as hasMoreBefore/before
+      // capability instead of `historyTruncated`.
+      ...(truncated ? { sourceHasMoreBefore: true } : {}),
       ...(lastTurnId ? { lastTurnId } : {}),
       resolveTurnId: (id) => turnAliases.get(id) ?? id,
     });

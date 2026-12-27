@@ -2359,13 +2359,19 @@ async function reconcile(): Promise<void> {
   const startedAt = Date.now();
   try {
     invalidateLayout('worktree');
-    if (building) return;
+    if (building) {
+      logger.debug('reconcile_skipped', { reason: 'building' });
+      return;
+    }
     const layoutReady = ensureLayoutReady();
     const result = await scanTranscriptsAsync();
     applyTranscriptScan({ source: 'reconcile', result, reason: 'reconcile', silent: true });
     const scan = scanViewFromResult(result);
     noteScan(scan);
-    if (!scan.readable) return;
+    if (!scan.readable) {
+      logger.info('reconcile_skipped', { reason: 'scan-unreadable' });
+      return;
+    }
     await layoutReady;
     const files = scan.files;
     const byId = new Map(files.map((entry) => [entry.id, entry]));
@@ -2430,6 +2436,15 @@ async function reconcile(): Promise<void> {
     // Recover text work that could not be queued while the projects root was
     // unreadable, and re-apply visibility after an outage.
     refreshVisibility();
+    if (changed || dirty.size > 0) {
+      logger.info('reconcile_content_invalidated', {
+        result: 'scheduled',
+        dirtyFiles: dirty.size,
+        pendingIds: changedIds.size,
+      });
+    } else {
+      logger.debug('reconcile_skipped', { reason: 'unchanged' });
+    }
     if (changed) {
       if (dirty.size > 0) scheduleDirtyFlush(0);
       // A deletion (or a file move with no reparse) changes the snapshot without
@@ -3188,10 +3203,11 @@ function markReadModelInitialPassDone(): void {
 }
 
 /**
- * The single incremental entry point. A transcript change sets `reparse`; a
- * pin/archive/model/project-config or title-overlay change only needs a
- * broadcast naming the affected ids (and, for a project change, a visibility
- * recompute). Empty ids keep the "refresh everything" broadcast.
+ * The single incremental entry point. A transcript change sets `reparse`;
+ * metadata-only list/runtime-state changes (pin/archive/unread/model/effort,
+ * project-config visibility, title overlays) broadcast empty ids so clients
+ * refresh the list and dynamic state without invalidating content windows.
+ * Named ids are reserved for confirmed transcript content changes.
  */
 export function notifySessionsChanged(ids: string[], options: { reparse?: boolean } = {}): void {
   if (!started) return;
@@ -3203,11 +3219,6 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
     if (ids.length > 0) scheduleDirtyFlush();
     return;
   }
-  // Metadata-only changes never touch the transcript or the projected summary:
-  // pin/archive/unread/model/effort live in app-state and are overlaid at read
-  // time (list, changes, detail). Still name the ids in the broadcast or clients
-  // cannot know which session changed; the projection stays clean, so a metadata
-  // toggle no longer dirties a row or schedules a SQLite rewrite.
   if (ids.length === 0) {
     // Project/config visibility changed (project add/remove/hide/merge or
     // config recovery): stop background read-model passes for the old
@@ -3220,9 +3231,8 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
   }
   // Metadata-only changes never touch the transcript or the projected summary:
   // pin/archive/unread/model/effort live in app-state and are overlaid at read
-  // time (list, changes, detail). Name only the changed ids; no visibility
-  // scan and no file probes.
-  for (const id of ids) changedIds.add(id);
+  // time (list, changes, detail). They are list/state signals, not content
+  // invalidation: broadcast empty ids and leave `changedIds` to real parses.
   scheduleBroadcast();
 }
 

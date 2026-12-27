@@ -616,6 +616,6 @@ test('Codex read boundary overlays, clears externally, and expires through the T
   await waitFor(() => getCodexTitleOverride(id) === undefined, 2_000);
   assert.equal(__titleTtlTimerCountForTests('codex', id), 0);
   assert.equal(readModelTail(id)?.summary.title, '外部新标题');
-  await waitFor(() => notifications.some((ids) => ids.includes(id)), 2_000);
-  assert.equal(notifications.filter((ids) => ids.includes(id)).length, 1);
+  await waitFor(() => notifications.some((ids) => ids.length === 0), 2_000);
+  assert.equal(notifications.filter((ids) => ids.length === 0).length, 1);
 });

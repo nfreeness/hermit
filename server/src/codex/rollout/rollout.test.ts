@@ -1143,7 +1143,8 @@ test('a packed rollout above the read budget is indexed from head and tail', asy
 
   const detail = codexRead.transcript.getSession(id);
   assert.ok(detail);
-  assert.equal(detail.historyTruncated, true);
+  // A size-bounded read leaves older rows on disk; it does not report deleted history.
+  assert.equal(detail.historyTruncated, undefined);
   assert.equal(userItems(detail.items)[0]?.text, '修复登录 bug');
   assert.equal(assistantItems(detail.items)[0]?.blocks[0]?.kind, 'text');
 });

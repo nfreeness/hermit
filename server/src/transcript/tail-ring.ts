@@ -37,6 +37,12 @@ export interface TailParseSection {
   branches: Branch[];
   tasks?: BackgroundTaskInfo[];
   historyTruncated?: boolean;
+  /**
+   * The source read was bounded (for example a size-truncated rollout) so
+   * older rows exist outside this section even though the runtime did not
+   * delete history. Kept internal; projects to `hasMoreBefore`/`before`.
+   */
+  sourceHasMoreBefore?: boolean;
   /** True when the ring evicted older source items. */
   ringTruncated: boolean;
   /** Retained visible (non-internal) rows. */
@@ -113,6 +119,7 @@ export function tailSection(
   rest: {
     tasks?: BackgroundTaskInfo[];
     historyTruncated?: boolean;
+    sourceHasMoreBefore?: boolean;
     lastTurnId?: string;
     /** Map a dropped item's recorded turnId into the parser's final id space. */
     resolveTurnId?: (id: string) => string;
@@ -131,6 +138,7 @@ export function tailSection(
     branches,
     ...(rest.tasks ? { tasks: rest.tasks } : {}),
     ...(rest.historyTruncated ? { historyTruncated: true } : {}),
+    ...(rest.sourceHasMoreBefore ? { sourceHasMoreBefore: true } : {}),
     ringTruncated: ring.dropped,
     visibleCount,
     ...(lastTurnId ? { lastTurnId } : {}),

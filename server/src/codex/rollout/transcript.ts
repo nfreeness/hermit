@@ -58,7 +58,6 @@ const transcript: TranscriptSource = {
       summary: withNativeName(parsed.summary),
       items: parsed.items,
       turns: parsed.turns,
-      ...(parsed.truncated ? { historyTruncated: true } : {}),
     };
   },
 

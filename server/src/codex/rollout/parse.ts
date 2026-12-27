@@ -190,7 +190,8 @@ export async function parseCodexIndexOutcome(
     // A child thread has its own rollout and looks like a conversation, but it
     // belongs to its parent's subagent list, not the session list.
     ...(fold.meta.parentThreadId ? { subagent: true } : {}),
-    ...(read.truncated ? { historyTruncated: true } : {}),
+    // A bounded read leaves older rows on disk rather than deleting history;
+    // only preview/tail ability is affected.
     ...(collected?.truncated ? { unitsTruncated: true } : {}),
     ...(collected && collected.dropped > 0 ? { unitsDropped: collected.dropped } : {}),
     ...(fold.tail ? { tail: fold.tail } : {}),

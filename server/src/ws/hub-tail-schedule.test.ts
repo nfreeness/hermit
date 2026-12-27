@@ -456,3 +456,45 @@ test('T16/T10/T11: watch resend diffs retained ids; active switching, known/wind
     harness.dropClient(client);
   }
 });
+
+test('T17: empty sessions_changed ids refresh list/state only and never re-push watched tails', async () => {
+  const id = SCHED_IDS[0]!;
+  const client = harness.addClient({ visible: true, viewing: id, watchIds: [id] });
+  const calls: string[] = [];
+  internals.runWatchFetch = async (ws, clientStateArg, watch, target, entry, reason) => {
+    calls.push(target);
+    await originalRun(ws, clientStateArg, watch, target, entry, reason);
+  };
+  try {
+    await client.deliver({
+      type: 'session_watch',
+      ids: [id],
+      acceptMetadataPartial: true,
+      limit: 400,
+      maxBytes: 384 * 1024,
+    });
+    await harness.waitFor(
+      () => client.sent.some((frame) => frame.type === 'session_tail' && frame.sessionId === id),
+      5000,
+    );
+    await harness.waitFor(() => watchOf(client).inflight.size === 0, 5000);
+    const callsBefore = calls.length;
+    const tailsBefore = countType(client, 'session_tail', id);
+    const acksBefore = countType(client, 'session_tail_ack');
+
+    hub.notifySessionsChanged([]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const listFrame = client.sent.filter((frame) => frame.type === 'sessions_changed').at(-1);
+    assert.deepEqual(listFrame?.ids, [], 'empty ids carry the list/state-only signal');
+    assert.equal(calls.length, callsBefore, 'an empty signal must not fetch watched tails');
+    assert.equal(countType(client, 'session_tail', id), tailsBefore, 'an empty signal must not re-push frames');
+    assert.equal(countType(client, 'session_tail_ack'), acksBefore, 'an empty signal must not re-push acks');
+
+    await harness.pushWatchedTails([]);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(calls.length, callsBefore, 'an empty push list must not fall back to every watch');
+  } finally {
+    internals.runWatchFetch = originalRun;
+    harness.dropClient(client);
+  }
+});

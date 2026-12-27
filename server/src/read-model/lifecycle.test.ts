@@ -183,7 +183,7 @@ test('a config visibility change drops text and rebuilds it', async () => {
   await waitFor(() => Boolean(getSnapshot().sessions.get('vis')?.units));
 });
 
-test('a metadata-only notification names its ids in the broadcast', async () => {
+test('a metadata-only notification is a list-state signal with empty ids', async () => {
   await freshCorpus();
   writeConfig();
   transcript('meta', 'metadata title');
@@ -193,11 +193,29 @@ test('a metadata-only notification names its ids in the broadcast', async () => 
   await waitFor(() => notifications.length > 0);
   notifications.length = 0;
 
-  // A title overlay or app-state change leaves transcript bytes untouched, so
-  // no parse runs; the broadcast still has to carry the affected session id.
+  // Pin/unread/model/effort and title overlays leave transcript bytes
+  // untouched; clients refresh the list without invalidating content windows.
   notifySessionsChanged(['meta'], { reparse: false });
   await waitFor(() => notifications.length > 0);
-  assert.deepEqual(notifications.at(-1), ['meta']);
+  assert.deepEqual(notifications.at(-1), []);
+});
+
+test('reconcile without changes does not broadcast a list or content signal', async () => {
+  await freshCorpus();
+  writeConfig();
+  transcript('quiet', 'unchanged corpus');
+  const notifications: string[][] = [];
+  startReadModel({ notifySessionsChanged: (ids) => notifications.push(ids) });
+  await waitReady();
+  await waitFor(() => Boolean(getSnapshot().sessions.get('quiet')?.units));
+  // Let the startup config-watch replay (debounced) and tail backfill settle
+  // before clearing, so only reconcile's own side effects are observed.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  notifications.length = 0;
+
+  await __reconcileForTests();
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.deepEqual(notifications, [], 'an unchanged reconcile must stay silent');
 });
 
 test('a metadata-only notification does not dirty the projection or write the store', async () => {
@@ -217,8 +235,8 @@ test('a metadata-only notification does not dirty the projection or write the st
   notifySessionsChanged(['meta-clean'], { reparse: false });
   assert.equal(readModelStoreDiagnostics().queued.sessions, 0, 'metadata notify must not dirty the row');
   assert.equal(readModelStoreDiagnostics().queued.touch, false, 'metadata notify must not request a touch write');
-  await waitFor(() => notifications.at(-1)?.[0] === 'meta-clean');
-  assert.deepEqual(notifications.at(-1), ['meta-clean']);
+  await waitFor(() => notifications.length > 0);
+  assert.deepEqual(notifications.at(-1), []);
   await __flushReadModelPersistForTests();
   assert.equal(readModelWriteStats().writes, writesBefore, 'no projection rewrite for metadata');
 });
@@ -265,11 +283,11 @@ test('a metadata-only notification probes no transcript files or directories', a
     for (let index = 0; index < 200; index += 1) {
       notifySessionsChanged([`meta-fs-${index % 4}`], { reparse: false });
     }
-    await waitFor(() => notifications.some((ids) => ids.length > 0));
+    await waitFor(() => notifications.length > 0);
     const elapsed = performance.now() - started;
     assert.equal(probes, 0, 'metadata-only notifications must not probe the filesystem');
     assert.ok(elapsed < 1000, `metadata notifications took ${elapsed}ms`);
-    assert.ok(notifications.some((ids) => ids.includes('meta-fs-0')));
+    assert.ok(notifications.every((ids) => ids.length === 0));
   } finally {
     mutableFs.statSync = originalStat;
     mutableFs.readdirSync = originalReaddir;

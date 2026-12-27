@@ -1112,7 +1112,10 @@ export class Hub {
       revision: this.revision,
       ids: unique,
     });
-    void this.pushWatchedTails(unique);
+    // Named ids mean confirmed transcript content changed. Empty ids are a
+    // list/runtime-state signal only: never wake tail watches or re-push tail
+    // frames for them.
+    if (unique.length > 0) void this.pushWatchedTails(unique);
     this.notifySessionStateChanged(unique);
   }
 
@@ -2587,15 +2590,13 @@ export class Hub {
   }
 
   private pushWatchedTails(ids: string[]): void {
-    if (this.closed) return;
+    if (this.closed || ids.length === 0) return;
     for (const [ws, state] of [...this.clients]) {
       const watch = state.watch;
       if (!watch || watch.ids.length === 0) continue;
       if (ws.readyState !== WebSocket.OPEN) continue;
       if (!state.record.visible || !this.negotiatesTail(state)) continue;
-      const targets = (ids.length > 0 ? watch.ids.filter((id) => ids.includes(id)) : watch.ids).filter((id) =>
-        isTailListable(id),
-      );
+      const targets = watch.ids.filter((id) => ids.includes(id) && isTailListable(id));
       if (targets.length === 0) continue;
       const viewing = state.record.viewingSessionId;
       const ordered =

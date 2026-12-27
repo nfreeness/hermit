@@ -319,7 +319,6 @@ function parseCodexBase(file: string, sessionId: string): ParsedDetailBase | nul
     summary: parsed.summary,
     items: parsed.items,
     turns: parsed.turns,
-    ...(parsed.truncated ? { historyTruncated: true } : {}),
   };
 }
 
