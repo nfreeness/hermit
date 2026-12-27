@@ -744,8 +744,15 @@ test('client_state capabilities are limited to what the connected server adverti
     'session_tail',
   ]);
   assert.deepEqual(negotiatedClientCapabilities(['session_tail', 'unknown']), ['session_tail']);
-  assert.deepEqual(negotiatedClientCapabilities(undefined), []);
+  // A new capability follows the same rule: hello must advertise it first, so
+  // a pre-hello or offline report to an older server carries only the baseline.
   assert.deepEqual(BASE_CLIENT_CAPABILITIES, ['resync', 'frame_chunks']);
+  assert.deepEqual(negotiatedClientCapabilities(['resync', 'frame_chunks', 'view_subscription']), [
+    'resync',
+    'frame_chunks',
+    'view_subscription',
+  ]);
+  assert.deepEqual(negotiatedClientCapabilities(undefined), []);
 });
 
 function stateMessage(

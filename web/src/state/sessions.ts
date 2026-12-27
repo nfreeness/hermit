@@ -23,6 +23,7 @@ import { isPhoneLayout } from '../utils/media';
 import { mergePartialProjects } from '../utils/projectPaths';
 import { paintCachedTranscript } from './cachePaint';
 import { runDetailFlight, type DetailFlight } from './detail-flight';
+import { isPageHidden } from './pageVisibility';
 import {
   applyDynamicObservation,
   isIncompleteDetailBlocked,
@@ -1140,6 +1141,10 @@ export function useSessionsData(
 
   const refreshList = useCallback(
     async (options?: ListRefreshOptions): Promise<ListResult> => {
+      // A hidden page starts no list read; the visible catch-up refreshes
+      // once using the stored ETag, so the response either 304s or carries
+      // everything that changed while hidden.
+      if (isPageHidden()) return null;
       const fresh = options?.fresh === true;
       // Every broadcast, reconnect and settings change asks for the list. On a
       // slow link the answer is the largest body the app fetches, so a second
@@ -1187,6 +1192,10 @@ export function useSessionsData(
             api.preferences(),
           ]);
           if (!isCurrent()) return null;
+          // The page went hidden while the request was on the wire: never
+          // apply a hidden-time response on top of state; the visible catch-up
+          // asks again with the stored ETag.
+          if (isPageHidden()) return null;
           if (typeof result.revision === 'number') {
             listCompletedRevision.current = result.revision;
           }
@@ -1307,7 +1316,7 @@ export function useSessionsData(
             indexBuilding: false,
           };
         } catch (error) {
-          if (!isCurrent()) return null;
+          if (!isCurrent() || isPageHidden()) return null;
           if (error instanceof UnauthorizedError) setUnauthorized(true);
           // A failed refresh must not leave the app on the loading screen forever;
           // the next broadcast or reconnect retries.
@@ -1352,6 +1361,7 @@ export function useSessionsData(
   );
 
   const flushSessionChanges = useCallback(async (): Promise<void> => {
+    if (isPageHidden()) return;
     if (listDeltaRef.current) return;
     if (listRef.current) {
       scheduleDeltaFlush(120);
@@ -1382,6 +1392,12 @@ export function useSessionsData(
     const run = (async () => {
       try {
         const result = await api.sessionChanges(ids);
+        if (isPageHidden()) {
+          // Leave the named ids pending; the visible catch-up refreshes the
+          // list and settles them instead of applying while hidden.
+          for (const id of ids) store.pendingChangeIds.add(id);
+          return;
+        }
         if (result.index?.building) {
           // The response may omit a session the scan has not reached yet; a
           // partial body must never be treated as removals.
@@ -1428,6 +1444,10 @@ export function useSessionsData(
           store.isDisposed ? null : { projects: store.getProjects(), sessions: store.getListSnapshot(), etag: null },
         );
       } catch (error) {
+        if (isPageHidden()) {
+          for (const id of ids) store.pendingChangeIds.add(id);
+          return;
+        }
         if (error instanceof UnauthorizedError) {
           setUnauthorized(true);
           store.pendingChangeIds.clear();
@@ -1887,6 +1907,7 @@ export function useSessionsData(
 
   const refreshOutline = useCallback(
     async (id?: string | null, seed?: SessionOutlinePage | OutlineClientState): Promise<void> => {
+      if (isPageHidden()) return;
       const target = id === undefined ? activeRef.current : id;
       if (!target || activeRef.current !== target) return;
       const previous = currentOutlineFor(target);
@@ -2186,6 +2207,7 @@ export function useSessionsData(
    */
   const reloadDetail = useCallback(
     async (id?: string | null, force = false): Promise<TranscriptMeta | null> => {
+      if (isPageHidden()) return null;
       const target = id === undefined ? activeRef.current : id;
       // A tail reload already on the wire is the one that will give the window
       // its cursor. A scroll or a broadcast that asks again joins it instead of
@@ -2238,7 +2260,7 @@ export function useSessionsData(
                     maxBytes: budget.maxBytes,
                     signal: controller.signal,
                   });
-            if (seq !== detailReq.current || activeRef.current !== target) {
+            if (seq !== detailReq.current || activeRef.current !== target || isPageHidden()) {
               return { value: null, rerunAllowed: false };
             }
             const metaBefore = transcript.getMeta();
@@ -2305,6 +2327,7 @@ export function useSessionsData(
             setWindowEpoch((epoch) => epoch + 1);
             return { value: applied, rerunAllowed: true };
           } catch (error) {
+            if (isPageHidden()) return { value: null, rerunAllowed: false };
             if (
               seq === detailReq.current &&
               activeRef.current === target &&
@@ -2350,9 +2373,11 @@ export function useSessionsData(
 
   const refreshDetail = useCallback(
     async (id?: string | null, force = false) => {
+      if (isPageHidden()) return null;
       // A delta sent while the cache read is still running would see an empty
       // window and turn into a page request. Wait for the paint first.
       if (paintRef.current) await paintRef.current;
+      if (isPageHidden()) return null;
       const target = id === undefined ? activeRef.current : id;
       const current = detailRef.current;
       const storedMeta = transcript.getMeta();
@@ -2398,7 +2423,7 @@ export function useSessionsData(
           try {
             current.markStarted(seq);
             const delta = await api.sessionDelta(target, key.cursor, controller.signal);
-            if (seq !== detailReq.current || activeRef.current !== target) {
+            if (seq !== detailReq.current || activeRef.current !== target || isPageHidden()) {
               return { value: null, rerunAllowed: false };
             }
             // The cursor is gone (a branch switch or rewind): only a fresh tail
@@ -2532,6 +2557,7 @@ export function useSessionsData(
             current.updateKey({ id: target, cursor: tail?.id ?? null });
             return { value: next, rerunAllowed: true };
           } catch (error) {
+            if (isPageHidden()) return { value: null, rerunAllowed: false };
             if (
               seq === detailReq.current &&
               activeRef.current === target &&
@@ -2725,6 +2751,7 @@ export function useSessionsData(
 
   const loadFull = useCallback(
     async (id?: string | null) => {
+      if (isPageHidden()) return null;
       const target = id === undefined ? activeRef.current : id;
       if (!target) return null;
       // The whole transcript replaces the window; any older page computed
@@ -2738,7 +2765,7 @@ export function useSessionsData(
       dispatchOpen({ type: 'request-start', sessionId: target });
       try {
         const result = await api.session(target, null, controller.signal);
-        if (seq !== detailReq.current || activeRef.current !== target) return null;
+        if (seq !== detailReq.current || activeRef.current !== target || isPageHidden()) return null;
         if (!result.data) return null;
         const runtime = tailRuntimeRef.current;
         const versioned = Boolean(result.data.metaVersion && result.data.contentOrder);

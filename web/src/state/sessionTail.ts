@@ -11,16 +11,31 @@ import type {
   SessionTailSkipReason,
   TurnInfo,
 } from '@hermit/protocol';
-import { CLIENT_CAPABILITIES, SESSION_TAIL_CAPABILITY, compareOrder, orderEquals } from '@hermit/protocol';
+import {
+  CLIENT_CAPABILITIES,
+  SESSION_TAIL_CAPABILITY,
+  VIEW_SUBSCRIPTION_CAPABILITY,
+  compareOrder,
+  orderEquals,
+} from '@hermit/protocol';
 import { weighValue } from '@hermit/protocol/weigh';
 import { TAIL_RECORD_SCHEMA, type CachedTailRecord, type TailSegmentInput } from './sessionCacheCore';
 
 export const TAIL_GATE_TIMEOUT_MS = 2000;
 export const TAIL_WATCH_MAX_IDS = 60;
 
-/** Capabilities an older server still understands without negotiating them. */
+/**
+ * Capabilities sent before hello (and after a disconnect). Every capability
+ * beyond the pre-negotiation baseline is advertised only after the server's
+ * hello lists it: older servers reject an unknown capability and drop the
+ * whole `client_state` frame, losing visibility and viewing state.
+ */
+const PRE_NEGOTIATION_ONLY_CAPABILITIES: ReadonlySet<string> = new Set([
+  SESSION_TAIL_CAPABILITY,
+  VIEW_SUBSCRIPTION_CAPABILITY,
+]);
 export const BASE_CLIENT_CAPABILITIES: (typeof CLIENT_CAPABILITIES)[number][] = CLIENT_CAPABILITIES.filter(
-  (capability) => capability !== SESSION_TAIL_CAPABILITY,
+  (capability) => !PRE_NEGOTIATION_ONLY_CAPABILITIES.has(capability),
 );
 
 /**

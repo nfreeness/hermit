@@ -18,6 +18,7 @@ import {
   SIDEBAR_BLOCK_PROJECTS,
   SESSION_ORIGIN_RUN_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
+  VIEW_SUBSCRIPTION_CAPABILITY,
   applyShortcutPatch,
   mergeProjectOrder,
   mergeSectionOrder,
@@ -268,6 +269,7 @@ import {
 import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
 import { unreadClearTimestamp } from './state/unreadAck';
 import { BASE_CLIENT_CAPABILITIES, negotiatedClientCapabilities } from './state/sessionTail';
+import { isPageHidden } from './state/pageVisibility';
 import { canAutoReadOpen, hasVisibleOpenContent, isPaintableOpen } from './state/sessionOpen';
 import {
   emptyOutlineState,
@@ -1842,6 +1844,8 @@ export default function App() {
     setRevealLatestIntent((current) => (current && current.sessionId !== activeSessionId ? null : current));
   }, [activeSessionId]);
   const [tailHelloVersion, setTailHelloVersion] = useState(0);
+  /** Bumped when the page returns to the foreground so deferred reads rerun once. */
+  const [pageVisibleVersion, setPageVisibleVersion] = useState(0);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [filePreview, setFilePreview] = useState<FileTarget | null>(null);
   const [fileLinkMenu, setFileLinkMenu] = useState<{
@@ -3343,6 +3347,10 @@ export default function App() {
    */
   const retryMissingDetail = useCallback(
     (id: string, live: boolean) => {
+      if (isPageHidden()) {
+        hiddenMissingRetryRef.current = { id, live };
+        return true;
+      }
       const current = missingRetryRef.current;
       const attempt = current.id === id ? current.attempt : 0;
       const maxAttempts = live ? 5 : 2;
@@ -3354,6 +3362,10 @@ export default function App() {
         attempt: attempt + 1,
         timer: window.setTimeout(() => {
           missingRetryRef.current.timer = null;
+          if (isPageHidden()) {
+            hiddenMissingRetryRef.current = { id, live };
+            return;
+          }
           if (activeSessionRef.current !== id) return;
           void (async () => {
             await refreshList();
@@ -3807,6 +3819,10 @@ export default function App() {
   // once). A short debounce plus a request sequence keeps only the latest
   // response for the session the reader is actually looking at.
   useEffect(() => {
+    if (isPageHidden()) {
+      hiddenSubagentsDirtyRef.current = true;
+      return;
+    }
     const sessionId = activeSessionId;
     const seq = ++subagentFetchSeq.current;
     const changed = subagentSessionRef.current !== sessionId;
@@ -4549,7 +4565,13 @@ export default function App() {
     const fresh = missingAgents.filter((id) => !subagentMissingRef.current.has(id));
     if (fresh.length === 0) return;
     for (const id of fresh) subagentMissingRef.current.add(id);
-    const timer = window.setTimeout(() => setSubagentVersion((value) => value + 1), 300);
+    const timer = window.setTimeout(() => {
+      if (isPageHidden()) {
+        hiddenSubagentsDirtyRef.current = true;
+        return;
+      }
+      setSubagentVersion((value) => value + 1);
+    }, 300);
     return () => window.clearTimeout(timer);
   }, [missingAgents]);
 
@@ -4760,6 +4782,10 @@ export default function App() {
   }, [setToast]);
 
   useEffect(() => {
+    if (isPageHidden()) {
+      hiddenHelloFetchRef.current = true;
+      return;
+    }
     void refreshSystemPrompts();
   }, [refreshSystemPrompts]);
 
@@ -5791,6 +5817,7 @@ export default function App() {
   // not change user rows and therefore never schedule a request.
   const outlineMissingKeyRef = useRef('');
   useEffect(() => {
+    if (isPageHidden()) return;
     if (!activeSessionId || !outlineOpenSettled) return;
     const current = outline.sessionId === activeSessionId ? outline : null;
     if (
@@ -5815,12 +5842,13 @@ export default function App() {
     const key = `${activeSessionId}|${current.outlineVersion}|${missing.join(',')}`;
     if (outlineMissingKeyRef.current === key) return;
     const timer = window.setTimeout(() => {
+      if (isPageHidden()) return;
       if (activeSessionRef.current !== activeSessionId) return;
       outlineMissingKeyRef.current = key;
       void refreshOutline(activeSessionId);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [activeSessionId, outlineOpenSettled, outline, baseRows, refreshOutline]);
+  }, [activeSessionId, outlineOpenSettled, outline, baseRows, refreshOutline, pageVisibleVersion]);
 
   type OutlineJumpReason = 'found' | 'exhausted' | 'budget' | 'failed' | 'cancelled' | 'reset';
   interface ActiveNavJump {
@@ -6753,6 +6781,10 @@ export default function App() {
   useEffect(() => {
     if (runsState.helloSeq === helloSeqRef.current) return;
     helloSeqRef.current = runsState.helloSeq;
+    if (isPageHidden()) {
+      hiddenHelloDetailRef.current = true;
+      return;
+    }
     if (!activeSessionRef.current) return;
     void refreshDetail(undefined, true);
     // The detail carries the transcript and task records, not the subagent
@@ -6761,6 +6793,7 @@ export default function App() {
     setSubagentVersion((value) => value + 1);
   }, [runsState.helloSeq, refreshDetail]);
   useEffect(() => {
+    if (isPageHidden()) return;
     if (!activeSessionId || goalControlFor(backends, capabilitiesBackend) !== 'native') return;
     const epoch = goalLiveEpochRef.current[activeSessionId] ?? 0;
     const controller = new AbortController();
@@ -6782,7 +6815,7 @@ export default function App() {
       cancelled = true;
       controller.abort();
     };
-  }, [activeSessionId, capabilitiesBackend, backends, runsState.helloSeq]);
+  }, [activeSessionId, capabilitiesBackend, backends, runsState.helloSeq, pageVisibleVersion]);
 
   useEffect(() => {
     if (!cwd) {
@@ -7412,6 +7445,16 @@ export default function App() {
   const serverSupportsTailRef = useRef(false);
   const clientCapabilitiesRef = useRef(BASE_CLIENT_CAPABILITIES);
   const resyncQueueRef = useRef<RunResyncQueue | null>(null);
+  // Hidden pages defer these reads to the single visible catch-up instead of
+  // issuing list/detail/subagent/outline requests in the background.
+  const hiddenTurnEndsRef = useRef(new Map<string, { answered: boolean; runIds: string[] }>());
+  const hiddenHelloDetailRef = useRef(false);
+  const hiddenHelloFetchRef = useRef(false);
+  const hiddenDraftReconcileRef = useRef<{ draft: DraftOwner; revision: number } | null>(null);
+  const hiddenSubagentsDirtyRef = useRef(false);
+  const hiddenMissingRetryRef = useRef<{ id: string; live: boolean } | null>(null);
+  const catchUpTimerRef = useRef<number | null>(null);
+  const catchUpNeededRef = useRef(false);
 
   const clearResync = useCallback((resyncId: string): string | undefined => {
     const entry = resyncAssemblies.current.get(resyncId);
@@ -7526,6 +7569,101 @@ export default function App() {
     [applyComposerText, dispatch, invalidateDraftReconcile, setToast, syncDraftPresence, updateAttachments],
   );
 
+  /**
+   * Remember a turn that ended while hidden without starting hidden-period
+   * reads or timers. The queue is bounded per session and overall; the visible
+   * catch-up refreshes the list once and settles the active conversation.
+   */
+  const recordHiddenTurnEnd = useCallback((sessionId: string, runIds: (string | undefined)[], answered: boolean) => {
+    const pending = hiddenTurnEndsRef.current;
+    const previous = pending.get(sessionId);
+    const mergedRunIds = previous?.runIds ?? [];
+    for (const runId of runIds) {
+      if (runId && !mergedRunIds.includes(runId)) mergedRunIds.push(runId);
+    }
+    if (mergedRunIds.length > 64) mergedRunIds.splice(0, mergedRunIds.length - 64);
+    pending.delete(sessionId);
+    pending.set(sessionId, { answered: previous?.answered === true || answered, runIds: mergedRunIds });
+    if (pending.size > 8) {
+      const oldest = pending.keys().next().value;
+      if (oldest !== undefined) pending.delete(oldest);
+    }
+    if (sessionId === activeSessionRef.current) hiddenSubagentsDirtyRef.current = true;
+  }, []);
+
+  /**
+   * Settle a finished turn once it is safe to read: sync the list/detail,
+   * fold client-only notices into the window and release the ended runs. A
+   * hidden page defers this to the visible catch-up, where the list refresh
+   * already runs once, so several hidden turns collapse into one detail read.
+   */
+  const finishEndedTurn = useCallback(
+    (
+      sessionId: string,
+      runIds: (string | undefined)[],
+      answered: boolean,
+      options?: { listSignal?: boolean; force?: boolean },
+    ) => {
+      if (isPageHidden()) {
+        recordHiddenTurnEnd(sessionId, runIds, answered);
+        return;
+      }
+      if (options?.listSignal !== false) sessionsChanged([sessionId]);
+      if (activeSessionRef.current !== sessionId) return;
+      const refresh = answered ? reloadDetail(sessionId) : refreshDetail(undefined, options?.force === true);
+      void refresh.then((next) => {
+        if (!next) return;
+        for (const runId of runIds) {
+          if (!runId) continue;
+          const run = clientStores.runs.getRun(runId);
+          if (!run) continue;
+          // A failed turn's reason lives only on the run (`TurnMeta`): the
+          // transcript has no error field. Keep the run; it is cleared when the
+          // next turn ends or the page reconnects.
+          if (run.error) continue;
+          // A turn may end on a client-only notice (a codex runtime row), so
+          // the gate is the last row the transcript writes.
+          const last = lastServerRow(run.items, run.currentTurnId);
+          if (!last) continue;
+          const nextRows = clientStores.transcript.getStructure()?.rows ?? [];
+          if (nextRows.some((row) => row.id === last.id)) {
+            // The transcript now carries this run's last row, so its turn ids
+            // are final: if the live turn is still missing, a harness failed to
+            // alias its runtime id and the turn rendered twice until this
+            // refresh landed.
+            let liveTurnId: string | undefined = run.currentTurnId;
+            if (!liveTurnId) {
+              for (let i = run.items.length - 1; i >= 0; i -= 1) {
+                const item = run.items[i];
+                if (item.kind === 'assistant' && item.turnId) {
+                  liveTurnId = item.turnId;
+                  break;
+                }
+              }
+            }
+            if (isDevBuild && liveTurnId && !nextRows.some((row) => row.turnId === liveTurnId)) {
+              console.warn(`[turn-identity] ${sessionId} transcript is missing the live turn ${liveTurnId}`);
+            }
+            // Client-only notices have ids the server never writes; fold them
+            // into the window before the run that carries them goes away.
+            keepRunNotices(sessionId, run.items);
+            dispatch({ type: 'drop-run', runId });
+          }
+        }
+      });
+    },
+    [
+      activeSessionRef,
+      clientStores,
+      dispatch,
+      keepRunNotices,
+      recordHiddenTurnEnd,
+      refreshDetail,
+      reloadDetail,
+      sessionsChanged,
+    ],
+  );
+
   const handleServerMessage = useCallback(
     (message: ServerMsg) => {
       // Stream deltas are the only per-token traffic. Fold one frame window
@@ -7545,6 +7683,29 @@ export default function App() {
         return;
       }
       flushBlockDeltas();
+      if (isPageHidden()) {
+        // High-frequency list/activity/tail/subagent signals wait for the
+        // visible catch-up; decisions and run-lifecycle frames still flow.
+        if (message.type === 'sessions_changed' || message.type === 'session_activity') return;
+        if (
+          message.type === 'session_tail_ack' ||
+          message.type === 'session_tail' ||
+          message.type === 'session_tail_skip' ||
+          message.type === 'session_tail_state'
+        ) {
+          return;
+        }
+        if (message.type === 'subagents_changed') {
+          if (message.sessionId === activeSessionRef.current) hiddenSubagentsDirtyRef.current = true;
+          return;
+        }
+        if (message.type === 'subagent_event') {
+          if (!message.sessionId || message.sessionId === activeSessionRef.current) {
+            hiddenSubagentsDirtyRef.current = true;
+          }
+          return;
+        }
+      }
       // In-flight sends belong to one connection: a new hello clears any
       // leftovers without reconciliation, and a matching echo, any status,
       // the turn ending or the run leaving confirm/clear the record.
@@ -7654,7 +7815,8 @@ export default function App() {
             draftRef.current?.runId === draftAtHello.runId &&
             !activeSessionRef.current
           ) {
-            startDraftReconcile(draftAtHello, message.revision, 'hello');
+            if (isPageHidden()) hiddenDraftReconcileRef.current = { draft: draftAtHello, revision: message.revision };
+            else startDraftReconcile(draftAtHello, message.revision, 'hello');
           }
         }
         observeServerHello(message.revision);
@@ -7662,10 +7824,14 @@ export default function App() {
         // Anything that changed while the socket was down (a phone paired,
         // left, or was revoked) is only known now.
         setDevicesRevision((value) => value + 1);
-        void refreshList({ revision: message.revision });
-        // Another window may have edited the prompt library while the socket
-        // was down; the picker must show the current list.
-        void refreshSystemPrompts();
+        if (isPageHidden()) {
+          hiddenHelloFetchRef.current = true;
+        } else {
+          void refreshList({ revision: message.revision });
+          // Another window may have edited the prompt library while the socket
+          // was down; the picker must show the current list.
+          void refreshSystemPrompts();
+        }
         // Reconnected: catch up on what was written while the socket was down
         // instead of reloading a transcript that is almost all unchanged. The
         // catch-up runs in the helloSeq effect below so its goal stamp reads
@@ -7922,11 +8088,13 @@ export default function App() {
       }
       if (message.type === 'turn_end') {
         dispatch({ type: 'event', message });
-        if (message.sessionId && message.sessionId === activeSessionRef.current) {
-          void refreshOutline(message.sessionId);
-        }
-        if (!message.sessionId || message.sessionId === activeSessionRef.current) {
-          setSubagentVersion((value) => value + 1);
+        if (!isPageHidden()) {
+          if (message.sessionId && message.sessionId === activeSessionRef.current) {
+            void refreshOutline(message.sessionId);
+          }
+          if (!message.sessionId || message.sessionId === activeSessionRef.current) {
+            setSubagentVersion((value) => value + 1);
+          }
         }
         if (!message.aborted) {
           const sessionId = message.sessionId ?? undefined;
@@ -7993,57 +8161,20 @@ export default function App() {
             }
           }
         } else if (endedSessionId) {
-          // Consume the marker here: a turn that ends in a background session
-          // is loaded in full when the user switches to it anyway.
-          const answered = message.runId ? answeredQuestionRunsRef.current.delete(message.runId) : false;
-          window.setTimeout(() => {
-            sessionsChanged([endedSessionId]);
-            if (activeSessionRef.current === endedSessionId) {
-              const refresh = answered ? reloadDetail(endedSessionId) : refreshDetail();
-              // Once the transcript carries the run's last row, the run has
-              // nothing left to render; dropping it releases the turn's items
-              // instead of keeping every turn of a long-lived window in memory.
-              void refresh.then((next) => {
-                const runId = message.runId;
-                if (!runId || !next) return;
-                const run = clientStores.runs.getRun(runId);
-                if (!run) return;
-                // A failed turn's reason lives only on the run (`TurnMeta`):
-                // the transcript has no error field. Keep the run; it is
-                // cleared when the next turn ends or the page reconnects.
-                if (run.error) return;
-                // A turn may end on a client-only notice (a codex runtime
-                // row), so the gate is the last row the transcript writes.
-                const last = lastServerRow(run.items, run.currentTurnId);
-                if (!last) return;
-                const nextRows = clientStores.transcript.getStructure()?.rows ?? [];
-                if (nextRows.some((row) => row.id === last.id)) {
-                  // The transcript now carries this run's last row, so its turn
-                  // ids are final: if the live turn is still missing, a harness
-                  // failed to alias its runtime id and the turn rendered twice
-                  // until this refresh landed.
-                  let liveTurnId: string | undefined = run.currentTurnId;
-                  if (!liveTurnId) {
-                    for (let i = run.items.length - 1; i >= 0; i -= 1) {
-                      const item = run.items[i];
-                      if (item.kind === 'assistant' && item.turnId) {
-                        liveTurnId = item.turnId;
-                        break;
-                      }
-                    }
-                  }
-                  if (isDevBuild && liveTurnId && !nextRows.some((row) => row.turnId === liveTurnId)) {
-                    console.warn(`[turn-identity] ${endedSessionId} transcript is missing the live turn ${liveTurnId}`);
-                  }
-                  // Client-only notices have ids the server never writes; fold
-                  // them into the window before the run that carries them goes
-                  // away.
-                  keepRunNotices(endedSessionId, run.items);
-                  dispatch({ type: 'drop-run', runId });
-                }
-              });
-            }
-          }, 550);
+          if (isPageHidden()) {
+            // Keep only bounded bookkeeping; the visible catch-up refreshes the
+            // list once and finishes the active conversation's detail/drop-run.
+            const answered = message.runId ? answeredQuestionRunsRef.current.delete(message.runId) : false;
+            recordHiddenTurnEnd(endedSessionId, [message.runId], answered);
+          } else {
+            // Consume the marker when the turn settles: a turn that ends in a
+            // background session is loaded in full when the user switches to
+            // it anyway.
+            window.setTimeout(() => {
+              const answered = message.runId ? answeredQuestionRunsRef.current.delete(message.runId) : false;
+              finishEndedTurn(endedSessionId, [message.runId], answered);
+            }, 550);
+          }
         }
         const queued = queuedCommandRef.current;
         if (queued) {
@@ -8172,6 +8303,8 @@ export default function App() {
       clearResync,
       requestRunResync,
       settlePlanExit,
+      finishEndedTurn,
+      recordHiddenTurnEnd,
       capabilitiesBackend,
       applyComposerText,
       applyOwnedDraftSnapshot,
@@ -8233,12 +8366,14 @@ export default function App() {
     window.addEventListener('focus', onResume);
     window.addEventListener('online', onResume);
     window.addEventListener('hermit:resume', onResume);
+    window.addEventListener('pageshow', onResume);
     return () => {
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onResume);
       window.removeEventListener('focus', onResume);
       window.removeEventListener('online', onResume);
       window.removeEventListener('hermit:resume', onResume);
+      window.removeEventListener('pageshow', onResume);
     };
   }, [socket.connected, socket.send, tailWatchMembership, tailHelloVersion, buildTailWatch]);
 
@@ -8316,29 +8451,167 @@ export default function App() {
     </>
   );
 
-  // Tell the server which conversation this page is actually reading. The
-  // unread mark is decided server-side, and "connected" is not "looking": a
-  // backgrounded app keeps its socket, so visibility and focus both count.
+  // One catch-up after the page becomes visible again: the list refreshes
+  // once (ETag/304), hidden turn ends and deferred reads settle, and the
+  // active transcript follows the tail watch / run snapshot or one delta.
+  const visibleCatchUp = useCallback(() => {
+    if (isPageHidden() || !socket.connected) return;
+    catchUpNeededRef.current = false;
+    const active = activeSessionRef.current;
+    void refreshList();
+    if (hiddenHelloFetchRef.current) {
+      hiddenHelloFetchRef.current = false;
+      void refreshSystemPrompts();
+    }
+    const pendingDraft = hiddenDraftReconcileRef.current;
+    hiddenDraftReconcileRef.current = null;
+    if (pendingDraft && draftRef.current?.runId === pendingDraft.draft.runId && !activeSessionRef.current) {
+      startDraftReconcile(pendingDraft.draft, pendingDraft.revision, 'hello');
+    }
+    const helloDetail = hiddenHelloDetailRef.current;
+    hiddenHelloDetailRef.current = false;
+    const pendingEnds = [...hiddenTurnEndsRef.current.entries()];
+    hiddenTurnEndsRef.current.clear();
+    let detailHandled = false;
+    let activeEnded = false;
+    for (const [sessionId, entry] of pendingEnds) {
+      let answered = entry.answered;
+      for (const runId of entry.runIds) {
+        if (answeredQuestionRunsRef.current.delete(runId)) answered = true;
+      }
+      if (sessionId !== active) continue;
+      if (transcriptVisibleRef.current) {
+        void refreshOutline(sessionId);
+        finishEndedTurn(sessionId, entry.runIds, answered, { listSignal: false, force: helloDetail });
+        detailHandled = true;
+        activeEnded = true;
+      }
+      hiddenSubagentsDirtyRef.current = true;
+    }
+    const subagentsDirty = hiddenSubagentsDirtyRef.current;
+    hiddenSubagentsDirtyRef.current = false;
+    if (helloDetail && active && transcriptVisibleRef.current) {
+      if (!detailHandled) {
+        void refreshDetail(undefined, true);
+        detailHandled = true;
+      }
+      setSubagentVersion((value) => value + 1);
+    } else if (active && (subagentsDirty || activeEnded)) {
+      setSubagentVersion((value) => value + 1);
+    }
+    if (active && transcriptVisibleRef.current && !detailHandled) {
+      // A confirmed tail is reconfirmed by session_watch and the run snapshot
+      // on viewingChanged; only fall back to the delta read when it is not.
+      if (!(isTailActive() && isTailConfirmed(active))) void refreshDetail();
+    }
+    const pendingRetry = hiddenMissingRetryRef.current;
+    hiddenMissingRetryRef.current = null;
+    if (pendingRetry && activeSessionRef.current === pendingRetry.id) {
+      retryMissingDetail(pendingRetry.id, pendingRetry.live);
+    }
+  }, [
+    finishEndedTurn,
+    isTailActive,
+    isTailConfirmed,
+    refreshDetail,
+    refreshList,
+    refreshOutline,
+    refreshSystemPrompts,
+    retryMissingDetail,
+    socket.connected,
+    startDraftReconcile,
+  ]);
+
+  const scheduleVisibleCatchUp = useCallback(() => {
+    catchUpNeededRef.current = true;
+    if (isPageHidden()) return;
+    if (catchUpTimerRef.current !== null) return;
+    catchUpTimerRef.current = window.setTimeout(() => {
+      catchUpTimerRef.current = null;
+      if (!isPageHidden() && socket.connected) visibleCatchUp();
+    }, 0);
+  }, [socket.connected, visibleCatchUp]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (isPageHidden()) {
+        catchUpNeededRef.current = true;
+        return;
+      }
+      setPageVisibleVersion((value) => value + 1);
+      if (catchUpNeededRef.current) scheduleVisibleCatchUp();
+    };
+    const onPageHide = () => {
+      catchUpNeededRef.current = true;
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (isPageHidden()) return;
+      if (event.persisted) catchUpNeededRef.current = true;
+      setPageVisibleVersion((value) => value + 1);
+      if (catchUpNeededRef.current) scheduleVisibleCatchUp();
+    };
+    const onNativeResume = () => {
+      if (isPageHidden()) {
+        catchUpNeededRef.current = true;
+        return;
+      }
+      setPageVisibleVersion((value) => value + 1);
+      // A native shell foreground event can arrive without a visibility
+      // transition; it still means this page may have missed server frames.
+      scheduleVisibleCatchUp();
+    };
+    if (isPageHidden()) catchUpNeededRef.current = true;
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('hermit:resume', onNativeResume);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+      window.removeEventListener('hermit:resume', onNativeResume);
+      if (catchUpTimerRef.current !== null) {
+        window.clearTimeout(catchUpTimerRef.current);
+        catchUpTimerRef.current = null;
+      }
+    };
+  }, [scheduleVisibleCatchUp]);
+
+  useEffect(() => {
+    if (!socket.connected || isPageHidden()) return;
+    if (catchUpNeededRef.current) scheduleVisibleCatchUp();
+  }, [socket.connected, scheduleVisibleCatchUp]);
+
+  // Tell the server which conversation this page is subscribed to and whether
+  // it is actually being read. With `view_subscription`, a visible unfocused
+  // window keeps its live subscription; focus only gates unread/attention
+  // coverage. Negotiation keeps older servers on the focus-gated report.
   useEffect(() => {
     if (!socket.connected) return;
     const report = () => {
       const visible = document.visibilityState === 'visible';
-      const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+      const focused = visible && (typeof document.hasFocus === 'function' ? document.hasFocus() : true);
+      const capabilities = clientCapabilitiesRef.current;
+      const subscribed = capabilities.includes(VIEW_SUBSCRIPTION_CAPABILITY);
       socket.send({
         type: 'client_state',
         visible,
-        sessionId: transcriptVisible && visible && focused ? activeSessionId : null,
+        ...(subscribed ? { focused } : {}),
+        sessionId: transcriptVisible && visible && (subscribed || focused) ? activeSessionId : null,
         viewingOnly: true,
-        capabilities: clientCapabilitiesRef.current,
+        capabilities,
       });
     };
     const onPageHide = () => {
+      const capabilities = clientCapabilitiesRef.current;
+      const subscribed = capabilities.includes(VIEW_SUBSCRIPTION_CAPABILITY);
       socket.send({
         type: 'client_state',
         visible: false,
+        ...(subscribed ? { focused: false } : {}),
         sessionId: null,
         viewingOnly: true,
-        capabilities: clientCapabilitiesRef.current,
+        capabilities,
       });
     };
     let blurTimer: number | undefined;
@@ -8353,6 +8626,7 @@ export default function App() {
     // A bfcache restore brings the page back without a focus or visibility
     // event on some browsers; report again so the server counts this window.
     window.addEventListener('pageshow', report);
+    window.addEventListener('hermit:resume', report);
     return () => {
       if (blurTimer !== undefined) window.clearTimeout(blurTimer);
       document.removeEventListener('visibilitychange', report);
@@ -8360,6 +8634,7 @@ export default function App() {
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', report);
+      window.removeEventListener('hermit:resume', report);
     };
   }, [socket.connected, socket.send, activeSessionId, transcriptVisible, tailHelloVersion]);
 
