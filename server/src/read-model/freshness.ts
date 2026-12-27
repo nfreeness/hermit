@@ -199,6 +199,65 @@ export function classifyAppend(id: string, file: string, profile: ReadModelProfi
   return scanned.hit ? 'metadata' : 'content';
 }
 
+const TITLE_ONLY_APPEND_MAX_BYTES = 256 * 1024;
+
+/**
+ * Whether the appended bytes `[from, to)` contain at least one row and every
+ * non-empty complete line is a declared title metadata row for this profile.
+ * Anything else (another row type, invalid/partial JSON, a rewind or oversized
+ * range, a packed transcript, or a profile without appended title rows) cannot
+ * be proven metadata-only and returns false.
+ */
+export async function isTitleOnlyAppendRange(
+  file: string,
+  from: number,
+  to: number,
+  profile: ReadModelProfile,
+): Promise<boolean> {
+  if (profile.title.source !== 'appended-line') return false;
+  const declared = profile.title.lineTypes;
+  if (!declared || declared.length === 0) return false;
+  if ((await transcriptFormatAsync(file)) !== 'plain') return false;
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to <= from) return false;
+  if (to - from > TITLE_ONLY_APPEND_MAX_BYTES) return false;
+  const types = new Set(declared);
+  const buffer = Buffer.alloc(to - from);
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(file, 'r');
+  } catch {
+    return false;
+  }
+  try {
+    let filled = 0;
+    while (filled < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, from + filled);
+      if (bytesRead <= 0) return false;
+      filled += bytesRead;
+    }
+  } catch {
+    return false;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  const lines = buffer.toString('utf8').split('\n');
+  let sawRow = false;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let row: unknown;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return false;
+    const type = (row as Record<string, unknown>).type;
+    if (typeof type !== 'string' || !types.has(type)) return false;
+    sawRow = true;
+  }
+  return sawRow;
+}
+
 /**
  * Async variant of `classifyAppend` for watcher callbacks. It shares the same
  * cursor map so sync and async callers see one baseline.

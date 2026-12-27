@@ -104,7 +104,7 @@ import {
   type StoreLoadBatch,
   type StoreWriteBatch,
 } from './store.js';
-import { forgetAppendCursor, noteParsedSize } from './freshness.js';
+import { forgetAppendCursor, isTitleOnlyAppendRange, noteParsedSize } from './freshness.js';
 import {
   classifyProjectPath,
   ensureLayoutReady,
@@ -2151,8 +2151,24 @@ async function indexFile(
   // A metadata-row append changes the file key and tail version without
   // changing the transcript projection; digest/turn-duration updates keep the
   // same key and still notify. Combined with `contentChanged`, this keeps
-  // title-only parses on the empty-ids list signal.
-  const changed = contentChanged || (versionChanged && previous.key === parsedKey);
+  // title-only parses on the empty-ids list signal while any other append —
+  // including on sessions without a tail projection — still names the session.
+  const fileChanged = previous !== undefined && previous.key !== parsedKey;
+  let metadataOnlyAppend = false;
+  if (!contentChanged && fileChanged && previous !== undefined && previous.file === entry.file) {
+    const before = parseFileKey(previous.key);
+    const after = parseFileKey(parsedKey);
+    if (before !== null && after !== null) {
+      metadataOnlyAppend = await isTitleOnlyAppendRange(
+        entry.file,
+        before.size,
+        after.size,
+        readModelProfileFor(entry.backend),
+      );
+    }
+  }
+  const changed =
+    contentChanged || (versionChanged && previous.key === parsedKey) || (fileChanged && !metadataOnlyAppend);
   if (changed) {
     changedIds.add(entry.id);
   } else if (

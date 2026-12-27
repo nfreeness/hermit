@@ -33,6 +33,7 @@ const {
   __setTitleOverrideTtlForTests,
   applySessionTitle,
   attachSessionTitleKey,
+  notifySessionsChanged,
   readModelStatus,
   readModelTail,
   shutdownReadModel,
@@ -139,6 +140,24 @@ function claudeTranscript(id: string, text: string): string {
 
 function appendCustomTitle(file: string, id: string, title: string): void {
   fs.appendFileSync(file, `${JSON.stringify({ type: 'custom-title', customTitle: title, sessionId: id })}\n`);
+}
+
+function appendToolResult(file: string, id: string): void {
+  fs.appendFileSync(
+    file,
+    `${JSON.stringify({
+      type: 'user',
+      sessionId: id,
+      cwd: projectPath,
+      uuid: 'result-1',
+      parentUuid: 'a1',
+      timestamp: '2026-10-31T10:00:06.000Z',
+      message: {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'read ok' }],
+      },
+    })}\n`,
+  );
 }
 
 function codexRollout(id: string, text: string): string {
@@ -452,6 +471,98 @@ test('a matching parse confirms a rename even when stat never binds a write key'
     title: newTitle,
   });
   assert.equal(listSessions().find((row) => row.id === id)?.title, newTitle);
+});
+
+test('a non-tail session broadcasts content ids for an appended tool_result row', async () => {
+  freshFiles();
+  const id = 'claude-no-tail-content';
+  // The oversized first prompt makes the tail projection unavailable, leaving
+  // this session on the legacy detail/delta path.
+  const file = claudeTranscript(id, 'x'.repeat(800_000));
+  const notifications = await start();
+  await waitFor(() => Boolean(getSnapshot().sessions.get(id)));
+  await waitFor(() => getSnapshot().sessions.get(id)?.tail === undefined);
+  assert.equal(readModelTail(id), null);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  notifications.length = 0;
+  const before = getSnapshot().sessions.get(id)!;
+
+  appendToolResult(file, id);
+  notifySessionsChanged([id], { reparse: true });
+  await waitFor(() => getSnapshot().sessions.get(id)?.key !== before.key);
+  await waitFor(() => notifications.some((ids) => ids.includes(id)));
+  assert.equal(
+    notifications.some((ids) => ids.includes(id)),
+    true,
+    'new transcript content must name the session even without a tail projection',
+  );
+});
+
+test('a non-tail session broadcasts only empty ids for a title-only append', async () => {
+  freshFiles();
+  const id = 'claude-no-tail-title';
+  const file = claudeTranscript(id, 'y'.repeat(800_000));
+  const notifications = await start();
+  await waitFor(() => Boolean(getSnapshot().sessions.get(id)));
+  await waitFor(() => getSnapshot().sessions.get(id)?.tail === undefined);
+  assert.equal(readModelTail(id), null);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  notifications.length = 0;
+  const before = getSnapshot().sessions.get(id)!;
+  const title = '无 tail 只改标题';
+  assert.notEqual(before.summary.title, title);
+
+  appendCustomTitle(file, id, title);
+  notifySessionsChanged([id], { reparse: true });
+  await waitFor(() => getSnapshot().sessions.get(id)?.summary.title === title);
+  await waitFor(() => getSnapshot().sessions.get(id)?.key !== before.key);
+  await waitFor(() => notifications.some((ids) => ids.length === 0));
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(
+    notifications.some((ids) => ids.includes(id)),
+    false,
+    'a custom-title row is metadata and must not invalidate content windows',
+  );
+});
+
+test('a tail session broadcasts content ids when a title row arrives with content', async () => {
+  freshFiles();
+  const id = 'claude-mixed-append';
+  const file = claudeTranscript(id, '混合追加');
+  const notifications = await start();
+  await waitFor(() => Boolean(getSnapshot().sessions.get(id)));
+  await waitFor(() => readModelTail(id) !== null);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  notifications.length = 0;
+  const before = getSnapshot().sessions.get(id)!;
+  const title = '混合追加标题';
+
+  fs.appendFileSync(
+    file,
+    `${[
+      {
+        type: 'user',
+        sessionId: id,
+        cwd: projectPath,
+        uuid: 'result-mixed',
+        parentUuid: 'a1',
+        timestamp: '2026-10-31T10:00:06.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'read ok' }] },
+      },
+      { type: 'custom-title', customTitle: title, sessionId: id },
+    ]
+      .map((row) => JSON.stringify(row))
+      .join('\n')}\n`,
+  );
+  notifySessionsChanged([id], { reparse: true });
+  await waitFor(() => getSnapshot().sessions.get(id)?.key !== before.key);
+  await waitFor(() => getSnapshot().sessions.get(id)?.summary.title === title);
+  await waitFor(() => notifications.some((ids) => ids.includes(id)));
+  assert.equal(
+    notifications.some((ids) => ids.includes(id)),
+    true,
+    'content in a mixed append must still name the session',
+  );
 });
 
 test('an ignored old parse keeps the override and dirty state, then TTL expiry falls back to the file', async () => {
