@@ -25,7 +25,13 @@ const {
   touchDevice,
 } = await import('./devices.js');
 
-test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+test.after(async () => {
+  // Device mutations queue best-effort audit lines asynchronously; let the
+  // audit writer finish before removing the temporary state directory.
+  const { flushAudit } = await import('./audit.js');
+  await flushAudit();
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
 
 test('a paired device resolves by its token and never stores the token', async () => {
   const added = await addDevice('iPhone · Safari');
