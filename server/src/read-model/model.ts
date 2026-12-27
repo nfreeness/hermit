@@ -254,6 +254,10 @@ const layoutByScope = new Map<string, LayoutState>();
 const groupStatsByScope = new Map<string, GroupStatsCache>();
 const baseOrderByScope = new Map<string, BaseOrderCache>();
 const pendingLayoutRebuilds = new Map<string, Promise<LayoutState | null>>();
+/** Scope → earliest time a failed rebuild may retry automatically. */
+const layoutRetryAt = new Map<string, number>();
+const LAYOUT_REBUILD_BACKOFF_MIN_MS = 1_000;
+const LAYOUT_REBUILD_BACKOFF_MAX_MS = 60_000;
 let layoutGeneration = 0;
 let layoutRebuildListener: ((scope: string) => void) | null = null;
 let layoutTtlTimer: NodeJS.Timeout | null = null;
@@ -309,6 +313,7 @@ function invalidateLayoutCaches(): void {
   layoutByScope.clear();
   groupStatsByScope.clear();
   pendingLayoutRebuilds.clear();
+  layoutRetryAt.clear();
   clearLayoutTtlTimer();
 }
 
@@ -317,22 +322,59 @@ function clearLayoutTtlTimer(): void {
   layoutTtlTimer = null;
 }
 
+function layoutRebuildBackoffMs(): number {
+  const ttl = Number.isFinite(layoutTtlMs) && layoutTtlMs > 0 ? layoutTtlMs : 0;
+  return Math.min(LAYOUT_REBUILD_BACKOFF_MAX_MS, Math.max(LAYOUT_REBUILD_BACKOFF_MIN_MS, ttl));
+}
+
 function layoutTtlTick(): void {
   layoutTtlTimer = null;
   const now = Date.now();
   for (const [scope, layout] of [...layoutByScope]) {
-    if (now - layout.builtAt >= layoutTtlMs) void scheduleLayoutRebuild(scope);
+    if (pendingLayoutRebuilds.has(scope)) continue;
+    const retryAt = layoutRetryAt.get(scope);
+    if (retryAt !== undefined) {
+      if (now < retryAt) continue;
+      layoutRetryAt.delete(scope);
+      void scheduleLayoutRebuild(scope);
+      continue;
+    }
+    const expired = Number.isFinite(layoutTtlMs) && layoutTtlMs > 0 && now - layout.builtAt >= layoutTtlMs;
+    if (expired) void scheduleLayoutRebuild(scope);
+  }
+  for (const [scope, retryAt] of [...layoutRetryAt]) {
+    if (pendingLayoutRebuilds.has(scope)) continue;
+    if (now < retryAt) continue;
+    layoutRetryAt.delete(scope);
+    void scheduleLayoutRebuild(scope);
   }
   scheduleLayoutTtlTimer();
 }
 
-/** Reset the TTL timer to the earliest cached layout expiry. */
+/**
+ * Reset the TTL timer to the earliest cached layout expiry or failed-rebuild
+ * retry time. Scopes with an in-flight rebuild are skipped; their completion
+ * reschedules the timer. Failed scopes wait out their backoff instead of
+ * spinning on the still-expired previous snapshot.
+ */
 function scheduleLayoutTtlTimer(): void {
   clearLayoutTtlTimer();
-  if (!Number.isFinite(layoutTtlMs) || layoutTtlMs <= 0) return;
   let earliest = Number.POSITIVE_INFINITY;
-  for (const layout of layoutByScope.values()) {
+  const ttlEnabled = Number.isFinite(layoutTtlMs) && layoutTtlMs > 0;
+  for (const [scope, layout] of layoutByScope) {
+    if (pendingLayoutRebuilds.has(scope)) continue;
+    const retryAt = layoutRetryAt.get(scope);
+    if (retryAt !== undefined) {
+      earliest = Math.min(earliest, retryAt);
+      continue;
+    }
+    if (!ttlEnabled) continue;
     earliest = Math.min(earliest, layout.builtAt + layoutTtlMs);
+  }
+  for (const [scope, retryAt] of layoutRetryAt) {
+    if (!layoutByScope.has(scope) && !pendingLayoutRebuilds.has(scope)) {
+      earliest = Math.min(earliest, retryAt);
+    }
   }
   if (!Number.isFinite(earliest)) return;
   const delay = Math.max(0, earliest - Date.now());
@@ -371,6 +413,7 @@ function commitLayout(
   }
   trimLayoutCache();
   if (countBuild) layoutBuilds += 1;
+  layoutRetryAt.delete(scope);
   scheduleLayoutTtlTimer();
 }
 
@@ -695,11 +738,12 @@ function provisionalLayout(
 
 function applyProvisionalConfig(config: AppConfig, signature: string): void {
   const version = getLayoutVersion();
+  layoutRetryAt.clear();
   for (const [scope, cached] of [...layoutByScope]) {
     if (cached.configSignature === signature && !cached.provisional) continue;
     const layout = provisionalLayout(scope, cached, config, version, signature);
     commitLayout(scope, layout, cached, false);
-    void scheduleLayoutRebuild(scope);
+    void scheduleLayoutRebuild(scope, { force: true });
   }
 }
 
@@ -801,9 +845,16 @@ function previousChanged(previous: LayoutState, layout: LayoutState): boolean {
   );
 }
 
-function scheduleLayoutRebuild(scope: string): Promise<LayoutState | null> {
+function scheduleLayoutRebuild(scope: string, options: { force?: boolean } = {}): Promise<LayoutState | null> {
   const existing = pendingLayoutRebuilds.get(scope);
   if (existing) return existing;
+  const retryAt = layoutRetryAt.get(scope);
+  if (options.force) {
+    layoutRetryAt.delete(scope);
+  } else if (retryAt !== undefined) {
+    if (Date.now() < retryAt) return Promise.resolve(layoutByScope.get(scope) ?? null);
+    layoutRetryAt.delete(scope);
+  }
   let promise: Promise<LayoutState | null>;
   let retry = false;
   const generation = layoutGeneration;
@@ -844,40 +895,47 @@ function scheduleLayoutRebuild(scope: string): Promise<LayoutState | null> {
         durationMs: Date.now() - startedAt,
       });
       console.warn('[read-model] 布局重建失败，保留上一份快照', error);
+      layoutRetryAt.set(scope, Date.now() + layoutRebuildBackoffMs());
       return layoutByScope.get(scope) ?? null;
     })
     .finally(() => {
       if (pendingLayoutRebuilds.get(scope) === promise) pendingLayoutRebuilds.delete(scope);
       scheduleLayoutTtlTimer();
-      if (retry && generation === layoutGeneration) void scheduleLayoutRebuild(scope);
+      if (retry && generation === layoutGeneration) void scheduleLayoutRebuild(scope, { force: true });
     });
   pendingLayoutRebuilds.set(scope, promise);
   return promise;
 }
 
-function ensureLayout(scope: string, options: { checkConfig?: boolean; config?: AppConfig } = {}): LayoutState {
+function ensureLayout(
+  scope: string,
+  options: { checkConfig?: boolean; config?: AppConfig; forceRebuild?: boolean } = {},
+): LayoutState {
   syncConfigCommit();
   const now = Date.now();
   if (options.checkConfig) {
     const config = options.config ?? loadConfig();
     const signature = currentConfigSignature(config);
     let cached = layoutByScope.get(scope);
+    let explicitConfigChange = false;
     if (cached && cached.configSignature !== signature) {
       // Explicit config changes apply immediately through the provisional view;
       // canonicalization/worktree work still rebuilds asynchronously.
       const layout = provisionalLayout(scope, cached, config, getLayoutVersion(), signature);
       commitLayout(scope, layout, cached, false);
       cached = layout;
+      explicitConfigChange = true;
     }
     if (cached && !layoutNeedsRebuild(cached, { checkConfig: true, signature }, now)) {
       touchLayout(scope, cached);
       return cached;
     }
+    const force = explicitConfigChange || options.forceRebuild === true;
     if (cached) {
-      void scheduleLayoutRebuild(scope);
+      void scheduleLayoutRebuild(scope, { force });
       return cached;
     }
-    void scheduleLayoutRebuild(scope);
+    void scheduleLayoutRebuild(scope, { force });
     return notReadyLayout(scope, getLayoutVersion(), signature);
   }
   const cached = layoutByScope.get(scope);
@@ -886,12 +944,12 @@ function ensureLayout(scope: string, options: { checkConfig?: boolean; config?: 
     return cached;
   }
   if (cached) {
-    void scheduleLayoutRebuild(scope);
+    void scheduleLayoutRebuild(scope, { force: options.forceRebuild === true });
     return cached;
   }
   const config = loadConfig();
   const signature = currentConfigSignature(config);
-  void scheduleLayoutRebuild(scope);
+  void scheduleLayoutRebuild(scope, { force: options.forceRebuild === true });
   return notReadyLayout(scope, getLayoutVersion(), signature);
 }
 
@@ -945,7 +1003,7 @@ export function classifyProjectPath(rawPath: string, scope = '*'): ProjectPathCl
  * must not expose a provisional or empty authorization set.
  */
 export async function ensureLayoutReady(scope = '*'): Promise<void> {
-  ensureLayout(scope, { checkConfig: true });
+  ensureLayout(scope, { checkConfig: true, forceRebuild: true });
   const pending = pendingLayoutRebuilds.get(scope);
   if (pending) await pending;
 }
