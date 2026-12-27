@@ -30,6 +30,7 @@ test.after(() => {
 });
 
 const file = path.join(sessionsDir, `${process.pid}.json`);
+const fixedMtime = new Date('2026-01-01T00:00:00.000Z');
 function writeRow(sessionId: string): void {
   const now = Date.now();
   fs.writeFileSync(
@@ -46,9 +47,9 @@ function writeRow(sessionId: string): void {
       statusUpdatedAt: now,
     }),
   );
-  // Ensure the rewrite changes the mtime even on coarse filesystem clocks.
-  const future = new Date(now + 5_000);
-  fs.utimesSync(file, future, future);
+  // The replacement row has the same byte length and timestamp as the first;
+  // only its content tells them apart, so a metadata cache must not skip it.
+  fs.utimesSync(file, fixedMtime, fixedMtime);
 }
 
 test('a registry file rewritten for another sessionId is seen by targeted reads and guards', async () => {

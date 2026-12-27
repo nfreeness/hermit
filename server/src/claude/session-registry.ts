@@ -239,59 +239,39 @@ function parseRegistryEntry(raw: string, fallbackMtime: number): RegistryEntry |
   }
 }
 
-interface CachedRegistryFile {
-  mtimeMs: number;
-  size: number;
-  entry: RegistryEntry | null;
-}
-
-const fileCache = new Map<string, CachedRegistryFile>();
-
-function refreshRegistryFileSync(file: string, useCache: boolean): RegistryEntry | null {
+function readRegistryFileSync(file: string): RegistryEntry | null {
   const full = path.join(REGISTRY_DIR, file);
-  let info: Stats | null = null;
+  let info: Stats;
   try {
     info = syncRegistryStat(full);
   } catch {
-    fileCache.delete(file);
     return null;
   }
-  const cached = fileCache.get(file);
-  if (useCache && cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.entry;
   let raw: string;
   try {
     raw = syncRegistryRead(full);
   } catch {
     // A registry file can be mid-write.
-    fileCache.delete(file);
     return null;
   }
-  const entry = parseRegistryEntry(raw, info.mtimeMs);
-  fileCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, entry });
-  return entry;
+  return parseRegistryEntry(raw, info.mtimeMs);
 }
 
-async function refreshRegistryFileAsync(file: string): Promise<RegistryEntry | null> {
+async function readRegistryFileAsync(file: string): Promise<RegistryEntry | null> {
   const full = path.join(REGISTRY_DIR, file);
-  let info: Stats | null = null;
+  let info: Stats;
   try {
     info = await statAsync(full);
   } catch {
-    fileCache.delete(file);
     return null;
   }
-  const cached = fileCache.get(file);
-  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached.entry;
   let raw: string;
   try {
     raw = await readFileAsync(full, 'utf8');
   } catch {
-    fileCache.delete(file);
     return null;
   }
-  const entry = parseRegistryEntry(raw, info.mtimeMs);
-  fileCache.set(file, { mtimeMs: info.mtimeMs, size: info.size, entry });
-  return entry;
+  return parseRegistryEntry(raw, info.mtimeMs);
 }
 
 function listRegistryFilesSync(): { files: string[]; ok: boolean; reason?: string } {
@@ -311,21 +291,18 @@ function readRegistryEntries(): { entries: RegistryEntry[]; ok: boolean; reason?
   if (!listed.ok) return { entries: [], ok: false, reason: listed.reason };
   const entries: RegistryEntry[] = [];
   for (const file of listed.files) {
-    const entry = refreshRegistryFileSync(file, false);
+    const entry = readRegistryFileSync(file);
     if (entry) entries.push(entry);
-  }
-  const current = new Set(listed.files);
-  for (const file of [...fileCache.keys()]) {
-    if (!current.has(file)) fileCache.delete(file);
   }
   return { entries, ok: true };
 }
 
 /**
  * Fresh read limited to one session's registry rows. Every listed file is
- * checked through the mtime/size cache because a row file can be rewritten in
- * place for another sessionId (same `<pid>.json` reused by a new session or a
- * reused pid); only changed files are parsed again.
+ * parsed because a row file can be rewritten in place for another sessionId
+ * (same `<pid>.json` reused by a new session or a reused pid); size and mtime
+ * alone cannot tell a same-size rewrite apart, and a missed row here would let
+ * a write guard skip an external holder.
  */
 function readRegistryEntriesForSessionSync(sessionId: string): {
   entries: RegistryEntry[];
@@ -334,14 +311,10 @@ function readRegistryEntriesForSessionSync(sessionId: string): {
 } {
   const listed = listRegistryFilesSync();
   if (!listed.ok) return { entries: [], ok: false, reason: listed.reason };
-  for (const file of listed.files) refreshRegistryFileSync(file, true);
-  const current = new Set(listed.files);
-  for (const file of [...fileCache.keys()]) {
-    if (!current.has(file)) fileCache.delete(file);
-  }
   const entries: RegistryEntry[] = [];
-  for (const cached of fileCache.values()) {
-    if (cached.entry?.sessionId === sessionId) entries.push(cached.entry);
+  for (const file of listed.files) {
+    const entry = readRegistryFileSync(file);
+    if (entry?.sessionId === sessionId) entries.push(entry);
   }
   return { entries, ok: true };
 }
@@ -357,15 +330,10 @@ async function readRegistryEntriesForSessionAsync(
     if (code === 'ENOENT' || code === 'ENOTDIR') return { entries: [], ok: true };
     return { entries: [], ok: false, reason: error instanceof Error ? error.message : String(error) };
   }
-  await Promise.all(files.map((file) => refreshRegistryFileAsync(file)));
-  const current = new Set(files);
-  for (const file of [...fileCache.keys()]) {
-    if (!current.has(file)) fileCache.delete(file);
-  }
   const entries: RegistryEntry[] = [];
-  for (const cached of fileCache.values()) {
-    if (!cached.entry) continue;
-    if (sessionId === undefined || cached.entry.sessionId === sessionId) entries.push(cached.entry);
+  for (const entry of await Promise.all(files.map((file) => readRegistryFileAsync(file)))) {
+    if (!entry) continue;
+    if (sessionId === undefined || entry.sessionId === sessionId) entries.push(entry);
   }
   return { entries, ok: true };
 }
