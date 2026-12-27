@@ -1102,6 +1102,9 @@ test('a persisted projection that fell behind while stopped is not served first 
 
   startReadModel({ notifySessionsChanged: () => {} });
   await waitFor(() => Boolean(getSnapshot().sessions.get('tail-restart')), 10_000);
+  // Tail reads stay fail-closed while the cold-start layout is pending; wait
+  // for the authoritative layout before testing the restored tail version.
+  await model.ensureLayoutReady();
   const immediate = readModelTail('tail-restart');
   assert.ok(
     immediate === null || immediate.metaVersion !== storedMeta,
@@ -1130,6 +1133,7 @@ test('a persisted projection matching the current file is restored after restart
 
   startReadModel({ notifySessionsChanged: () => {} });
   await waitFor(() => Boolean(getSnapshot().sessions.get('tail-restored')), 10_000);
+  await model.ensureLayoutReady();
   const restored = readModelTail('tail-restored');
   assert.ok(restored);
   assert.equal(restored?.metaVersion, storedMeta);
