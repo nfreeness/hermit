@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { readdirSync, readFileSync, statSync, type Stats } from 'node:fs';
 import { readdir as readdirAsync, readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { createLogger } from '../logging/index.js';
 import { CLAUDE_CONFIG_DIR } from '../config.js';
@@ -551,7 +552,7 @@ export interface BackgroundActionJobResult {
   code?: BackgroundActionFailure;
   /** CLI command actually used for this target; absent when the target is refused before the CLI runs. */
   command?: BackgroundJobCommand;
-  /** CLI exit code; null when the CLI did not report one (timeout, missing cwd or spawn failure). */
+  /** CLI exit code; null when the CLI did not report one (timeout or spawn failure). */
   exitCode?: number | null;
   /** Time spent on the CLI call for this target, in milliseconds. */
   durationMs?: number;
@@ -569,17 +570,18 @@ async function runClaudeCli(
   args: string[],
   options: { cwd?: string | null; configDir: string; timeoutMs: number },
 ): Promise<{ code: number | null; stdout: string; stderr: string; error?: string }> {
+  // A job's cwd can be a worktree that was removed after its branch was
+  // cleaned up. `stop`/`rm` identify the job by id and do not need that
+  // directory, so fall back to home instead of failing without spawning.
   let cwd = options.cwd ?? undefined;
   if (cwd) {
     try {
-      if (!(await statAsync(cwd)).isDirectory()) {
-        return { code: null, stdout: '', stderr: '', error: 'job cwd does not exist' };
-      }
+      if (!(await statAsync(cwd)).isDirectory()) cwd = undefined;
     } catch {
-      return { code: null, stdout: '', stderr: '', error: 'job cwd does not exist' };
+      cwd = undefined;
     }
   }
-  if (!cwd) cwd = undefined;
+  if (!cwd) cwd = homedir();
   return new Promise((resolve) => {
     const env = sanitizeEnv({ ...process.env, CLAUDE_CONFIG_DIR: options.configDir });
     execFile(

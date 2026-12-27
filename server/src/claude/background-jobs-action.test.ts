@@ -500,25 +500,29 @@ test('dirty release output maps to session_background_dirty and beats other fail
   assert.equal(readLog(logFile).length, 4);
 });
 
-test('rc 0 with an unchanged state is a failed action; missing cwd fails without spawning', async () => {
+test('rc 0 with an unchanged state is a failed action; a missing cwd falls back to home', async () => {
   const jobsDir = makeJobsDir('noeffect');
   writeJob(jobsDir, '11111111', { state: 'working', sessionId: 's-noeffect', cwd: path.join(root, 'missing-dir') });
   writeJob(jobsDir, '22222222', { state: 'working', sessionId: 's-noeffect' });
-  const { binary, logFile } = fakeCli(root, jobsDir, { '22222222': { effect: 'none' } });
+  const { binary, logFile } = fakeCli(root, jobsDir, {
+    '11111111': { effect: 'stop' },
+    '22222222': { effect: 'none' },
+  });
   const scan = scanBackgroundJobs(jobsDir);
   assert.ok(scan.ok);
   const missingCwd = scan.jobs.find((job) => job.shortId === '11111111')!;
   const noEffect = scan.jobs.find((job) => job.shortId === '22222222')!;
 
   const missing = await runBackgroundJobAction('stop', [missingCwd], { jobsDir, binary });
-  assert.equal(missing.ok, false);
-  assert.equal(missing.code, 'session_background_action_failed');
-  assert.equal(readLog(logFile).length, 0);
+  assert.equal(missing.ok, true);
+  const log = readLog(logFile);
+  assert.equal(log.length, 1);
+  assert.equal(log[0]?.cwd, os.homedir());
 
   const unchanged = await runBackgroundJobAction('stop', [noEffect], { jobsDir, binary });
   assert.equal(unchanged.ok, false);
   assert.equal(unchanged.results[0]?.ok, false);
-  assert.equal(readLog(logFile).length, 1);
+  assert.equal(readLog(logFile).length, 2);
 });
 
 test('partial success reports per-job results and aggregates failure', async () => {
@@ -665,11 +669,11 @@ test('action results report the executed command, exit code and duration without
   assert.equal(timedOut.results[0]?.exitCode, null);
   durationOf(timedOut.results[0]!);
 
-  // Missing cwd fails before spawning, so there is no exit code either.
+  // Missing cwd falls back to home and still runs the CLI.
   const missingCwd = await runBackgroundJobAction('stop', [target('88888888')], { jobsDir, binary });
   assert.equal(missingCwd.ok, false);
   assert.equal(missingCwd.results[0]?.command, 'stop');
-  assert.equal(missingCwd.results[0]?.exitCode, null);
+  assert.equal(missingCwd.results[0]?.exitCode, 0);
   durationOf(missingCwd.results[0]!);
 
   // A target refused before the CLI runs carries no command facts.
