@@ -9,6 +9,7 @@ import {
   readBackgroundJobsForSessionAsync,
   refreshBackgroundJobs,
   refreshBackgroundJobsAsync,
+  scanBackgroundJobs,
 } from './background-jobs.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-jobs-snapshot-'));
@@ -147,5 +148,42 @@ test('an in-flight display refresh is not reused by targeted fresh reads', async
   } finally {
     __setJobRefreshPublishHookForTests(null);
     release();
+  }
+});
+
+test('missing jobs root reads as no jobs while directory-level failures fail closed', async () => {
+  const sessionId = 'eeeeeeee-5555-4555-8555-555555555555';
+  const missing = path.join(root, 'missing-jobs');
+  assert.deepEqual(refreshBackgroundJobs(sessionId, missing), { ok: true, jobs: [] });
+  assert.deepEqual(await readBackgroundJobsForSessionAsync(sessionId, missing), { ok: true, jobs: [] });
+  assert.deepEqual(scanBackgroundJobs(missing), { ok: true, jobs: [] });
+
+  // A file where the jobs directory is expected (ENOTDIR) must not look empty.
+  const notDir = path.join(root, 'jobs-is-a-file');
+  fs.writeFileSync(notDir, 'x');
+  const syncNotDir = refreshBackgroundJobs(sessionId, notDir);
+  const asyncNotDir = await readBackgroundJobsForSessionAsync(sessionId, notDir);
+  assert.equal(syncNotDir.ok, false);
+  assert.equal(asyncNotDir.ok, false);
+  assert.deepEqual(scanBackgroundJobs(notDir).ok, false);
+});
+
+test('an unreadable jobs directory fails closed for targeted sync and async reads', {
+  skip: typeof process.getuid === 'function' && process.getuid() === 0,
+}, async () => {
+  const sessionId = 'ffffffff-6666-4666-8666-666666666666';
+  const locked = path.join(root, 'locked-jobs');
+  fs.mkdirSync(locked, { recursive: true });
+  fs.chmodSync(locked, 0o000);
+  try {
+    const syncResult = refreshBackgroundJobs(sessionId, locked);
+    const asyncResult = await readBackgroundJobsForSessionAsync(sessionId, locked);
+    assert.equal(syncResult.ok, false);
+    assert.equal(asyncResult.ok, false);
+    assert.equal(syncResult.ok === false && syncResult.reason, 'EACCES');
+    assert.equal(asyncResult.ok === false && asyncResult.reason, 'EACCES');
+    assert.equal(scanBackgroundJobs(locked).ok, false);
+  } finally {
+    fs.chmodSync(locked, 0o700);
   }
 });
