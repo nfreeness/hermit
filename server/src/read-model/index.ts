@@ -138,6 +138,21 @@ async function scanTranscriptsAsync(): Promise<TranscriptScanTaskResult> {
   return runReadModelTaskInPool<TranscriptScanTaskResult>('scan-transcripts', {}, 'foreground');
 }
 
+function scanFailureReason(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return typeof code === 'string' && code ? code : 'scan failed';
+}
+
+function logReadModelLoadFailure(phase: string, error: unknown, startedAt: number): void {
+  logger.warn('read_model_load_failed', {
+    phase,
+    scope: 'transcripts',
+    result: 'failed',
+    reason: scanFailureReason(error),
+    durationMs: Date.now() - startedAt,
+  });
+}
+
 function scanViewFromResult(result: TranscriptScanTaskResult): {
   files: TranscriptScanTaskResult['files'];
   unreadableDirs: Set<string>;
@@ -2236,6 +2251,7 @@ function schedulePass1(): Promise<void> {
 }
 
 async function runPass1(): Promise<void> {
+  const startedAt = Date.now();
   building = true;
   // A full pass re-parses every session; worktree relationships may have
   // changed while the previous projection was live.
@@ -2319,6 +2335,7 @@ async function runPass1(): Promise<void> {
     schedulePersist();
     await startTextPass();
   } catch (error) {
+    logReadModelLoadFailure('pass1', error, startedAt);
     console.warn('[read-model] 摘要索引失败', error);
   } finally {
     ready = true;
@@ -2626,11 +2643,18 @@ async function installLegacyPersisted(): Promise<void> {
   // linear instead of running a full corpus walk per stale row.
   let repaired = false;
   const layoutReady = ensureLayoutReady();
-  {
-    const result = await scanTranscriptsAsync();
-    await layoutReady;
-    applyTranscriptScan({ source: 'write-through', result, reason: 'legacy-load', silent: true });
-    const scan = scanViewFromResult(result);
+  const loadStartedAt = Date.now();
+  let scanResult: TranscriptScanTaskResult | null = null;
+  try {
+    scanResult = await scanTranscriptsAsync();
+  } catch (error) {
+    logReadModelLoadFailure('legacy-load', error, loadStartedAt);
+    console.warn('[read-model] 旧 JSON 投影加载扫描失败，保留已加载投影并等待重试', error);
+  }
+  await layoutReady.catch(() => undefined);
+  if (scanResult) {
+    applyTranscriptScan({ source: 'write-through', result: scanResult, reason: 'legacy-load', silent: true });
+    const scan = scanViewFromResult(scanResult);
     noteScan(scan);
     const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
     for (const [id, session] of loadedSessions) {
@@ -2724,39 +2748,48 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
   // and repoint the ones that still exist under another cwd, before serving
   // them: a stale `file` makes every detail read fail.
   const layoutReady = ensureLayoutReady();
-  const result = await scanTranscriptsAsync();
-  await layoutReady;
-  applyTranscriptScan({ source: 'write-through', result, reason: 'finalize-load', silent: true });
-  const scan = scanViewFromResult(result);
-  noteScan(scan);
-  const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
+  const loadStartedAt = Date.now();
+  let result: TranscriptScanTaskResult | null = null;
+  try {
+    result = await scanTranscriptsAsync();
+  } catch (error) {
+    logReadModelLoadFailure('finalize-load', error, loadStartedAt);
+    console.warn('[read-model] 加载后扫描失败，保留已加载投影并等待重试', error);
+  }
+  await layoutReady.catch(() => undefined);
   let processed = 0;
-  for (const id of [...loadedSessions.keys()]) {
-    if (bootCanceled) return;
-    const session = loadedSessions.get(id);
-    if (!session) continue;
-    if (!(await pathExistsAsync(session.file))) {
-      if (!scan.readableBackends.has(session.backend)) continue;
-      if (inUnreadableDir(session.file, scan.unreadableDirs)) continue;
-      const entry = byId.get(id);
-      if (entry) {
-        if (session.file !== entry.file) {
-          session.file = entry.file;
+  if (result) {
+    applyTranscriptScan({ source: 'write-through', result, reason: 'finalize-load', silent: true });
+    const scan = scanViewFromResult(result);
+    noteScan(scan);
+    const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
+    for (const id of [...loadedSessions.keys()]) {
+      if (bootCanceled) return;
+      const session = loadedSessions.get(id);
+      if (!session) continue;
+      if (!(await pathExistsAsync(session.file))) {
+        if (!scan.readableBackends.has(session.backend)) continue;
+        if (inUnreadableDir(session.file, scan.unreadableDirs)) continue;
+        const entry = byId.get(id);
+        if (entry) {
+          if (session.file !== entry.file) {
+            session.file = entry.file;
+            markSessionDirty(id);
+          }
+        } else {
+          loadedSessions.delete(id);
           markSessionDirty(id);
         }
-      } else {
-        loadedSessions.delete(id);
-        markSessionDirty(id);
       }
-    }
-    if (!session.fileIdentity) {
-      const meta = captureFileMeta(session.file, id);
-      if (meta) assignFileMeta(session, meta);
-    }
-    processed += 1;
-    if (processed % 64 === 0) {
-      await yieldToLoop();
-      if (bootCanceled) return;
+      if (!session.fileIdentity) {
+        const meta = captureFileMeta(session.file, id);
+        if (meta) assignFileMeta(session, meta);
+      }
+      processed += 1;
+      if (processed % 64 === 0) {
+        await yieldToLoop();
+        if (bootCanceled) return;
+      }
     }
   }
   for (const [id, record] of loaded.ignored) {
@@ -3013,6 +3046,7 @@ function startSqliteBoot(): void {
   loading = true;
   bootCanceled = false;
   storeWriteFailures = 0;
+  const bootStartedAt = Date.now();
   const client = new ReadModelStoreClient({
     dbFile: READ_MODEL_DB_FILE,
     legacyFile: READ_MODEL_LEGACY_FILE,
@@ -3030,16 +3064,33 @@ function startSqliteBoot(): void {
       loading = false;
       resetLoadedProjectionState();
       await fallbackToLegacyJson('boot-failed', error);
-      await installLegacyPersisted();
+      try {
+        await installLegacyPersisted();
+      } catch (fallbackError) {
+        logReadModelLoadFailure('legacy-fallback', fallbackError, bootStartedAt);
+        console.warn('[read-model] 旧 JSON 投影回退加载失败，继续启动并等待重试', fallbackError);
+      }
       if (bootCanceled || !started) return;
       building = true;
       void schedulePass1();
     }
   })();
   loadingBoot = boot;
-  void boot.finally(() => {
-    if (loadingBoot === boot) loadingBoot = null;
-  });
+  void boot
+    .finally(() => {
+      if (loadingBoot === boot) loadingBoot = null;
+    })
+    .catch((error: unknown) => {
+      logReadModelLoadFailure('boot', error, bootStartedAt);
+      console.warn('[read-model] 启动加载异常，继续启动并等待重试', error);
+      if (bootCanceled || !started) {
+        loading = false;
+        return;
+      }
+      loading = false;
+      building = true;
+      void schedulePass1();
+    });
 }
 
 /**
@@ -3091,12 +3142,24 @@ export function startReadModel(options: {
   reconcileTimer = setInterval(reconcileTick, RECONCILE_MS);
   reconcileTimer.unref?.();
   if (forcedJsonStore) {
+    const startedAt = Date.now();
     void (async () => {
-      await installLegacyPersisted();
+      try {
+        await installLegacyPersisted();
+      } catch (error) {
+        logReadModelLoadFailure('legacy-load', error, startedAt);
+        console.warn('[read-model] 旧 JSON 投影加载失败，继续启动并等待重试', error);
+      }
       if (bootCanceled || !started) return;
       building = true;
       void schedulePass1();
-    })();
+    })().catch((error: unknown) => {
+      logReadModelLoadFailure('legacy-load', error, startedAt);
+      console.warn('[read-model] 旧 JSON 投影启动失败，继续启动并等待重试', error);
+      if (bootCanceled || !started) return;
+      building = true;
+      void schedulePass1();
+    });
     return;
   }
   startSqliteBoot();
