@@ -10,6 +10,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { CostPricingInfo, CostPricingOverride, CostProviderRoute } from '@hermit/protocol';
 import { STATE_DIR, writeJsonAtomic } from '../../config.js';
@@ -473,8 +474,32 @@ export function reloadPricingIfChanged(): boolean {
 }
 
 const PRICING_WATCH_DEBOUNCE_MS = 100;
+/**
+ * `fs.watch` can delay or drop an event (heavy load, network mount, editor
+ * save). The cheap async mtime probe is a fallback so an external edit is
+ * still noticed without waiting forever.
+ */
+const PRICING_POLL_MS = 1_000;
 let pricingWatcher: FSWatcher | null = null;
 let pricingWatchTimer: NodeJS.Timeout | null = null;
+let pricingPollTimer: NodeJS.Timeout | null = null;
+let pricingPollRunning = false;
+
+async function pollPricingChange(onChanged: () => void): Promise<void> {
+  if (pricingPollRunning) return;
+  pricingPollRunning = true;
+  try {
+    let mtime = 0;
+    try {
+      mtime = (await statAsync(PRICING_FILE)).mtimeMs;
+    } catch {
+      mtime = 0;
+    }
+    if (pricingPollTimer && mtime !== loadedMtimeMs && reloadPricingIfChanged()) onChanged();
+  } finally {
+    pricingPollRunning = false;
+  }
+}
 
 /**
  * Watch `pricing.json` outside the request path. The summary request reads
@@ -483,26 +508,33 @@ let pricingWatchTimer: NodeJS.Timeout | null = null;
  * moves to the new fingerprint.
  */
 export function startPricingWatch(onChanged: () => void): void {
-  if (pricingWatcher) return;
-  try {
-    const file = path.basename(PRICING_FILE);
-    const watcher = watch(path.dirname(PRICING_FILE), { persistent: false }, (_event, filename) => {
-      if (filename && filename.toString() !== file) return;
-      if (pricingWatchTimer) clearTimeout(pricingWatchTimer);
-      pricingWatchTimer = setTimeout(() => {
-        pricingWatchTimer = null;
-        if (reloadPricingIfChanged()) onChanged();
-      }, PRICING_WATCH_DEBOUNCE_MS);
-      pricingWatchTimer.unref?.();
-    });
-    watcher.on('error', () => {
-      watcher.close();
-      if (pricingWatcher === watcher) pricingWatcher = null;
-    });
-    watcher.unref?.();
-    pricingWatcher = watcher;
-  } catch {
-    pricingWatcher = null;
+  if (!pricingWatcher) {
+    try {
+      const file = path.basename(PRICING_FILE);
+      const watcher = watch(path.dirname(PRICING_FILE), { persistent: false }, (_event, filename) => {
+        if (filename && filename.toString() !== file) return;
+        if (pricingWatchTimer) clearTimeout(pricingWatchTimer);
+        pricingWatchTimer = setTimeout(() => {
+          pricingWatchTimer = null;
+          if (reloadPricingIfChanged()) onChanged();
+        }, PRICING_WATCH_DEBOUNCE_MS);
+        pricingWatchTimer.unref?.();
+      });
+      watcher.on('error', () => {
+        watcher.close();
+        if (pricingWatcher === watcher) pricingWatcher = null;
+      });
+      watcher.unref?.();
+      pricingWatcher = watcher;
+    } catch {
+      pricingWatcher = null;
+    }
+  }
+  if (!pricingPollTimer) {
+    pricingPollTimer = setInterval(() => {
+      void pollPricingChange(onChanged);
+    }, PRICING_POLL_MS);
+    pricingPollTimer.unref?.();
   }
 }
 
@@ -510,6 +542,8 @@ export function startPricingWatch(onChanged: () => void): void {
 export function stopPricingWatch(): void {
   if (pricingWatchTimer) clearTimeout(pricingWatchTimer);
   pricingWatchTimer = null;
+  if (pricingPollTimer) clearInterval(pricingPollTimer);
+  pricingPollTimer = null;
   pricingWatcher?.close();
   pricingWatcher = null;
 }
