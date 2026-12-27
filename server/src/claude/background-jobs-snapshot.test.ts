@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  __setJobRefreshPublishHookForTests,
   getBackgroundJobsSnapshot,
   readBackgroundJobsForSessionAsync,
   refreshBackgroundJobs,
@@ -101,4 +102,50 @@ test('targeted fresh reads see an external job created or changed at the guard i
   assert.ok(afterChange.ok);
   assert.equal(afterChange.jobs[0]?.phase, 'finished');
   assert.equal(afterChange.jobs[0]?.action, 'release');
+});
+
+test('an in-flight display refresh is not reused by targeted fresh reads', async () => {
+  const jobsDir = path.join(root, 'in-flight');
+  const sessionId = 'dddddddd-4444-4444-8444-444444444444';
+  writeJob(jobsDir, 'dddddddd', { state: 'working', sessionId });
+  await refreshBackgroundJobsAsync(jobsDir, 'poll');
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered!: () => void;
+  const reached = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  __setJobRefreshPublishHookForTests(async () => {
+    entered();
+    await gate;
+  });
+  try {
+    // The display refresh has computed its (old) snapshot but has not published.
+    const inFlight = refreshBackgroundJobsAsync(jobsDir, 'poll');
+    await reached;
+    writeJob(jobsDir, 'dddddddd', { state: 'stopped', sessionId });
+
+    const targetedSync = refreshBackgroundJobs(sessionId, jobsDir);
+    assert.ok(targetedSync.ok);
+    assert.equal(targetedSync.jobs[0]?.stateClass, 'stopped');
+    assert.equal(targetedSync.jobs[0]?.phase, null);
+    const targetedAsync = await readBackgroundJobsForSessionAsync(sessionId, jobsDir);
+    assert.ok(targetedAsync.ok);
+    assert.equal(targetedAsync.jobs[0]?.stateClass, 'stopped');
+
+    // A concurrent display refresh joins the same single-flight promise.
+    const joined = refreshBackgroundJobsAsync(jobsDir, 'poll');
+    assert.equal(joined, inFlight);
+    release();
+    const stale = await inFlight;
+    assert.ok(stale.ok);
+    assert.equal(stale.jobs[0]?.stateClass, 'working');
+    await joined;
+  } finally {
+    __setJobRefreshPublishHookForTests(null);
+    release();
+  }
 });

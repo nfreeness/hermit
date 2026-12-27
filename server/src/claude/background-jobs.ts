@@ -280,6 +280,12 @@ interface AsyncJobCacheEntry {
 
 const asyncJobCache = new Map<string, AsyncJobCacheEntry>();
 const asyncRefreshInFlight = new Map<string, Promise<BackgroundJobScan>>();
+let refreshPublishHookForTests: (() => Promise<void> | void) | null = null;
+
+/** Test seam: hold a completed display scan before it publishes its snapshot. */
+export function __setJobRefreshPublishHookForTests(hook: (() => Promise<void> | void) | null): void {
+  refreshPublishHookForTests = hook;
+}
 
 /** Latest published jobs snapshot; display/read paths only read this memory value. */
 export function getBackgroundJobsSnapshot(): BackgroundJobScan {
@@ -397,6 +403,7 @@ export function refreshBackgroundJobsAsync(
     }
     jobs.sort((a, b) => a.shortId.localeCompare(b.shortId));
     const result: BackgroundJobScan = { ok: true, jobs };
+    await refreshPublishHookForTests?.();
     publishJobsSnapshot(result, source, jobsDir);
     return result;
   })().finally(() => {
