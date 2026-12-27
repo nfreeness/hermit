@@ -243,7 +243,9 @@ jobs:
         )
       }}
     runs-on: [self-hosted, macOS]
-    timeout-minutes: 30
+    # 交互门禁忙机配对硬超时 18 分钟（K=6 共 12 trial，实测约 13–15 分钟），
+    # 加前后性能步骤需超过原 30 分钟；其余作业与远程 CI 不变。
+    timeout-minutes: 35
     env:
       # Trusted rules base: PRs compare against their base commit; schedule /
       # manual runs compare against main.
@@ -330,9 +332,10 @@ jobs:
       - name: 同步调用守卫基线只收紧校验
         run: pnpm -C server exec tsx ../scripts/check-interactivity-baseline.mjs --base "$PERF_GATE_BASE_REF"
 
-      # 交互延迟门禁：预算、冻结协议与判定逻辑来自受信任基线（PERF_GATE_BASE_REF），
-      # 被评判分支只能收紧互动阈值；墙钟类绝对阈值超标时脚本内整段重跑一次并保留
-      # 首次报告（-attempt1.json），零容忍计数与采集/结构错误不重试。
+      # 交互延迟门禁：预算、冻结协议、判定逻辑与配对统计来自受信任基线（PERF_GATE_BASE_REF），
+      # 被评判分支只能收紧互动阈值；仅墙钟类绝对阈值超标时做同机同轮配对（base 与候选各 6 个
+      # trial，18 分钟硬超时），由配对统计做墙钟指标最终判定（同轮绝对 SLO 仅诊断，探针 WS
+      # 按服务端心跳协议保活），零容忍计数与采集/结构/校验错误不触发配对、直接阻断。
       - name: 交互延迟与回填预算（CI）
         if: ${{ github.event_name != 'schedule' }}
         run: pnpm -C server exec tsx ../scripts/perf-interactivity.mjs --mode ci --check --trusted-base "$PERF_GATE_BASE_REF" --out tmp/perf-interactivity-ci.json
@@ -363,9 +366,7 @@ jobs:
             tmp/perf-multi-window-ci.json
             tmp/perf-multi-window-nightly.json
             tmp/perf-interactivity-ci.json
-            tmp/perf-interactivity-ci-attempt1.json
             tmp/perf-interactivity-nightly.json
-            tmp/perf-interactivity-nightly-attempt1.json
             tmp/perf-soak-smoke.json
           if-no-files-found: ignore
           retention-days: 14

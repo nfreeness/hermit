@@ -1,5 +1,7 @@
 export const TRUSTED_PROTOCOL_PATH: string;
 export const TRUSTED_CHECKER_PATH: string;
+export const TRUSTED_PAIRING_PATH: string;
+export const TRUSTED_BASE_HELPER_PATH: string;
 export const TRUSTED_BUDGETS_PATH: string;
 export const TRUSTED_NODE_VERSION_PATH: string;
 export const TRUSTED_HARNESS_PATHS: Readonly<{
@@ -70,6 +72,13 @@ export interface TrustedPerfRules {
     checkPerfBudgets: (kind: string, report: unknown, budgets: unknown, mode?: string) => unknown;
   };
   budgetsFile?: string;
+  baseBudgetsFile?: string;
+  baseNodeVersionFile?: string;
+  baseEnvironment?: { node?: string; platform?: string } | null;
+  pairingApi?: typeof import('./perf-interactivity-pairing.mjs');
+  baseHelper?: typeof import('./perf-interactivity-base.mjs');
+  pairingFile?: string;
+  baseHelperFile?: string;
   harness?: TrustedPerfHarness;
   nodeVersionFile?: string;
   ruleChange?: boolean;

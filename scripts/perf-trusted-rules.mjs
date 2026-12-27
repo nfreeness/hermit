@@ -22,6 +22,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const TRUSTED_PROTOCOL_PATH = 'scripts/perf-workload-protocol.mjs';
 export const TRUSTED_CHECKER_PATH = 'scripts/perf-budget.mjs';
+export const TRUSTED_PAIRING_PATH = 'scripts/perf-interactivity-pairing.mjs';
+export const TRUSTED_BASE_HELPER_PATH = 'scripts/perf-interactivity-base.mjs';
 export const TRUSTED_BUDGETS_PATH = 'tests/perf/perf-budgets.json';
 export const TRUSTED_NODE_VERSION_PATH = '.node-version';
 
@@ -41,13 +43,15 @@ export const TRUSTED_HARNESS_PATHS = Object.freeze({
 /** Gate scripts whose content must match the trusted base for a product PR. */
 export const TRUSTED_GATE_PATHS = Object.freeze([
   'scripts/perf-interactivity.mjs',
-  'scripts/perf-interactivity-retry.mjs',
   'scripts/perf-trusted-rules.mjs',
   'scripts/perf-sandbox.mjs',
+  'scripts/perf-ws-probe.mjs',
   'scripts/perf-node-version.mjs',
   'scripts/check-interactivity-baseline.mjs',
   TRUSTED_PROTOCOL_PATH,
   TRUSTED_CHECKER_PATH,
+  TRUSTED_PAIRING_PATH,
+  TRUSTED_BASE_HELPER_PATH,
 ]);
 
 /** Files a rule-change PR may touch without tripping the trusted script check. */
@@ -207,11 +211,13 @@ export async function loadTrustedPerfRules({ repoRoot, baseRef }) {
   let baseBudgetsText;
   let baseProtocolText;
   let baseCheckerText;
+  let baseNodeVersionText;
   const baseHarnessTexts = {};
   try {
     baseBudgetsText = gitShow(repoRoot, baseCommit, TRUSTED_BUDGETS_PATH);
     baseProtocolText = gitShow(repoRoot, baseCommit, TRUSTED_PROTOCOL_PATH);
     baseCheckerText = gitShow(repoRoot, baseCommit, TRUSTED_CHECKER_PATH);
+    baseNodeVersionText = gitShow(repoRoot, baseCommit, TRUSTED_NODE_VERSION_PATH);
     for (const [key, file] of Object.entries(TRUSTED_HARNESS_PATHS)) {
       baseHarnessTexts[key] = gitShow(repoRoot, baseCommit, file);
     }
@@ -279,10 +285,37 @@ export async function loadTrustedPerfRules({ repoRoot, baseRef }) {
 
   if (failures.length > 0) return { ok: false, failures, cleanup };
 
+  // Pairing statistics and base checkout helpers are trusted gate modules.
+  // After this lands in base, base copies always win. Before the first merge
+  // (base lacks them) only a rule-change change set may bootstrap from the
+  // candidate copies; a product change keeps them missing and fails closed.
+  const pairingModuleTexts = {};
+  for (const file of [TRUSTED_PAIRING_PATH, TRUSTED_BASE_HELPER_PATH]) {
+    const baseFile = gitTryShow(repoRoot, baseCommit, file);
+    if (baseFile.exists) {
+      pairingModuleTexts[file] = baseFile.text;
+      continue;
+    }
+    const candidatePath = path.join(repoRoot, file);
+    if (!ruleChange || !existsSync(candidatePath)) {
+      cleanup();
+      return {
+        ok: false,
+        failures: [`trusted module ${file} is missing from base and the change set is not an allowed rule change`],
+        cleanup,
+      };
+    }
+    pairingModuleTexts[file] = readFileSync(candidatePath, 'utf8');
+  }
+
   tempDir = mkdtempSync(path.join(allowedTmp, 'hermit-perf-trusted-'));
   const protocolFile = path.join(tempDir, 'perf-workload-protocol.mjs');
   const checkerFile = path.join(tempDir, 'perf-budget.mjs');
+  const pairingFile = path.join(tempDir, 'perf-interactivity-pairing.mjs');
+  const baseHelperFile = path.join(tempDir, 'perf-interactivity-base.mjs');
   const budgetsFile = path.join(tempDir, 'perf-budgets.json');
+  const baseBudgetsFile = path.join(tempDir, 'base-perf-budgets.json');
+  const baseNodeVersionFile = path.join(tempDir, 'base-node-version');
   const harness = {
     fixtureFile: path.join(tempDir, 'fixture.ts'),
     corpusFile: path.join(tempDir, 'corpus.ts'),
@@ -291,7 +324,11 @@ export async function loadTrustedPerfRules({ repoRoot, baseRef }) {
   };
   writeFileSync(protocolFile, baseProtocolText);
   writeFileSync(checkerFile, baseCheckerText);
+  writeFileSync(pairingFile, pairingModuleTexts[TRUSTED_PAIRING_PATH]);
+  writeFileSync(baseHelperFile, pairingModuleTexts[TRUSTED_BASE_HELPER_PATH]);
   writeFileSync(budgetsFile, `${JSON.stringify(candidateBudgets, null, 2)}\n`);
+  writeFileSync(baseBudgetsFile, baseBudgetsText);
+  writeFileSync(baseNodeVersionFile, baseNodeVersionText);
   writeFileSync(harness.fixtureFile, baseHarnessTexts.fixture);
   writeFileSync(harness.corpusFile, baseHarnessTexts.corpus);
   writeFileSync(harness.codexCorpusFile, baseHarnessTexts.codexCorpus);
@@ -299,9 +336,15 @@ export async function loadTrustedPerfRules({ repoRoot, baseRef }) {
 
   let protocol;
   let budgetApi;
+  let pairingApi;
+  let baseHelper;
   try {
-    protocol = await import(pathToFileURL(protocolFile).href);
-    budgetApi = await import(pathToFileURL(checkerFile).href);
+    [protocol, budgetApi, pairingApi, baseHelper] = await Promise.all([
+      import(pathToFileURL(protocolFile).href),
+      import(pathToFileURL(checkerFile).href),
+      import(pathToFileURL(pairingFile).href),
+      import(pathToFileURL(baseHelperFile).href),
+    ]);
   } catch (error) {
     cleanup();
     return {
@@ -312,13 +355,36 @@ export async function loadTrustedPerfRules({ repoRoot, baseRef }) {
       cleanup,
     };
   }
+  const pairingFunctions = [
+    'buildPairingOrder',
+    'evaluatePairingTrigger',
+    'validatePairTrials',
+    'validatePairScenario',
+    'validatePairEnvironment',
+    'validatePairProvenance',
+    'maxTrialMetrics',
+    'evaluateAbsoluteSlo',
+    'computePairingDecision',
+  ];
+  const baseHelperFunctions = [
+    'createBaseCheckoutDir',
+    'extractBaseCheckout',
+    'installBaseDependencies',
+    'verifyBaseWorkspaceResolution',
+    'cleanupBaseCheckout',
+  ];
   if (
     typeof budgetApi.validateInteractivityReport !== 'function' ||
     typeof budgetApi.checkPerfBudgets !== 'function' ||
     !protocol.INTERACTIVITY_SCENARIO ||
     typeof protocol.INTERACTIVITY_TRIALS !== 'number' ||
     !Array.isArray(protocol.INTERACTIVITY_REQUIRED_METRICS) ||
-    typeof protocol.aggregateTrialMetrics !== 'function'
+    typeof protocol.aggregateTrialMetrics !== 'function' ||
+    typeof pairingApi.PAIRING_PAIRS !== 'number' ||
+    typeof pairingApi.PAIRING_TIMEOUT_MS !== 'number' ||
+    !Array.isArray(pairingApi.PAIRING_DEFERRABLE_METRICS) ||
+    pairingFunctions.some((name) => typeof pairingApi[name] !== 'function') ||
+    baseHelperFunctions.some((name) => typeof baseHelper[name] !== 'function')
   ) {
     cleanup();
     return { ok: false, failures: [`trusted rules from ${baseRef} are incomplete`], cleanup };
@@ -331,9 +397,16 @@ export async function loadTrustedPerfRules({ repoRoot, baseRef }) {
     baseCommit,
     budgets: candidateBudgets,
     baseBudgets,
+    baseEnvironment: baseBudgets?.environment ?? null,
     protocol,
     budgetApi,
+    pairingApi,
+    baseHelper,
     budgetsFile,
+    baseBudgetsFile,
+    baseNodeVersionFile,
+    pairingFile,
+    baseHelperFile,
     harness,
     nodeVersionFile: path.join(repoRoot, TRUSTED_NODE_VERSION_PATH),
     ruleChange,

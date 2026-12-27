@@ -66,7 +66,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 ## 3. 测试
 
-CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。PR 的 `e2e` job 只跑功能 e2e；全部性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑（同仓库 PR/分支门禁 `run_perf` 时用 CI 档，每日定时用 nightly 档，fork PR 不触发），失败直接阻断（交互延迟门禁仅墙钟绝对阈值超限时整段重跑一次，见 [PERF.md §3](PERF.md#3-分项账本与预算)；零容忍计数与采集/结构/校验错误不重试）；每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时、手动或同一仓库 PR 打 `perf:desktop` 标签时在自托管 macOS runner 上运行。
+CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。PR 的 `e2e` job 只跑功能 e2e；全部性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑（同仓库 PR/分支门禁 `run_perf` 时用 CI 档，每日定时用 nightly 档，fork PR 不触发），失败直接阻断（交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定：受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)；零容忍计数与采集/结构/校验错误不触发配对、直接阻断）；每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时、手动或同一仓库 PR 打 `perf:desktop` 标签时在自托管 macOS runner 上运行。
 
 ```bash
 pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）
@@ -115,7 +115,7 @@ pnpm merge:local
 - 改 `web/**`、`packages/protocol/**` 或运行时/根配置：加 i18n catalog 校验、web 构建、发布构建剥离检查、性能门禁与分片全量 e2e（与 CI 同档：首次失败重试一次并由 flaky reporter 点名；多片并行失败后，在所有分片结束后把失败用例逐片串行复跑确认，串行仍失败才阻塞）
 - 根配置、锁文件、CI、scripts、认不出的路径：全量
 
-默认全量，只有能明确归类的改动才缩小范围；`--force` 只给远端 dispatch 调试用。性能门禁以本地 main 为基准（`PERF_GATE_BASE_REF=main`），排在分片 e2e 之前串行执行，避免 Chromium 余热影响采样。全绿后才 ff 合并进本地 main，不推送远端。耗时随改动范围和本机负载：文档几秒；只改 server 约 5–7 分钟（主要是类型/测试与性能门禁）；改 web 约 15 分钟起（含构建、性能门禁和分片 e2e；空闲机器上 e2e 约 4–5 分钟，本机并发重负载时整体可到 20 分钟以上）。本地门禁与性能门禁共用本机资源：运行期间不要同时跑其他 e2e、构建或测试；机器负载高时性能和时序用例会波动，先等重负载结束再重跑。`--dry-run` 只打印将执行的检查与写操作。合并前会检查线性历史与提交信息格式，不符合直接拒绝。
+默认全量，只有能明确归类的改动才缩小范围；`--force` 只给远端 dispatch 调试用。性能门禁以本地 main 为基准（`PERF_GATE_BASE_REF=main`），排在分片 e2e 之前串行执行，避免 Chromium 余热影响采样。全绿后才 ff 合并进本地 main，不推送远端。耗时随改动范围和本机负载：文档几秒；只改 server 约 5–7 分钟（主要是类型/测试与性能门禁）；改 web 约 15 分钟起（含构建、性能门禁和分片 e2e；空闲机器上 e2e 约 4–5 分钟，本机并发重负载时整体可到 20 分钟以上）。本地门禁与性能门禁共用本机资源：运行期间不要同时跑其他 e2e、构建或测试；机器负载高时性能和时序用例会波动，先等重负载结束再重跑；交互延迟门禁仅在墙钟绝对阈值超限时进入同机配对（受信任 base 与候选各 6 个 trial，硬超时 18 分钟），其余时间按常规 3 trial 判定。`--dry-run` 只打印将执行的检查与写操作。合并前会检查线性历史与提交信息格式，不符合直接拒绝。
 
 同步远端或发版走远端门禁：
 

@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { decideInteractivityRetry, firstAttemptReportPath } from '../../scripts/perf-interactivity-retry.mjs';
 import {
   loadTrustedPerfRules,
+  TRUSTED_GATE_PATHS,
   TRUSTED_HARNESS_PATHS,
   validateInteractivityBudgetTightening,
 } from '../../scripts/perf-trusted-rules.mjs';
@@ -24,107 +24,9 @@ function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function passedReport() {
-  return { ok: true, errors: [] as string[] };
-}
-
-function validResult() {
-  return { pass: true, failures: [] as Array<Record<string, unknown>> };
-}
-
-function absoluteFailure(metric: string) {
-  return { tier: 'ci', metric, actual: 1, allowed: 0, kind: 'absolute' };
-}
-
-test('interactivity retry only fires for retryable absolute threshold failures', () => {
-  const base = {
-    check: true,
-    observe: false,
-    attemptsDone: 0,
-    report: passedReport(),
-    validation: { pass: true, failures: [] as string[] },
-  };
-
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      budgetResult: { pass: false, failures: [absoluteFailure('interactivity.health.p99Ms')] },
-    }).retry,
-    true,
-  );
-
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      budgetResult: { pass: false, failures: [absoluteFailure('interactivity.wsDisconnects')] },
-    }).retry,
-    false,
-  );
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      budgetResult: { pass: false, failures: [absoluteFailure('interactivity.requestErrors')] },
-    }).retry,
-    false,
-  );
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      budgetResult: {
-        pass: false,
-        failures: [{ tier: 'ci', metric: 'x', actual: null, allowed: null, kind: 'missing' }],
-      },
-    }).retry,
-    false,
-  );
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      budgetResult: {
-        pass: false,
-        failures: [absoluteFailure('interactivity.health.p99Ms'), absoluteFailure('interactivity.wsDisconnects')],
-      },
-    }).retry,
-    false,
-  );
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      validation: { pass: false, failures: ['protocol'] },
-      budgetResult: { pass: false, failures: [absoluteFailure('interactivity.health.p99Ms')] },
-    }).retry,
-    false,
-  );
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      report: { ok: true, errors: ['trial failed'] },
-      budgetResult: { pass: false, failures: [absoluteFailure('interactivity.health.p99Ms')] },
-    }).retry,
-    false,
-  );
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      attemptsDone: 1,
-      budgetResult: { pass: false, failures: [absoluteFailure('interactivity.health.p99Ms')] },
-    }).retry,
-    false,
-  );
-  assert.equal(
-    decideInteractivityRetry({
-      ...base,
-      observe: true,
-      budgetResult: { pass: false, failures: [absoluteFailure('interactivity.health.p99Ms')] },
-    }).retry,
-    false,
-  );
-  assert.equal(decideInteractivityRetry({ ...base, budgetResult: validResult() }).retry, false);
-});
-
-test('first attempt report path keeps the final output name separate', () => {
-  assert.equal(firstAttemptReportPath('/tmp/perf-interactivity-ci.json'), '/tmp/perf-interactivity-ci-attempt1.json');
-  assert.equal(firstAttemptReportPath('/tmp/report'), '/tmp/report-attempt1.json');
+test('trusted gate paths include the WebSocket keepalive probe module', () => {
+  assert.ok(TRUSTED_GATE_PATHS.includes('scripts/perf-ws-probe.mjs'));
+  assert.equal(TRUSTED_GATE_PATHS.includes('scripts/perf-interactivity.mjs'), true);
 });
 
 test('budget tightening allows lower interactivity ceilings and other section changes, rejects loosening or key changes', () => {
@@ -167,12 +69,15 @@ test('budget tightening allows lower interactivity ceilings and other section ch
   assert.equal(validateInteractivityBudgetTightening(actualBudgets, missingSection).pass, false);
 });
 
-function makeTrustedRepo() {
+function makeTrustedRepo(options: { includePairing?: boolean } = {}) {
+  const includePairing = options.includePairing !== false;
   const dir = mkdtempSync(path.join(tmpdir(), 'hermit-perf-trusted-repo-'));
   mkdirSync(path.join(dir, 'tests', 'perf'), { recursive: true });
   mkdirSync(path.join(dir, 'scripts'), { recursive: true });
   writeFileSync(path.join(dir, 'tests', 'perf', 'perf-budgets.json'), `${JSON.stringify(actualBudgets, null, 2)}\n`);
-  for (const name of ['perf-workload-protocol.mjs', 'perf-budget.mjs']) {
+  const baseScripts = ['perf-workload-protocol.mjs', 'perf-budget.mjs'];
+  if (includePairing) baseScripts.push('perf-interactivity-pairing.mjs', 'perf-interactivity-base.mjs');
+  for (const name of baseScripts) {
     writeFileSync(path.join(dir, 'scripts', name), readFileSync(path.join(repoRoot, 'scripts', name), 'utf8'));
   }
   writeFileSync(path.join(dir, '.node-version'), readFileSync(path.join(repoRoot, '.node-version'), 'utf8'));
@@ -199,6 +104,14 @@ test('loadTrustedPerfRules accepts unchanged/tightened/other-section budgets and
     try {
       assert.equal(unchanged.ok, true);
       assert.equal(typeof unchanged.budgetApi?.checkPerfBudgets, 'function');
+      assert.equal(typeof unchanged.pairingApi?.computePairingDecision, 'function');
+      assert.equal(typeof unchanged.baseHelper?.verifyBaseWorkspaceResolution, 'function');
+      assert.ok(unchanged.baseNodeVersionFile);
+      assert.equal(
+        readFileSync(unchanged.baseNodeVersionFile, 'utf8'),
+        readFileSync(path.join(repoRoot, '.node-version'), 'utf8'),
+      );
+      assert.equal(unchanged.baseEnvironment?.node, 'v24.24.0');
     } finally {
       unchanged.cleanup?.();
     }
@@ -273,6 +186,25 @@ test('loadTrustedPerfRules accepts unchanged/tightened/other-section budgets and
     writeFileSync(checkerPath, baseChecker);
     writeFileSync(protocolPath, baseProtocol);
 
+    // A product change must not modify the new WS probe gate module either.
+    writeFileSync(path.join(repo.dir, 'server', 'src', 'product.ts'), 'export const value = 1;\n');
+    const wsProbePath = path.join(repo.dir, 'scripts', 'perf-ws-probe.mjs');
+    writeFileSync(wsProbePath, readFileSync(path.join(repoRoot, 'scripts', 'perf-ws-probe.mjs'), 'utf8'));
+    const probeRuleOnly = await loadTrustedPerfRules({ repoRoot: repo.dir, baseRef: repo.baseSha });
+    try {
+      assert.equal(probeRuleOnly.ok, true, probeRuleOnly.failures?.join('\n'));
+      assert.equal(probeRuleOnly.ruleChange, true);
+      assert.ok((probeRuleOnly.differingGateFiles ?? []).includes('scripts/perf-ws-probe.mjs'));
+    } finally {
+      probeRuleOnly.cleanup?.();
+    }
+    writeFileSync(path.join(repo.dir, 'server', 'src', 'product.ts'), 'export const value = 4;\n');
+    const probeMixed = await loadTrustedPerfRules({ repoRoot: repo.dir, baseRef: repo.baseSha });
+    assert.equal(probeMixed.ok, false);
+    assert.match(probeMixed.failures.join('\n'), /product change must not modify gate scripts/);
+    writeFileSync(path.join(repo.dir, 'server', 'src', 'product.ts'), 'export const value = 2;\n');
+    rmSync(wsProbePath);
+
     const missing = await loadTrustedPerfRules({ repoRoot: repo.dir, baseRef: 'refs/heads/does-not-exist' });
     assert.equal(missing.ok, false);
     assert.match(missing.failures.join('\n'), /cannot resolve trusted base ref/);
@@ -308,6 +240,52 @@ test('trusted mode extracts base harness copies and ignores candidate fixture/co
     }
   } finally {
     rmSync(repo.dir, { recursive: true, force: true });
+  }
+});
+
+test('pairing modules prefer base copies and bootstrap from candidate only for an allowed rule change', async () => {
+  const repo = makeTrustedRepo();
+  try {
+    const pairingPath = path.join(repo.dir, 'scripts', 'perf-interactivity-pairing.mjs');
+    const basePairing = readFileSync(pairingPath, 'utf8');
+    writeFileSync(pairingPath, `${basePairing}\nexport const CANDIDATE_BROKEN = (;\n`);
+    const fromBase = await loadTrustedPerfRules({ repoRoot: repo.dir, baseRef: repo.baseSha });
+    try {
+      assert.equal(fromBase.ok, true, fromBase.failures?.join('\n'));
+      assert.equal(fromBase.ruleChange, true);
+      assert.equal(typeof fromBase.pairingApi?.computePairingDecision, 'function');
+      assert.equal(readFileSync(fromBase.pairingFile as string, 'utf8').includes('CANDIDATE_BROKEN'), false);
+    } finally {
+      fromBase.cleanup?.();
+    }
+  } finally {
+    rmSync(repo.dir, { recursive: true, force: true });
+  }
+
+  const bootstrap = makeTrustedRepo({ includePairing: false });
+  try {
+    for (const name of ['perf-interactivity-pairing.mjs', 'perf-interactivity-base.mjs']) {
+      writeFileSync(
+        path.join(bootstrap.dir, 'scripts', name),
+        readFileSync(path.join(repoRoot, 'scripts', name), 'utf8'),
+      );
+    }
+    const bootstrapped = await loadTrustedPerfRules({ repoRoot: bootstrap.dir, baseRef: bootstrap.baseSha });
+    try {
+      assert.equal(bootstrapped.ok, true, bootstrapped.failures?.join('\n'));
+      assert.equal(bootstrapped.ruleChange, true);
+      assert.equal(typeof bootstrapped.pairingApi?.evaluateAbsoluteSlo, 'function');
+      assert.equal(typeof bootstrapped.baseHelper?.createBaseCheckoutDir, 'function');
+    } finally {
+      bootstrapped.cleanup?.();
+    }
+
+    writeFileSync(path.join(bootstrap.dir, 'server', 'src', 'product.ts'), 'export const value = 2;\n');
+    const mixed = await loadTrustedPerfRules({ repoRoot: bootstrap.dir, baseRef: bootstrap.baseSha });
+    assert.equal(mixed.ok, false);
+    assert.match(mixed.failures.join('\n'), /product change must not modify gate scripts/);
+  } finally {
+    rmSync(bootstrap.dir, { recursive: true, force: true });
   }
 });
 
