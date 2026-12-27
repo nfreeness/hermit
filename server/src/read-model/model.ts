@@ -1003,11 +1003,40 @@ export function classifyProjectPath(rawPath: string, scope = '*'): ProjectPathCl
 /**
  * Wait for a fresh authoritative layout. Used by startup/rebuild callers that
  * must not expose a provisional or empty authorization set.
+ *
+ * A rebuild that finds the config changed while it ran keeps the provisional
+ * snapshot and schedules a retry asynchronously, so awaiting just the current
+ * promise can return before that retry has settled. Keep following the
+ * scheduled rebuilds until the layout is ready or nothing is pending (a failed
+ * build stays fail-closed and resolves without retrying forever).
  */
+async function settleLayoutRebuilds(scope: string, forceRebuild: boolean, config?: AppConfig): Promise<LayoutState> {
+  let layout = ensureLayout(
+    scope,
+    config ? { checkConfig: true, forceRebuild, config } : { checkConfig: true, forceRebuild },
+  );
+  for (let round = 0; round < 16; round += 1) {
+    const pending = pendingLayoutRebuilds.get(scope);
+    if (!pending) return layoutByScope.get(scope) ?? layout;
+    const rebuilt = await pending;
+    layout = rebuilt ?? layoutByScope.get(scope) ?? layout;
+    if (pendingLayoutRebuilds.has(scope)) {
+      layout = layoutByScope.get(scope) ?? layout;
+      continue;
+    }
+    // A result discarded because the caches were cleared while it ran left no
+    // snapshot behind; retry unless the build failed and is backing off.
+    if (rebuilt === null && forceRebuild && !layoutRetryAt.has(scope)) {
+      layout = ensureLayout(scope, { checkConfig: true, forceRebuild });
+      continue;
+    }
+    return layoutByScope.get(scope) ?? layout;
+  }
+  return layoutByScope.get(scope) ?? layout;
+}
+
 export async function ensureLayoutReady(scope = '*'): Promise<void> {
-  ensureLayout(scope, { checkConfig: true, forceRebuild: true });
-  const pending = pendingLayoutRebuilds.get(scope);
-  if (pending) await pending;
+  await settleLayoutRebuilds(scope, true);
 }
 
 /** Resolves after any scheduled layout rebuilds have settled. */
@@ -1413,12 +1442,7 @@ export async function listProjectsAsync(
   backend?: AgentBackend,
 ): Promise<ProjectInfo[]> {
   const scope = backend ?? '*';
-  let layout = ensureLayout(scope, { checkConfig: true, config });
-  const pending = pendingLayoutRebuilds.get(scope);
-  if (pending) {
-    const rebuilt = await pending;
-    if (rebuilt) layout = rebuilt;
-  }
+  const layout = await settleLayoutRebuilds(scope, false, config);
   const stats = statsForLayout(layout);
   const needsAllPaths = layout.entries.some((entry) => (entry.paths?.length ?? 0) > 1);
   const existsMemo = new Map<string, Promise<boolean>>();

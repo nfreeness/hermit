@@ -204,9 +204,6 @@ test('a metadata-only notification does not dirty the projection or write the st
   await freshCorpus();
   writeConfig();
   transcript('meta-clean', 'metadata clean');
-  // Let any config watcher replay from the setup write settle before watching
-  // for metadata-only side effects.
-  await new Promise((resolve) => setTimeout(resolve, 100));
   const notifications: string[][] = [];
   startReadModel({ notifySessionsChanged: (ids) => notifications.push(ids) });
   await waitReady();

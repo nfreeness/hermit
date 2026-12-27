@@ -145,3 +145,47 @@ test('explicit config changes apply immediately while the async rebuild is still
   assert.equal(model.knownProjectPaths().has(projC), true);
   model.__setLayoutBuildHookForTests(null);
 });
+
+test('ensureLayoutReady follows a rebuild restarted by an intervening config change', async () => {
+  const projD = path.join(root, 'proj-d');
+  const projE = path.join(root, 'proj-e');
+  fs.mkdirSync(projD, { recursive: true });
+  fs.mkdirSync(projE, { recursive: true });
+  const project = (value: string, name: string) => ({
+    path: value,
+    name,
+    addedAt: '2026-01-01T00:00:00.000Z',
+  });
+  const config = (projects: { path: string; name: string; addedAt: string }[]) => ({
+    projects,
+    projectVisibility: 'manual',
+    hiddenProjects: [],
+  });
+  writeConfig(config([project(projA, 'A')]));
+  await model.ensureLayoutReady();
+
+  const gate = deferred();
+  let hold = true;
+  model.__setLayoutBuildHookForTests(async () => {
+    if (!hold) return;
+    hold = false;
+    await gate.promise;
+  });
+  try {
+    // An earlier rebuild is still running against this config when the config
+    // changes again; it will be discarded and retried off the awaiting call.
+    writeConfig(config([project(projA, 'A'), project(projD, 'D')]));
+    model.refreshLayoutConfig();
+    writeConfig(config([project(projA, 'A'), project(projD, 'D'), project(projE, 'E')]));
+    const ready = model.ensureLayoutReady();
+    gate.resolve();
+    await ready;
+    assert.equal(model.layoutStatus(), 'ready');
+    assert.equal(model.classifyProjectPath(projD), 'visible');
+    assert.equal(model.classifyProjectPath(projE), 'visible');
+    assert.equal(model.knownProjectPaths().has(projE), true);
+  } finally {
+    gate.resolve();
+    model.__setLayoutBuildHookForTests(null);
+  }
+});

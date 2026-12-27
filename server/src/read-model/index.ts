@@ -9,7 +9,7 @@ import {
   type IndexStatus,
   type SessionSummary,
 } from '@hermit/protocol';
-import { CONFIG_FILE, reloadConfigFromDiskAsync } from '../config.js';
+import { CONFIG_FILE, getConfigCommitRevision, reloadConfigFromDiskAsync } from '../config.js';
 import { backendOfSession, parserVersionFor, readModelProfileFor } from '../agent/registry.js';
 import {
   boundedTailInPool,
@@ -2474,7 +2474,13 @@ function configRefreshFailed(error: unknown): void {
 
 function configRefreshTick(): void {
   configTimer = null;
-  void reloadConfigFromDiskAsync().then(configRefreshApplied, configRefreshFailed);
+  const revision = getConfigCommitRevision();
+  void reloadConfigFromDiskAsync().then(() => {
+    // An fs.watch event can arrive for our own setup write or a rewrite with
+    // identical content; only react when the published config actually moved.
+    if (getConfigCommitRevision() === revision) return;
+    configRefreshApplied();
+  }, configRefreshFailed);
 }
 
 function scheduleConfigRefresh(): void {
