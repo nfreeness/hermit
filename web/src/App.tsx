@@ -3819,10 +3819,7 @@ export default function App() {
   // once). A short debounce plus a request sequence keeps only the latest
   // response for the session the reader is actually looking at.
   useEffect(() => {
-    if (isPageHidden()) {
-      hiddenSubagentsDirtyRef.current = true;
-      return;
-    }
+    if (isPageHidden()) return;
     const sessionId = activeSessionId;
     const seq = ++subagentFetchSeq.current;
     const changed = subagentSessionRef.current !== sessionId;
@@ -4566,10 +4563,7 @@ export default function App() {
     if (fresh.length === 0) return;
     for (const id of fresh) subagentMissingRef.current.add(id);
     const timer = window.setTimeout(() => {
-      if (isPageHidden()) {
-        hiddenSubagentsDirtyRef.current = true;
-        return;
-      }
+      if (isPageHidden()) return;
       setSubagentVersion((value) => value + 1);
     }, 300);
     return () => window.clearTimeout(timer);
@@ -7451,7 +7445,6 @@ export default function App() {
   const hiddenHelloDetailRef = useRef(false);
   const hiddenHelloFetchRef = useRef(false);
   const hiddenDraftReconcileRef = useRef<{ draft: DraftOwner; revision: number } | null>(null);
-  const hiddenSubagentsDirtyRef = useRef(false);
   const hiddenMissingRetryRef = useRef<{ id: string; live: boolean } | null>(null);
   const catchUpTimerRef = useRef<number | null>(null);
   const catchUpNeededRef = useRef(false);
@@ -7588,7 +7581,6 @@ export default function App() {
       const oldest = pending.keys().next().value;
       if (oldest !== undefined) pending.delete(oldest);
     }
-    if (sessionId === activeSessionRef.current) hiddenSubagentsDirtyRef.current = true;
   }, []);
 
   /**
@@ -7695,16 +7687,7 @@ export default function App() {
         ) {
           return;
         }
-        if (message.type === 'subagents_changed') {
-          if (message.sessionId === activeSessionRef.current) hiddenSubagentsDirtyRef.current = true;
-          return;
-        }
-        if (message.type === 'subagent_event') {
-          if (!message.sessionId || message.sessionId === activeSessionRef.current) {
-            hiddenSubagentsDirtyRef.current = true;
-          }
-          return;
-        }
+        if (message.type === 'subagents_changed' || message.type === 'subagent_event') return;
       }
       // In-flight sends belong to one connection: a new hello clears any
       // leftovers without reconciliation, and a matching echo, any status,
@@ -8473,32 +8456,26 @@ export default function App() {
     const pendingEnds = [...hiddenTurnEndsRef.current.entries()];
     hiddenTurnEndsRef.current.clear();
     let detailHandled = false;
-    let activeEnded = false;
     for (const [sessionId, entry] of pendingEnds) {
       let answered = entry.answered;
       for (const runId of entry.runIds) {
         if (answeredQuestionRunsRef.current.delete(runId)) answered = true;
       }
       if (sessionId !== active) continue;
-      if (transcriptVisibleRef.current) {
-        void refreshOutline(sessionId);
-        finishEndedTurn(sessionId, entry.runIds, answered, { listSignal: false, force: helloDetail });
-        detailHandled = true;
-        activeEnded = true;
-      }
-      hiddenSubagentsDirtyRef.current = true;
+      // Settle the ended turn even when the active conversation is not the
+      // current chat view (desktop task view / mobile sidebar closed): the
+      // refresh and run release must not wait for a later event.
+      void refreshOutline(sessionId);
+      finishEndedTurn(sessionId, entry.runIds, answered, { listSignal: false, force: helloDetail });
+      detailHandled = true;
     }
-    const subagentsDirty = hiddenSubagentsDirtyRef.current;
-    hiddenSubagentsDirtyRef.current = false;
-    if (helloDetail && active && transcriptVisibleRef.current) {
-      if (!detailHandled) {
-        void refreshDetail(undefined, true);
-        detailHandled = true;
-      }
-      setSubagentVersion((value) => value + 1);
-    } else if (active && (subagentsDirty || activeEnded)) {
-      setSubagentVersion((value) => value + 1);
+    if (helloDetail && active && transcriptVisibleRef.current && !detailHandled) {
+      void refreshDetail(undefined, true);
+      detailHandled = true;
     }
+    // Hidden pages skip `subagents_changed`, so the active conversation always
+    // refetches its subagent list once as part of the visible catch-up.
+    if (active) setSubagentVersion((value) => value + 1);
     if (active && transcriptVisibleRef.current && !detailHandled) {
       // A confirmed tail is reconfirmed by session_watch and the run snapshot
       // on viewingChanged; only fall back to the delta read when it is not.

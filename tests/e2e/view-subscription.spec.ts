@@ -68,6 +68,53 @@ function appendRow(fixture: Fixture, type: 'user' | 'assistant', text: string): 
   writeFixture(fixture);
 }
 
+function writeSubagent(fixture: Fixture): void {
+  const dir = path.join(PROJECT_DIR, fixture.id, 'subagents');
+  fs.mkdirSync(dir, { recursive: true });
+  const promptUuid = `${fixture.id}-subagent-user`;
+  const replyUuid = `${fixture.id}-subagent-assistant`;
+  const timestamp = new Date(fixture.clock + 5000).toISOString();
+  const base = {
+    sessionId: fixture.id,
+    cwd: fixture.cwd,
+    isSidechain: true,
+    isMeta: false,
+    timestamp,
+  };
+  const rows = [
+    {
+      ...base,
+      type: 'user',
+      uuid: promptUuid,
+      ...(fixture.parent ? { parentUuid: fixture.parent } : {}),
+      promptId: promptUuid,
+      permissionMode: 'default',
+      message: { role: 'user', content: '检查项目结构' },
+    },
+    {
+      ...base,
+      type: 'assistant',
+      uuid: replyUuid,
+      parentUuid: promptUuid,
+      message: {
+        id: `${fixture.id}-subagent-msg`,
+        model: 'claude-sonnet-4-5',
+        content: [{ type: 'text', text: '子代理完成检查' }],
+      },
+    },
+  ];
+  fs.writeFileSync(path.join(dir, 'agent-1.jsonl'), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  fs.writeFileSync(
+    path.join(dir, 'agent-1.meta.json'),
+    `${JSON.stringify({
+      agentType: 'general-purpose',
+      description: '订阅子代理',
+      toolUseId: 'tool-subagent-1',
+      finished: true,
+    })}\n`,
+  );
+}
+
 function makeFixture(turns = 30): Fixture {
   fs.mkdirSync(PROJECT_DIR, { recursive: true });
   const id = randomUUID();
@@ -294,14 +341,27 @@ test('unfocused visible window keeps its subscription; hidden window skips pulls
     await expect
       .poll(async () => (await listSummary())?.messageCount ?? -1, { timeout: 25_000 })
       .toBeGreaterThan(beforeCount);
-    await page.waitForTimeout(600);
+    // A subagent transcript is written while hidden. The real server watcher
+    // broadcasts `subagents_changed`, which this hidden connection skips; the
+    // visible catch-up must still refetch the active conversation's subagents.
+    writeSubagent(fixture);
+    await expect
+      .poll(
+        async () => {
+          const response = await request.get(`/api/sessions/${fixture.id}/subagents`, { headers });
+          if (!response.ok()) return 0;
+          return ((await response.json()) as unknown[]).length;
+        },
+        { timeout: 25_000 },
+      )
+      .toBeGreaterThan(0);
+    await page.waitForTimeout(1100);
     mock.sendToClient({ type: 'sessions_changed', revision: 9_999_999, ids: [fixture.id] });
     mock.sendToClient({
       type: 'session_activity',
       sessionId: fixture.id,
       activity: { kind: 'waiting', reason: 'model' },
     });
-    mock.sendToClient({ type: 'subagents_changed', sessionId: fixture.id });
     await page.waitForTimeout(700);
     expect(requests, 'hidden page must start no API reads').toEqual([]);
     expect(await rowCount()).toBe(rowsBefore);
@@ -321,6 +381,9 @@ test('unfocused visible window keeps its subscription; hidden window skips pulls
     await expect(page.locator('.message-list').getByText('隐藏期间新增回复', { exact: false })).toHaveCount(1, {
       timeout: 10_000,
     });
+    await expect
+      .poll(() => requests.filter((url) => url === `/api/sessions/${fixture.id}/subagents`).length, { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(1);
     await page.waitForTimeout(400);
     expect(requests.filter((url) => url.startsWith('/api/sessions?')).length).toBe(1);
     expect(await rowCount()).toBeGreaterThan(rowsBefore);
@@ -335,6 +398,7 @@ test('unfocused visible window keeps its subscription; hidden window skips pulls
   } finally {
     await page.close().catch(() => {});
     fs.rmSync(fixture.file, { force: true });
+    fs.rmSync(path.join(PROJECT_DIR, fixture.id), { recursive: true, force: true });
   }
 });
 
@@ -384,6 +448,86 @@ test('persisted pageshow, visibilitychange and native resume coalesce into one c
     expect(requests.filter((url) => url.startsWith('/api/sessions?')).length).toBe(1);
     expect(await rowCount()).toBe(rowsBefore);
     await expect(page.locator('.markdown', { hasText: '第 4 轮回答' })).toBeVisible();
+  } finally {
+    await page.close().catch(() => {});
+    fs.rmSync(fixture.file, { force: true });
+  }
+});
+
+test('a hidden turn_end still settles the active conversation in a non-chat view', async ({ page, request }) => {
+  const fixture = makeFixture(4);
+  try {
+    await waitForDetail(request, fixture.id);
+    await installPageState(page);
+    const mock = await installSocket(page);
+    const requests: string[] = [];
+    page.on('request', (outgoing) => {
+      const url = new URL(outgoing.url());
+      if (outgoing.method() === 'GET' && url.pathname.startsWith('/api/')) {
+        requests.push(`${url.pathname}${url.search}`);
+      }
+    });
+    await page.goto(`/session/${fixture.id}${TOKEN_QUERY}`);
+    await expect(page.locator('.messages')).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('.markdown', { hasText: '第 4 轮回答' })).toBeVisible({ timeout: 30_000 });
+    await expect
+      .poll(
+        async () => {
+          const capabilities = mock.clientStates().at(-1)?.capabilities;
+          return Array.isArray(capabilities) && capabilities.includes('view_subscription');
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true);
+
+    // Keep the conversation active while the chat view is not on screen.
+    await page.locator('.app-rail button[aria-label="设置"]').click();
+    await expect(page.locator('.message-list')).toBeHidden({ timeout: 5_000 });
+    await page.evaluate(() => {
+      (window as unknown as { __setPageState: (visible: boolean, focused: boolean) => void }).__setPageState(
+        false,
+        false,
+      );
+    });
+    await expect
+      .poll(
+        async () => {
+          const states = mock.clientStates();
+          const last = states[states.length - 1];
+          return last?.visible === false && last?.sessionId === null;
+        },
+        { timeout: 5_000 },
+      )
+      .toBe(true);
+    await page.waitForTimeout(400);
+    requests.length = 0;
+
+    // The active turn ends while hidden and while the chat view is closed.
+    mock.sendToClient({
+      type: 'turn_end',
+      sessionId: fixture.id,
+      runId: 'hidden-turn-end-run',
+      aborted: false,
+      preview: '完成',
+    });
+    await page.waitForTimeout(300);
+    expect(requests, 'hidden turn_end must not read while hidden').toEqual([]);
+
+    await page.evaluate(() => {
+      (window as unknown as { __setPageState: (visible: boolean, focused: boolean) => void }).__setPageState(
+        true,
+        true,
+      );
+    });
+    await expect
+      .poll(
+        () =>
+          requests.filter(
+            (url) => url === `/api/sessions/${fixture.id}` || url.startsWith(`/api/sessions/${fixture.id}?`),
+          ).length,
+        { timeout: 10_000 },
+      )
+      .toBeGreaterThan(0);
   } finally {
     await page.close().catch(() => {});
     fs.rmSync(fixture.file, { force: true });
