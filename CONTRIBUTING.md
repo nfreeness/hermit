@@ -37,13 +37,13 @@ HERMIT_NO_DESKTOP=1 pnpm dev   # 无窗口环境
 
 ## 验证
 
-提交前跑全量检查：
+提交前至少运行受影响包的检查；PR 的 CI 会跑完整验证：
 
 ```bash
 pnpm verify
 ```
 
-它依次执行：Biome 检查 → 文档链接检查 → CSS 未引用检查 → deadcode（knip）→ 四个包的类型检查 → 单元测试 → server 测试 → web 构建（含 token、形状、滚动条、i18n 检查）→ 发布构建剥离检查。CI 在 ubuntu 与 macos 上跑同一组命令，并另跑 e2e 与 PR 标题校验。CI 会按改动范围选择检查：只改文档时只跑格式与文档链接检查，改到 server 才跑 server 测试，改到 web 或协议才跑全量 e2e；完整规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)。
+它依次执行：Biome 检查 → 文档链接检查 → CSS 未引用检查 → deadcode（knip）→ 四个包的类型检查 → 单元测试 → server 测试 → web 构建（含 token、形状、滚动条、i18n 检查）→ 发布构建剥离检查。CI 在 ubuntu 与 macos 上跑同一组命令，并另跑 e2e 与 PR 标题校验；性能、桌面壳和 8h soak 门禁由维护者的夜间/发版前任务运行，不在 PR 上触发。CI 会按改动范围选择检查：只改文档时只跑格式与文档链接检查，改到 server 才跑 server 测试，改到 web 或协议才跑全量 e2e；完整规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)。
 
 只改了某一块时，可以用更快的单包命令：
 
@@ -67,7 +67,7 @@ pnpm build                       # 只构建 web
 
 ### 使用其他 agent
 
-自动检查只在 Claude Code 里生效：`.claude/settings.json` 只挂了 Stop（回合结束检查未验证的代码改动），不做 Git 命令静态拦截。其他 agent 不会自动触发，**改动完成后要自己跑 `pnpm verify`**。提交信息格式、线性历史和密钥文件由合并门禁与 review 检查。
+自动检查只在 Claude Code 里生效：`.claude/settings.json` 只挂了 Stop（回合结束检查未验证的代码改动），不做 Git 命令静态拦截。其他 agent 不会自动触发，**改动完成后要按 [docs/VERIFY.md](docs/VERIFY.md) 自己跑受影响检查**；PR 的 CI 会跑完整验证。提交信息格式、线性历史和密钥文件由合并门禁与 review 检查。
 
 需要接入自动化时，调用门禁的中立事件协议。回合结束传本轮改动和命令结果（`ok` 必须显式为 `true` 才算验证成功）：
 
@@ -117,12 +117,12 @@ chore: 升级 Node 类型定义
 
 1. Fork 仓库，从 `main` 拉一个描述用途的分支（如 `fix/mobile-safe-area`）。
 2. 小步提交，按上面的规范写提交信息。
-3. 跑 `pnpm verify`；UI 改动附上截图或录屏。
+3. 至少跑受影响检查（或 `pnpm verify`）；UI 改动附上截图或录屏。
 4. 按 PR 模板填写：改了什么、为什么、验证过什么、是否影响协议/执行/权限语义。
 5. PR 标题写成 `type(scope): 描述`，与提交信息同一格式。CI 的 `pr-title` 只校验类型与前缀；描述可以用英文，合并时维护者会统一成中文。
 6. CI 变绿后再请求 review。
 
-涉及协议、写路径、会话解析、鉴权或跨模块改动时，在 PR 描述里写清影响面和回滚方式。维护者可能会用独立 session 复查这类改动，这是项目的既定流程，不是对你的不信任。
+涉及协议、写路径、会话解析、鉴权或跨模块改动时，在 PR 描述里写清影响面和回滚方式。维护者可能会用独立 session 复查这类高风险改动，这是项目的既定流程，不是对你的不信任。
 
 ## 提交 Issue
 

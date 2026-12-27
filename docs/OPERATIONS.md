@@ -399,7 +399,7 @@ git 凭据推送。
 ### 发布桌面版
 
 发布分成两步，中间必须停一次让人审阅 CHANGELOG（`release` skill 负责在 agent 会话里触发，
-步骤和判定以本节为准）。发版前先确认最近一次月度 8h `soak` 与 `desktop-gate` nightly 通过（GitHub Actions 的 Perf desktop / CI 运行记录）；超过一个月没有月度 soak 或 nightly 变红时，先在发版前跑一次 `gh workflow run CI -f soak=true` 并处理失败，不要带着未知性能回退发版。
+步骤和判定以本节为准）。发版前先确认最近一次月度 8h `soak`、`desktop-gate` nightly 与每日 `perf-gate` nightly 通过（GitHub Actions 的 Perf desktop / CI 运行记录）；超过一个月没有月度 soak 或 nightly 变红时，先在发版前跑一次 `gh workflow run CI -f soak=true`（性能门禁另用 `-f perf=true`）并处理失败，不要带着未知性能回退发版。
 
 ```bash
 pnpm release 0.1.15                     # 准备版本并停住；不提交、不构建
@@ -506,7 +506,8 @@ required status checks 等第一次 CI 跑出结果后再补。建议的顺序�
    勾选 required checks。
 
 macOS 的托管 job 跑在 Namespace runner（`namespace-profile-macos`），Ubuntu 走 GitHub 托管；
-`verify` 矩阵保留 `os` 作为检查名，换 runner 供应商只改 `runner`，不改门禁名。
+`verify` 矩阵保留 `os` 作为检查名，换 runner 供应商只改 `runner`，不改门禁名。性能门禁
+（`perf-gate` / `desktop-gate` / `soak`）不在 PR 必需检查里，由每日/月度定时与发版前检查兜底。
 
 检查名必须与 `.github/workflows/ci.yml` 里的 job `name` 一致。改 job 名等于改门禁名，
 需要同步更新 ruleset 和本节。

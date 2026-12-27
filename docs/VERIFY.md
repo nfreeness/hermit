@@ -4,6 +4,14 @@
 
 目标不是“跑过命令”，而是拿到能说明**用户会看到什么**的证据。类型检查和单测只证明代码能编译、纯逻辑成立；交互、布局、进程、权限、原生桥必须实际运行。没有证据就写“未验证”，不要用“应该没问题”。
 
+## 验证分配
+
+分档见 [`DEVELOPMENT.md`](DEVELOPMENT.md#合并与验证分档)。
+
+- **本地（每个改动）**：受影响包的检查、最低层回归测试和实际运行证据。快车道用 `pnpm merge:local` 跑非性能、非 e2e 的本地门禁；`pnpm verify` 是 CI 与全量检查，不要求每次提交都跑。
+- **合并 CI（标准/高风险）**：PR 或 `pnpm merge:ci` 在托管 runner（GitHub Ubuntu + Namespace macOS）按改动范围跑 verify 与 e2e；绿了才合并。
+- **夜间/发版**：`main-full`、`flake-watch`、`perf-gate`、`perf-desktop` 与月度 `soak` 在定时或手动触发时运行；性能、桌面壳和长时间稳定性回归由 nightly 兜底，发版前必须最近一次通过。PR 与合并 CI 不跑自托管重型门禁。
+
 ## 通用规则
 
 - 优先用现有入口：`pnpm dev`、`pnpm test:e2e`、各包脚本。不另写 harness。
@@ -14,8 +22,8 @@
 - 先跑受影响包的检查，再做真实运行验证；最后按改动面跑 `pnpm verify` 对应的检查。
 - 语义 / 运行时改动用真实 Claude 和 Codex 会话分别验证；只跑单测、类型检查或解析器语料不算完成。
 - 验证范围以本次任务的验收为准：核心用户流程和受影响面必须有实际运行证据；边角组合、历史平台、性能预算或 soak 不在本次验收时，在报告「未覆盖」写明原因与后续归属即可，不因此扩大改动。
-- 除耗时 8 小时的 soak 外，范围与验收内的项不因耗时跳过验证；没跑的项在报告「未覆盖」中写明原因。
-- 交付前跑 `pnpm verify`（含 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`）；格式、lint error、新增死代码与未引用 CSS 必须清零。`pnpm check` 的历史 warning 不批量清，但改动或触碰的文件不新增 warning；能安全自动修的用 `pnpm exec biome check --write <files>`，其余手动处理或按行 `biome-ignore` 并写原因。
+- 除耗时 8 小时的 soak 外，范围与验收内的项不因耗时跳过验证；没跑的项在报告「未覆盖」中写明原因。重型性能、桌面壳或 soak 验证不在本次验收范围时，写明留给 nightly/发版前复核。
+- 提交/合并前跑受影响检查；跨包、高风险或无法缩小范围时跑 `pnpm verify`（含 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`）。格式、lint error、新增死代码与未引用 CSS 必须清零。`pnpm check` 的历史 warning 不批量清，但改动或触碰的文件不新增 warning；能安全自动修的用 `pnpm exec biome check --write <files>`，其余手动处理或按行 `biome-ignore` 并写原因。
 
 ## 真实模型回合
 
@@ -49,7 +57,7 @@
    - 权限/设置/设备：按改动面各取一条真实响应。
 4. 涉及 run / 权限 / 终端时，分别用真实 Claude 与 Codex 会话走一遍：发消息、权限询问、中断、重连；确认事件顺序与最终状态。
 5. 解析器改动：`pnpm -C server view:corpus`（本机真实语料，增量 == 全量），再跑 `pnpm test:server`。
-6. 触及请求主线程、读模型回填、费用摘要或广播时：跑 `pnpm -C server exec tsx --test src/interactivity-boundary.test.ts`；性能门禁按 [PERF.md §3](PERF.md#3-分项账本与预算) 执行 `pnpm perf:interactivity --mode ci --check --trusted-base origin/main --out tmp/perf-interactivity-ci.json`（本地未提交改动加 `--allow-dirty`；提交后干净树去掉 `--allow-dirty` 并先跑 `pnpm -C server exec tsx ../scripts/check-interactivity-baseline.mjs --base origin/main` 确认守卫 allowlist 只收紧），并跑 `pnpm perf:workload --check --mode ci` 确认既有基线不回归。报告留 `tmp/`，不要用正式状态目录；沙箱 `tmp/perf-interactivity` 运行结束自动清理；`--check` 仅因负载敏感绝对阈值（35 项墙钟指标与 2 项车道占用计数）超限时进入同轮配对判定（base 与候选各 6 个 trial、ABBA 顺序、18 分钟硬超时；base 检出与两侧沙箱清理，报告 `pairing` 段记录聚合、绝对 SLO 诊断与统计决策——负载敏感指标最终以配对统计为准，非可延后指标/零容忍计数直接阻断；探针 WS 按服务端心跳协议回 ping 并发 keepalive，真实断连仍计入 `wsDisconnects`），不再保留 `*-attempt1.json`。
+6. 触及请求主线程、读模型回填、费用摘要或广播时：跑 `pnpm -C server exec tsx --test src/interactivity-boundary.test.ts`；需要本机复现性能回退时按 [PERF.md §3](PERF.md#3-分项账本与预算) 执行 `pnpm perf:interactivity --mode ci --check --trusted-base origin/main --out tmp/perf-interactivity-ci.json`（本地未提交改动加 `--allow-dirty`；提交后干净树去掉 `--allow-dirty` 并先跑 `pnpm -C server exec tsx ../scripts/check-interactivity-baseline.mjs --base origin/main` 确认守卫 allowlist 只收紧），并跑 `pnpm perf:workload --check --mode ci` 确认既有基线不回归；完整门禁由 nightly `perf-gate` 兜底，不再要求每次改 server 都跑。报告留 `tmp/`，不要用正式状态目录；沙箱 `tmp/perf-interactivity` 运行结束自动清理；`--check` 仅因负载敏感绝对阈值（35 项墙钟指标与 2 项车道占用计数）超限时进入同轮配对判定（base 与候选各 6 个 trial、ABBA 顺序、18 分钟硬超时；base 检出与两侧沙箱清理，报告 `pairing` 段记录聚合、绝对 SLO 诊断与统计决策——负载敏感指标最终以配对统计为准，非可延后指标/零容忍计数直接阻断；探针 WS 按服务端心跳协议回 ping 并发 keepalive，真实断连仍计入 `wsDisconnects`），不再保留 `*-attempt1.json`。
 
 ### 会话尾窗口与打开流程
 

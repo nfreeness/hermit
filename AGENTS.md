@@ -9,7 +9,8 @@
 - 全量：`pnpm verify`（格式 + 文档链接 + CSS 未引用 + 死代码 + 类型 + 单测 + server 测试 + web 构建）
 - 常用：`pnpm check`、`pnpm check:docs`、`pnpm test:unit`、`pnpm test:server`；单包检查用 `pnpm -C <pkg> typecheck`。
 - 单文件单测与 e2e 见 `docs/DEVELOPMENT.md` §3；i18n 命令见「文案与多语言」。
-- 合并进 main：日常用 `pnpm merge:local`（按改动范围本地跑检查，绿了才 ff 合并进本地 main）；同步远端或发版用 `pnpm merge:main`（推分支跑 CI，绿了才 ff 合并并推 main；走 PR 时以必需检查为准）。
+- 合并进 main：快车道用 `pnpm merge:local`（按改动范围本地跑非性能、非 e2e 检查，绿了 ff 合并进本地 main，不推送）；标准/高风险用 `pnpm merge:ci`（推任务分支跑托管 CI，绿了只合并本地 main）；同步远端或发版用 `pnpm merge:main`（绿后推 main）。分档见 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#合并与验证分档)。
+- 重型验证（`perf-gate`、`perf-desktop`、`soak`）只在自托管 Mac 定时或手动跑，PR 与合并 CI 不触发。
 - 改了 CSS 必须 `pnpm build`。
 
 ## 优先级
@@ -61,12 +62,12 @@
 
 ## 工作流
 
-1. 动手前按改动面查 [`docs/README.md`](docs/README.md) 的读者入口；完成前按 [`docs/REVIEW.md`](docs/REVIEW.md) 自审 diff，涉及多端、运行时或已有数据时过一遍 [`docs/VERIFY.md`](docs/VERIFY.md) 的横切清单。
-2. 改完就地验证：跑 `pnpm verify`；只改单包时用对应包的检查，纯文档改动至少跑 `pnpm check`、`pnpm check:docs`。交互、布局、可视结果以及语义 / 运行时改动的验证按 [`docs/VERIFY.md`](docs/VERIFY.md) 实际操作并留证据；删除或替换文件、导出、组件、CSS 类后跑 `pnpm deadcode`，本次改动产生的未使用项同一次清理。验证跟着改动走，不留给提交。
+1. 动手前按改动面查 [`docs/README.md`](docs/README.md) 的读者入口，并按 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#合并与验证分档) 选档。先定性：确认症状属于哪一层、同类问题还有没有别的入口，再修根因并补最低层回归测试；不要只修报告的单个症状。完成前按 [`docs/REVIEW.md`](docs/REVIEW.md) 自审 diff，涉及多端、运行时或已有数据时过一遍 [`docs/VERIFY.md`](docs/VERIFY.md) 的横切清单。
+2. 按档实现与验证：快车道单会话直接改，跑受影响检查并实际操作受影响界面；标准档同一会话写 5–15 行方案并走托管 CI（`pnpm merge:ci`）；高风险档才做一次独立方案审查与一次独立代码审查。`pnpm verify` 是 CI/全量检查，不要求每次改动都跑；重型检查留给 nightly/发版前。交互、布局、可视结果以及语义 / 运行时改动的验证按 [`docs/VERIFY.md`](docs/VERIFY.md) 实际操作并留证据；删除或替换文件、导出、组件、CSS 类后跑 `pnpm deadcode`，本次改动产生的未使用项同一次清理。验证跟着改动走，不留给提交。
 3. 「提交」只做提交：看清改动范围、按逻辑拆分、写 `type(scope): 中文描述`；不改代码、不补验证，合并、推送、修问题只在明确要求时做。改动没有验证证据时在汇报里写明「未验证」。
-4. 同一次提交更新受影响文档，归属见「文档」。
+4. 同一次提交更新受影响文档：只更新受影响的契约（行为、不变量、状态机、权限、日志事件、性能预算、操作步骤）；实现细节和过程不写进 `docs/`。能机检的规则落脚本或 CI；规则与任务冲突时明确提出，不默默绕过。
 
-`scripts/verify-gate.mjs` 仅作本地 Stop 提醒（Claude Code 由 `.claude/settings.json` 调用，其他 agent 可走 `--host generic`）：检查代码改动后是否运行过验证，`docs/` 与 `tmp/` 不在范围；不做 shell / Git 命令静态拦截。合并门禁 `pnpm merge:local` / `pnpm merge:main` 检查线性提交和提交信息格式。
+`scripts/verify-gate.mjs` 仅作本地 Stop 提醒（Claude Code 由 `.claude/settings.json` 调用，其他 agent 可走 `--host generic`）：检查代码改动后是否运行过验证，`docs/` 与 `tmp/` 不在范围；不做 shell / Git 命令静态拦截。合并门禁 `pnpm merge:local` / `pnpm merge:ci` / `pnpm merge:main` 检查线性提交和提交信息格式。
 
 ## UI
 

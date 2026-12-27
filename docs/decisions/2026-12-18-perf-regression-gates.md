@@ -2,6 +2,7 @@
 
 Status: accepted (2026-12-18)
 这不是现状依据；当前行为见 [PERF.md](../PERF.md) 与 [DEVELOPMENT.md §3](../DEVELOPMENT.md#3-测试)。
+2026-12-27 更新：PR 性能门禁已改为夜间/手动触发，见 [开发流程分档与 CI 分工](2026-12-27-dev-flow-tiers-and-ci-allocation.md)；预算、冻结基线、三档与 soak 规则仍有效。
 
 ## 问题
 

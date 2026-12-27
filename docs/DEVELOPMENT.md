@@ -30,7 +30,7 @@ pnpm dev:fast           # 只起 server watch + vite，不拉桌面窗口
 
 `pnpm dev` / `pnpm dev:fast` 启动前会检查 `node_modules` 与 `pnpm-lock.yaml` 是否一致、各工作区的 `workspace:*` 依赖是否已链接；拉取新增 workspace 依赖的提交后不重新安装会被直接拦下，按提示跑 `pnpm install --frozen-lockfile`。
 
-pnpm perf:gate          # 提交后在本机跑与 PR CI 同一组性能门禁（需干净 checkout；merge:local 用 PERF_GATE_BASE_REF=main）
+pnpm perf:gate          # 本地/发版前手动跑与 nightly 同一组性能门禁（需干净 checkout；不算 PR 合并门禁）
 pnpm perf:build         # 观察构建（性能门禁前置）
 pnpm perf:renderer --enforce --mode ci
 pnpm perf:ledger --check --mode ci --out tmp/perf-ledger-ci.json
@@ -66,7 +66,26 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 ## 3. 测试
 
-CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。PR 的 `e2e` job 只跑功能 e2e；全部性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑（同仓库 PR/分支门禁 `run_perf` 时用 CI 档，每日定时用 nightly 档，fork PR 不触发），失败直接阻断（交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定：受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)；零容忍计数与采集/结构/校验错误不触发配对、直接阻断）；每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时、手动或同一仓库 PR 打 `perf:desktop` 标签时在自托管 macOS runner 上运行。
+### 合并与验证分档
+
+改动按风险分三档，不再为每个改动串行走方案审查、实现、独立验证、代码审查：
+
+- **快车道（默认）**：单包内局部修复、文案、样式或小范围行为修正；生产文件 ≤ 2 个、改动 ≤ 100 行（测试与文档不计），不新增依赖，不改协议、schema、配置格式、权限或状态语义。单会话完成：先确认症状属于哪一层、同类问题还有没有别的入口，再修根因并补最低层回归测试；跑受影响检查并实际操作受影响界面，提交后用 `pnpm merge:local` 合并本地 main。不另开方案审查、独立验证或代码审查。
+- **标准档**：新功能、跨文件或跨包改动、需要新增接口/状态但语义明确的改动。实现前在同一会话写 5–15 行方案（范围、不做、验收），实现后补受影响测试和真实运行证据；把任务分支推到远端，用 `pnpm merge:ci` 等托管 CI（verify + e2e）全绿后合并本地 main。默认不另开独立审查；范围或风险判断不清时升级。
+- **高风险档**：触及 `packages/protocol/**`、服务端运行/会话/权限/鉴权、transcript/jsonl 解析、读模型与持久化写路径、原生桥、跨模块不变量，或验证基础设施（清单以 `scripts/verification-infra.mjs` 为准，另加 CI 触发与合并脚本）。写方案后做 1 次独立方案审查，实现后做 1 次独立代码审查；阻塞项修复后只复审原阻塞项与修复引入的回归（连续两轮在同一处出现新 P1 按 [REVIEW.md](REVIEW.md) 回退重做）。CI 仍需通过，重型验证按下文分配。
+- 快车道中一旦改动超出上述范围，或排查发现同类问题涉及共享层，立即升级到标准/高风险档；不要为了快把跨层问题塞进单文件修复。
+- 同一次修复要补能抓住这一类问题的最低层回归测试；修不好测就写明原因。同类问题第二次出现时，把规则落成脚本、CI 检查或测试，不只补文档。
+
+单台 Mac 与单个 GitHub 账号下的验证分工：
+
+- **本地**：受影响包的检查、真实运行证据；`merge:local` 跑格式、文档、CSS、deadcode、类型、单测、受影响 server 测试 / web 构建、i18n 与发布剥离检查，不跑性能与 e2e。
+- **托管 CI**（GitHub Ubuntu + Namespace macOS）：PR 与 `merge:ci` / `merge:main` 按改动范围跑 verify 与 e2e，是标准/高风险档的合并门禁。
+- **自托管 Mac**：只跑定时或手动重型任务（每日 `perf-gate`、`perf-desktop`，每月 8h `soak`）；PR、普通 dispatch 与合并 CI 不触发自托管，避免排队和抢本机资源。
+- 夜间 `main-full` / `flake-watch` 兜底全量与 flake；nightly 变红或超过一个月的 soak 未通过时，发版前必须补跑并修复。
+
+共享层同一时间只保留一个负责会话：协议、会话视图/滚动与尾窗口、读模型与持久化、运行/权限、原生桥等。并行任务先拆层或串行；发现同一问题的多个表现时先合并成一个修复入口，不让多个会话各自出方案。文档只更新受影响的契约（行为、不变量、状态机、权限、日志事件、性能预算、操作步骤），实现细节和过程不写进 `docs/`；能机检的规则落脚本或 CI，不靠文档提醒。
+
+CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在 Namespace 托管的 macOS job 里跑，与本地同一条命令，只跑功能 e2e。性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）只在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑：每日定时用 nightly 档，`workflow_dispatch` 显式传 `perf=true` 时用 CI 档；PR 与普通合并 dispatch 都不触发。交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定（受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)）；零容忍计数与采集/结构/校验错误不触发配对、直接阻断。每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时或手动触发，在自托管 macOS runner 上运行，PR 不打标签触发。
 
 ```bash
 pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）
@@ -102,30 +121,31 @@ pnpm test:e2e tests/e2e/scroll-position.spec.ts   # 只调一条用例：独立�
 
 e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，本地和 CI 用同一构建）、`timezoneId: 'UTC'`、`deviceScaleFactor: 1`、`reducedMotion: 'reduce'`。reduced motion 会把 `--motion-fast/base/enter` 归零、把跳转改成瞬时写入，动画窗口不再参与断言；专门验证平滑滚动分支的用例自己切到 `no-preference`。本地预检直接 `pnpm test:e2e`（不重试，比 CI 更严格）；要连重试行为一起复现 CI 才用 `CI=1 pnpm test:e2e`（合并门禁的分片 e2e 置 `CI=1`，与 CI 同档）。
 
-日常合并到本地 main 走本地门禁，不推远端：
+快车道合并到本地 main 走本地快检，不推远端：
 
 ```bash
 pnpm merge:local
 ```
 
-前置：当前 checkout 在该分支、工作区干净、分支已 rebase 到 main（main 是分支祖先）、提交信息符合 `type(scope): 描述` 且不含 merge commit。门禁按 `git diff main...HEAD` 用 `scripts/ci-scope.mjs` 分类，在本机依次跑与 CI 相同的对应项：
+前置：当前 checkout 在该分支、工作区干净、分支已 rebase 到 main（main 是分支祖先）、提交信息符合 `type(scope): 描述` 且不含 merge commit。门禁按 `git diff main...HEAD` 用 `scripts/ci-scope.mjs` 分类，在本机依次跑：
 
 - 只有 `docs/**`、`*.md`：`pnpm check` 与 `pnpm check:docs`
-- 只改 `server/**`：加 `check:css`、`deadcode`、`typecheck`、单测、server 测试与性能门禁（不跑普通 web 构建、发布剥离检查与 e2e；性能门禁内部自带观察构建与采样）
-- 改 `web/**`、`packages/protocol/**` 或运行时/根配置：加 i18n catalog 校验、web 构建、发布构建剥离检查、性能门禁与分片全量 e2e（与 CI 同档：首次失败重试一次并由 flaky reporter 点名；多片并行失败后，在所有分片结束后把失败用例逐片串行复跑确认，串行仍失败才阻塞）
-- 根配置、锁文件、CI、scripts、认不出的路径：全量
+- 改到 `server/**`：加 `check:css`、`deadcode`、`typecheck`、单测与 server 测试
+- 改到 `web/**`、`packages/protocol/**` 或运行时/根配置：加 i18n catalog 校验、web 构建与发布构建剥离检查
+- 根配置、锁文件、CI、scripts、认不出的路径：全量非性能、非 e2e 项
 
-默认全量，只有能明确归类的改动才缩小范围；`--force` 只给远端 dispatch 调试用。性能门禁以本地 main 为基准（`PERF_GATE_BASE_REF=main`），排在分片 e2e 之前串行执行，避免 Chromium 余热影响采样。全绿后才 ff 合并进本地 main，不推送远端。耗时随改动范围和本机负载：文档几秒；只改 server 约 5–7 分钟（主要是类型/测试与性能门禁）；改 web 约 15 分钟起（含构建、性能门禁和分片 e2e；空闲机器上 e2e 约 4–5 分钟，本机并发重负载时整体可到 20 分钟以上）。本地门禁与性能门禁共用本机资源：运行期间不要同时跑其他 e2e、构建或测试；机器负载高时性能和时序用例会波动，先等重负载结束再重跑；交互延迟门禁仅在墙钟绝对阈值超限时进入同机配对（受信任 base 与候选各 6 个 trial，硬超时 18 分钟），其余时间按常规 3 trial 判定。`--dry-run` 只打印将执行的检查与写操作。合并前会检查线性历史与提交信息格式，不符合直接拒绝。
+默认全量，只有能明确归类的改动才缩小范围；`--force` 只给远端 dispatch 调试用。本地门禁不跑性能与 e2e；需要它们时用标准/高风险档的托管 CI，或按 [PERF.md](PERF.md) 手动运行。全绿后才 ff 合并进本地 main，不推送远端；通常几十秒到几分钟。`--dry-run` 只打印将执行的检查与写操作。合并前会检查线性历史与提交信息格式，不符合直接拒绝。
 
-同步远端或发版走远端门禁：
+标准档与高风险档走托管 CI 门禁：
 
 ```bash
-pnpm merge:main
+pnpm merge:ci        # 推任务分支跑托管 CI，绿了只合并本地 main，不推 main
+pnpm merge:main      # 同上并推送 main；仅在明确要求同步远端/发版时用
 ```
 
-它把分支推上去，对分支跑远端 CI（verify 矩阵 + 托管 macOS e2e + 自托管 perf-gate），绿了才 ff 合并并推 main；`--skip-ci` 用于已在本地跑过全量的情况。托管 macOS 机器池会排队甚至因容量取消，日常合并不要走这条路。main 不在每次 push 时重复跑 CI：ff 合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量（`main-full` 与 `flake-watch`），兜住分层漏检和绕过门禁的直接推送。
+两者都把分支推上去，对分支 `workflow_dispatch` 跑 CI（verify 矩阵 + 托管 macOS e2e，不含性能门禁），绿了才 ff 合并本地 main；`merge:main` 额外推送 main。`--skip-ci` 只用于同一 commit 已在远端跑过全量 CI 的情况。main 不在每次 push 时重复跑 CI：合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量（`main-full` 与 `flake-watch`），自托管 `perf-gate` 每日跑夜间性能门禁；兜住分层漏检、绕过门禁的直接推送和长期性能回退。nightly 变红或超过一个月的 soak 未通过时，发版前必须先补跑并修复。
 
-不直接推 main：直接 push main 会被 verify-gate 拦截，两个合并入口都会先检查线性历史与提交信息格式。
+不直接推 main：直接 push main 会被 verify-gate 拦截，三个合并入口都会先检查线性历史与提交信息格式。
 
 布局相关的失败先按环境时序判断：本地通过不代表修好。可先用 CDP `Emulation.setCPUThrottlingRate` 节流 4–6 倍并 `--repeat-each` 在本机尝试复现；复现不了就以 CI 慢机为准。断言阅读位置时比较视口顶部那一行，不要比较 `scrollTop`——上方占位行晚测量会改变滚动偏移，而阅读位置不变。
 
