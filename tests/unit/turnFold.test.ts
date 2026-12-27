@@ -6,6 +6,7 @@ import {
   defaultTurnOpen,
   foldableGroup,
   groupBodyOpen,
+  isProcessGroup,
   turnPresentation,
 } from '../../web/src/state/turnFold.ts';
 import type { FoldableGroupFacts } from '../../web/src/state/turnFold.ts';
@@ -234,4 +235,19 @@ test('a finished turn with no recognizable answer does not fold', () => {
   assert.equal(foldableGroup(process, 'final', null, true), true);
   // Other reply preferences keep their existing fold behavior.
   assert.equal(foldableGroup(process, 'all', null, false), true);
+});
+
+test('process-only turns keep their header while a plain reply stays plain', () => {
+  // Even when folding is suppressed for a no-answer turn, process rows still
+  // justify the static digest that follows the running header.
+  assert.equal(isProcessGroup({ kind: 'process', key: 'p1' }), true);
+  assert.equal(isProcessGroup({ kind: 'internal', key: 'i1' }), true);
+  assert.equal(isProcessGroup(text('c1', 'commentary')), true);
+  assert.equal(isProcessGroup(divider('plan')), true);
+  assert.equal(isProcessGroup(divider('compact', 'auto')), true);
+  // A plain final answer, a manual compact command or non-process nodes do not.
+  assert.equal(isProcessGroup(text('t1', 'final_answer')), false);
+  assert.equal(isProcessGroup(text('t1')), false);
+  assert.equal(isProcessGroup(divider('compact', 'manual')), false);
+  assert.equal(isProcessGroup(nodeOf('activity')), false);
 });

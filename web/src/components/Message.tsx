@@ -31,6 +31,7 @@ import {
   defaultTurnOpen,
   foldableGroup,
   groupBodyOpen,
+  isProcessGroup,
   turnPresentation,
 } from '../state/turnFold';
 import {
@@ -1501,6 +1502,9 @@ function TurnViewImpl({
     () => groups.some((group) => foldableGroup(group, foldedReplies, foldedAnswerKey, active)),
     [groups, foldedReplies, foldedAnswerKey, active],
   );
+  // A turn whose only rows are process still keeps a static digest header when
+  // there is no answer to fold around; a plain reply has no process to show.
+  const hasProcess = useMemo(() => groups.some(isProcessGroup), [groups]);
   const hasActivity = nodes.some((node) => node.kind === 'activity');
   // The waiting state is session-level: it reaches every turn, but only the
   // live one can be what the CLI is blocked on. An interrupted call in an
@@ -1708,9 +1712,10 @@ function TurnViewImpl({
   const digestText = header.kind === 'digest' ? header.text : '';
   // A shutdown turn with no process rows still needs its completion line; the
   // finish is the only visible fact it has. Every other turn earns its digest
-  // by having something to fold or a live activity to show; a plain reply,
-  // even one whose runtime reports a duration, stays a plain reply.
-  const showControl = active || canToggle || hasActivity || aborted || shutdown;
+  // by having something to fold, process to keep visible (a no-answer turn
+  // gets a static header) or a live activity to show; a plain reply, even one
+  // whose runtime reports a duration, stays a plain reply.
+  const showControl = active || canToggle || hasProcess || hasActivity || aborted || shutdown;
 
   // The running header layer and the digest layer are both mounted for the
   // life of the turn, so the handoff is a transition on existing nodes rather
