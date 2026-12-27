@@ -50,21 +50,60 @@ interface ActiveProbe {
   reason?: string;
 }
 
+type ProbeResult = 'hit' | 'miss' | 'failed';
+
 let lastUnreadableDirs = new Set<string>();
 const listeners = new Set<(change: SessionIndexChange) => void>();
 const probes = new Map<string, ActiveProbe>();
-const probeState = new Map<string, { at: number; result: 'hit' | 'miss' | 'failed'; backend?: AgentBackend }>();
+/** Per `(sessionId, backend)` outcome; one backend's miss must not erase another's throttle. */
+const probeState = new Map<string, { at: number; result: ProbeResult }>();
 const PROBE_MISS_THROTTLE_MS = 1_500;
 const pendingCodexProbe = new Map<string, ReturnType<typeof setTimeout>>();
 /** Per-session mutation sequence; a probe started before a change needs a rerun. */
 const changeSeq = new Map<string, number>();
-const pendingRerun = new Map<string, { backend?: AgentBackend; reason?: string }>();
+interface PendingRerun {
+  backends: Set<AgentBackend>;
+  all: boolean;
+  reason?: string;
+}
+const pendingRerun = new Map<string, PendingRerun>();
 /** Last change per session, coalesced for the notify loop. */
 const pendingChanges = new Map<string, SessionIndexChange>();
 let pendingChangeTimer: ReturnType<typeof setTimeout> | null = null;
 
 function sessionSeq(id: string): number {
   return changeSeq.get(id) ?? 0;
+}
+
+function probeStateKey(id: string, backend: AgentBackend): string {
+  return `${id}\u0000${backend}`;
+}
+
+function recordProbeState(id: string, backend: AgentBackend, result: ProbeResult): void {
+  probeState.set(probeStateKey(id, backend), { at: Date.now(), result });
+}
+
+function probeFailedFor(id: string, backend?: AgentBackend): boolean {
+  if (backend) return probeState.get(probeStateKey(id, backend))?.result === 'failed';
+  return BACKENDS.some((candidate) => probeState.get(probeStateKey(id, candidate))?.result === 'failed');
+}
+
+function probeThrottled(id: string, backend?: AgentBackend): boolean {
+  const now = Date.now();
+  const throttled = (target: AgentBackend): boolean => {
+    const state = probeState.get(probeStateKey(id, target));
+    return state !== undefined && state.result !== 'hit' && now - state.at < PROBE_MISS_THROTTLE_MS;
+  };
+  if (backend) return throttled(backend);
+  return BACKENDS.every(throttled);
+}
+
+function queueRerun(id: string, backend: AgentBackend | undefined, reason?: string): void {
+  const entry = pendingRerun.get(id) ?? { backends: new Set<AgentBackend>(), all: false };
+  if (backend) entry.backends.add(backend);
+  else entry.all = true;
+  if (reason) entry.reason = reason;
+  pendingRerun.set(id, entry);
 }
 
 /**
@@ -77,10 +116,7 @@ function noteSessionMutation(id: string, backend?: AgentBackend): void {
   const active = probes.get(id);
   if (!active) return;
   const rerunBackend = backend ?? active.backend;
-  pendingRerun.set(id, {
-    ...(rerunBackend ? { backend: rerunBackend } : {}),
-    ...(active.reason ? { reason: active.reason } : {}),
-  });
+  queueRerun(id, rerunBackend, active.reason);
 }
 
 function candidateMap(backend: AgentBackend, id: string): Map<string, IndexedFile> {
@@ -550,19 +586,18 @@ export function requestSessionProbe(
   if (!id) return Promise.resolve(null);
   const existing = probes.get(id);
   if (existing) {
-    if (sessionSeq(id) !== existing.startSeq) {
-      const rerunBackend = backend ?? existing.backend;
-      pendingRerun.set(id, {
-        ...(rerunBackend ? { backend: rerunBackend } : {}),
-        ...((options.reason ?? existing.reason) ? { reason: options.reason ?? existing.reason } : {}),
-      });
+    const requestedBackend = backend ?? indexedBackendOf(id) ?? undefined;
+    const covered = existing.backend === undefined || existing.backend === requestedBackend;
+    if (sessionSeq(id) !== existing.startSeq || !covered) {
+      const rerunBackend = !covered ? requestedBackend : (backend ?? existing.backend);
+      queueRerun(id, rerunBackend, options.reason ?? existing.reason);
     }
     const child = logger.child({ sessionId: id });
     return existing.promise.then((result) => {
-      const state = probeState.get(id);
-      const failed = state?.result === 'failed';
+      const logBackend = existing.backend ?? backend;
+      const failed = logBackend ? probeFailedFor(id, logBackend) : result === null && probeFailedFor(id);
       const fields = {
-        ...(state?.backend || backend ? { backend: state?.backend ?? backend } : {}),
+        ...(logBackend ? { backend: logBackend } : {}),
         result: failed ? 'failed' : result ? 'hit' : 'miss',
         ...(options.reason ? { reason: options.reason } : {}),
         coalesced: true,
@@ -573,17 +608,10 @@ export function requestSessionProbe(
       return result;
     });
   }
-  const recent = probeState.get(id);
-  if (
-    options.throttle !== false &&
-    recent &&
-    recent.result !== 'hit' &&
-    Date.now() - recent.at < PROBE_MISS_THROTTLE_MS &&
-    (!backend || recent.backend === backend || recent.backend === undefined)
-  ) {
+  const targetBackend = backend ?? indexedBackendOf(id) ?? undefined;
+  if (options.throttle !== false && probeThrottled(id, targetBackend)) {
     return Promise.resolve(null);
   }
-  const targetBackend = backend ?? indexedBackendOf(id) ?? undefined;
   const startedAt = Date.now();
   const child = logger.child({ sessionId: id });
   const run = (async () => {
@@ -597,7 +625,7 @@ export function requestSessionProbe(
           // never keep returning a deleted path.
           recordSelected('claude-code', id, null, 'probe');
         }
-        probeState.set(id, { at: Date.now(), result: result ? 'hit' : 'miss', backend: 'claude-code' });
+        recordProbeState(id, 'claude-code', result ? 'hit' : 'miss');
         child.info('session_probe', {
           backend: 'claude-code',
           result: result ? 'hit' : 'miss',
@@ -624,7 +652,7 @@ export function requestSessionProbe(
             }
           }
         }
-        probeState.set(id, { at: Date.now(), result: result ? 'hit' : 'miss', backend: 'codex' });
+        recordProbeState(id, 'codex', result ? 'hit' : 'miss');
         child.info('session_probe', {
           backend: 'codex',
           result: result ? 'hit' : 'miss',
@@ -639,14 +667,32 @@ export function requestSessionProbe(
       const claude = results[0].status === 'fulfilled' ? results[0].value : null;
       const codex = results[1].status === 'fulfilled' ? results[1].value : null;
       const claudeHit = claude && !Array.isArray(claude) ? claude : null;
+      const failures: unknown[] = [];
       if (results[0].status === 'fulfilled') {
         recordSelected('claude-code', id, claudeHit, 'probe');
+        recordProbeState(id, 'claude-code', claudeHit ? 'hit' : 'miss');
+      } else {
+        recordProbeState(id, 'claude-code', 'failed');
+        failures.push(results[0].reason);
       }
-      if (codex) recordSelected('codex', id, codex, 'probe');
+      if (results[1].status === 'fulfilled') {
+        if (codex) recordSelected('codex', id, codex, 'probe');
+        recordProbeState(id, 'codex', codex ? 'hit' : 'miss');
+      } else {
+        recordProbeState(id, 'codex', 'failed');
+        failures.push(results[1].reason);
+      }
       const result = claudeHit ?? codex;
-      const failed = results.find((entry): entry is PromiseRejectedResult => entry.status === 'rejected');
-      if (!result && failed) throw failed.reason;
-      probeState.set(id, { at: Date.now(), result: result ? 'hit' : 'miss' });
+      if (!result && failures.length > 0) {
+        const failure = failures[0] as NodeJS.ErrnoException;
+        child.warn('session_probe', {
+          result: 'failed',
+          reason: failure?.code ?? 'probe error',
+          coalesced: false,
+          durationMs: Date.now() - startedAt,
+        });
+        return null;
+      }
       child.info('session_probe', {
         result: result ? 'hit' : 'miss',
         ...(options.reason ? { reason: options.reason } : {}),
@@ -655,7 +701,7 @@ export function requestSessionProbe(
       });
       return result;
     } catch (error) {
-      probeState.set(id, { at: Date.now(), result: 'failed', backend: targetBackend });
+      if (targetBackend) recordProbeState(id, targetBackend, 'failed');
       child.warn('session_probe', {
         ...(targetBackend ? { backend: targetBackend } : {}),
         result: 'failed',
@@ -679,7 +725,10 @@ export function requestSessionProbe(
     const rerun = pendingRerun.get(id);
     if (!rerun) return;
     pendingRerun.delete(id);
-    void requestSessionProbe(id, rerun.backend, {
+    const backends = [...rerun.backends];
+    const rerunAll = rerun.all || backends.length > 1;
+    const rerunBackend = rerunAll ? undefined : backends[0];
+    void requestSessionProbe(id, rerunBackend, {
       ...(rerun.reason ? { reason: rerun.reason } : {}),
       throttle: false,
     }).catch(() => undefined);

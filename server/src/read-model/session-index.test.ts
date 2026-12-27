@@ -431,3 +431,56 @@ test('a watcher event during an in-flight probe schedules a follow-up probe', as
     fs.rmSync(replacement);
   }
 });
+
+test('alternating backend misses keep independent throttle windows', async () => {
+  resetSessionIndex();
+  const id = 'missing-alternating-backends';
+  let codexCalls = 0;
+  __setCodexProbeExecutorForTests(async () => {
+    codexCalls += 1;
+    return null;
+  });
+  try {
+    for (let round = 0; round < 3; round += 1) {
+      assert.equal(await requestSessionProbe(id, 'claude-code', { reason: 'detail', throttle: true }), null);
+      assert.equal(await requestSessionProbe(id, 'codex', { reason: 'detail', throttle: true }), null);
+    }
+    assert.equal(codexCalls, 1, 'codex miss is not re-probed by alternating claude requests');
+    for (let repeat = 0; repeat < 4; repeat += 1) {
+      await requestSessionProbe(id, 'codex', { reason: 'detail', throttle: true });
+    }
+    assert.equal(codexCalls, 1);
+    await new Promise((resolve) => setTimeout(resolve, 1_600));
+    await requestSessionProbe(id, 'codex', { reason: 'detail', throttle: true });
+    assert.equal(codexCalls, 2, 'the codex throttle window opens again after 1.5s');
+  } finally {
+    __setCodexProbeExecutorForTests(null);
+  }
+});
+
+test('an in-flight probe for another backend schedules a follow-up for the requested backend', async () => {
+  resetSessionIndex();
+  const id = 'cross-backend-in-flight';
+  const claudeFile = path.join(projects, '-tmp-a', `${id}.jsonl`);
+  fs.writeFileSync(claudeFile, '{}\n');
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  __setCodexProbeExecutorForTests(async () => {
+    await gate;
+    return null;
+  });
+  try {
+    const codexProbe = requestSessionProbe(id, 'codex', { reason: 'codex-first' });
+    const claudeProbe = requestSessionProbe(id, 'claude-code', { reason: 'claude-second' });
+    release();
+    await Promise.all([codexProbe, claudeProbe]);
+    await waitFor(() => currentIndexedFile(id, 'claude-code')?.file === claudeFile);
+    assert.equal(currentIndexedFile(id, 'claude-code')?.file, claudeFile);
+  } finally {
+    __setCodexProbeExecutorForTests(null);
+    release();
+    fs.rmSync(claudeFile);
+  }
+});
