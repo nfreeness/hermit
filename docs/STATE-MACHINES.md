@@ -232,8 +232,8 @@
 
 ## 11. WebSocket、视图与设备
 
-- 连接记录：`visible`（前后台）、`viewingSessionId`、`lastSeen`；心跳超时丢连接。可见连接沿用 `CONNECTION_TIMEOUT_MS`（70s）严格超时；隐藏连接给 `HIDDEN_CONNECTION_TIMEOUT_MS`（5 分钟，单点常量）有界宽限，宽限内不因节流被踢，到期仍 `dropClient('timeout')`；隐藏/可见的 viewer、watch、coverage 与未读判定仍只看 `visible`，不加宽限。tick 超时写 `ws_timeout`（`visible`、`idleMs`、`limitMs`）。
-- 可见且正在看某会话的窗口决定 turn_end 是否产生未读；半死 socket 超过 `CONNECTION_TIMEOUT_MS` 不算 viewer。
+- 连接记录：`visible`（前后台）、`focused`（可见窗口是否正在被阅读，默认 `true`；仅协商 `view_subscription` 的客户端按 `client_state.focused` 更新）、`viewingSessionId`、`lastSeen`；心跳超时丢连接。可见连接沿用 `CONNECTION_TIMEOUT_MS`（70s）严格超时；隐藏连接给 `HIDDEN_CONNECTION_TIMEOUT_MS`（5 分钟，单点常量）有界宽限，宽限内不因节流被踢，到期仍 `dropClient('timeout')`；watch/订阅与超时只看 `visible`，viewer、tail coverage 与未读判定要求 `visible && focused && viewingSessionId === sessionId`（旧客户端缺省 `focused=true`），不加宽限。tick 超时写 `ws_timeout`（`visible`、`idleMs`、`limitMs`）。
+- 可见、聚焦且正在看某会话的窗口决定 turn_end 是否产生未读；可见失焦窗口仍收到当前会话的 tail/实时内容，但不算 viewer，也不记 tail 覆盖或取消待确认未读；半死 socket 超过 `CONNECTION_TIMEOUT_MS` 不算 viewer。
 - 信号拆分：`sessions_changed.ids` 非空当且仅当该会话 transcript 内容变化；列表/运行态/标题覆盖/registry 心跳/配置/可见性变化广播 `ids: []`，只刷列表与动态状态，不触发内容窗口重建；`notifySessionsChanged(ids, { reparse: false })` 不把 id 当作内容变化，hub 只有非空 ids 才 `pushWatchedTails`。reconcile 无实际变化不广播、不重推 `session_tail_skip`（记 `reconcile_skipped`），内容失效记 `reconcile_content_invalidated`；layout 只有语义变化才通知。`session_tail_skip` 是能力/模式信号，有已加载窗口时不替换窗口、不请求、不改滚动。
 - 回合结束/读侧刷新时序：`turn_end` 结算时钟、写用时记录并触发 `onSessionChanged` 的定点重解析，同时在内存登记 15s 补解析窗口（文件签名基线；仅 `markUnread=true` 的 `finishEditGate` 登记，失败/回滚的编辑 gate 不登记）。watcher flush 按事件绝对路径比较当前签名：变化即定点 reparse 并走既有 200ms 防抖/300ms 合批广播 `sessions_changed`，与未读抑制及外部 tracker 解耦；`running` 会话（如 queued follow-up 立即启动）每窗口至多一次补解析且不推进后续流式基线，窗口过期后未使用的机会可由下一次 flush 补做一次。无新增轮询/定时器，窗口外或事件丢失由后续 `turn_end` 与 60s 对账兜底。
 - 设备撤销：先关闭该设备所有 socket，再中止其发起的运行、删除其排队消息；其他设备保留。
