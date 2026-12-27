@@ -230,9 +230,14 @@ export async function readTaskTailEvidenceAsync(file: string, maxBytes = 64 * 10
     const handle = await openAsync(file, 'r');
     let tail = '';
     try {
-      const buffer = Buffer.alloc(length);
-      const { bytesRead } = await handle.read(buffer, 0, length, info.size - length);
-      tail = buffer.toString('utf8', 0, bytesRead);
+      const buffer = Buffer.allocUnsafe(length);
+      let total = 0;
+      while (total < length) {
+        const { bytesRead } = await handle.read(buffer, total, length - total, info.size - length + total);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+      }
+      tail = buffer.toString('utf8', 0, total);
     } finally {
       await handle.close();
     }

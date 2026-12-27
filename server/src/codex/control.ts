@@ -211,7 +211,11 @@ function logRolloutState(
   reason?: string,
 ): void {
   const key = `${result}:${fileKey ?? '-'}:${reason ?? ''}`;
-  if (result === 'cache-hit' && rolloutLogState.get(threadId) === key) return;
+  // Repeated polls that keep observing the same missing/failed rollout state
+  // are deduplicated like an unchanged cache hit; a state or file-key change
+  // still logs, and the read result itself is never affected.
+  const deduped = result === 'cache-hit' || result === 'missing' || result === 'failed';
+  if (deduped && rolloutLogState.get(threadId) === key) return;
   rolloutLogState.set(threadId, key);
   const log = logger.child({ sessionId: threadId });
   if (result === 'failed') {
