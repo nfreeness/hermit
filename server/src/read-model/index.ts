@@ -665,8 +665,9 @@ function canRemoveMissing(file: string, source?: UnreadableDirsSource): boolean 
 function summarySignature(session: ReadModelSession | undefined): string {
   if (!session) return '';
   const summary = session.summary;
+  // Title and file size change with metadata rows (`custom-title` etc.) and
+  // are broadcast through the empty-ids list signal, not as content changes.
   return [
-    summary.title,
     summary.projectPath,
     summary.createdAt ?? '',
     summary.updatedAt,
@@ -674,7 +675,6 @@ function summarySignature(session: ReadModelSession | undefined): string {
     summary.model ?? '',
     summary.permissionMode ?? '',
     summary.costUsd ?? '',
-    summary.size,
     summary.preview ?? '',
     summary.goal?.condition ?? '',
     summary.context?.usedTokens ?? '',
@@ -685,6 +685,37 @@ function summarySignature(session: ReadModelSession | undefined): string {
     summary.activity ? JSON.stringify(summary.activity) : '',
     summary.turnEnded === true ? 'ended' : '',
   ].join('|');
+}
+
+/**
+ * Semantic tail signature for content-change detection. File-key/version
+ * changes alone (for example an appended custom-title row) do not alter this
+ * projection and must not broadcast the session as a content change.
+ */
+function tailContentSignature(session: ReadModelSession | undefined): string {
+  const tail = session?.tail;
+  if (!tail) return '';
+  return JSON.stringify({
+    schemaVersion: tail.schemaVersion,
+    items: tail.items,
+    turns: tail.turns ?? null,
+    branches: tail.branches,
+    tasks: tail.tasks ?? null,
+    metadataComplete: tail.metadataComplete,
+    metadataPartial: tail.metadataPartial,
+    metadataOmitted: tail.metadataOmitted ?? null,
+    metadataIncomplete: tail.metadataIncomplete ?? false,
+    hasMoreBefore: tail.hasMoreBefore,
+    before: tail.before,
+    historyTruncated: tail.historyTruncated ?? false,
+    updatedItems: tail.updatedItems ?? null,
+    updatedItemsComplete: tail.updatedItemsComplete,
+    turnIdDigests: tail.turnIdDigests ?? null,
+    turnIdsComplete: tail.turnIdsComplete,
+    lastTurnId: tail.lastTurnId ?? null,
+    chainId: tail.chainId ?? null,
+    ringTruncated: tail.ringTruncated,
+  });
 }
 
 /* -------------------------------- status --------------------------------- */
@@ -2112,13 +2143,28 @@ async function indexFile(
           !previous.tailContentOrder ||
           !tailContentOrder ||
           !orderEquals(previous.tailContentOrder, tailContentOrder))));
-  const changed =
+  const contentChanged =
     !previous ||
-    previous.key !== parsedKey ||
     previous.parserVersion !== parserVersion ||
-    versionChanged ||
-    summarySignature(previous) !== summarySignature(next);
-  if (changed) changedIds.add(entry.id);
+    summarySignature(previous) !== summarySignature(next) ||
+    tailContentSignature(previous) !== tailContentSignature(next);
+  // A metadata-row append changes the file key and tail version without
+  // changing the transcript projection; digest/turn-duration updates keep the
+  // same key and still notify. Combined with `contentChanged`, this keeps
+  // title-only parses on the empty-ids list signal.
+  const changed = contentChanged || (versionChanged && previous.key === parsedKey);
+  if (changed) {
+    changedIds.add(entry.id);
+  } else if (
+    previous &&
+    (previous.summary.title !== next.summary.title ||
+      previous.summary.size !== next.summary.size ||
+      previous.key !== parsedKey)
+  ) {
+    // Metadata-only confirmation (for example a custom-title row): refresh the
+    // list with empty ids instead of invalidating content windows.
+    scheduleBroadcast();
+  }
   noteSessionVisibility(entry.id);
   return changed;
 }
@@ -3289,10 +3335,12 @@ export function applySessionTitle(id: string, title: string, backend: AgentBacke
       appliedAt,
     });
     getSnapshot().sessions.set(id, next);
-    changedIds.add(id);
+    // Title write-through is metadata-only: keep changedIds for transcript
+    // content parses, and let list/state refresh use the empty-ids signal.
     markSessionDirty(id);
     if (tail) markTailDirty(id);
     schedulePersist();
+    if (started) scheduleBroadcast();
     if (started) {
       dirty.set(id, session.file);
       clearRetry(id);

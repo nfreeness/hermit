@@ -362,9 +362,12 @@ test('Claude rename writes through immediately, binds the stat key and converges
   freshFiles();
   const id = 'claude-write-through';
   const file = claudeTranscript(id, '原始提示词');
-  await start();
+  const notifications = await start();
   await waitFor(() => Boolean(getSnapshot().sessions.get(id)));
   await waitFor(() => readModelTail(id) !== null);
+  // Let startup parse/tail broadcasts settle so only the rename is observed.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  notifications.length = 0;
   const before = getSnapshot().sessions.get(id)!;
   const baseKey = parseFileKey(before.key);
   assert.ok(baseKey);
@@ -375,6 +378,7 @@ test('Claude rename writes through immediately, binds the stat key and converges
   const info = fs.statSync(file);
   const applied = applySessionTitle(id, newTitle, 'claude-code');
   assert.ok(applied);
+  assert.equal(notifications.length, 0, 'the optimistic write-through itself is not a content signal');
   assert.equal(applied.backend, 'claude-code');
   assert.equal(applied.file, file);
   assert.equal(listSessions().find((row) => row.id === id)?.title, newTitle);
@@ -403,6 +407,14 @@ test('Claude rename writes through immediately, binds the stat key and converges
   });
   assert.equal(readModelTail(id)?.summary.title, newTitle);
   assert.equal(readModelTail(id)?.tail.summary.title, newTitle);
+  // The confirming parse only consumed a metadata row: no notification may
+  // name the session as a transcript content change.
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(
+    notifications.some((ids) => ids.indexOf(id) >= 0),
+    false,
+    'rename confirmation must not broadcast a content id',
+  );
 
   await __flushReadModelPersistForTests();
   await stop();
