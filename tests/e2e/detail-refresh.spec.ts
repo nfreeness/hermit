@@ -53,27 +53,52 @@ interface Fixture {
 const fixtures = new Set<Fixture>();
 const recordedSessions = new Set<string>();
 
+async function lingeringFixtureIds(request: APIRequestContext, removed: ReadonlySet<string>): Promise<string[]> {
+  const response = await request.get('/api/sessions?compact=1', { headers });
+  if (!response.ok()) return [...removed];
+  const listed = (await response.json()) as Array<{ id: string }>;
+  return listed.filter((session) => removed.has(session.id)).map((session) => session.id);
+}
+
+/**
+ * Wait until the shared sandbox projection has dropped deleted fixtures.
+ *
+ * A parse that started before the file was removed can still write its row
+ * back after deletion, and the watcher's delete event is then already spent.
+ * When a row lingers, ask the read model to reparse that id: the file is gone,
+ * so the missing parse removes it. This only runs on the slow path; the
+ * endpoint is the existing repair path and touches no transcript.
+ */
+async function waitFixturesRemoved(request: APIRequestContext, ids: string[]): Promise<void> {
+  const removed = new Set(ids);
+  const deadline = Date.now() + 20_000;
+  let lastReparseAt = Date.now();
+  while (Date.now() < deadline) {
+    const left = await lingeringFixtureIds(request, removed);
+    if (left.length === 0) {
+      // A stale in-flight parse can resurrect a row after one clean list read.
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      if ((await lingeringFixtureIds(request, removed)).length === 0) return;
+      continue;
+    }
+    if (Date.now() - lastReparseAt >= 1_000) {
+      for (const id of left) {
+        await request.delete(`/api/sessions/${id}/system-prompt-binding`, { headers }).catch(() => undefined);
+      }
+      lastReparseAt = Date.now();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  expect(await lingeringFixtureIds(request, removed)).toEqual([]);
+}
+
 test.afterEach(async ({ request }) => {
   const ids = [...fixtures].map((fixture) => fixture.id);
   for (const fixture of fixtures) fs.rmSync(fixture.file, { force: true });
   removeDurationRecords(recordedSessions);
   fixtures.clear();
   recordedSessions.clear();
-  if (ids.length === 0) return;
-  // Wait until the shared sandbox projection has dropped the deleted fixtures,
-  // so later specs see the same session list as at suite start.
-  await expect
-    .poll(
-      async () => {
-        const response = await request.get('/api/sessions?compact=1', { headers });
-        if (!response.ok()) return -1;
-        const listed = (await response.json()) as Array<{ id: string }>;
-        const removed = new Set(ids);
-        return listed.filter((session) => removed.has(session.id)).length;
-      },
-      { timeout: 20_000, intervals: [100, 200, 300] },
-    )
-    .toBe(0);
+  if (ids.length > 0) await waitFixturesRemoved(request, ids);
 });
 
 function createFixtureBase(): Fixture {
@@ -1110,6 +1135,7 @@ test.describe('detail refresh catch-up', () => {
     writeRows(fixture, [prompt, tool, result, reply, duration]);
     const turnId = String(prompt.uuid);
     recordDuration(fixture.id, turnId, 35_000);
+    await waitIndexed(request, fixture.id);
 
     const first = await request.get(`/api/sessions/${fixture.id}`, { headers });
     expect(first.status()).toBe(200);
