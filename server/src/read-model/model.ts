@@ -377,7 +377,9 @@ function scheduleLayoutTtlTimer(): void {
     }
   }
   if (!Number.isFinite(earliest)) return;
-  const delay = Math.max(0, earliest - Date.now());
+  // A boundary tick can observe `builtAt + ttl === now` without rebuilding; a
+  // 1ms floor avoids scheduling a stream of zero-delay timers around it.
+  const delay = Math.max(1, earliest - Date.now());
   layoutTtlTimer = setTimeout(layoutTtlTick, delay);
   layoutTtlTimer.unref?.();
 }
