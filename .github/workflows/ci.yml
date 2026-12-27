@@ -9,6 +9,11 @@ on:
         description: 只跑指定的 e2e 文件或目录，例如 tests/e2e/scroll-position.spec.ts；留空按改动范围决定
         required: false
         type: string
+      perf:
+        description: 只跑自托管 macOS 性能门禁（不跑 PR verify/e2e）
+        required: false
+        type: boolean
+        default: false
       flake:
         description: 同时跑 flake-watch（已知易 flaky 文件 + 隔离区，各 3 次）
         type: boolean
@@ -51,7 +56,6 @@ jobs:
       run_server_tests: ${{ steps.scope.outputs.run_server_tests }}
       run_web_build: ${{ steps.scope.outputs.run_web_build }}
       run_e2e: ${{ steps.scope.outputs.run_e2e }}
-      run_perf: ${{ steps.scope.outputs.run_perf }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -77,8 +81,8 @@ jobs:
   verify:
     name: verify (${{ matrix.os }}${{ matrix.node && format(' · node {0}', matrix.node) || '' }})
     needs: scope
-    # 单 spec 调试不需要重复跑 verify；定时任务只跑 main-full 与 flake-watch。
-    if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
+    # 单 spec 与单独性能调试不需要重复跑 verify；定时任务只跑 main-full 与 flake-watch。
+    if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && (inputs.spec || inputs.perf)) }}
     runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -171,7 +175,7 @@ jobs:
     # 单 spec 运行时换一个 job 名，避免用它冒充 PR 必需的 `e2e` 检查。
     name: e2e${{ github.event_name == 'workflow_dispatch' && inputs.spec && ' (single spec)' || '' }}
     needs: scope
-    if: ${{ github.event_name != 'schedule' }}
+    if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.perf) }}
     runs-on: namespace-profile-macos
     # Full e2e runs ~410 tests serially and now takes ~50 minutes on hosted
     # macOS; 90 keeps headroom without dropping coverage.
@@ -226,9 +230,9 @@ jobs:
           retention-days: 7
 
   # 性能采样门禁依赖固定硬件：冻结基线在固定机器采集，共享托管
-  # runner 的 CPU/负载抖动会让延迟、内存与首屏请求统计误报。整套门禁放在
-  # 自托管 macOS runner：同仓库 PR 与分支门禁用 ci 档，每日定时用 nightly
-  # 档；fork PR 不触发，避免把不可信代码放到自托管 runner。
+  # runner 的 CPU/负载抖动会让延迟、内存与首屏请求统计误报。整套门禁只在
+  # 自托管 macOS runner 上由每日定时与显式 workflow_dispatch(perf=true) 触发；
+  # PR、普通 dispatch 与合并 CI 都不触发，避免排队和把不可信代码放到本机。
   perf-gate:
     name: perf-gate
     needs: scope
@@ -238,11 +242,7 @@ jobs:
         !cancelled() &&
         (
           (github.event_name == 'schedule' && github.event.schedule == '0 18 * * *') ||
-          (github.event_name == 'workflow_dispatch' &&
-            !inputs.spec && !inputs.soak && needs.scope.outputs.run_perf == 'true') ||
-          (github.event_name == 'pull_request' &&
-            github.event.pull_request.head.repo.full_name == github.repository &&
-            needs.scope.outputs.run_perf == 'true')
+          (github.event_name == 'workflow_dispatch' && inputs.perf)
         )
       }}
     runs-on: [self-hosted, macOS]
@@ -250,9 +250,8 @@ jobs:
     # 加前后性能步骤需超过原 30 分钟；其余作业与远程 CI 不变。
     timeout-minutes: 35
     env:
-      # Trusted rules base: PRs compare against their base commit; schedule /
-      # manual runs compare against main.
-      PERF_GATE_BASE_REF: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+      # Trusted rules base: schedule / manual perf runs compare against main.
+      PERF_GATE_BASE_REF: origin/main
     steps:
       # Full history so the trusted base commit is available for rule lookups.
       - uses: actions/checkout@v7

@@ -234,7 +234,7 @@ function analyzeChanges({ edits, commands, cwd }) {
     if (lastPerfVerify < lastPerfEdit) {
       perfWarning =
         '[perf-gate] 本轮修改了 web、server、协议或桌面壳代码，尚未看到成功的性能门禁命令。' +
-        '提交后在干净 checkout 上运行 `pnpm perf:gate`（或按改动范围跑对应 `pnpm perf:*`），CI 也会在 PR 上跑同一组门禁。';
+        '性能门禁不在 PR/合并 CI 上跑；按改动范围运行 `pnpm perf:gate` 或对应 `pnpm perf:*`，否则由每日 nightly perf-gate 兜底。';
     }
   }
 

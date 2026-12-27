@@ -13,6 +13,5 @@ export function localGateSteps(scope: {
   run_server_tests: boolean;
   run_web_build: boolean;
   run_e2e: boolean;
-  run_perf: boolean;
   scope?: string;
 }): LocalGateStep[];

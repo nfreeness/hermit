@@ -1,19 +1,23 @@
 #!/usr/bin/env node
 /**
  * 合并前门禁：
- *   --local：不碰远端。在当前分支按 `git diff main...HEAD` 分类本地跑对应检查，
- *            全绿才 ff 合并进本地 main（日常合并，复用 ci-scope 的分类）。
- *   默认：推分支 → 对分支跑全量远端 CI → 绿了才 ff 合并并推 main（同步远端/发版）。
+ *   --local：不碰远端。在当前分支按 `git diff main...HEAD` 分类本地跑非性能、
+ *            非 e2e 检查，全绿才 ff 合并进本地 main（快车道/日常合并）。
+ *   --ci：推任务分支到远端，跑托管 CI（verify + e2e，不含性能），绿了只 ff
+ *         合并进本地 main，不推 main（标准/高风险档）。
+ *   默认：同 --ci，但合并后还会推送 main（同步远端/发版，仅在明确要求时用）。
  *
  * 不发 PR 也能用：`workflow_dispatch` 对任意 ref 生效，跑的是和 PR 完全
- * 相同的 verify + 全量 e2e。main 只在合并后跑一次确认，不再当试验场。
+ * 相同的 verify + 全量 e2e。性能门禁、桌面门禁与 8h soak 只在自托管 Mac
+ * 定时或手动触发，见 docs/DEVELOPMENT.md#合并与验证分档。
  *
  * 用法：
  *   pnpm merge:local                              # 本地门禁后合并当前分支到本地 main
+ *   pnpm merge:ci                                 # 远端 CI 门禁，只合并本地 main，不推 main
  *   node scripts/merge-to-main.mjs                # 远端 CI 门禁，合并并推 main
  *   node scripts/merge-to-main.mjs feat/foo       # 合并指定分支（远端门禁）
  *   node scripts/merge-to-main.mjs --dry-run      # 只打印会执行的写操作
- *   node scripts/merge-to-main.mjs --skip-ci      # 已在本地跑过全量，跳过远端
+ *   node scripts/merge-to-main.mjs --skip-ci      # 已在同一 commit 跑过全量 CI，跳过远端
  *
  * 前置条件：分支已提交、工作区干净、当前分支不是 main、gh 已登录（远端模式）。
  * 合并前会确认主工作区在 main 且干净；不做 rebase，落后时提示先 rebase。
@@ -23,19 +27,22 @@ import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { classifyChanges } from './ci-scope.mjs';
 
-const CI_TIMEOUT_MS = 45 * 60 * 1000;
+const CI_TIMEOUT_MS = 100 * 60 * 1000;
 const POLL_MS = 20 * 1000;
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
 const skipCi = args.includes('--skip-ci');
 const local = args.includes('--local');
+const ciLocal = args.includes('--ci');
 const branchArg = args.find((arg) => !arg.startsWith('--'));
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
 
 function main() {
-  if (local && skipCi) fail('--local 与 --skip-ci 只能二选一。');
+  if ([local, ciLocal, skipCi].filter(Boolean).length > 1) {
+    fail('--local、--ci、--skip-ci 只能选一个。');
+  }
   const headBranch = git(['rev-parse', '--abbrev-ref', 'HEAD']);
   const branch = branchArg || headBranch;
   if (branch === 'main') fail('当前在 main 上；合并门禁只对功能分支生效。');
@@ -87,13 +94,18 @@ function main() {
   step(`ff 合并 ${branch} → main`);
   write(['git', '-C', mainWorktree, 'merge', '--ff-only', branch]);
 
-  step('推送 main');
-  write(['git', '-C', mainWorktree, 'push', 'origin', 'main']);
+  if (ciLocal) {
+    step('本地 main 已更新，不推送远端');
+    console.log('  本地 main 已更新，未推送远端。');
+  } else {
+    step('推送 main');
+    write(['git', '-C', mainWorktree, 'push', 'origin', 'main']);
+  }
 
   printCleanup(branch, mainWorktree);
 }
 
-/** 本地门禁：按分支 diff 分类，逐项在本机跑完，全绿才 ff 合并进本地 main。 */
+/** 本地门禁：按分支 diff 分类，跑非性能、非 e2e 检查，全绿才 ff 合并进本地 main。 */
 function mergeLocal(branch, mainWorktree) {
   const files = git(['diff', '--name-only', `main...${branch}`])
     .split('\n')
@@ -101,7 +113,7 @@ function mergeLocal(branch, mainWorktree) {
   const scope = classifyChanges(files);
   step(`改动范围：${scope.scope}`);
   console.log(
-    `  check=是  docs=是  typecheck=${yn(scope.run_typecheck)}  单测=${yn(scope.run_unit)}  server 测试=${yn(scope.run_server_tests)}  web 构建=${yn(scope.run_web_build)}  分片 e2e=${yn(scope.run_e2e)}  perf=${yn(scope.run_perf)}`,
+    `  check=是  docs=是  typecheck=${yn(scope.run_typecheck)}  单测=${yn(scope.run_unit)}  server 测试=${yn(scope.run_server_tests)}  web 构建=${yn(scope.run_web_build)}`,
   );
   checkHistory(branch);
 
@@ -128,8 +140,9 @@ function mergeLocal(branch, mainWorktree) {
 }
 
 /**
- * 与 .github/workflows/ci.yml 同一组检查，按 ci-scope 的标志裁剪。
- * perf 在 e2e 之前跑：它对机器负载敏感，不能被并行 Chromium 余热干扰。
+ * 本地快检：按 ci-scope 的标志裁剪格式、类型、单测、受影响包测试与构建。
+ * 性能门禁与 e2e 不在本地合并门禁里：它们由托管 CI（merge:ci / PR）或
+ * 夜间/发版前重型验证覆盖，避免每次合并等待数分钟到数十分钟。
  */
 export function localGateSteps(scope) {
   const steps = [
@@ -155,22 +168,6 @@ export function localGateSteps(scope) {
       { label: 'Web 构建', command: ['pnpm', '-C', 'web', 'run', 'build'] },
       { label: '发布构建剥离检查', command: ['pnpm', 'perf:check-release'] },
     );
-  }
-  if (scope.run_perf) {
-    steps.push({
-      label: '性能门禁（基准 main）',
-      command: ['pnpm', 'perf:gate'],
-      env: { PERF_GATE_BASE_REF: 'main' },
-    });
-  }
-  if (scope.run_e2e) {
-    steps.push({
-      label: '全量 e2e（分片，与 CI 同档重试）',
-      command: ['node', 'scripts/e2e-sharded.mjs'],
-      // 与 CI 相同：首次失败重试一次并由 flaky reporter 点名（时序抖动
-      // 不算回归，但 flake 仍可见）；不允许外部实例 URL 漏进来。
-      env: { CI: '1', HERMIT_URL: '' },
-    });
   }
   return steps;
 }
@@ -261,7 +258,7 @@ function printScope(branch) {
       .filter(Boolean);
     const scope = classifyChanges(files);
     step(`改动范围：${scope.scope}`);
-    console.log(`  e2e=${scope.run_e2e}  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}`);
+    console.log(`  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}`);
   } catch {
     // 分类只用于提示，失败不阻塞合并。
   }
@@ -321,7 +318,7 @@ function waitForCi(branch, known) {
     }
     sleep(POLL_MS);
   }
-  fail(`等待 CI 超时（45 分钟）${seen ? `：${seen.url ?? ''}` : ''}`);
+  fail(`等待 CI 超时（100 分钟）${seen ? `：${seen.url ?? ''}` : ''}`);
 }
 
 function git(argv) {

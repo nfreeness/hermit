@@ -34,11 +34,10 @@ test('docs-only changes run the formatter check and nothing else', () => {
     run_server_tests: 'false',
     run_web_build: 'false',
     run_e2e: 'false',
-    run_perf: 'false',
   });
 });
 
-test('server-only changes skip the web build and e2e but keep the perf ledger', () => {
+test('server-only changes skip the web build and e2e', () => {
   assert.deepEqual(classify(['server/src/agent/run.ts']), {
     scope: 'server',
     run_check: 'true',
@@ -47,7 +46,6 @@ test('server-only changes skip the web build and e2e but keep the perf ledger', 
     run_server_tests: 'true',
     run_web_build: 'false',
     run_e2e: 'false',
-    run_perf: 'true',
   });
 });
 
@@ -60,7 +58,6 @@ test('web-only changes run the web build and e2e but not server tests', () => {
     run_server_tests: 'false',
     run_web_build: 'true',
     run_e2e: 'true',
-    run_perf: 'true',
   });
 });
 
@@ -73,7 +70,6 @@ test('protocol changes are treated as full runtime changes', () => {
     run_server_tests: 'true',
     run_web_build: 'true',
     run_e2e: 'true',
-    run_perf: 'true',
   });
 });
 
@@ -83,11 +79,10 @@ test('root configuration is treated as full', () => {
     assert.equal(result.scope, 'full', file);
     assert.equal(result.run_e2e, 'true', file);
     assert.equal(result.run_server_tests, 'true', file);
-    assert.equal(result.run_perf, 'true', file);
   }
 });
 
-test('desktop-only changes typecheck without running e2e or perf checks', () => {
+test('desktop-only changes typecheck without running e2e', () => {
   assert.deepEqual(classify(['desktop/src/main.ts']), {
     scope: 'desktop',
     run_check: 'true',
@@ -96,7 +91,6 @@ test('desktop-only changes typecheck without running e2e or perf checks', () => 
     run_server_tests: 'false',
     run_web_build: 'false',
     run_e2e: 'false',
-    run_perf: 'false',
   });
 });
 
@@ -105,7 +99,6 @@ test('an unrecognized path falls back to full', () => {
   assert.equal(result.scope, 'full');
   assert.equal(result.run_e2e, 'true');
   assert.equal(result.run_server_tests, 'true');
-  assert.equal(result.run_perf, 'true');
 });
 
 test('an empty diff falls back to full', () => {
@@ -118,7 +111,6 @@ test('mixed changes take the union', () => {
   assert.equal(result.run_server_tests, 'true');
   assert.equal(result.run_web_build, 'true');
   assert.equal(result.run_e2e, 'true');
-  assert.equal(result.run_perf, 'true');
 });
 
 test('a markdown file inside web/ still counts as web', () => {
@@ -127,11 +119,7 @@ test('a markdown file inside web/ still counts as web', () => {
 
 test('--force overrides the file list for dispatch debugging', () => {
   assert.equal(classify([], ['--force', 'docs']).scope, 'docs');
-  assert.equal(classify([], ['--force', 'docs']).run_perf, 'false');
   assert.equal(classify([], ['--force', 'server']).run_e2e, 'false');
-  assert.equal(classify([], ['--force', 'server']).run_perf, 'true');
-  assert.equal(classify([], ['--force', 'desktop']).run_perf, 'false');
-  assert.equal(classify([], ['--force', 'web']).run_perf, 'true');
+  assert.equal(classify([], ['--force', 'web']).run_e2e, 'true');
   assert.equal(classify([], ['--force', 'full']).run_e2e, 'true');
-  assert.equal(classify([], ['--force', 'full']).run_perf, 'true');
 });

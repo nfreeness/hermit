@@ -297,6 +297,7 @@ test('a verified runtime edit still warns when no perf gate ran', () => {
   assert.equal(parsed.decision, undefined);
   assert.match(parsed.systemMessage, /\[perf-gate\]/);
   assert.match(parsed.systemMessage, /pnpm perf:gate/);
+  assert.match(parsed.systemMessage, /nightly/);
 });
 
 test('a successful perf gate command satisfies the perf warning', () => {

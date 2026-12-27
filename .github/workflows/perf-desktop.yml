@@ -1,10 +1,8 @@
 name: Perf desktop
 
 on:
-  # 同一仓库分支的 PR 打上 perf:desktop 标签时在自托管 macOS GUI runner 上跑；
-  # fork PR 不打标签触发，避免把不可信代码放到自托管 runner。
-  pull_request:
-    types: [opened, synchronize, reopened, labeled]
+  # 自托管 macOS GUI runner 只跑定时或手动触发的重型门禁；
+  # PR 与合并 CI 不触发，避免排队和把不可信代码放到本机。
   workflow_dispatch:
   schedule:
     - cron: '0 18 * * *'
@@ -18,18 +16,11 @@ concurrency:
 
 jobs:
   # 桌面壳启动/渲染进程内存门禁：真实 Electron 壳需要已登录的 GUI 会话
-  # （WindowServer），因此跑在自托管 macOS runner 上；每晚定时、手动触发或
-  # PR 打 perf:desktop 标签时运行。壳无法启动时脚本明确失败并输出原因。
+  # （WindowServer），因此跑在自托管 macOS runner 上；每晚定时或手动触发时运行。
+  # 壳无法启动时脚本明确失败并输出原因。
   desktop-gate:
     name: desktop-gate
-    if: >-
-      ${{
-        (github.event_name == 'pull_request' &&
-          contains(github.event.pull_request.labels.*.name, 'perf:desktop') &&
-          github.event.pull_request.head.repo.full_name == github.repository) ||
-        github.event_name == 'schedule' ||
-        github.event_name == 'workflow_dispatch'
-      }}
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: [self-hosted, macOS]
     timeout-minutes: 60
     steps:
