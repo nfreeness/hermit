@@ -1677,7 +1677,7 @@ export function useSessionsData(
         type: 'content',
         sessionId: id,
         source: 'http',
-        unconfirmed: runtime?.active ? !runtime.isConfirmed(id) : false,
+        unconfirmed: runtime ? !runtime.confirmsHttpContent(id) : false,
         ...(emptySession ? { emptySession: true } : {}),
       });
       return applied;
@@ -2496,6 +2496,16 @@ export function useSessionsData(
             if (delta.metaVersion && delta.contentOrder) {
               activeRuntime?.observeDetailVersion(target, delta.metaVersion, delta.contentOrder);
             }
+            // The delta is server-confirmed content for the open session; a
+            // remembered/cached legacy window becomes confirmed here once the
+            // connection can treat HTTP content as authoritative, so unread
+            // gating and reveal-latest can settle on this visit.
+            dispatchOpen({
+              type: 'content',
+              sessionId: target,
+              source: 'delta',
+              unconfirmed: activeRuntime ? !activeRuntime.confirmsHttpContent(target) : false,
+            });
             setMissingSessionId(null);
             // A copy whose start cursor is unknown (the tail chunk painted before
             // the whole cache read) must not be written back: it would lose the

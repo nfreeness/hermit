@@ -31,12 +31,10 @@ const artifacts = path.join(process.cwd(), 'artifacts');
 fs.mkdirSync(artifacts, { recursive: true });
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/+$/, '');
-const PROJECT_DIR = path.join(
-  E2E_SANDBOX_DIR,
-  'claude',
-  'projects',
-  `-${repoRoot.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'root'}`,
-);
+// Match the server/runtime project-directory encoding so fixtures land in the
+// directory the sandbox already seeded and watched, not a new sibling that the
+// recursive watcher may miss when the test runs alone.
+const PROJECT_DIR = path.join(E2E_SANDBOX_DIR, 'claude', 'projects', repoRoot.replace(/[^A-Za-z0-9]/g, '-'));
 
 type Row = Record<string, unknown>;
 
@@ -208,7 +206,7 @@ function assistantToolRow(fixture: Fixture, toolId: string): Row {
   const row = {
     ...baseRow(fixture, 'assistant', uuid),
     message: {
-      id: `${fixture.id}-msg-tool`,
+      id: `${fixture.id}-msg-${toolId}`,
       model: 'claude-sonnet-4-5',
       content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: 'README.md' } }],
     },
@@ -646,7 +644,7 @@ test.describe('detail refresh catch-up', () => {
     );
 
     // Wave A opens the first delta request; it is held on the wire.
-    await appendAndWaitBroadcast(page, frames, fixture, [titleRow(fixture, '刷新波次一')]);
+    await appendAndWaitBroadcast(page, frames, fixture, [userRow(fixture, '追问：第一波')]);
     await expect.poll(() => deltaRequests).toBe(1);
 
     // Wave B arrives while that request is still unanswered: it joins it and
@@ -834,9 +832,9 @@ test.describe('detail refresh catch-up', () => {
       },
     );
 
-    await appendAndWaitBroadcast(page, frames, fixture, [titleRow(fixture, '补跑丢失波次一')]);
+    await appendAndWaitBroadcast(page, frames, fixture, [userRow(fixture, '补跑丢失追问一')]);
     await expect.poll(() => deltaRequests).toBe(1);
-    await appendAndWaitBroadcast(page, frames, fixture, [titleRow(fixture, '补跑丢失波次二')]);
+    await appendAndWaitBroadcast(page, frames, fixture, [userRow(fixture, '补跑丢失追问二')]);
     hold1.release();
 
     await expect.poll(() => deltaRequests).toBe(2);
@@ -905,7 +903,7 @@ test.describe('detail refresh catch-up', () => {
       },
     );
 
-    await appendAndWaitBroadcast(page, frames, first, [titleRow(first, '切换源波次一')]);
+    await appendAndWaitBroadcast(page, frames, first, [userRow(first, '切换源追问一')]);
     await expect.poll(() => deltaRequests).toBe(1);
     await appendAndWaitBroadcast(page, frames, first, [
       assistantRow(first, '源会话最终回复：不可串台', `${first.id}-msg-late`),
@@ -1031,10 +1029,10 @@ test.describe('detail refresh catch-up', () => {
     // Wave A starts a delta that stays on the wire; wave B joins it. The
     // conversation is then hidden in settings, so its rows cannot have
     // changed when it comes back on screen.
-    await appendAndWaitBroadcast(page, frames, fixture, [titleRow(fixture, '搜索跳转波次一')]);
+    await appendAndWaitBroadcast(page, frames, fixture, [userRow(fixture, '搜索跳转追问一')]);
     await expect.poll(() => deltaRequests).toBe(1);
     await page.locator('.app-rail button[aria-label="设置"]').click();
-    await appendAndWaitBroadcast(page, frames, fixture, [titleRow(fixture, '搜索跳转波次二')]);
+    await appendAndWaitBroadcast(page, frames, fixture, [userRow(fixture, '搜索跳转追问二')]);
     await expect.poll(() => deltaRequests).toBe(1);
 
     // Reopening the pending conversation makes the armed search jump ask for
@@ -1498,6 +1496,85 @@ test.describe('detail refresh catch-up', () => {
           data: { unread: false },
         })
         .catch(() => {});
+    }
+  });
+
+  test('an unread revisit reveals the confirmed new turn from stale memory and later turns stay folded', async ({
+    page,
+    request,
+  }) => {
+    const older = createFixtureBase();
+    writeRows(older, [
+      userRow(older, '第一轮提问：旧内存'),
+      assistantToolRow(older, `${older.id}-tool-old`),
+      toolResultRow(older, `${older.id}-tool-old`),
+      assistantRow(older, '首轮旧回复：旧内存', `${older.id}-msg-old`),
+    ]);
+    const other = makeFixture('切走目标');
+    await waitIndexed(request, older.id);
+    await waitIndexed(request, other.id);
+    const frames = watchWebSocket(page);
+    const errors = watchConsole(page);
+    const olderRow = page.locator(`.session-row[data-session-id="${older.id}"]`).first();
+    const otherRow = page.locator(`.session-row[data-session-id="${other.id}"]`).first();
+    try {
+      await withCompact(page, true);
+      await page.goto(`/${TOKEN_QUERY}`);
+      await expect(page.locator('.sidebar')).toBeVisible();
+      await expandProjects(page);
+      await expect(olderRow).toBeVisible({ timeout: 15_000 });
+      await olderRow.click();
+      await expect(page.locator('.markdown', { hasText: '首轮旧回复：旧内存' })).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('.turn-digest').first()).toHaveAttribute('aria-expanded', 'false');
+
+      // Switching away keeps the older window in this window's LRU memory.
+      await otherRow.click();
+      await expect(page.locator('.markdown', { hasText: '首轮旧回复：切走目标' })).toBeVisible({ timeout: 15_000 });
+
+      // The unread turn lands on disk while the reader is elsewhere.
+      await appendAndWaitBroadcast(page, frames, older, [
+        userRow(older, '未读追问：旧内存'),
+        assistantToolRow(older, `${older.id}-tool-new`),
+        toolResultRow(older, `${older.id}-tool-new`),
+        assistantRow(older, '最新未读回复：旧内存', `${older.id}-msg-new`),
+        titleRow(older, '旧内存完成'),
+      ]);
+      const marked = await request.post(`/api/sessions/${older.id}/unread`, {
+        headers,
+        data: { unread: true },
+      });
+      expect(marked.ok()).toBe(true);
+      await expect(olderRow.locator('.session-unread')).toBeVisible({ timeout: 15_000 });
+
+      await olderRow.click();
+      await expect(page).toHaveURL(new RegExp(`/session/${older.id}`));
+      await expect(page.locator('.markdown', { hasText: '最新未读回复：旧内存' })).toBeVisible({ timeout: 15_000 });
+      // The confirmed new turn opens its process; the stale remembered turn
+      // stays folded and later turns in the same visit cannot inherit it.
+      const digests = page.locator('.turn-digest');
+      await expect(digests.last()).toHaveAttribute('aria-expanded', 'true', { timeout: 15_000 });
+      await expect(
+        page
+          .locator('.focus-group')
+          .filter({ has: page.locator('.turn-digest') })
+          .last()
+          .locator('.turn-segment')
+          .first(),
+      ).toBeVisible();
+      await expect(digests.first()).toHaveAttribute('aria-expanded', 'false');
+
+      await appendAndWaitBroadcast(page, frames, older, [
+        userRow(older, '同会话后续追问'),
+        assistantToolRow(older, `${older.id}-tool-next`),
+        toolResultRow(older, `${older.id}-tool-next`),
+        assistantRow(older, '后续回复：不应自动展开', `${older.id}-msg-next`),
+        titleRow(older, '旧内存后续完成'),
+      ]);
+      await expect(page.locator('.markdown', { hasText: '后续回复：不应自动展开' })).toBeVisible({ timeout: 20_000 });
+      await expect(digests.last()).toHaveAttribute('aria-expanded', 'false');
+      expect(errors).toEqual([]);
+    } finally {
+      await request.post(`/api/sessions/${older.id}/unread`, { headers, data: { unread: false } }).catch(() => {});
     }
   });
 });

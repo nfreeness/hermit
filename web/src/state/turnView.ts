@@ -143,6 +143,19 @@ export function bindRevealLatestRow(
   return { ...intent, rowKey: latestTurnRowKey };
 }
 
+/**
+ * Whether this open state has confirmed current content to bind or reveal in.
+ * A remembered window or cached tail may paint first with an older newest
+ * turn; revealing it would pin the intent to that stale turn before the
+ * confirmed newer turn arrives.
+ */
+export function revealLatestReady(
+  open: { sessionId: string | null; phase: string; unconfirmed?: boolean } | null | undefined,
+  sessionId: string | null,
+): boolean {
+  return Boolean(sessionId) && open?.sessionId === sessionId && open.phase === 'paintable' && open.unconfirmed !== true;
+}
+
 /** Whether this rendered turn row is the one the reveal intent targets. */
 export function revealLatestMatches(
   intent: RevealLatestIntent | null,

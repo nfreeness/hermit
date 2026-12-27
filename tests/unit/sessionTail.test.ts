@@ -412,6 +412,20 @@ test('a server without the session_tail capability keeps the tail path inactive'
   assert.equal(runtime.active, true);
 });
 
+test('HTTP content confirms cached windows only after hello rules out tail or tail confirms', () => {
+  const fresh = new SessionTailRuntime();
+  assert.equal(fresh.confirmsHttpContent('s1'), false);
+  fresh.setConnection({ epoch: null, supported: false, online: true });
+  assert.equal(fresh.confirmsHttpContent('s1'), true);
+
+  const runtime = connected();
+  assert.equal(runtime.confirmsHttpContent('s1'), false);
+  runtime.acceptFrame(frame('s1', order(10), 'm1'));
+  assert.equal(runtime.confirmsHttpContent('s1'), true);
+  runtime.setConnection({ supported: true, online: false });
+  assert.equal(runtime.confirmsHttpContent('s1'), false);
+});
+
 test('HTTP tail detail is accepted only with the current epoch version', () => {
   const runtime = connected();
   const detail: SessionDetail = {

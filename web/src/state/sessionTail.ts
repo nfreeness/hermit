@@ -380,6 +380,18 @@ export class SessionTailRuntime {
     return this.isConfirmed(id) ? (this.records.get(id) ?? null) : null;
   }
 
+  /**
+   * Whether an HTTP/delta body may confirm content for auto-read and reveal.
+   * A tail-capable connection requires the matching tail confirmation; once
+   * hello rules out tail support, a server response itself is authoritative.
+   * Before hello the capability is still unknown, so cached content stays
+   * unconfirmed.
+   */
+  confirmsHttpContent(id: string): boolean {
+    if (this.active) return this.isConfirmed(id);
+    return this.helloSeen && !this.supported;
+  }
+
   knownEntries(ids: readonly string[]): Array<{ id: string; metaVersion?: string; contentOrder?: ContentOrder }> {
     if (!this.active) return [];
     const known: Array<{ id: string; metaVersion?: string; contentOrder?: ContentOrder }> = [];

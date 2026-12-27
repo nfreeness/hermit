@@ -6,6 +6,7 @@ import {
   questionItemKey,
   questionRowKey,
   revealLatestMatches,
+  revealLatestReady,
   thinkingRowKey,
   toolRowKey,
   turnViewKeys,
@@ -126,4 +127,24 @@ test('a reveal intent binds to the requested turn and does not follow later turn
   assert.equal(bindRevealLatestRow(bound, 's1', 'turn:T2')?.rowKey, 'turn:T1');
   assert.equal(bindRevealLatestRow(unbound, 's2', 'turn:T1'), unbound);
   assert.equal(bindRevealLatestRow(unbound, 's1', null), unbound);
+});
+
+test('a stale remembered or cached window cannot bind the reveal intent before confirmation', () => {
+  const stale = { sessionId: 's1', phase: 'paintable', unconfirmed: true };
+  assert.equal(revealLatestReady(stale, 's1'), false);
+  // The same stale render must not match/reveal T1 either.
+  const unbound = { sessionId: 's1', seq: 1, rowKey: null };
+  const ready = revealLatestReady({ sessionId: 's1', phase: 'paintable', unconfirmed: false }, 's1');
+  assert.equal(ready, true);
+  // Once confirmed content with T2 lands, the still-unbound intent binds T2.
+  const bound = bindRevealLatestRow(unbound, 's1', 'turn:T2');
+  assert.equal(bound?.rowKey, 'turn:T2');
+  assert.equal(revealLatestMatches(bound, 's1', 'turn:T2', 2, 2), true);
+  // A later T3 completing in the same visit is not revealed.
+  assert.equal(revealLatestMatches(bound, 's1', 'turn:T3', 3, 3), false);
+  // Another session or an open that has not settled content is never ready.
+  assert.equal(revealLatestReady({ sessionId: 's1', phase: 'paintable', unconfirmed: false }, 's2'), false);
+  assert.equal(revealLatestReady({ sessionId: 's1', phase: 'reading-cache' }, 's1'), false);
+  assert.equal(revealLatestReady(null, 's1'), false);
+  assert.equal(revealLatestReady({ sessionId: 's1', phase: 'paintable', unconfirmed: false }, null), false);
 });

@@ -221,6 +221,7 @@ import type { HistoryLoadOutcome } from './state/historyLoad';
 import {
   TurnViewContext,
   bindRevealLatestRow,
+  revealLatestReady,
   createTurnViewStore,
   revealLatestMatches,
   turnViewStoreForScope,
@@ -5464,11 +5465,15 @@ export default function App() {
     return null;
   }, [renderRows, latestTurnEntryIndex]);
 
-  // Pin the reveal intent to the turn that was newest when it was requested,
-  // so a later turn completing in the same session cannot inherit it.
+  // Pin the reveal intent to the turn that was newest when the confirmed
+  // content landed, so a stale cached/remembered window cannot bind it to an
+  // older turn and a later turn completing in the same session cannot inherit
+  // it.
+  const revealLatestAllowed = revealLatestReady(openState, activeSessionId);
   useEffect(() => {
+    if (!revealLatestAllowed) return;
     setRevealLatestIntent((current) => bindRevealLatestRow(current, activeSessionId, latestTurnRowKey));
-  }, [activeSessionId, latestTurnRowKey]);
+  }, [activeSessionId, latestTurnRowKey, revealLatestAllowed]);
 
   /** Row key of every transcript/run item id and turn id, for jumps and reveals. */
   const rowKeyByItemId = useMemo(() => {
@@ -12161,13 +12166,15 @@ export default function App() {
                         onFork: controlled || optimisticDraft ? undefined : forkFromMessage,
                         onManualToggle: detachFromBottom,
                         onViewportWrite: acknowledgeViewport,
-                        revealLatest: revealLatestMatches(
-                          revealLatestIntent,
-                          activeSessionId,
-                          row.key,
-                          entryIndex,
-                          latestTurnEntryIndex,
-                        ),
+                        revealLatest:
+                          revealLatestAllowed &&
+                          revealLatestMatches(
+                            revealLatestIntent,
+                            activeSessionId,
+                            row.key,
+                            entryIndex,
+                            latestTurnEntryIndex,
+                          ),
                         onPreviewImage: previewImages,
                         onPreviewFile: previewFile,
                         onUsePrompt: usePrompt,
