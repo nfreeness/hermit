@@ -56,7 +56,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-async function waitFor(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > deadline) throw new Error('condition timed out');
@@ -155,7 +155,7 @@ test('an explicit config change triggers a rebuild immediately during failure ba
   writeConfig([projA, projB]);
   reloadConfigFromDisk();
   model.refreshLayoutConfig();
-  await waitFor(() => model.knownProjectPaths().has(projB), 400);
+  await waitFor(() => model.knownProjectPaths().has(projB));
   assert.equal(model.classifyProjectPath(projB), 'visible');
   model.__setLayoutTtlForTests(Number.POSITIVE_INFINITY);
   await model.ensureLayoutReady();

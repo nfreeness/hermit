@@ -271,10 +271,10 @@ test('probe after deleting the newest copy selects the older copy, never the del
   fs.rmSync(older);
 });
 
-async function waitFor(check: () => boolean, timeoutMs = 1_500): Promise<void> {
+async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
-    if (Date.now() > deadline) return;
+    if (Date.now() > deadline) throw new Error('condition not met in time');
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }

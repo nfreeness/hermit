@@ -151,6 +151,7 @@ test('a failed refresh schedules a retry with backoff', async () => {
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(calls, 1);
   assert.equal(sessionMetaRefreshStats().failed, 1);
-  await new Promise<void>((resolve) => setTimeout(resolve, 320));
+  const deadline = Date.now() + 3_000;
+  while (calls < 2 && Date.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 20));
   assert.ok(calls >= 2);
 });

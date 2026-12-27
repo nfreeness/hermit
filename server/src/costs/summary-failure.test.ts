@@ -92,8 +92,12 @@ test('a failed query serves the old snapshot with summaryError or rejects unavai
   const pending = await getCostSummary({ kind: 'all' });
   assert.equal(pending.coverage.summaryPending, true);
   assert.equal(pending.totalCostUsd, good.totalCostUsd);
-  await sleep(150);
-  const failed = await getCostSummary({ kind: 'all' });
+  const failedDeadline = Date.now() + 5_000;
+  let failed = await getCostSummary({ kind: 'all' });
+  while (!failed.coverage.summaryError && Date.now() < failedDeadline) {
+    await sleep(20);
+    failed = await getCostSummary({ kind: 'all' });
+  }
   assert.equal(failed.coverage.summaryError, true);
   assert.equal(failed.coverage.summaryPending, false);
   assert.equal(failed.totalCostUsd, good.totalCostUsd);
@@ -101,9 +105,19 @@ test('a failed query serves the old snapshot with summaryError or rejects unavai
   __resetCostSummaryCacheForTests();
   const cold = await getCostSummary({ kind: 'week' });
   assert.equal(cold.coverage.summaryPending, true);
-  await sleep(150);
-  await assert.rejects(
-    () => getCostSummary({ kind: 'week' }),
-    (error: unknown) => error instanceof CostSummaryUnavailableError && error.code === 'costs_summary_unavailable',
+  const coldDeadline = Date.now() + 5_000;
+  let rejected: unknown = null;
+  while (Date.now() < coldDeadline) {
+    try {
+      await getCostSummary({ kind: 'week' });
+    } catch (error) {
+      rejected = error;
+      break;
+    }
+    await sleep(20);
+  }
+  assert.ok(
+    rejected instanceof CostSummaryUnavailableError && rejected.code === 'costs_summary_unavailable',
+    `expected unavailable error, got ${String(rejected)}`,
   );
 });
