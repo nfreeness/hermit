@@ -66,9 +66,14 @@ export function reportPageVisibility(socket: WebSocket | null): void {
  *
  * `onOffline` fires synchronously when an online connection leaves `online`,
  * before any reconnect attempt or new `hello` can run, so unconfirmed sends
- * are restored in order.
+ * are restored in order. `recovering` is true during the transient grace
+ * window of a quick resume, so the UI can keep that notice quiet.
  */
-export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure?: () => void, onOffline?: () => void) {
+export function useSocket(
+  onMessage: (message: ServerMsg) => void,
+  onAuthFailure?: () => void,
+  onOffline?: (recovering: boolean) => void,
+) {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const controllerRef = useRef<ConnectionController | null>(null);
   const handlerRef = useRef(onMessage);
@@ -84,7 +89,7 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
       createSocket: (url) => new WebSocket(url),
       onMessage: (message) => handlerRef.current(message),
       onStatus: (next) => setStatus(next),
-      onOffline: () => offlineRef.current?.(),
+      onOffline: (recovering) => offlineRef.current?.(recovering),
       onAuthFailure: () => authFailureRef.current?.(),
       onConnectionId: (connectionId) => {
         chatConnectionId = connectionId;

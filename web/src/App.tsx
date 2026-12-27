@@ -394,7 +394,7 @@ import {
   type OlderPrefetchEvent,
   type OlderPrefetchState,
 } from './state/olderPrefetch';
-import { useSocket } from './ws';
+import { useSocket, type ConnectionStatus } from './ws';
 import {
   ArrowDownIcon,
   CheckIcon,
@@ -410,6 +410,40 @@ import {
 import { ProseLinkProvider } from './components/Markdown';
 import { t } from '@lingui/core/macro';
 import { Trans } from '@lingui/react/macro';
+
+/**
+ * Connection-loss copy: inside the transient resume grace the UI says the
+ * connection is recovering instead of falsely reporting it as disconnected.
+ */
+function isTransientRecovery(status: ConnectionStatus): boolean {
+  // A send can already fail on a socket that just died before the close event
+  // moved the controller out of `online`; that is still transient recovery,
+  // not a confirmed outage.
+  if (status !== 'recovering' && status !== 'online') return false;
+  return typeof navigator === 'undefined' || navigator.onLine !== false;
+}
+
+function connectionRetryToast(status: ConnectionStatus): string {
+  return isTransientRecovery(status) ? t`连接正在恢复，请稍后再试` : t`连接已断开，正在重连`;
+}
+
+function connectionKeepInputToast(status: ConnectionStatus): string {
+  return isTransientRecovery(status)
+    ? t`连接正在恢复，刚才的内容未发送，稍后重试`
+    : t`连接已断开，正在重连，输入已保留`;
+}
+
+function connectionEditKeepToast(status: ConnectionStatus): string {
+  return isTransientRecovery(status)
+    ? t`连接正在恢复，刚才的修改未发送，稍后重试`
+    : t`连接已断开，正在重连，编辑内容已保留`;
+}
+
+function connectionRestoreToast(recovering: boolean): string {
+  return recovering
+    ? t`连接正在恢复，上一条消息尚未确认，已放回输入框`
+    : t`连接断开，上一条消息状态未确认，已放回输入框`;
+}
 
 /**
  * Views that are never on the first screen: the first paint on a phone is the
@@ -2141,10 +2175,11 @@ export default function App() {
   const sendProtocolRef = useRef<(message: ClientMsg) => boolean>(() => false);
   /** True only after the current connection's `hello` has been applied. */
   const onlineRef = useRef(false);
+  const connectionStatusRef = useRef<ConnectionStatus>('connecting');
   const sendChatRef = useRef<(text: string, options?: SendChatOptions) => boolean>(() => false);
   const notifyConnectionRequired = useCallback(
     (message?: string) => {
-      setToast(message ?? t`连接已断开，正在重连`);
+      setToast(message ?? connectionRetryToast(connectionStatusRef.current));
     },
     [setToast],
   );
@@ -3391,7 +3426,7 @@ export default function App() {
           snapshot.errorDetail ?? run?.errorDetail,
         );
       } else if (decision.reason === 'connection_lost') {
-        message = t`连接断开，上一条消息状态未确认，已放回输入框`;
+        message = connectionRestoreToast(isTransientRecovery(connectionStatusRef.current));
       }
       return rollbackDraftRun(snapshot.runId, {
         reason: decision.reason,
@@ -3481,7 +3516,7 @@ export default function App() {
           if (outcome.kind === 'rollback') {
             const rolledBack = rollbackDraftRun(runId, {
               reason: outcome.reason,
-              message: t`连接断开，上一条消息状态未确认，已放回输入框`,
+              message: connectionRestoreToast(isTransientRecovery(connectionStatusRef.current)),
               sent: { text: draft.sentText, images: draft.sentImages },
             });
             if (source === 'recheck' && rolledBack) {
@@ -6857,7 +6892,7 @@ export default function App() {
         return false;
       }
       if (!onlineRef.current) {
-        setToast(t`连接已断开，正在重连，输入已保留`);
+        setToast(connectionKeepInputToast(connectionStatusRef.current));
         return false;
       }
       // The first turn fixes where this draft really runs (a restored draft can
@@ -6912,7 +6947,7 @@ export default function App() {
         ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
       });
       if (!sent) {
-        setToast(t`连接已断开，正在重连，输入已保留`);
+        setToast(connectionKeepInputToast(connectionStatusRef.current));
         return false;
       }
       if (trackDelivery) {
@@ -7099,7 +7134,7 @@ export default function App() {
       effort: selectedEffort,
       mode: 'now',
     });
-    if (!sent) setToast(t`连接已断开，正在重连`);
+    if (!sent) setToast(connectionRetryToast(connectionStatusRef.current));
   }, [draftRun, runsState, queueCommand, chatMode, permissionMode, selectedModel, selectedEffort]);
 
   // Stream deltas are folded into one dispatch per window. 32ms is below what
@@ -7217,47 +7252,51 @@ export default function App() {
    * away), release its draft lock and drop the optimistic run. With no
    * record there is nothing to restore and this does nothing.
    */
-  const recoverInFlightSends = useCallback(() => {
-    const records = takeInFlightSends(inFlightSendsRef.current);
-    if (records.length === 0) return;
-    const runIds: string[] = [];
-    let draft = 0;
-    let restoredToComposer = 0;
-    for (const record of records) {
-      runIds.push(record.runId);
-      const activeSessionId = activeSessionRef.current;
-      const isCurrentView = record.sessionId === null ? activeSessionId === null : activeSessionId === record.sessionId;
-      if (isCurrentView) {
-        restoredToComposer += 1;
-        composerDirtyRef.current = true;
-        const merged = mergeRestoredComposer(inputRef.current, attachmentsRef.current, record);
-        if (merged.text !== inputRef.current) applyComposerText(merged.text);
-        if (merged.attachments !== attachmentsRef.current) updateAttachments(() => merged.attachments);
-      } else {
-        draft += 1;
-        if (record.sessionId) {
-          const stored = getComposerDraft(record.sessionId);
-          saveComposerDraft(record.sessionId, mergeRestoredDraft(stored, record));
-          syncDraftPresence(record.sessionId);
+  const recoverInFlightSends = useCallback(
+    (recovering = false) => {
+      const records = takeInFlightSends(inFlightSendsRef.current);
+      if (records.length === 0) return;
+      const runIds: string[] = [];
+      let draft = 0;
+      let restoredToComposer = 0;
+      for (const record of records) {
+        runIds.push(record.runId);
+        const activeSessionId = activeSessionRef.current;
+        const isCurrentView =
+          record.sessionId === null ? activeSessionId === null : activeSessionId === record.sessionId;
+        if (isCurrentView) {
+          restoredToComposer += 1;
+          composerDirtyRef.current = true;
+          const merged = mergeRestoredComposer(inputRef.current, attachmentsRef.current, record);
+          if (merged.text !== inputRef.current) applyComposerText(merged.text);
+          if (merged.attachments !== attachmentsRef.current) updateAttachments(() => merged.attachments);
         } else {
-          saveDraft(mergeRestoredDraft(loadDraft(), record));
+          draft += 1;
+          if (record.sessionId) {
+            const stored = getComposerDraft(record.sessionId);
+            saveComposerDraft(record.sessionId, mergeRestoredDraft(stored, record));
+            syncDraftPresence(record.sessionId);
+          } else {
+            saveDraft(mergeRestoredDraft(loadDraft(), record));
+          }
         }
+        if (draftRef.current?.runId === record.runId) {
+          invalidateDraftReconcile();
+          draftRef.current = null;
+          setDraftRunId(null);
+        }
+        dispatch({ type: 'drop-run', runId: record.runId });
       }
-      if (draftRef.current?.runId === record.runId) {
-        invalidateDraftReconcile();
-        draftRef.current = null;
-        setDraftRunId(null);
-      }
-      dispatch({ type: 'drop-run', runId: record.runId });
-    }
-    // Identifiers and counts only; prompt text, images and draft bodies stay local.
-    logClientEvent('info', 'delivery_disconnected', {
-      runIds: runIds.join(','),
-      draft,
-      restoredToComposer,
-    });
-    setToast(t`连接断开，上一条消息状态未确认，已放回输入框`);
-  }, [applyComposerText, dispatch, invalidateDraftReconcile, setToast, syncDraftPresence, updateAttachments]);
+      // Identifiers and counts only; prompt text, images and draft bodies stay local.
+      logClientEvent('info', 'delivery_disconnected', {
+        runIds: runIds.join(','),
+        draft,
+        restoredToComposer,
+      });
+      setToast(connectionRestoreToast(recovering && isTransientRecovery('recovering')));
+    },
+    [applyComposerText, dispatch, invalidateDraftReconcile, setToast, syncDraftPresence, updateAttachments],
+  );
 
   const handleServerMessage = useCallback(
     (message: ServerMsg) => {
@@ -7724,7 +7763,7 @@ export default function App() {
             } else {
               rollbackDraftRun(message.runId, {
                 reason: 'connection_lost',
-                message: t`连接断开，上一条消息状态未确认，已放回输入框`,
+                message: connectionRestoreToast(isTransientRecovery(connectionStatusRef.current)),
               });
             }
           }
@@ -7928,6 +7967,7 @@ export default function App() {
   sendRef.current = socket.send;
   sendProtocolRef.current = socket.sendProtocol;
   onlineRef.current = socket.connected;
+  connectionStatusRef.current = socket.status;
 
   // Tail capability is tied to one connection's hello epoch. A dropped socket
   // clears confirmations and returns the open view to the legacy cache path.
@@ -9563,7 +9603,7 @@ export default function App() {
         effort: selectedEffort,
       });
       if (!sent) {
-        setToast(t`连接已断开，正在重连，编辑内容已保留`);
+        setToast(connectionEditKeepToast(connectionStatusRef.current));
         return;
       }
       cancelNavJumpRef.current('send');
@@ -9612,7 +9652,7 @@ export default function App() {
       text: trimmed,
     });
     if (!sent) {
-      setToast(t`连接已断开，正在重连`);
+      setToast(connectionRetryToast(connectionStatusRef.current));
       return false;
     }
     setSideChats((prev) => {
@@ -9846,7 +9886,7 @@ export default function App() {
           })
         : false;
       if (!sent) {
-        setToast(t`连接已断开，正在重连`);
+        setToast(connectionRetryToast(connectionStatusRef.current));
       }
       // The queued row is the feedback; the composer is not involved.
       return;
@@ -9893,7 +9933,7 @@ export default function App() {
         mode: 'queue',
       });
       if (!sent) {
-        setToast(t`连接已断开，正在重连`);
+        setToast(connectionRetryToast(connectionStatusRef.current));
         return;
       }
       goalClearPendingRef.current = { clientId, sessionId };
@@ -10025,7 +10065,7 @@ export default function App() {
         case 'empty_prompt':
           return t`计划批准没有返回可发送的内容`;
         case 'disconnected':
-          return t`连接已断开，正在重连`;
+          return connectionRetryToast(connectionStatusRef.current);
         case 'exit_timeout':
           return errorText('permission_mode_not_applied', t`退出计划模式失败`);
       }
@@ -10328,7 +10368,7 @@ export default function App() {
         ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
       });
       if (!sent) {
-        setToast(t`连接已断开，正在重连，输入已保留`);
+        setToast(connectionKeepInputToast(connectionStatusRef.current));
         return;
       }
       settleSent(clientId);
@@ -10353,7 +10393,7 @@ export default function App() {
       ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
     });
     if (!sent) {
-      setToast(t`连接已断开，正在重连，输入已保留`);
+      setToast(connectionKeepInputToast(connectionStatusRef.current));
       return;
     }
     followBottomIntent();

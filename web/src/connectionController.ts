@@ -14,7 +14,7 @@ export const CLOSE_DEVICE_REVOKED = 4002;
 /** The server dropped a slow outbound queue; retryable, resync on reconnect. */
 export const CLOSE_OUTBOUND_OVERFLOW = 4003;
 
-export type ConnectionStatus = 'connecting' | 'online' | 'reconnecting' | 'unauthorized';
+export type ConnectionStatus = 'connecting' | 'online' | 'recovering' | 'reconnecting' | 'unauthorized';
 export type SendLayer = 'protocol' | 'action';
 
 const SOCKET_OPEN = 1;
@@ -25,6 +25,12 @@ export const HEARTBEAT_MS = 25_000;
 export const RESUME_PROBE_MS = 2_500;
 /** Heartbeat probe: bounded, long enough for a slow link. */
 export const HEARTBEAT_PROBE_MS = 10_000;
+/**
+ * How long a recoverable loss stays invisible (`recovering`) before the UI
+ * reports `reconnecting`. Long enough to cover a resume probe and a fresh
+ * ticket/socket/hello on mobile shells, short enough to surface a real outage.
+ */
+export const RECOVERY_GRACE_MS = 5_000;
 /** The attempt must open and finish `hello` within these bounds. */
 export const WS_CONNECT_TIMEOUT_MS = 10_000;
 export const HELLO_TIMEOUT_MS = 10_000;
@@ -60,8 +66,12 @@ export interface ConnectionControllerDeps {
   /** Every complete server message, including `hello`. */
   onMessage(message: ServerMsg): void;
   onStatus?(status: ConnectionStatus, previous: ConnectionStatus, reason: string): void;
-  /** Called synchronously when an online connection stops being online. */
-  onOffline?(): void;
+  /**
+   * Called synchronously when an online connection stops being online.
+   * `recovering` is true while the loss is still inside the transient recovery
+   * grace window; false once the connection is reported as disconnected.
+   */
+  onOffline?(recovering: boolean): void;
   onAuthFailure?(): void;
   onConnectionId?(connectionId: string | null): void;
   onTokenRevoked?(): void;
@@ -134,6 +144,8 @@ export class ConnectionController {
   private lastInboundAt = 0;
   private lastProbeT = 0;
   private probe: PendingProbe | null = null;
+  private recoveryTimer: number | null = null;
+  private recoveryDeadline: number | null = null;
 
   constructor(deps: ConnectionControllerDeps) {
     this.deps = deps;
@@ -176,6 +188,9 @@ export class ConnectionController {
   tick(now = this.now()): void {
     if (this.disposed || this.revoked || this.status === 'unauthorized') return;
     if (this.probe && now >= this.probe.deadline) this.onProbeDeadline(this.probe);
+    if (this.status === 'recovering' && this.recoveryDeadline !== null && now >= this.recoveryDeadline) {
+      this.expireRecovery();
+    }
     this.checkAttemptDeadline(this.attempt, now);
     if (!this.attempt && this.retryAt !== null && now >= this.retryAt) {
       this.clearRetry();
@@ -243,8 +258,9 @@ export class ConnectionController {
     this.clearRetry();
     this.clearProbe();
     if (this.attempt) this.cancelAttempt(reason);
+    this.clearRecoveryGrace();
     this.log('debug', 'ws_reconnect', { attempt: 0, delayMs: 0, reason });
-    if (this.status === 'unauthorized') {
+    if (this.status === 'unauthorized' || this.status === 'recovering') {
       this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', reason);
     }
     this.startAttempt(reason, true);
@@ -279,6 +295,7 @@ export class ConnectionController {
     this.clearHeartbeat();
     this.clearStable();
     this.clearAttemptDeadline();
+    this.clearRecoveryGrace();
     const attempt = this.attempt;
     if (attempt) {
       this.attempt = null;
@@ -317,14 +334,66 @@ export class ConnectionController {
     this.deps.log?.(level, msg, data);
   }
 
+  /**
+   * A recoverable loss while online stays `recovering` inside the grace
+   * window, so a quick resume is silent; the timer (or `tick`) promotes it to
+   * `reconnecting` once the loss outlives that window.
+   */
+  private enterOffline(reason: string): void {
+    if (this.status === 'recovering') return;
+    if (this.status === 'online') {
+      this.setStatus('recovering', reason);
+      this.armRecoveryGrace();
+      return;
+    }
+    this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', reason);
+  }
+
+  private armRecoveryGrace(): void {
+    this.clearRecoveryGrace();
+    const deadline = this.now() + RECOVERY_GRACE_MS;
+    this.recoveryDeadline = deadline;
+    this.scheduleRecoveryTimer(deadline);
+  }
+
+  private scheduleRecoveryTimer(deadline: number): void {
+    this.recoveryTimer = this.setTimer(
+      () => {
+        this.recoveryTimer = null;
+        if (this.disposed || this.revoked || this.recoveryDeadline !== deadline) return;
+        if (this.now() < deadline) {
+          this.scheduleRecoveryTimer(deadline);
+          return;
+        }
+        this.expireRecovery();
+      },
+      Math.max(0, deadline - this.now()),
+    );
+  }
+
+  private expireRecovery(): void {
+    this.clearRecoveryGrace();
+    if (this.status !== 'recovering') return;
+    this.setStatus('reconnecting', 'recovery_timeout');
+  }
+
+  private clearRecoveryGrace(): void {
+    if (this.recoveryTimer !== null) {
+      this.clearTimer(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
+    this.recoveryDeadline = null;
+  }
+
   private setStatus(next: ConnectionStatus, reason: string): void {
     const previous = this.status;
     if (previous === next) return;
     if (previous === 'online' && next !== 'online') {
       this.onlineAt = null;
       this.clearStable();
-      this.deps.onOffline?.();
+      this.deps.onOffline?.(next === 'recovering');
     }
+    if (previous === 'recovering' && next !== 'recovering') this.clearRecoveryGrace();
     this.status = next;
     this.log('info', 'ws_status', { previous, status: next, reason });
     this.deps.onStatus?.(next, previous, reason);
@@ -457,7 +526,7 @@ export class ConnectionController {
     this.attempt = attempt;
     this.protocolReady = false;
     if (this.status !== 'unauthorized') {
-      this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', reason);
+      this.enterOffline(reason);
     }
     void this.awaitTicket(attempt, request.signal);
     return true;
@@ -484,7 +553,7 @@ export class ConnectionController {
         return;
       }
       this.finishAttempt(attempt);
-      this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', 'ticket_failed');
+      this.enterOffline('ticket_failed');
       this.schedule('ticket_failed');
       return;
     }
@@ -546,7 +615,7 @@ export class ConnectionController {
       this.deps.onConnectionId?.(null);
       if (event.code === CLOSE_TOKEN_ROTATED) {
         if (this.deps.refreshDesktopToken?.()) {
-          this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', 'token_rotated');
+          this.enterOffline('token_rotated');
           this.schedule('token_rotated');
           return;
         }
@@ -562,12 +631,12 @@ export class ConnectionController {
         return;
       }
       if (event.code === CLOSE_OUTBOUND_OVERFLOW) {
-        this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', 'outbound_overflow');
+        this.enterOffline('outbound_overflow');
         this.schedule('outbound_overflow');
         return;
       }
       if (event.code === 1006) {
-        this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', 'socket_closed');
+        this.enterOffline('socket_closed');
         const generation = attempt.generation;
         void (this.deps.tokenAccepted?.() ?? Promise.resolve(true)).then((accepted) => {
           if (this.disposed || this.revoked || this.attempt !== null || this.generation !== generation) return;
@@ -582,7 +651,7 @@ export class ConnectionController {
         });
         return;
       }
-      this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', 'socket_closed');
+      this.enterOffline('socket_closed');
       this.schedule('socket_closed');
     };
 
@@ -742,7 +811,7 @@ export class ConnectionController {
       /* ignore */
     }
     if (this.status === 'online') {
-      this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', reason);
+      this.enterOffline(reason);
     }
   }
 
@@ -755,7 +824,7 @@ export class ConnectionController {
     } catch {
       /* ignore */
     }
-    this.setStatus(this.hasBeenOnline ? 'reconnecting' : 'connecting', reason);
+    this.enterOffline(reason);
     this.schedule(reason);
   }
 

@@ -42,6 +42,9 @@ export function ConnectionStatusBar({ status, onRetry, hasKnownRun }: Props) {
   }, [status]);
 
   if (status === 'online' || status === 'unauthorized') return null;
+  // A brief foreground recovery is silent while the browser still has a
+  // network; a real outage or an offline browser is shown right away.
+  if (status === 'recovering' && online) return null;
   if (status === 'connecting' && !showConnecting) return null;
 
   const networkDown = !online;
