@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       soak:
-        description: 在自托管 macOS runner 上跑 8h soak（含桌面壳，GitHub-hosted 单 job 上限 6h）
+        description: 在自托管 macOS runner 上跑 8h soak（含桌面壳，托管 runner 单 job 上限低于 8h）
         type: boolean
         default: false
       scope:
@@ -79,12 +79,14 @@ jobs:
     needs: scope
     # 单 spec 调试不需要重复跑 verify；定时任务只跑 main-full 与 flake-watch。
     if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # 主平台是 macOS；Ubuntu 覆盖 Linux 与 node-pty 的编译路径。
+        # 主平台是 macOS（Namespace 托管 macOS runner，避开 GitHub 托管 macOS 的高需求排队）；
+        # Ubuntu 走 GitHub 托管，覆盖 Linux 与 node-pty 的编译路径。`os` 是必需检查名
+        # 的一部分，换 runner 供应商只改 `runner`，不要改 `os`，避免门禁名跟着变。
         # 最低运行时跟随 .node-version（与 Electron 内置 Node 对齐），
         # 额外在 Ubuntu 上验证当前 Node 26 兼容。必须用 include 显式列出：
         # 若同时有 os 列表，include 会合并进已有组合，导致丢失 base 的
@@ -93,6 +95,7 @@ jobs:
           - os: ubuntu-latest
             node: ''
           - os: macos-latest
+            runner: namespace-profile-macos
             node: ''
           - os: ubuntu-latest
             node: '26.15.0'
@@ -169,7 +172,7 @@ jobs:
     name: e2e${{ github.event_name == 'workflow_dispatch' && inputs.spec && ' (single spec)' || '' }}
     needs: scope
     if: ${{ github.event_name != 'schedule' }}
-    runs-on: macos-latest
+    runs-on: namespace-profile-macos
     # Full e2e runs ~410 tests serially and now takes ~50 minutes on hosted
     # macOS; 90 keeps headroom without dropping coverage.
     timeout-minutes: 90
@@ -222,7 +225,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # 性能采样门禁依赖固定硬件：冻结基线在固定机器采集，共享 GitHub 托管
+  # 性能采样门禁依赖固定硬件：冻结基线在固定机器采集，共享托管
   # runner 的 CPU/负载抖动会让延迟、内存与首屏请求统计误报。整套门禁放在
   # 自托管 macOS runner：同仓库 PR 与分支门禁用 ci 档，每日定时用 nightly
   # 档；fork PR 不触发，避免把不可信代码放到自托管 runner。
@@ -377,7 +380,7 @@ jobs:
   main-full:
     name: main-full
     if: ${{ github.event_name == 'schedule' }}
-    runs-on: macos-latest
+    runs-on: namespace-profile-macos
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -407,8 +410,8 @@ jobs:
       - run: pnpm exec playwright install chromium
       - run: pnpm test:e2e --grep-invert @quarantine
 
-  # 8h soak：GitHub-hosted runner 单 job 上限 6h，因此在自托管 macOS runner
-  # 上通过 workflow_dispatch 的 soak 开关或每月 1 号定时触发；短时验证用
+  # 8h soak：托管 runner 单 job 上限低于 8h（GitHub 6h、Namespace Developer 3h），
+  # 因此在自托管 macOS runner 上通过 workflow_dispatch 的 soak 开关或每月 1 号定时触发；短时验证用
   # perf:soak:smoke。桌面壳与账本 soak 并行运行 8h，结束后对 desktop.log 跑
   # 启动与 renderer 内存门禁（soak 档含漂移预算）。
   soak:
@@ -504,7 +507,7 @@ jobs:
   flake-watch:
     name: flake-watch
     if: ${{ github.event_name == 'schedule' || inputs.flake }}
-    runs-on: macos-latest
+    runs-on: namespace-profile-macos
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7

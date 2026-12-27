@@ -505,6 +505,9 @@ required status checks 等第一次 CI 跑出结果后再补。建议的顺序�
 7. 首次推送后，确认两个 `verify` 矩阵 job、`e2e` 和 `pr-title` 都至少跑过一次，再回到 ruleset
    勾选 required checks。
 
+macOS 的托管 job 跑在 Namespace runner（`namespace-profile-macos`），Ubuntu 走 GitHub 托管；
+`verify` 矩阵保留 `os` 作为检查名，换 runner 供应商只改 `runner`，不改门禁名。
+
 检查名必须与 `.github/workflows/ci.yml` 里的 job `name` 一致。改 job 名等于改门禁名，
 需要同步更新 ruleset 和本节。
 
