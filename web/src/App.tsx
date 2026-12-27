@@ -218,6 +218,7 @@ import {
   WINDOW_ROWS,
 } from './state/memoryBudget';
 import type { HistoryLoadOutcome } from './state/historyLoad';
+import { TurnViewContext, createTurnViewStore, turnViewStoreForScope } from './state/turnView';
 import { KeyedRowMetrics, type KeyedAnchor } from './utils/virtualRows';
 import { isLocalRow, lastServerRow } from './state/transcriptPage';
 import {
@@ -305,6 +306,7 @@ import {
   distanceFromBottom,
   foreignScrollLeavesTail,
   isScrollable,
+  isUpwardWheelIntent,
   movedByReader,
   resolveFollowOnScroll,
   scrollBehaviorFor,
@@ -1130,6 +1132,17 @@ export default function App() {
    * previous conversation's state.
    */
   const [instantLayout, setInstantLayout] = useState(false);
+  /**
+   * Reader placements (group folds, row disclosures, inner-body scroll) for
+   * each session in this window. Forked sessions share node ids, so one shared
+   * store would leak choices between them.
+   */
+  const [turnViewStores] = useState(() => new Map<string, ReturnType<typeof createTurnViewStore>>());
+  const turnViewScope = activeSessionId ?? DRAFT_SESSION_KEY;
+  const turnViewStore = useMemo(
+    () => turnViewStoreForScope(turnViewStores, turnViewScope),
+    [turnViewScope, turnViewStores],
+  );
   const layoutSessionRef = useRef(activeSessionId);
   useLayoutEffect(() => {
     if (layoutSessionRef.current === activeSessionId) return;
@@ -2661,7 +2674,9 @@ export default function App() {
    */
   const detachFromBottom = useCallback(
     (next: boolean) => {
-      if (next) stopFollowing();
+      if (!next) return;
+      if (!stickRef.current && !pendingBottomRef.current && !restoreRef.current) return;
+      stopFollowing();
     },
     [stopFollowing],
   );
@@ -3267,6 +3282,11 @@ export default function App() {
       activeSessionRef.current = sessionId;
       activeProjectRef.current = cwd;
       setActiveProjectPath(cwd);
+      const draftViewStore = turnViewStores.get(DRAFT_SESSION_KEY);
+      if (draftViewStore) {
+        turnViewStores.set(sessionId, draftViewStore);
+        turnViewStores.delete(DRAFT_SESSION_KEY);
+      }
       setActiveSessionId(sessionId);
       logClientEvent('info', 'draft_promoted', { source });
       // The transcript may not be on disk yet; this request is retried by
@@ -3275,7 +3295,14 @@ export default function App() {
       void reloadDetail(sessionId);
       return true;
     },
-    [invalidateDraftReconcile, refreshList, reloadDetail, syncDraftPresence, layoutState.adoptDraftLayout],
+    [
+      invalidateDraftReconcile,
+      refreshList,
+      reloadDetail,
+      syncDraftPresence,
+      layoutState.adoptDraftLayout,
+      turnViewStores,
+    ],
   );
 
   const promoteDraftFromRun = useCallback(
@@ -8394,10 +8421,14 @@ export default function App() {
       ) {
         // Rows only shrink (folding, a shorter refreshed page): nothing is
         // below the viewport anymore, so the reader is effectively at the
-        // bottom and the next streamed row should follow.
-        stickRef.current = true;
+        // bottom and the next streamed row should follow — unless a reading
+        // position was saved for this session, meaning the reader deliberately
+        // left the tail.
         const id = activeSessionRef.current;
-        if (id && detailIdRef.current === id) clearSessionView(id);
+        if (!(id && readSessionView(id))) {
+          stickRef.current = true;
+          if (id && detailIdRef.current === id) clearSessionView(id);
+        }
       }
       // Content arriving and size changes (a phone keyboard) can settle the
       // fade state without a scroll event.
@@ -11523,11 +11554,18 @@ export default function App() {
             onWheel={(event) => {
               const element = event.currentTarget;
               if (event.deltaY >= 0) return;
-              // A nested code block or inner pane consumes its own wheel first.
-              if (scrollsNestedElement(event.target, element)) return;
-              if (shouldDetachOnWheel(event.deltaX, event.deltaY, viewportMetrics(element))) {
+              // A nested code block or inner pane consumes its own wheel first,
+              // but an upward vertical wheel inside it is still the reader
+              // leaving the transcript's tail: the next streamed row must not
+              // pin the main viewport under where they are reading.
+              const nested = scrollsNestedElement(event.target, element);
+              if (
+                shouldDetachOnWheel(event.deltaX, event.deltaY, viewportMetrics(element)) ||
+                (nested && isUpwardWheelIntent(event.deltaX, event.deltaY))
+              ) {
                 stopFollowing();
               }
+              if (nested) return;
               // An upward wheel is a real reader gesture: it may reopen a
               // budget stop, and near the loaded top it asks for the next page
               // even when the transcript cannot scroll further.
@@ -11561,8 +11599,9 @@ export default function App() {
               // A finger moving down pulls earlier rows into view.
               if (start === null || current === undefined || current - start <= 8) return;
               const element = event.currentTarget;
-              if (scrollsNestedElement(event.target, element)) return;
-              if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
+              const nested = scrollsNestedElement(event.target, element);
+              if (nested || shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
+              if (nested) return;
               triggerOlderGesture();
             }}
             onTouchEnd={() => {
@@ -11711,176 +11750,178 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <div
-                className={`message-list${virtualActive ? ' virtualized' : ''}`}
-                ref={listRef}
-                // Older pages arrive on their own as the reader scrolls up; these
-                // two flags are the only observable state of that background load.
-                data-has-more-before={detail?.hasMoreBefore ? 'true' : 'false'}
-                data-loading-older={loadingOlder ? 'true' : 'false'}
-              >
-                {fallbackDraftItem && (
-                  <div
-                    className="message-anchor"
-                    data-item-id={fallbackDraftItem.id}
-                    data-message-id={fallbackDraftItem.id}
-                    data-draft-fallback="true"
-                  >
-                    <MessageItem
-                      item={fallbackDraftItem}
-                      revealed={false}
-                      onPreviewImage={previewImages}
-                      onPreviewFile={previewFile}
-                      onUsePrompt={usePrompt}
-                      onOpenSession={openSessionLink}
-                      backends={backends}
-                      backend={fallbackDraft?.backend ?? composerBackend}
-                    />
-                  </div>
-                )}
-                {renderItems.map((item) => {
-                  if (item.kind === 'spacer') {
-                    return (
-                      <div
-                        key={item.key}
-                        className="transcript-spacer"
-                        aria-hidden="true"
-                        style={{ height: item.height }}
+              <TurnViewContext.Provider value={turnViewStore}>
+                <div
+                  className={`message-list${virtualActive ? ' virtualized' : ''}`}
+                  ref={listRef}
+                  // Older pages arrive on their own as the reader scrolls up; these
+                  // two flags are the only observable state of that background load.
+                  data-has-more-before={detail?.hasMoreBefore ? 'true' : 'false'}
+                  data-loading-older={loadingOlder ? 'true' : 'false'}
+                >
+                  {fallbackDraftItem && (
+                    <div
+                      className="message-anchor"
+                      data-item-id={fallbackDraftItem.id}
+                      data-message-id={fallbackDraftItem.id}
+                      data-draft-fallback="true"
+                    >
+                      <MessageItem
+                        item={fallbackDraftItem}
+                        revealed={false}
+                        onPreviewImage={previewImages}
+                        onPreviewFile={previewFile}
+                        onUsePrompt={usePrompt}
+                        onOpenSession={openSessionLink}
+                        backends={backends}
+                        backend={fallbackDraft?.backend ?? composerBackend}
                       />
-                    );
-                  }
-                  const row = item.row;
-                  if (row.kind === 'historyNotice') {
+                    </div>
+                  )}
+                  {renderItems.map((item) => {
+                    if (item.kind === 'spacer') {
+                      return (
+                        <div
+                          key={item.key}
+                          className="transcript-spacer"
+                          aria-hidden="true"
+                          style={{ height: item.height }}
+                        />
+                      );
+                    }
+                    const row = item.row;
+                    if (row.kind === 'historyNotice') {
+                      return (
+                        <div className="notice notice-info" key={row.key} data-transcript-row={row.key}>
+                          <span>{transcriptNoticeText(row.key)}</span>
+                        </div>
+                      );
+                    }
+                    if (row.kind === 'interruptNotice') {
+                      return (
+                        <div className="notice notice-warning" key={row.key} data-transcript-row={row.key}>
+                          <span>{transcriptNoticeText(row.key)}</span>
+                        </div>
+                      );
+                    }
+                    if (row.kind === 'running') {
+                      return (
+                        <TurnView
+                          key={row.key}
+                          rowKey={row.key}
+                          parts={EMPTY_TURN_PARTS}
+                          startedAt={runningStartedAt}
+                          turnActiveMs={viewRun?.turnActiveMs}
+                          turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
+                          active
+                          streaming={working}
+                          stage={viewRun?.stage}
+                          delivery={viewRun?.delivery}
+                          requiresAction={requiresAction}
+                          activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}
+                          externalBusy={externalBusy}
+                          externalWaiting={externalWaiting}
+                          pendingQuestionId={pendingQuestionId}
+                        />
+                      );
+                    }
+                    if (row.kind === 'meta') {
+                      return (
+                        <TurnMeta
+                          key={row.key}
+                          rowKey={row.key}
+                          aborted={viewRun?.aborted}
+                          error={viewRun?.error}
+                          code={viewRun?.errorCode}
+                          detail={viewRun?.errorDetail}
+                        />
+                      );
+                    }
+                    if (row.kind === 'internal') {
+                      return (
+                        <TranscriptInternalGroup key={row.key} rows={row.rows} rowKey={row.key} shared={rowShared} />
+                      );
+                    }
+                    const entry = row.entry;
+                    const entryIndex = row.index;
+                    // The turn in progress is the run's current turn entry; live
+                    // rows merge into on-disk rows, so comparing item ids is not
+                    // reliable while streaming.
+                    const isCurrentTurn = entry.kind === 'turn' && entryIndex === currentTurnEntryIndex;
+                    // Only the turn the session is still working on bypasses the
+                    // level's default. `turnLive` is stable for the whole turn — a
+                    // paused run or a CLI waiting on a prompt keeps it true — so the
+                    // fold cannot flip while a tool comes and goes.
+                    const isLiveTurn = isCurrentTurn && turnLive;
+                    if (entry.kind === 'turn') {
+                      const turn = entry.turnId ? turnsById.get(entry.turnId) : undefined;
+                      const turnProps: TurnViewDataProps = {
+                        startedAt: entry.startedAt,
+                        timeline,
+                        foldedReplies: displayPreferences.foldedReplies,
+                        active: isLiveTurn,
+                        // Only the live turn may render run state: an older turn
+                        // can still hold a snapshot block marked unfinished.
+                        streaming: isLiveTurn ? working : false,
+                        stage: isLiveTurn ? viewRun?.stage : undefined,
+                        delivery: isLiveTurn ? viewRun?.delivery : undefined,
+                        requiresAction: isLiveTurn ? requiresAction : false,
+                        activeSource: externalHeld ? externalSourceName : undefined,
+                        externalWaiting,
+                        externalBusy,
+                        pendingQuestionId: isLiveTurn ? pendingQuestionId : null,
+                        durationMs: turn?.durationMs,
+                        turnActiveMs: isLiveTurn ? viewRun?.turnActiveMs : undefined,
+                        turnActiveAt: isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined,
+                        frozen: isLiveTurn ? frozen : undefined,
+                        aborted: turn?.aborted,
+                        shutdown: turn?.shutdown,
+                        messageId: entry.id,
+                        turnId: entry.turnId,
+                        changes: turn?.changes,
+                        onOpenTurnReview: openTurnReview,
+                        onPreviewTurnDiff: previewTurnDiff,
+                        revealed: revealedMessage === entry.id,
+                        onOpenActivity: openActivity,
+                        sessionId: activeSessionId,
+                        forkCut: forkCutFor(backends, capabilitiesBackend),
+                        onFork: controlled || optimisticDraft ? undefined : forkFromMessage,
+                        onManualToggle: detachFromBottom,
+                        onViewportWrite: acknowledgeViewport,
+                        onPreviewImage: previewImages,
+                        onPreviewFile: previewFile,
+                        onUsePrompt: usePrompt,
+                        onOpenSession: openSessionLink,
+                        followUpText: followUpByEntry.get(entryIndex) ?? null,
+                      };
+                      return (
+                        <TranscriptTurnRow
+                          key={row.key}
+                          entry={entry}
+                          rowKey={row.key}
+                          shared={rowShared}
+                          subagents={subagents}
+                          sessionTasks={sessionTasks}
+                          turnProps={turnProps}
+                        />
+                      );
+                    }
+                    const single = entry.row;
+                    const cancelledHere = single.desc.kind === 'user' && cancelledPromptIds.has(single.desc.id);
                     return (
-                      <div className="notice notice-info" key={row.key} data-transcript-row={row.key}>
-                        <span>{transcriptNoticeText(row.key)}</span>
-                      </div>
-                    );
-                  }
-                  if (row.kind === 'interruptNotice') {
-                    return (
-                      <div className="notice notice-warning" key={row.key} data-transcript-row={row.key}>
-                        <span>{transcriptNoticeText(row.key)}</span>
-                      </div>
-                    );
-                  }
-                  if (row.kind === 'running') {
-                    return (
-                      <TurnView
+                      <TranscriptSingleRow
                         key={row.key}
-                        rowKey={row.key}
-                        parts={EMPTY_TURN_PARTS}
-                        startedAt={runningStartedAt}
-                        turnActiveMs={viewRun?.turnActiveMs}
-                        turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
-                        active
-                        streaming={working}
-                        stage={viewRun?.stage}
-                        delivery={viewRun?.delivery}
-                        requiresAction={requiresAction}
-                        activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}
-                        externalBusy={externalBusy}
-                        externalWaiting={externalWaiting}
-                        pendingQuestionId={pendingQuestionId}
-                      />
-                    );
-                  }
-                  if (row.kind === 'meta') {
-                    return (
-                      <TurnMeta
-                        key={row.key}
-                        rowKey={row.key}
-                        aborted={viewRun?.aborted}
-                        error={viewRun?.error}
-                        code={viewRun?.errorCode}
-                        detail={viewRun?.errorDetail}
-                      />
-                    );
-                  }
-                  if (row.kind === 'internal') {
-                    return (
-                      <TranscriptInternalGroup key={row.key} rows={row.rows} rowKey={row.key} shared={rowShared} />
-                    );
-                  }
-                  const entry = row.entry;
-                  const entryIndex = row.index;
-                  // The turn in progress is the run's current turn entry; live
-                  // rows merge into on-disk rows, so comparing item ids is not
-                  // reliable while streaming.
-                  const isCurrentTurn = entry.kind === 'turn' && entryIndex === currentTurnEntryIndex;
-                  // Only the turn the session is still working on bypasses the
-                  // level's default. `turnLive` is stable for the whole turn — a
-                  // paused run or a CLI waiting on a prompt keeps it true — so the
-                  // fold cannot flip while a tool comes and goes.
-                  const isLiveTurn = isCurrentTurn && turnLive;
-                  if (entry.kind === 'turn') {
-                    const turn = entry.turnId ? turnsById.get(entry.turnId) : undefined;
-                    const turnProps: TurnViewDataProps = {
-                      startedAt: entry.startedAt,
-                      timeline,
-                      foldedReplies: displayPreferences.foldedReplies,
-                      active: isLiveTurn,
-                      // Only the live turn may render run state: an older turn
-                      // can still hold a snapshot block marked unfinished.
-                      streaming: isLiveTurn ? working : false,
-                      stage: isLiveTurn ? viewRun?.stage : undefined,
-                      delivery: isLiveTurn ? viewRun?.delivery : undefined,
-                      requiresAction: isLiveTurn ? requiresAction : false,
-                      activeSource: externalHeld ? externalSourceName : undefined,
-                      externalWaiting,
-                      externalBusy,
-                      pendingQuestionId: isLiveTurn ? pendingQuestionId : null,
-                      durationMs: turn?.durationMs,
-                      turnActiveMs: isLiveTurn ? viewRun?.turnActiveMs : undefined,
-                      turnActiveAt: isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined,
-                      frozen: isLiveTurn ? frozen : undefined,
-                      aborted: turn?.aborted,
-                      shutdown: turn?.shutdown,
-                      messageId: entry.id,
-                      turnId: entry.turnId,
-                      changes: turn?.changes,
-                      onOpenTurnReview: openTurnReview,
-                      onPreviewTurnDiff: previewTurnDiff,
-                      revealed: revealedMessage === entry.id,
-                      onOpenActivity: openActivity,
-                      sessionId: activeSessionId,
-                      forkCut: forkCutFor(backends, capabilitiesBackend),
-                      onFork: controlled || optimisticDraft ? undefined : forkFromMessage,
-                      onManualToggle: detachFromBottom,
-                      onViewportWrite: acknowledgeViewport,
-                      onPreviewImage: previewImages,
-                      onPreviewFile: previewFile,
-                      onUsePrompt: usePrompt,
-                      onOpenSession: openSessionLink,
-                      followUpText: followUpByEntry.get(entryIndex) ?? null,
-                    };
-                    return (
-                      <TranscriptTurnRow
-                        key={row.key}
-                        entry={entry}
+                        row={single}
                         rowKey={row.key}
                         shared={rowShared}
-                        subagents={subagents}
-                        sessionTasks={sessionTasks}
-                        turnProps={turnProps}
+                        followUpText={followUpByEntry.get(entryIndex) ?? null}
+                        pendingQuestionId={single.desc.id === pendingQuestionRow?.desc.id ? pendingQuestionId : null}
+                        cancelled={cancelledHere}
                       />
                     );
-                  }
-                  const single = entry.row;
-                  const cancelledHere = single.desc.kind === 'user' && cancelledPromptIds.has(single.desc.id);
-                  return (
-                    <TranscriptSingleRow
-                      key={row.key}
-                      row={single}
-                      rowKey={row.key}
-                      shared={rowShared}
-                      followUpText={followUpByEntry.get(entryIndex) ?? null}
-                      pendingQuestionId={single.desc.id === pendingQuestionRow?.desc.id ? pendingQuestionId : null}
-                      cancelled={cancelledHere}
-                    />
-                  );
-                })}
-              </div>
+                  })}
+                </div>
+              </TurnViewContext.Provider>
             )}
           </ScrollArea>
 

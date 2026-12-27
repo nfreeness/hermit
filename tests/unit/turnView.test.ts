@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createTurnViewStore, questionRowKey, thinkingRowKey, toolRowKey } from '../../web/src/state/turnView.ts';
+import {
+  createTurnViewStore,
+  questionItemKey,
+  questionRowKey,
+  thinkingRowKey,
+  toolRowKey,
+  turnViewStoreForScope,
+} from '../../web/src/state/turnView.ts';
 
 /**
  * The store is read by a group when it renders and written when the reader
@@ -10,22 +17,58 @@ import { createTurnViewStore, questionRowKey, thinkingRowKey, toolRowKey } from 
 
 test('a fresh store has no reader choices', () => {
   const store = createTurnViewStore();
-  assert.equal(store.groupChoice('p:t:1'), null);
+  assert.equal(store.groupChoiceFor(['g:tool:1']), null);
+  assert.equal(store.bodyPositionFor(['g:tool:1']), undefined);
   assert.equal(store.rowOpen('t:tool1'), undefined);
 });
 
 test('group choices and row disclosures are remembered per key', () => {
   const store = createTurnViewStore();
-  store.setGroupChoice('p:t:1', 'folded');
-  store.setGroupChoice('p:t:2', 'open');
+  store.setGroupChoiceFor(['g:tool:1'], 'folded');
+  store.setGroupChoiceFor(['g:tool:2'], 'open');
   store.setRowOpen('t:tool1', true);
-  assert.equal(store.groupChoice('p:t:1'), 'folded');
-  assert.equal(store.groupChoice('p:t:2'), 'open');
-  assert.equal(store.groupChoice('p:t:3'), null);
+  assert.equal(store.groupChoiceFor(['g:tool:1']), 'folded');
+  assert.equal(store.groupChoiceFor(['g:tool:2']), 'open');
+  assert.equal(store.groupChoiceFor(['g:tool:3']), null);
   assert.equal(store.rowOpen('t:tool1'), true);
   assert.equal(store.rowOpen('t:tool2'), undefined);
   store.setRowOpen('t:tool1', false);
   assert.equal(store.rowOpen('t:tool1'), false);
+});
+
+test('a group choice follows its nodes when the run splits or merges', () => {
+  const store = createTurnViewStore();
+  // Collapse a run of two steps: the placement is recorded on both nodes.
+  store.setGroupChoiceFor(['g:tool:a', 'g:tool:b'], 'folded');
+  // One step leaves the run for a standalone activity row; what remains is
+  // still the group the reader collapsed.
+  assert.equal(store.groupChoiceFor(['g:tool:b']), 'folded');
+  // Opening the remaining fragment is the reader's newest placement, and it
+  // must win when the run joins back together.
+  store.setGroupChoiceFor(['g:tool:b'], 'open');
+  assert.equal(store.groupChoiceFor(['g:tool:a', 'g:tool:b']), 'open');
+  // A group with no shared node keeps its default.
+  assert.equal(store.groupChoiceFor(['g:tool:c']), null);
+});
+
+test('the inner body scroll position follows the group nodes too', () => {
+  const store = createTurnViewStore();
+  store.setBodyPositionFor(['g:tool:a', 'g:tool:b'], { top: 120, following: false });
+  assert.deepEqual(store.bodyPositionFor(['g:tool:b']), { top: 120, following: false });
+  store.setBodyPositionFor(['g:tool:a'], { top: 0, following: true });
+  assert.deepEqual(store.bodyPositionFor(['g:tool:a', 'g:tool:b']), { top: 0, following: true });
+  assert.equal(store.bodyPositionFor(['g:tool:c']), undefined);
+});
+
+test('stores are scoped per session and keep their choices separately', () => {
+  const stores = new Map();
+  const a = turnViewStoreForScope(stores, 'session-a');
+  const b = turnViewStoreForScope(stores, 'session-b');
+  assert.notEqual(a, b);
+  assert.equal(turnViewStoreForScope(stores, 'session-a'), a);
+  a.setGroupChoiceFor(['g:tool:shared'], 'folded');
+  assert.equal(a.groupChoiceFor(['g:tool:shared']), 'folded');
+  assert.equal(b.groupChoiceFor(['g:tool:shared']), null);
 });
 
 test('row keys stay distinct across rows and thinking blocks', () => {
@@ -38,4 +81,12 @@ test('row keys stay distinct across rows and thinking blocks', () => {
   assert.notEqual(thinkingRowKey('h:x:0', 0), thinkingRowKey('h:y:0', 0));
   assert.equal(questionRowKey('q1'), 'q:q1');
   assert.notEqual(questionRowKey('q1'), toolRowKey('toolu_1'));
+  // A question keeps its call id when the live item id changes to the parsed
+  // row id; both the group and row keys follow that stable id.
+  const live = { id: 'question-live-req-1', toolUseId: 'toolu_q1' };
+  const disk = { id: 'row-uuid:12', toolUseId: 'toolu_q1' };
+  assert.equal(questionItemKey(live), 'toolu_q1');
+  assert.equal(questionItemKey(disk), 'toolu_q1');
+  assert.equal(questionItemKey({ id: 'q1' }), 'q1');
+  assert.equal(questionRowKey(questionItemKey(live)), questionRowKey(questionItemKey(disk)));
 });

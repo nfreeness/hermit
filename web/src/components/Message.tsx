@@ -36,10 +36,12 @@ import {
 import {
   TurnViewContext,
   createTurnViewStore,
+  questionItemKey,
   questionRowKey,
   thinkingRowKey,
   toolRowKey,
   useTurnViewStore,
+  type BodyPosition,
 } from '../state/turnView';
 import { formatWorked, sameTurnParts, turnHeaderStatus, type FrozenTurn, type TurnHeaderStatus } from '../utils/turns';
 import { liveFeedFor, stepLiveEnter, type LiveEnterGroup, type LiveEnterState } from '../utils/liveEnter';
@@ -592,6 +594,22 @@ function staysOutsideRun(node: TimelineNode): boolean {
 }
 
 /**
+ * Stable identity of a process node for the reader's placement choices.
+ * Tools keep their call id across the live/transcript merge and across the
+ * activity promotion (`t:` <-> `a:`), so a group toggle survives the tool
+ * leaving for a standalone activity row and joining the run again.
+ */
+function processNodeStoreKey(node: ProcessNode): string {
+  if (node.kind === 'tool' || node.kind === 'activity') return `tool:${node.block.id}`;
+  if (node.kind === 'question') return `question:${questionItemKey(node.item)}`;
+  return `thinking:${node.key}`;
+}
+
+function processGroupStoreKeys(nodes: readonly ProcessNode[]): string[] {
+  return nodes.map((node) => `g:${processNodeStoreKey(node)}`);
+}
+
+/**
  * A run of consecutive process rows between two pieces of prose. Prose and
  * dividers break a run: the timeline keeps its rhythm (paragraph, work,
  * paragraph) instead of merging a whole turn into one block.
@@ -831,7 +849,6 @@ function TimelineNodeView({
  */
 function TurnSegment({
   nodes,
-  choiceKey,
   holdRows,
   live,
   animate,
@@ -855,8 +872,6 @@ function TurnSegment({
   nodes: ProcessNode[];
   /** Fresh group/row keys from the live feed; each plays the entrance once. */
   entering: ReadonlySet<string>;
-  /** Stable identity of this group inside its turn, for the reader's choices. */
-  choiceKey: string;
   /** The standard level's live-only rule applies: a row the reader opened keeps this group open. */
   holdRows: boolean;
   /** This run is the turn's current activity: its header names the live step. */
@@ -893,8 +908,15 @@ function TurnSegment({
   onManualToggle?: (next: boolean) => void;
 }) {
   const store = useTurnViewStore();
+  const storeKeys = useMemo(() => processGroupStoreKeys(nodes), [nodes]);
+  const storeRef = useRef(store);
+  storeRef.current = store;
+  const storeKeysRef = useRef(storeKeys);
+  storeKeysRef.current = storeKeys;
+  const leaveTailRef = useRef(onManualToggle);
+  leaveTailRef.current = onManualToggle;
   const [manualOpen, setManualOpen] = useState<boolean | null>(() => {
-    const choice = store?.groupChoice(choiceKey) ?? null;
+    const choice = store?.groupChoiceFor(storeKeys) ?? null;
     return choice === null ? null : choice === 'open';
   });
   // The reader reading any row of this group is the same placement as opening
@@ -908,7 +930,7 @@ function TurnSegment({
     store !== null &&
     nodes.some((node) => {
       if (node.kind === 'tool') return store.rowOpen(toolRowKey(node.block.id)) === true;
-      if (node.kind === 'question') return store.rowOpen(questionRowKey(node.item.id)) === true;
+      if (node.kind === 'question') return store.rowOpen(questionRowKey(questionItemKey(node.item))) === true;
       if (node.kind === 'thinking') {
         return node.blocks.some((_, index) => store.rowOpen(thinkingRowKey(node.key, index)) === true);
       }
@@ -941,22 +963,52 @@ function TurnSegment({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   // A running body follows its newest row until the reader scrolls up; then
-  // it stays where they put it until they return to the bottom.
-  const stick = useRef(true);
+  // it stays where they put it until they return to the bottom. The reader's
+  // placement is kept in the window store so a group remount does not throw it
+  // away and restart following.
+  const savedBodyRef = useRef<BodyPosition | undefined>(store?.bodyPositionFor(storeKeys));
+  const stick = useRef(savedBodyRef.current?.following ?? true);
+  const autoScrollTopRef = useRef<number | null>(null);
   const [edges, setEdges] = useState({ up: false, down: false });
-  const updateEdges = useCallback(() => {
+  const updateEdges = useCallback((readerScrolled = false) => {
     const body = bodyRef.current;
     if (!body) return;
     const up = body.scrollTop > 1;
     const down = body.scrollTop + body.clientHeight < body.scrollHeight - 1;
     setEdges((previous) => (previous.up === up && previous.down === down ? previous : { up, down }));
-    stick.current = !down;
+    const following = !down;
+    stick.current = following;
+    storeRef.current?.setBodyPositionFor(storeKeysRef.current, { top: body.scrollTop, following });
+    // Reading inside a grouped body is leaving the transcript's tail too:
+    // new rows below must not pin the main viewport under the reader.
+    if (readerScrolled && down) leaveTailRef.current?.(true);
   }, []);
+  // A programmatic scroll to the newest row fires a scroll event of its own;
+  // it must not read as the reader moving inside the body.
+  const onBodyScroll = useCallback(() => {
+    const body = bodyRef.current;
+    const autoTop = autoScrollTopRef.current;
+    autoScrollTopRef.current = null;
+    if (body && autoTop !== null && Math.abs(body.scrollTop - autoTop) <= 1) {
+      updateEdges(false);
+      return;
+    }
+    updateEdges(true);
+  }, [updateEdges]);
   useLayoutEffect(() => {
     const body = bodyRef.current;
     const content = contentRef.current;
     // Only a grouped body scrolls on its own and draws edge fades.
     if (!open || !body || !content) return;
+    // A remounted body starts at 0; put the reader back where they were when
+    // they had already left the newest row.
+    const saved = savedBodyRef.current;
+    if (saved && !saved.following) {
+      const max = Math.max(0, body.scrollHeight - body.clientHeight);
+      body.scrollTop = Math.min(Math.max(0, saved.top), max);
+      autoScrollTopRef.current = body.scrollTop;
+      savedBodyRef.current = undefined;
+    }
     let frame = 0;
     // Scroll and fade updates change layout; running them inside the observer
     // callback re-enters the same loop. One frame later is still invisible.
@@ -965,8 +1017,11 @@ function TurnSegment({
       frame = requestAnimationFrame(() => {
         // A selection inside the body owns its offset; streaming text must not
         // pull the selected line away.
-        if (live && stick.current && !selectionTouches(body)) body.scrollTop = body.scrollHeight;
-        updateEdges();
+        if (live && stick.current && !selectionTouches(body)) {
+          body.scrollTop = body.scrollHeight;
+          autoScrollTopRef.current = body.scrollTop;
+        }
+        updateEdges(false);
       });
     };
     sync();
@@ -989,10 +1044,14 @@ function TurnSegment({
       };
     }
     // A live run opens at its newest row; a finished run opens at its start.
-    if (!open) stick.current = live;
+    if (!open) {
+      stick.current = live;
+      savedBodyRef.current = undefined;
+      store?.setBodyPositionFor(storeKeys, { top: 0, following: live });
+    }
     onManualToggle?.(!open);
     setManualOpen(!open);
-    store?.setGroupChoice(choiceKey, open ? 'folded' : 'open');
+    store?.setGroupChoiceFor(storeKeys, open ? 'folded' : 'open');
   };
   useLayoutEffect(() => {
     const anchor = anchorRef.current;
@@ -1083,7 +1142,7 @@ function TurnSegment({
           className={`turn-segment-body${capped ? ' capped hm-scroll hm-scroll-chain hm-scroll-reserve' : ''}${
             capped && edges.up ? ' fade-top' : ''
           }${capped && edges.down ? ' fade-bottom' : ''}`}
-          onScroll={updateEdges}
+          onScroll={onBodyScroll}
         >
           <div ref={contentRef} className="turn-segment-content">
             {rows}
@@ -1377,9 +1436,15 @@ function TurnViewImpl({
     },
     [],
   );
-  // The last group the reader can see, ignoring bookkeeping rows. A process
-  // group at that position is the turn's current activity even between calls.
-  const lastVisibleGroupIndex = groups.reduce((last, group, index) => (group.kind === 'internal' ? last : index), -1);
+  // The last group the reader can see, ignoring bookkeeping rows and a running
+  // activity that stands outside its run. A process group at that position is
+  // the turn's current activity even between calls; the activity row has not
+  // moved the turn past it.
+  const lastVisibleGroupIndex = groups.reduce((last, group, index) => {
+    if (group.kind === 'internal') return last;
+    if (group.kind === 'node' && group.node.kind === 'activity' && staysOutsideRun(group.node)) return last;
+    return index;
+  }, -1);
   // Only the live tail of a Hermit run is still receiving tokens. A blank tail
   // renders no row, so it must not lend its running state to an earlier block.
   const liveThinking = useMemo(() => {
@@ -1399,10 +1464,13 @@ function TurnViewImpl({
   // for the life of the turn — the component is keyed by the turn, so a new one
   // mounts with a fresh default.
   const policy = turnPresentation(timeline);
-  // What the reader placed by hand in this turn. Local to the turn's mount:
-  // folding the turn hides the timeline but does not unmount it, so choices
-  // survive a fold and reopen; a session switch starts fresh.
-  const [viewStore] = useState(createTurnViewStore);
+  // What the reader placed by hand in this turn. The transcript window owns
+  // the store so choices survive a turn remount (row keys changing, the row
+  // virtualizer, disk/live merging); standalone mounts fall back to a local
+  // store of their own.
+  const inheritedStore = useTurnViewStore();
+  const [localStore] = useState(createTurnViewStore);
+  const viewStore = inheritedStore ?? localStore;
   // A folded turn keeps only its closing answer when `foldedReplies` is
   // `final`: the last prose not followed by process. A turn that ends on a
   // tool call has no closing answer, so folding leaves just the digest.
@@ -1773,7 +1841,6 @@ function TurnViewImpl({
         return (
           <TurnSegment
             key={group.key}
-            choiceKey={group.key}
             holdRows={modelWorking && policy.liveGroupBodiesOnly}
             nodes={group.nodes}
             live={live}

@@ -14,28 +14,59 @@ import { createContext, useCallback, useContext, useState } from 'react';
  * only needs the value at its next render. That keeps opening one row from
  * re-rendering the whole turn.
  *
- * It lives in the turn component and follows its mount. Folding a turn hides
- * the timeline but does not unmount the turn, so the reader's choices survive
- * a fold and reopen; switching sessions starts fresh.
+ * It lives in the window's transcript view rather than in the turn component:
+ * a turn can remount when the transcript splits or joins rows (disk merge,
+ * virtualization, an activity row joining its run), and a reader's placement
+ * must survive that. The window keeps one store per session (forked sessions
+ * share node ids), and keys are stable node identities within that session.
  */
 type GroupChoice = 'open' | 'folded';
 
+export interface BodyPosition {
+  top: number;
+  following: boolean;
+}
+
+interface Entry<T> {
+  value: T;
+  seq: number;
+}
+
 interface TurnViewStore {
-  groupChoice(key: string): GroupChoice | null;
-  setGroupChoice(key: string, choice: GroupChoice): void;
+  /** The newest placement recorded on any of the group's stable node keys. */
+  groupChoiceFor(keys: readonly string[]): GroupChoice | null;
+  setGroupChoiceFor(keys: readonly string[], choice: GroupChoice): void;
+  /** The newest inner-body scroll state recorded on any of the node keys. */
+  bodyPositionFor(keys: readonly string[]): BodyPosition | undefined;
+  setBodyPositionFor(keys: readonly string[], position: BodyPosition): void;
   /** `undefined` until the reader has toggled this row. */
   rowOpen(key: string): boolean | undefined;
   setRowOpen(key: string, open: boolean): void;
 }
 
 export function createTurnViewStore(): TurnViewStore {
-  const groups = new Map<string, GroupChoice>();
+  const groups = new Map<string, Entry<GroupChoice>>();
+  const bodies = new Map<string, Entry<BodyPosition>>();
   const rows = new Map<string, boolean>();
+  let seq = 0;
+  const latest = <T>(map: Map<string, Entry<T>>, keys: readonly string[]): Entry<T> | undefined => {
+    let found: Entry<T> | undefined;
+    for (const key of keys) {
+      const entry = map.get(key);
+      if (entry && (!found || entry.seq > found.seq)) found = entry;
+    }
+    return found;
+  };
+  const write = <T>(map: Map<string, Entry<T>>, keys: readonly string[], value: T): void => {
+    if (keys.length === 0) return;
+    seq += 1;
+    for (const key of keys) map.set(key, { value, seq });
+  };
   return {
-    groupChoice: (key) => groups.get(key) ?? null,
-    setGroupChoice: (key, choice) => {
-      groups.set(key, choice);
-    },
+    groupChoiceFor: (keys) => latest(groups, keys)?.value ?? null,
+    setGroupChoiceFor: (keys, choice) => write(groups, keys, choice),
+    bodyPositionFor: (keys) => latest(bodies, keys)?.value,
+    setBodyPositionFor: (keys, position) => write(bodies, keys, position),
     rowOpen: (key) => rows.get(key),
     setRowOpen: (key, open) => {
       rows.set(key, open);
@@ -56,8 +87,25 @@ export function thinkingRowKey(nodeKey: string, blockIndex: number): string {
   return `h:${nodeKey}:${blockIndex}`;
 }
 
+export function turnViewStoreForScope(stores: Map<string, TurnViewStore>, scope: string): TurnViewStore {
+  let store = stores.get(scope);
+  if (!store) {
+    store = createTurnViewStore();
+    stores.set(scope, store);
+  }
+  return store;
+}
+
 export function questionRowKey(itemId: string): string {
   return `q:${itemId}`;
+}
+
+/**
+ * A question carries its AskUserQuestion call id from live stream to disk;
+ * the live and parsed item ids differ, so preferences key off the call id.
+ */
+export function questionItemKey(item: { id: string; toolUseId?: string }): string {
+  return item.toolUseId ?? item.id;
 }
 
 export const TurnViewContext = createContext<TurnViewStore | null>(null);

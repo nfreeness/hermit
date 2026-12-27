@@ -5,7 +5,7 @@ import { ChevronDown, ChevronRight } from '../Icons';
 import { Tip } from '../ui/Tooltip';
 import { ProcessIcon } from './ProcessIcon';
 import { blankAnswerLabel, questionReply, type QuestionReply } from '../../utils/questionReply';
-import { questionRowKey, useRowDisclosure, useTurnViewStore } from '../../state/turnView';
+import { questionItemKey, questionRowKey, useRowDisclosure, useTurnViewStore } from '../../state/turnView';
 
 type QuestionItem = Extract<Item, { kind: 'question' }>;
 
@@ -17,7 +17,7 @@ type QuestionItem = Extract<Item, { kind: 'question' }>;
  */
 export function QuestionRow({ item, pending = false }: { item: QuestionItem; pending?: boolean }) {
   const store = useTurnViewStore();
-  const rowKey = questionRowKey(item.id);
+  const rowKey = questionRowKey(questionItemKey(item));
   const [open, setOpen] = useRowDisclosure(store, rowKey);
   const bodyId = useId();
   const reply = questionReply(item, pending);
