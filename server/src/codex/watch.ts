@@ -1,7 +1,31 @@
-import { existsSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, watch, type FSWatcher, type Stats } from 'node:fs';
+import { stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import { archivedSessionsDir, codexHome, parseRolloutFileName, sessionsDir } from './rollout/io.js';
-import { refreshCodexNames } from './rollout/names.js';
+import { codexIndexPath, codexNamesSnapshot, refreshCodexNames } from './rollout/names.js';
+
+/**
+ * `fs.watch` can delay or drop the rename event (heavy load, network mount,
+ * editor save). The async key probe is a fallback so a written index is still
+ * picked up without waiting for a hot read or a restart.
+ */
+const INDEX_POLL_MS = 1_000;
+
+async function pollCodexIndex(): Promise<void> {
+  let info: Stats | null = null;
+  try {
+    info = await statAsync(codexIndexPath());
+  } catch {
+    info = null;
+  }
+  const known = codexNamesSnapshot().key;
+  if (!info) {
+    if (known) await refreshCodexNames({ force: true });
+    return;
+  }
+  if (known && known.mtimeMs === info.mtimeMs && known.size === info.size) return;
+  await refreshCodexNames({ force: true });
+}
 
 /**
  * Watch the Codex transcript trees and report the session id of every write.
@@ -18,6 +42,7 @@ export function watchCodexSessions(onChange: (sessionId: string, file: string) =
   const roots = [sessionsDir(), archivedSessionsDir()];
   const watchers = new Map<string, FSWatcher>();
   let retry: NodeJS.Timeout | null = null;
+  let indexPoll: NodeJS.Timeout | null = null;
   let delay = 1_000;
   let closed = false;
 
@@ -76,6 +101,11 @@ export function watchCodexSessions(onChange: (sessionId: string, file: string) =
           void refreshCodexNames({ force: true }).catch(() => undefined);
         });
         watchers.set(home, instance);
+        // Reading the index when the watcher starts (not only on later
+        // events) covers names written while the directory was missing or
+        // between retry attempts; a startup refresh must not depend on an
+        // fs.watch event arriving for a file that already exists.
+        void refreshCodexNames({ force: true }).catch(() => undefined);
         const drop = (): void => {
           if (watchers.get(home) !== instance) return;
           watchers.delete(home);
@@ -97,11 +127,17 @@ export function watchCodexSessions(onChange: (sessionId: string, file: string) =
   };
 
   start();
+  indexPoll = setInterval(() => {
+    void pollCodexIndex().catch(() => undefined);
+  }, INDEX_POLL_MS);
+  indexPoll.unref?.();
 
   return () => {
     closed = true;
     if (retry) clearTimeout(retry);
     retry = null;
+    if (indexPoll) clearInterval(indexPoll);
+    indexPoll = null;
     for (const watcher of watchers.values()) {
       try {
         watcher.close();

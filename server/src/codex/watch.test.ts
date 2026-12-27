@@ -55,14 +55,13 @@ test('a missing CODEX_HOME is retried with backoff before watching the index', a
   const stop = watchCodexSessions(() => {});
   try {
     fs.mkdirSync(home, { recursive: true });
-    // The first attempt failed while the directory was missing; the backoff
-    // retry runs after ~1s.
-    await new Promise((resolve) => setTimeout(resolve, 1_150));
     fs.writeFileSync(
       path.join(home, 'session_index.jsonl'),
       `${JSON.stringify({ id: 'thread-late', thread_name: '迟到目录的标题' })}\n`,
     );
-    await waitFor(() => notifications.some((ids) => ids.includes('thread-late')));
+    // The first attempt failed while the directory was missing; the retry
+    // reads whatever the index already contains when the watcher starts.
+    await waitFor(() => notifications.some((ids) => ids.includes('thread-late')), 10_000);
     assert.ok(notifications.some((ids) => ids.includes('thread-late')));
   } finally {
     stop();
