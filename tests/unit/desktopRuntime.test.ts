@@ -9,11 +9,12 @@ import {
   STAGE_MANIFEST_FILE,
   directStageLayout,
   ensureRuntime,
+  linkNodeModules,
   mapSymlinkTarget,
   readStageManifest,
   resolveStageManifest,
 } from '../../desktop/electron/runtime.ts';
-import { stageManifest } from '../../desktop/scripts/stage-manifest.mjs';
+import { normalizedLinkTarget, stageManifest } from '../../desktop/scripts/stage-manifest.mjs';
 
 function writeFile(file: string, content: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -45,6 +46,23 @@ function withTemp(fn: (dir: string) => void): void {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+function collectSymlinks(root: string): Array<{ file: string; target: string }> {
+  const links: Array<{ file: string; target: string }> = [];
+  const visit = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      const stats = fs.lstatSync(full);
+      if (stats.isSymbolicLink()) {
+        links.push({ file: full, target: fs.readlinkSync(full) });
+      } else if (stats.isDirectory()) {
+        visit(full);
+      }
+    }
+  };
+  visit(root);
+  return links;
 }
 
 test('copies the staged runtime into the state directory and shares deps', () => {
@@ -254,4 +272,161 @@ test('a changed staged dependency payload creates a new deps copy', () => {
     assert.notEqual(third.depsKey, second.depsKey);
     assert.equal(fs.readdirSync(path.join(home, 'runtime', 'deps')).length, 3);
   });
+});
+
+test('published links stay resolvable after the temp directory is renamed (POSIX and Windows modes)', () => {
+  for (const platform of ['darwin', 'win32'] as const) {
+    withTemp((dir) => {
+      const stageRoot = path.join(dir, 'stage');
+      const home = path.join(dir, 'home');
+      makeStage(stageRoot);
+      const pkgDir = path.join(stageRoot, 'server', 'node_modules', '.pnpm', 'pkg@1.0.0', 'node_modules', 'pkg');
+      writeFile(path.join(pkgDir, 'index.js'), 'export const pkg = true;\n');
+      fs.symlinkSync('.pnpm/pkg@1.0.0/node_modules/pkg', path.join(stageRoot, 'server', 'node_modules', 'pkg'));
+      fs.symlinkSync('../../server/src/index.ts', path.join(stageRoot, 'web', 'dist', 'asset.js'));
+
+      const layout = ensureRuntime({ stageRoot, home, buildId: 'desktop@1.0.0', platform, arch: 'arm64' });
+      const runtimeRoot = path.join(home, 'runtime');
+      const depsDir = path.join(runtimeRoot, 'deps', layout.depsKey);
+      const depsModules = path.join(depsDir, 'node_modules');
+      const buildModules = path.join(layout.serverDir, 'node_modules');
+
+      assert.equal(fs.readFileSync(path.join(depsModules, 'pkg', 'index.js'), 'utf8'), 'export const pkg = true;\n');
+      assert.equal(fs.readFileSync(path.join(depsModules, 'linked.js'), 'utf8'), 'export const dep = 1;\n');
+      assert.equal(fs.readFileSync(path.join(buildModules, 'pkg', 'index.js'), 'utf8'), 'export const pkg = true;\n');
+      assert.equal(fs.readFileSync(path.join(layout.webDir, 'asset.js'), 'utf8'), 'console.log("server");\n');
+
+      const buildModulesTarget = fs.readlinkSync(buildModules);
+      assert.equal(
+        buildModulesTarget,
+        platform === 'win32' ? depsModules : path.relative(path.dirname(buildModules), depsModules),
+      );
+      assert.ok(!buildModulesTarget.includes('.tmp-'));
+      assert.ok(!buildModulesTarget.includes(stageRoot));
+
+      const links = [...collectSymlinks(depsDir), ...collectSymlinks(layout.buildDir)];
+      assert.ok(links.length >= 4);
+      for (const link of links) {
+        assert.ok(
+          !link.target.includes('.tmp-'),
+          `${platform} link points at a temp directory: ${link.file} -> ${link.target}`,
+        );
+        assert.ok(
+          !link.target.includes(stageRoot),
+          `${platform} link points at the source stage: ${link.file} -> ${link.target}`,
+        );
+        assert.equal(
+          path.isAbsolute(link.target),
+          platform === 'win32',
+          `${platform} link absolute mismatch: ${link.file} -> ${link.target}`,
+        );
+        assert.equal(fs.existsSync(link.file), true, `${platform} dangling link: ${link.file} -> ${link.target}`);
+      }
+      assert.deepEqual(
+        fs.readdirSync(runtimeRoot).filter((name) => name.startsWith('.tmp-')),
+        [],
+      );
+    });
+  }
+});
+
+test('linkNodeModules fallback copy republishes links for the final build directory', () => {
+  for (const platform of ['darwin', 'win32'] as const) {
+    withTemp((dir) => {
+      const depsDir = path.join(dir, 'runtime', 'deps', 'abc');
+      const depsModules = path.join(depsDir, 'node_modules');
+      writeFile(path.join(depsModules, 'dep', 'index.js'), 'export const dep = 1;\n');
+      writeFile(
+        path.join(depsModules, '.pnpm', 'pkg@1.0.0', 'node_modules', 'pkg', 'index.js'),
+        'export const pkg = true;\n',
+      );
+      fs.symlinkSync('dep/index.js', path.join(depsModules, 'linked.js'));
+      fs.symlinkSync('.pnpm/pkg@1.0.0/node_modules/pkg', path.join(depsModules, 'pkg'));
+      const tempBuildDir = path.join(dir, 'runtime', `.tmp-build-${platform}`);
+      const finalBuildDir = path.join(dir, 'runtime', `build-${platform}`);
+      fs.mkdirSync(path.join(tempBuildDir, 'server'), { recursive: true });
+
+      linkNodeModules(tempBuildDir, finalBuildDir, depsDir, {
+        platform,
+        createLink: () => {
+          throw new Error('symlinks unavailable');
+        },
+      });
+      fs.renameSync(tempBuildDir, finalBuildDir);
+
+      const buildModules = path.join(finalBuildDir, 'server', 'node_modules');
+      assert.equal(fs.readFileSync(path.join(buildModules, 'dep', 'index.js'), 'utf8'), 'export const dep = 1;\n');
+      assert.equal(fs.readFileSync(path.join(buildModules, 'linked.js'), 'utf8'), 'export const dep = 1;\n');
+      assert.equal(fs.readFileSync(path.join(buildModules, 'pkg', 'index.js'), 'utf8'), 'export const pkg = true;\n');
+      for (const link of collectSymlinks(buildModules)) {
+        assert.ok(!link.target.includes('.tmp-'), `${platform} fallback link points at temp: ${link.target}`);
+        assert.ok(!link.target.includes(depsDir), `${platform} fallback link points at deps source: ${link.target}`);
+        assert.equal(path.isAbsolute(link.target), platform === 'win32');
+        assert.equal(fs.existsSync(link.file), true, `${platform} dangling fallback link: ${link.target}`);
+      }
+    });
+  }
+});
+
+test('Windows verbatim path prefixes are normalized when mapping and hashing links', () => {
+  assert.deepEqual(
+    mapSymlinkTarget(
+      '\\\\?\\C:\\stage\\server\\node_modules\\pkg',
+      '\\\\?\\C:\\stage\\server\\node_modules\\.pnpm\\pkg@1.0.0\\node_modules\\pkg',
+      'C:\\stage',
+      'C:\\Users\\me\\.hermit-ai\\runtime\\deps\\abc',
+      path.win32,
+    ),
+    {
+      target:
+        'C:\\Users\\me\\.hermit-ai\\runtime\\deps\\abc\\server\\node_modules\\.pnpm\\pkg@1.0.0\\node_modules\\pkg',
+      inside: true,
+    },
+  );
+  assert.deepEqual(
+    mapSymlinkTarget(
+      '\\\\?\\UNC\\server\\share\\stage\\server\\node_modules\\pkg',
+      '\\\\?\\UNC\\server\\share\\stage\\server\\node_modules\\dep',
+      '\\\\?\\UNC\\server\\share\\stage',
+      'D:\\runtime\\deps\\abc',
+      path.win32,
+    ),
+    {
+      target: 'D:\\runtime\\deps\\abc\\server\\node_modules\\dep',
+      inside: true,
+    },
+  );
+  assert.deepEqual(
+    mapSymlinkTarget(
+      'C:\\stage\\server\\node_modules\\pkg',
+      '\\\\?\\D:\\other\\pkg',
+      'C:\\stage',
+      'C:\\runtime',
+      path.win32,
+    ),
+    { target: 'D:\\other\\pkg', inside: false },
+  );
+
+  assert.equal(
+    normalizedLinkTarget(
+      'C:\\stage',
+      '\\\\?\\C:\\stage\\server\\node_modules\\pkg',
+      '\\\\?\\C:\\stage\\server\\node_modules\\.pnpm\\pkg@1.0.0\\node_modules\\pkg',
+      path.win32,
+    ),
+    '@server/node_modules/.pnpm/pkg@1.0.0/node_modules/pkg',
+  );
+  assert.equal(
+    normalizedLinkTarget(
+      '\\\\?\\UNC\\server\\share\\stage',
+      '\\\\?\\UNC\\server\\share\\stage\\server\\node_modules\\pkg',
+      '\\\\?\\UNC\\server\\share\\stage\\server\\node_modules\\dep',
+      path.win32,
+    ),
+    '@server/node_modules/dep',
+  );
+  assert.equal(
+    normalizedLinkTarget('C:\\stage', 'C:\\stage\\server\\node_modules\\pkg', '\\\\?\\D:\\outside\\pkg', path.win32),
+    'D:\\outside\\pkg',
+  );
 });

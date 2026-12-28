@@ -28,19 +28,44 @@ function hashFileContent(hash, file) {
   }
 }
 
-function insideRoot(root, resolved) {
-  const relative = path.relative(root, resolved);
+function stripWindowsLongPathPrefix(value) {
+  if (value.startsWith('\\\\?\\')) {
+    const rest = value.slice(4);
+    if (rest.length >= 4 && rest.slice(0, 3).toLowerCase() === 'unc' && rest[3] === '\\') {
+      return `\\\\${rest.slice(4)}`;
+    }
+    return rest;
+  }
+  if (value.startsWith('//?/')) {
+    const rest = value.slice(4);
+    if (rest.length >= 4 && rest.slice(0, 3).toLowerCase() === 'unc' && rest[3] === '/') {
+      return `//${rest.slice(4)}`;
+    }
+    return rest;
+  }
+  return value;
+}
+
+function normalizeWin32Paths(pathApi, value) {
+  return pathApi.sep === '\\' ? stripWindowsLongPathPrefix(value) : value;
+}
+
+function insideRoot(pathApi, root, resolved) {
+  const relative = pathApi.relative(root, resolved);
   if (relative === '') return '';
-  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  if (relative === '..' || relative.startsWith(`..${pathApi.sep}`) || pathApi.isAbsolute(relative)) return null;
   return relative;
 }
 
-function normalizedLinkTarget(root, file, linkTarget) {
-  const resolved = path.resolve(path.dirname(file), linkTarget);
-  const relative = insideRoot(root, resolved);
+export function normalizedLinkTarget(root, file, linkTarget, pathApi = path) {
+  const normalizedRoot = normalizeWin32Paths(pathApi, root);
+  const normalizedFile = normalizeWin32Paths(pathApi, file);
+  const normalizedTarget = normalizeWin32Paths(pathApi, linkTarget);
+  const resolved = pathApi.resolve(pathApi.dirname(normalizedFile), normalizedTarget);
+  const relative = insideRoot(pathApi, normalizedRoot, resolved);
   // Resolve internal links relative to the tree root so absolute junction
   // paths on Windows do not make the key depend on the build machine's path.
-  return relative === null ? linkTarget : `@${relative.split(path.sep).join('/')}`;
+  return relative === null ? normalizedTarget : `@${relative.split(pathApi.sep).join('/')}`;
 }
 
 export function hashTreeContent(hash, root, { exclude = new Set(), prefix = '' } = {}) {

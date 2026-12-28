@@ -148,9 +148,18 @@ export function resolveStageManifest(
   return readStageManifest(stageRoot) ?? fallbackManifest(stageRoot, platform, arch);
 }
 
-function copyTree(sourceRoot: string, targetRoot: string, options: { exclude?: ReadonlySet<string> } = {}): void {
+interface CopyTreeOptions {
+  exclude?: ReadonlySet<string>;
+  platform?: string;
+  /** Published location of the copied tree; links must target it, not the temp root. */
+  finalRoot?: string;
+}
+
+function copyTree(sourceRoot: string, targetRoot: string, options: CopyTreeOptions = {}): void {
   const exclude = options.exclude ?? new Set<string>();
-  const symlinks: Array<{ source: string; target: string }> = [];
+  const platform = options.platform ?? process.platform;
+  const finalRoot = options.finalRoot ?? targetRoot;
+  const symlinks: Array<{ source: string; target: string; relative: string }> = [];
   const visit = (relativeDir: string): void => {
     const sourceDir = relativeDir ? path.join(sourceRoot, relativeDir) : sourceRoot;
     const targetDir = relativeDir ? path.join(targetRoot, relativeDir) : targetRoot;
@@ -164,7 +173,7 @@ function copyTree(sourceRoot: string, targetRoot: string, options: { exclude?: R
       const target = path.join(targetDir, entry.name);
       const stats = lstatSync(source);
       if (stats.isSymbolicLink()) {
-        symlinks.push({ source, target });
+        symlinks.push({ source, target, relative });
       } else if (stats.isDirectory()) {
         visit(relative);
       } else if (stats.isFile()) {
@@ -174,8 +183,12 @@ function copyTree(sourceRoot: string, targetRoot: string, options: { exclude?: R
   };
   visit('');
   // Create links only after the regular tree exists: Windows junctions cannot
-  // target a directory that has not been copied yet.
-  for (const link of symlinks) copySymlink(link.source, link.target, sourceRoot, targetRoot);
+  // target a directory that has not been copied yet. Targets are computed
+  // against the published root because Windows links store absolute paths and
+  // publishDirectory renames the temp root afterwards.
+  for (const link of symlinks) {
+    copySymlink(link.source, link.target, link.relative, sourceRoot, finalRoot, platform);
+  }
 }
 
 function copyRegularFile(source: string, target: string, mode: number): void {
@@ -196,6 +209,29 @@ function copyRegularFile(source: string, target: string, mode: number): void {
 
 type PathApi = Pick<typeof path, 'resolve' | 'relative' | 'dirname' | 'isAbsolute' | 'sep'>;
 
+/** Windows readlink/junction paths may carry an extended-length prefix. */
+function stripWindowsLongPathPrefix(value: string): string {
+  if (value.startsWith('\\\\?\\')) {
+    const rest = value.slice(4);
+    if (rest.length >= 4 && rest.slice(0, 3).toLowerCase() === 'unc' && rest[3] === '\\') {
+      return `\\\\${rest.slice(4)}`;
+    }
+    return rest;
+  }
+  if (value.startsWith('//?/')) {
+    const rest = value.slice(4);
+    if (rest.length >= 4 && rest.slice(0, 3).toLowerCase() === 'unc' && rest[3] === '/') {
+      return `//${rest.slice(4)}`;
+    }
+    return rest;
+  }
+  return value;
+}
+
+function normalizeWin32Paths(pathApi: PathApi, value: string): string {
+  return pathApi.sep === '\\' ? stripWindowsLongPathPrefix(value) : value;
+}
+
 /**
  * Maps a link target from the source tree into the copied tree. Links whose
  * resolved target stays inside the source tree must point at the copy, never
@@ -208,26 +244,42 @@ export function mapSymlinkTarget(
   targetRoot: string,
   pathApi: PathApi = path,
 ): { target: string; inside: boolean } {
-  const resolved = pathApi.resolve(pathApi.dirname(sourceLink), linkTarget);
-  const relative = pathApi.relative(sourceRoot, resolved);
+  const normalizedSource = normalizeWin32Paths(pathApi, sourceLink);
+  const normalizedTarget = normalizeWin32Paths(pathApi, linkTarget);
+  const normalizedSourceRoot = normalizeWin32Paths(pathApi, sourceRoot);
+  const normalizedTargetRoot = normalizeWin32Paths(pathApi, targetRoot);
+  const resolved = pathApi.resolve(pathApi.dirname(normalizedSource), normalizedTarget);
+  const relative = pathApi.relative(normalizedSourceRoot, resolved);
   const inside =
     relative === '' || (relative !== '..' && !relative.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(relative));
   return {
-    target: inside ? pathApi.resolve(targetRoot, relative) : resolved,
+    target: inside ? pathApi.resolve(normalizedTargetRoot, relative) : resolved,
     inside,
   };
 }
 
-function copySymlink(source: string, target: string, sourceRoot: string, targetRoot: string): void {
+function copySymlink(
+  source: string,
+  target: string,
+  relative: string,
+  sourceRoot: string,
+  finalRoot: string,
+  platform: string,
+): void {
   let linkTarget = '';
   try {
     linkTarget = readlinkSync(source);
   } catch {
     return;
   }
-  const mapped = mapSymlinkTarget(source, linkTarget, sourceRoot, targetRoot);
-  if (process.platform !== 'win32') {
-    symlinkSync(mapped.inside ? path.relative(path.dirname(target), mapped.target) : mapped.target, target);
+  // Map against the published tree, not the temp tree: Windows links store
+  // absolute targets and the temp directory is renamed on publish.
+  const mapped = mapSymlinkTarget(source, linkTarget, sourceRoot, finalRoot);
+  if (platform !== 'win32') {
+    const linkValue = mapped.inside
+      ? path.relative(path.dirname(path.resolve(finalRoot, relative)), mapped.target)
+      : mapped.target;
+    symlinkSync(linkValue, target);
     return;
   }
   let directoryLink = false;
@@ -287,7 +339,7 @@ function tempSibling(targetDir: string): string {
   );
 }
 
-function ensureDeps(runtimeRoot: string, stageRoot: string, depsKey: string): string {
+function ensureDeps(runtimeRoot: string, stageRoot: string, depsKey: string, platform: string): string {
   const depsDir = path.join(runtimeRoot, 'deps', depsKey);
   const ready = (): boolean =>
     isDirectoryReady(
@@ -306,7 +358,10 @@ function ensureDeps(runtimeRoot: string, stageRoot: string, depsKey: string): st
   try {
     rmSync(tempDir, { recursive: true, force: true });
     mkdirSync(tempDir, { recursive: true });
-    copyTree(path.join(stageRoot, 'server', 'node_modules'), path.join(tempDir, 'node_modules'));
+    copyTree(path.join(stageRoot, 'server', 'node_modules'), path.join(tempDir, 'node_modules'), {
+      platform,
+      finalRoot: path.join(depsDir, 'node_modules'),
+    });
     writeMarker(path.join(tempDir, DEPS_MARKER_FILE), { format: RUNTIME_FORMAT, depsKey });
     publishDirectory(tempDir, depsDir, ready);
   } catch (error) {
@@ -316,20 +371,36 @@ function ensureDeps(runtimeRoot: string, stageRoot: string, depsKey: string): st
   return depsDir;
 }
 
-function linkNodeModules(buildDir: string, depsDir: string): void {
-  const buildModules = path.join(buildDir, 'server', 'node_modules');
+/**
+ * Links the build's node_modules to the shared deps copy. Links are created in
+ * the temp build directory but must target the published build directory so
+ * the link survives `publishDirectory`'s rename.
+ */
+export function linkNodeModules(
+  tempBuildDir: string,
+  finalBuildDir: string,
+  depsDir: string,
+  options: { platform?: string; createLink?: typeof symlinkSync } = {},
+): void {
+  const platform = options.platform ?? process.platform;
+  const createLink = options.createLink ?? symlinkSync;
+  const buildModules = path.join(tempBuildDir, 'server', 'node_modules');
+  const finalBuildModules = path.join(finalBuildDir, 'server', 'node_modules');
   const depsModules = path.join(depsDir, 'node_modules');
   rmSync(buildModules, { recursive: true, force: true });
   try {
-    if (process.platform === 'win32') {
-      symlinkSync(depsModules, buildModules, 'junction');
+    if (platform === 'win32') {
+      createLink(depsModules, buildModules, 'junction');
     } else {
-      const relative = path.relative(path.dirname(buildModules), depsModules);
-      symlinkSync(relative, buildModules, 'dir');
+      const relative = path.relative(path.dirname(finalBuildModules), depsModules);
+      createLink(relative, buildModules, 'dir');
     }
   } catch {
     // Symlinks unavailable: fall back to a self-contained copy of the deps.
-    copyTree(depsModules, buildModules);
+    copyTree(depsModules, buildModules, {
+      platform,
+      finalRoot: finalBuildModules,
+    });
   }
 }
 
@@ -353,7 +424,7 @@ export function ensureRuntime(options: EnsureRuntimeOptions): RuntimeLayout {
 
   const manifest = resolveStageManifest(stageRoot, platform, arch);
   const runtimeRoot = path.join(options.home, 'runtime');
-  const depsDir = ensureDeps(runtimeRoot, stageRoot, manifest.depsKey);
+  const depsDir = ensureDeps(runtimeRoot, stageRoot, manifest.depsKey, platform);
   const name = `${safeName(options.buildId)}-${platform}-${arch}-${manifest.buildKey}`;
   const buildDir = path.join(runtimeRoot, name);
   const ready = (): boolean =>
@@ -377,10 +448,12 @@ export function ensureRuntime(options: EnsureRuntimeOptions): RuntimeLayout {
       mkdirSync(tempDir, { recursive: true });
       copyTree(stageRoot, tempDir, {
         exclude: new Set(['server/node_modules', STAGE_MANIFEST_FILE]),
+        platform,
+        finalRoot: buildDir,
       });
       // The dependency tree is shared per dependency key, so a fast rebuild
       // with the same lockfile only copies the small code and web tree.
-      linkNodeModules(tempDir, depsDir);
+      linkNodeModules(tempDir, buildDir, depsDir, { platform });
       writeMarker(path.join(tempDir, RUNTIME_MARKER_FILE), {
         format: RUNTIME_FORMAT,
         buildKey: manifest.buildKey,

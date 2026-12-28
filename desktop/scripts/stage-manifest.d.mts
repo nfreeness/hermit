@@ -6,14 +6,20 @@ export interface StageManifest {
   buildKey: string;
 }
 
+export interface PathApi {
+  resolve(...paths: string[]): string;
+  relative(from: string, to: string): string;
+  dirname(value: string): string;
+  isAbsolute(value: string): boolean;
+  readonly sep: string;
+}
+
 export function hashTreeContent(
   hash: Hash,
   root: string,
   options?: { exclude?: ReadonlySet<string>; prefix?: string },
 ): Hash;
 
-export function stageManifest(input: {
-  stageRoot: string;
-  targetPlatform: string;
-  targetArch: string;
-}): StageManifest;
+export function normalizedLinkTarget(root: string, file: string, linkTarget: string, pathApi?: PathApi): string;
+
+export function stageManifest(input: { stageRoot: string; targetPlatform: string; targetArch: string }): StageManifest;
