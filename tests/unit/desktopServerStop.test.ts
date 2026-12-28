@@ -268,3 +268,20 @@ test('detach releases the shell without stopping the server or writing a stop ma
   assert.equal(events(log, 'server_stop_result').length, 0);
   assert.equal(existsSync(path.join(tempDirs.at(-1) as string, 'server.stop.json')), false);
 });
+
+test('dev mode stays external and is never stopped, detached, or logged as a managed server', async () => {
+  const { result, log } = await runScenario('dev-external');
+  assert.equal(result.mode, 'external');
+  assert.equal(result.health, null);
+  assert.equal(result.stopResult.ok, true);
+  assert.equal(result.stopResult.stopped, false);
+  assert.equal(result.stopResult.reason, 'external');
+  assert.equal(result.modeAfterStop, 'external');
+  assert.equal(result.modeAfterDetach, 'external');
+  assert.equal(result.external, true);
+  assert.equal(result.stopped, false);
+  assert.equal(result.markerExists, false);
+  assert.equal(events(log, 'server_attach').length, 0);
+  assert.equal(events(log, 'server_stop_requested').length, 0);
+  assert.equal(events(log, 'server_detached').length, 0);
+});

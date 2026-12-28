@@ -433,6 +433,32 @@ async function scenarioDetach(): Promise<unknown> {
   };
 }
 
+async function scenarioDevExternal(): Promise<unknown> {
+  const server = new LocalServer({
+    dev: true,
+    envPath: process.env.PATH ?? '',
+    buildId: 'build-harness',
+    appVersion: '1.2.3',
+  });
+  const mode = await server.start();
+  const health = await server.health();
+  const stopResult = await server.stop({ confirm: true });
+  const modeAfterStop = server.mode;
+  server.detach('quit');
+  return {
+    mode,
+    port: PORT,
+    health,
+    stopResult,
+    modeAfterStop,
+    modeAfterDetach: server.mode,
+    external: server.external,
+    stopped: server.stopped,
+    log: readDesktopLog(),
+    markerExists: existsSync(STOP_MARKER_FILE),
+  };
+}
+
 const scenarios: Record<string, () => Promise<unknown>> = {
   'adopt-real': scenarioAdoptReal,
   'spawned-stop': scenarioSpawnedStop,
@@ -440,6 +466,7 @@ const scenarios: Record<string, () => Promise<unknown>> = {
   'stop-busy': scenarioStopBusy,
   'stop-fallback-old': scenarioStopFallbackOld,
   detach: scenarioDetach,
+  'dev-external': scenarioDevExternal,
 };
 
 async function main(): Promise<void> {
