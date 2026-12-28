@@ -19,21 +19,53 @@ import {
   LOG_FILE,
   PORT,
   PROCESSES_FILE,
+  STOP_MARKER_FILE,
   TOKEN_FILE,
   stageServerDir,
 } from './paths.js';
 import { MAX_RESTART_ATTEMPTS, STABLE_AFTER_MS, restartDelay } from './restartPolicy.js';
-import { tr } from './locale.js';
+import { tr } from './localeCore.js';
+import { logDesktopEvent } from './log.js';
 import { directStageLayout, ensureRuntime, type RuntimeLayout } from './runtime.js';
+import {
+  ADOPTED_WATCH_INTERVAL_MS,
+  CAPABILITIES_TIMEOUT_MS,
+  HEALTH_FAILED_LOG_INTERVAL_MS,
+  SIGNAL_KILL_WAIT_MS,
+  SIGNAL_TERM_WAIT_MS,
+  STARTUP_GRACE_MS,
+  STOP_API_TIMEOUT_MS,
+  STOP_WAIT_MS,
+  UNRESPONSIVE_KILL_WAIT_MS,
+  UNRESPONSIVE_TERM_WAIT_MS,
+  WAIT_POLL_MS,
+  decideAdoptedLoss,
+  decideExistingClaim,
+  decideUnclaimedPort,
+  planStaleCleanup,
+  stopSignalTarget,
+  type AttachClaimView,
+  type AttachDecision,
+  type AttachFailureReason,
+  type ProbeResult,
+} from './attachPolicy.js';
 import {
   clearStaleInstanceLock,
   isHermitServerCommand,
+  parseInstanceLock,
+  parseLstart,
   processIdentityOf,
   recordedProcessStatus,
   type RecordedOwner,
 } from './processIdentity.js';
-
-type ProbeResult = 'hermit' | 'unauthorized' | 'foreign' | 'down' | 'shuttingDown';
+import {
+  readServerStopMarker,
+  removeServerStopMarker,
+  stopMarkerFailureCode,
+  stopMarkerMatchesTarget,
+  writeServerStopMarker,
+  type ServerStopMarker,
+} from './stopMarker.js';
 
 /**
  * `/api/health` carries this header while the server drains. Mirrors
@@ -41,16 +73,18 @@ type ProbeResult = 'hermit' | 'unauthorized' | 'foreign' | 'down' | 'shuttingDow
  * cannot import server sources at runtime).
  */
 const SHUTDOWN_HEADER = 'X-Hermit-Shutting-Down';
+const SERVER_STOP_CAPABILITY = 'server_stop';
 
-interface InstanceFile {
+interface InstanceFile extends RecordedOwner {
   app: string;
   pid: number;
   port: number;
   buildId?: string;
-  /** Legacy field: process start time recorded just after spawn. */
-  startedAt?: string;
-  /** `ps -o lstart=` of the server process, when recorded. */
-  processStart?: string;
+  bootId?: string;
+}
+
+interface RecordedServer extends RecordedOwner {
+  bootId?: string;
 }
 
 interface ProcessRecord {
@@ -63,8 +97,57 @@ interface ProcessRecord {
 
 export interface ServerHealth {
   pid?: number;
+  bootId?: string;
   activeRuns: number;
   activeTasks: number;
+  activeTerminals?: number;
+}
+
+export interface StopOptions {
+  /**
+   * Passed through to `POST /api/server/stop`. Defaults to true to keep
+   * existing callers (quit/restart) working; explicit stop UI passes the
+   * user's answer so a busy server can answer 409.
+   */
+  confirm?: boolean;
+}
+
+export type StopMethod = 'api' | 'signal' | 'sigkill' | 'none';
+
+export type StopFailureReason =
+  | 'external'
+  | 'busy'
+  | 'local_owner_required'
+  | 'token_mismatch'
+  | 'unverifiable'
+  | 'identity_mismatch'
+  | 'drain_timeout'
+  | 'timeout'
+  | 'signal_failed';
+
+export interface StopResult {
+  ok: boolean;
+  stopped: boolean;
+  method?: StopMethod;
+  pid?: number;
+  reason?: StopFailureReason;
+  activeRuns?: number;
+  activeTasks?: number;
+  activeTerminals?: number;
+  waitedMs: number;
+}
+
+export interface IntentionalStopInfo {
+  pid: number;
+  requestedAt: string;
+  reason: ServerStopMarker['reason'];
+}
+
+interface ProbeInfo {
+  result: ProbeResult;
+  pid?: number;
+  bootId?: string;
+  buildId?: string;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -132,6 +215,63 @@ function killPid(pid: number, signal: NodeJS.Signals): void {
   } catch {
     /* already gone */
   }
+}
+
+function killTarget(target: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(target, signal);
+  } catch {
+    /* already gone */
+  }
+}
+
+/** Process group id via `ps`, or null when it cannot be read. */
+function processGroupOf(pid: number): number | null {
+  try {
+    const raw = execFileSync('ps', ['-p', String(pid), '-o', 'pgid='], {
+      encoding: 'utf8',
+      timeout: 1500,
+    }).trim();
+    const value = Number.parseInt(raw, 10);
+    return Number.isInteger(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLock(): ReturnType<typeof parseInstanceLock> {
+  return parseInstanceLock(readJson<unknown>(INSTANCE_LOCK_FILE));
+}
+
+/**
+ * Epoch ms the recorded process started. `processStart` (`lstart`) is the
+ * actual process birth; legacy records only have `startedAt`.
+ */
+function recordedStartMs(record: { processStart?: string; startedAt?: string }): number | undefined {
+  if (record.processStart) {
+    const ms = parseLstart(record.processStart);
+    if (Number.isFinite(ms)) return ms;
+  }
+  if (record.startedAt) {
+    const ms = Date.parse(record.startedAt);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return undefined;
+}
+
+/** Build the identity a stop marker is compared against. */
+function markerTargetOf(record: { pid: number; bootId?: string; processStart?: string; startedAt?: string }): {
+  pid: number;
+  bootId?: string;
+  processStart?: string;
+  startedAt?: string;
+} {
+  return {
+    pid: record.pid,
+    ...(record.bootId ? { bootId: record.bootId } : {}),
+    ...(record.processStart ? { processStart: record.processStart } : {}),
+    ...(record.startedAt ? { startedAt: record.startedAt } : {}),
+  };
 }
 
 /**
@@ -219,6 +359,8 @@ export interface ServerRecoveryHandlers {
    * so a restart cannot race the quit handshake.
    */
   canRestart?: () => boolean;
+  /** Another shell (or this one) stopped the service explicitly; no restart. */
+  onStopped?: (info: IntentionalStopInfo) => void;
 }
 
 export interface LocalServerOptions {
@@ -227,29 +369,34 @@ export interface LocalServerOptions {
   /** PATH resolved from the login shell, for homebrew/nvm binaries. */
   envPath: string;
   buildId: string;
+  /** App version written to `server_attach` for the installer check. */
+  appVersion?: string;
   recovery?: ServerRecoveryHandlers;
 }
 
 export class LocalServer {
-  mode: 'adopted' | 'spawned' | 'external' = 'spawned';
+  mode: 'adopted' | 'spawned' | 'external' | 'stopped' | 'detached' = 'stopped';
   private pid: number | null = null;
   private child: ChildProcess | null = null;
   private readonly options: LocalServerOptions;
   private adoptedBuildId: string | null = null;
-  /** Identity of the server we adopted, re-checked before `stop()` kills it. */
-  private adoptedRecord: RecordedOwner | null = null;
+  /** Identity of the current server, re-checked before signals and on loss. */
+  private adoptedRecord: RecordedServer | null = null;
   /** Set once `start()` confirmed the child we spawned actually answers. */
   private supervised = false;
-  /** Set while `stop()` is killing the child on purpose. */
+  /** Set while `stop()` is stopping the server on purpose. */
   private stopping = false;
+  /** Set by `detach()`: cancel waits, stop supervising, never signal. */
+  private detached = false;
+  private exitListener: ((code: number | null, signal: NodeJS.Signals | null) => void) | null = null;
   private restartTimer: NodeJS.Timeout | null = null;
   private stableTimer: NodeJS.Timeout | null = null;
   /** Consecutive restarts since the server last stayed up. */
   private attempts = 0;
   /**
-   * Bumped by `stop()`. A start that was already awaiting a probe, a drain or
-   * the health check re-checks it before spawning, so a quit cannot be
-   * overtaken by a detached server nobody supervises.
+   * Bumped by `stop()` / `detach()`. A start that was already awaiting a probe,
+   * a drain or the health check re-checks it before spawning, so a quit cannot
+   * be overtaken by a detached server nobody supervises.
    */
   private generation = 0;
   /** Single-flight start: a second caller joins the one in progress. */
@@ -258,6 +405,12 @@ export class LocalServer {
   private pendingRestart = false;
   /** Liveness poll for a server we adopted instead of spawning. */
   private adoptedWatch: NodeJS.Timeout | null = null;
+  /** Port the current server listens on (isolated tests override PORT). */
+  private activePort = PORT;
+  /** Consecutive failed health checks, for throttled `server_health_failed`. */
+  private healthFailures = 0;
+  private lastHealthFailedLogAt = 0;
+  private unverifiableWarned = false;
 
   constructor(options: LocalServerOptions) {
     this.options = options;
@@ -267,9 +420,17 @@ export class LocalServer {
     return this.mode === 'external';
   }
 
+  get stopped(): boolean {
+    return this.mode === 'stopped';
+  }
+
   /** Build id of the server in use, when it reported one. */
   get serverBuildId(): string | null {
     return this.adoptedBuildId;
+  }
+
+  private log(msg: string, data: Record<string, string | number | boolean | null | undefined> = {}): void {
+    logDesktopEvent(msg, undefined, data);
   }
 
   private tryReadToken(): string | null {
@@ -281,25 +442,60 @@ export class LocalServer {
     }
   }
 
-  private async probe(port = PORT): Promise<ProbeResult> {
+  private async probeInfo(port = this.activePort): Promise<ProbeInfo> {
     const token = this.tryReadToken();
     try {
       const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
         signal: AbortSignal.timeout(1000),
       });
-      if (response.status === 401 || response.status === 403) return 'unauthorized';
-      if (response.headers.get(SHUTDOWN_HEADER) === '1') return 'shuttingDown';
-      if (!response.ok) return 'foreign';
-      const body = (await response.json()) as { app?: string };
-      return body?.app === 'hermit' ? 'hermit' : 'foreign';
+      if (response.status === 401 || response.status === 403) return { result: 'unauthorized' };
+      const shuttingDown = response.headers.get(SHUTDOWN_HEADER) === '1';
+      if (!response.ok) return { result: shuttingDown ? 'shuttingDown' : 'foreign' };
+      const body = (await response.json()) as { app?: string; pid?: number; bootId?: string; buildId?: string };
+      if (body?.app !== 'hermit') return { result: 'foreign' };
+      return {
+        result: shuttingDown ? 'shuttingDown' : 'hermit',
+        ...(typeof body.pid === 'number' ? { pid: body.pid } : {}),
+        ...(typeof body.bootId === 'string' ? { bootId: body.bootId } : {}),
+        ...(typeof body.buildId === 'string' ? { buildId: body.buildId } : {}),
+      };
     } catch {
-      return 'down';
+      return { result: 'down' };
+    }
+  }
+
+  private async probe(port = this.activePort): Promise<ProbeResult> {
+    return (await this.probeInfo(port)).result;
+  }
+
+  private async fetchHealthOn(port = this.activePort): Promise<ServerHealth | null> {
+    const token = this.tryReadToken();
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal: AbortSignal.timeout(1500),
+      });
+      if (!response.ok) return null;
+      const body = (await response.json()) as Record<string, unknown>;
+      if (body.app !== 'hermit') return null;
+      return {
+        pid: typeof body.pid === 'number' ? body.pid : undefined,
+        ...(typeof body.bootId === 'string' ? { bootId: body.bootId } : {}),
+        activeRuns: typeof body.activeRuns === 'number' ? body.activeRuns : 0,
+        activeTasks: typeof body.activeTasks === 'number' ? body.activeTasks : 0,
+        activeTerminals: typeof body.activeTerminals === 'number' ? body.activeTerminals : 0,
+      };
+    } catch {
+      return null;
     }
   }
 
   async start(): Promise<'adopted' | 'spawned' | 'external'> {
     if (this.starting) return this.starting;
+    // An explicit start after detach or an explicit stop is a fresh user
+    // intent: re-arm supervision and ignore any stale stop marker.
+    this.detached = false;
     // A second call while our own child is up must not fall through to the
     // probe, which would "adopt" that child and stop trusting its exit event.
     if (this.mode === 'spawned' && this.supervised && childRunning(this.child)) {
@@ -315,6 +511,228 @@ export class LocalServer {
     if (generation !== this.generation) throw new Error('server start cancelled');
   }
 
+  private appVersion(): string {
+    return this.options.appVersion ?? 'unknown';
+  }
+
+  /** Remove a marker naming a process that is already gone or mismatched. */
+  private cleanupStaleStopMarker(): void {
+    const marker = readServerStopMarker(STOP_MARKER_FILE);
+    if (!marker) return;
+    const status = recordedProcessStatus(marker, { requireHermitCommand: true });
+    if (status === 'stale') removeServerStopMarker(STOP_MARKER_FILE);
+  }
+
+  private attachFailure(reason: AttachFailureReason, port: number, pid?: number): Error {
+    this.log('server_attach_failed', {
+      reason,
+      port,
+      ...(pid !== undefined ? { pid } : {}),
+    });
+    if (reason === 'token_mismatch') return new Error(tr('start.tokenMismatch', { pid: pid ?? 0 }));
+    if (reason === 'port_foreign') {
+      return new Error(
+        pid !== undefined
+          ? tr('start.foreignOnRecordedPort', { port, detail: describePortOccupant() })
+          : tr('start.portForeign', { port, detail: describePortOccupant() }),
+      );
+    }
+    if (reason === 'port_hermit') return new Error(tr('start.portHermit', { port }));
+    if (reason === 'drain_timeout') return new Error(tr('start.drainTimeout', { port }));
+    return new Error(tr('start.unverifiable', { pid: pid ?? 0 }));
+  }
+
+  /** Log the attach result exactly once with the installer-facing fields. */
+  private logAttach(mode: 'adopted' | 'spawned', pid: number, startedAtMs: number): void {
+    this.log('server_attach', {
+      mode,
+      serverPid: pid,
+      ...(this.adoptedBuildId ? { serverBuildId: this.adoptedBuildId } : {}),
+      serverPort: this.activePort,
+      appVersion: this.appVersion(),
+      waitedMs: Math.max(0, Date.now() - startedAtMs),
+    });
+  }
+
+  private adopt(
+    decision: Extract<AttachDecision, { action: 'adopt' }>,
+    probe: ProbeInfo,
+    startedAtMs: number,
+  ): 'adopted' {
+    this.pid = decision.pid;
+    this.activePort = decision.port;
+    this.adoptedBuildId = decision.buildId ?? probe.buildId ?? null;
+    this.adoptedRecord = {
+      pid: decision.pid,
+      ...(decision.startedAt ? { startedAt: decision.startedAt } : {}),
+      ...(decision.processStart ? { processStart: decision.processStart } : {}),
+      ...((decision.bootId ?? probe.bootId) ? { bootId: decision.bootId ?? probe.bootId } : {}),
+    };
+    this.mode = 'adopted';
+    this.unverifiableWarned = false;
+    if (decision.owner === 'unverifiable') {
+      this.log('server_identity_unverifiable', { serverPid: decision.pid, kept: true });
+    }
+    this.startAdoptedWatch();
+    this.logAttach('adopted', decision.pid, startedAtMs);
+    return 'adopted';
+  }
+
+  private claimStatus(claim: {
+    pid: number;
+    processStart?: string;
+    startedAt?: string;
+  }): ReturnType<typeof recordedProcessStatus> {
+    return recordedProcessStatus(claim, { requireHermitCommand: true });
+  }
+
+  /**
+   * Resolve a live/unverifiable recorded claim through the pure policy:
+   * adopt healthy Hermits, wait inside the startup grace, and only recover
+   * (never kill) unresponsive instances after their grace has expired.
+   */
+  private async resolveClaim(
+    claim: AttachClaimView & { record: { pid: number; processStart?: string; startedAt?: string; bootId?: string } },
+    generation: number,
+    startedAtMs: number,
+    drainDeadlines: WeakMap<object, number>,
+  ): Promise<'adopted' | 'gone'> {
+    for (;;) {
+      this.assertCurrent(generation);
+      const probe = await this.probeInfo(claim.port);
+      this.assertCurrent(generation);
+      const decision = decideExistingClaim({
+        ...claim,
+        probe: probe.result,
+        healthPid: probe.pid,
+        nowMs: Date.now(),
+      });
+      if (decision.action === 'adopt') {
+        return this.adopt(decision, probe, startedAtMs);
+      }
+      if (decision.action === 'fail') {
+        throw this.attachFailure(decision.reason, decision.port, decision.pid);
+      }
+      if (decision.action === 'recover_unresponsive') {
+        const outcome = await this.recoverUnresponsive(claim, generation);
+        if (outcome === 'stopped' || outcome === 'gone') return 'gone';
+        throw this.attachFailure('unverifiable', claim.port, claim.pid);
+      }
+      if (decision.action === 'spawn') return 'gone';
+      if (decision.reason === 'boot') {
+        this.log('server_attach_waiting', {
+          reason: 'boot',
+          serverPid: claim.pid,
+          waitedMs: Math.max(0, Date.now() - startedAtMs),
+        });
+        // Poll until the shared deadline (startedAt + STARTUP_GRACE_MS). Never
+        // kill inside the grace window; once the deadline passes the loop
+        // re-decides and only then routes to recover_unresponsive.
+        while (Date.now() < decision.deadlineMs) {
+          this.assertCurrent(generation);
+          await sleep(WAIT_POLL_MS);
+          this.assertCurrent(generation);
+          const next = await this.probeInfo(claim.port);
+          this.assertCurrent(generation);
+          if (next.result !== 'down') break;
+        }
+        // If the process vanished meanwhile, stop resuming its claim.
+        const status = this.claimStatus(claim.record);
+        if (status === 'stale') return 'gone';
+        continue;
+      }
+      // Drain wait: give the stopping server its budget, bounded by one
+      // deadline per claim so a permanently draining listener times out.
+      const deadlineKey = claim.record;
+      const deadline = drainDeadlines.get(deadlineKey) ?? decision.deadlineMs;
+      drainDeadlines.set(deadlineKey, deadline);
+      this.log('server_attach_waiting', {
+        reason: 'drain',
+        serverPid: claim.pid,
+        waitedMs: Math.max(0, Date.now() - startedAtMs),
+      });
+      while (Date.now() < deadline) {
+        this.assertCurrent(generation);
+        const current = await this.probeInfo(claim.port);
+        this.assertCurrent(generation);
+        if (current.result !== 'shuttingDown') break;
+        await sleep(WAIT_POLL_MS);
+      }
+      const after = await this.probeInfo(claim.port);
+      this.assertCurrent(generation);
+      if (after.result === 'shuttingDown') {
+        throw this.attachFailure('drain_timeout', claim.port, claim.pid);
+      }
+      const status = this.claimStatus(claim.record);
+      if (status === 'stale') return 'gone';
+    }
+  }
+
+  /**
+   * Startup-time recovery of a wedged server past its grace window:
+   * re-verify identity before every signal; SIGTERM → recheck → SIGKILL; then
+   * reap registered children. An unverifiable identity is never signalled.
+   */
+  private async recoverUnresponsive(
+    claim: {
+      pid: number;
+      port: number;
+      record: { pid: number; processStart?: string; startedAt?: string; bootId?: string };
+    },
+    generation: number,
+  ): Promise<'stopped' | 'gone' | 'unverifiable' | 'still_alive'> {
+    const startedAt = Date.now();
+    const initialStatus = recordedProcessStatus(claim.record, { requireHermitCommand: true });
+    if (initialStatus !== 'live') return initialStatus === 'unverifiable' ? 'unverifiable' : 'gone';
+    this.log('server_recovery_stop', {
+      serverPid: claim.pid,
+      phase: 'term',
+    });
+    let pgid = processGroupOf(claim.pid);
+    let target = stopSignalTarget(claim.pid, pgid);
+    killTarget(target, 'SIGTERM');
+    let killed = false;
+    const termDeadline = Date.now() + UNRESPONSIVE_TERM_WAIT_MS;
+    while (Date.now() < termDeadline) {
+      if (!isAlive(claim.pid)) break;
+      this.assertCurrent(generation);
+      await sleep(WAIT_POLL_MS);
+    }
+    if (isAlive(claim.pid)) {
+      const status = recordedProcessStatus(claim.record, { requireHermitCommand: true });
+      if (status !== 'live') {
+        this.log('server_unresponsive_recovered', {
+          serverPid: claim.pid,
+          waitedMs: Date.now() - startedAt,
+          signal: 'SIGTERM',
+          result: status === 'unverifiable' ? 'unverifiable' : 'gone',
+        });
+        return status === 'unverifiable' ? 'unverifiable' : 'gone';
+      }
+      // Re-read the group of the still-matching process; only a leader is
+      // signalled as a group.
+      pgid = processGroupOf(claim.pid);
+      target = stopSignalTarget(claim.pid, pgid);
+      killTarget(target, 'SIGKILL');
+      killed = true;
+      const killDeadline = Date.now() + UNRESPONSIVE_KILL_WAIT_MS;
+      while (Date.now() < killDeadline) {
+        if (!isAlive(claim.pid)) break;
+        this.assertCurrent(generation);
+        await sleep(WAIT_POLL_MS);
+      }
+    }
+    await this.reapRegistered();
+    const gone = !isAlive(claim.pid);
+    this.log('server_unresponsive_recovered', {
+      serverPid: claim.pid,
+      waitedMs: Date.now() - startedAt,
+      signal: killed ? 'SIGKILL' : 'SIGTERM',
+      result: gone ? 'stopped' : 'still_alive',
+    });
+    return gone ? 'stopped' : 'still_alive';
+  }
+
   private async runStart(): Promise<'adopted' | 'spawned' | 'external'> {
     if (this.options.dev) {
       this.mode = 'external';
@@ -322,112 +740,234 @@ export class LocalServer {
     }
 
     const generation = this.generation;
+    const startedAt = Date.now();
+    this.unverifiableWarned = false;
+    this.cleanupStaleStopMarker();
+
     const instance = readInstance();
-    if (instance && isAlive(instance.pid)) {
-      const claim = instanceClaimStatus(instance);
-      if (claim === 'stale') {
-        // The recorded pid was recycled or belongs to something that is not
-        // this Hermit instance: never probe/adopt/kill it; treat the claim as
-        // stale and clear only a lock whose own identity is also stale.
-        console.warn(`[server] server.json 记录的 pid=${instance.pid} 与进程身份不符，按陈旧声明清理`);
-        try {
-          unlinkSync(INSTANCE_FILE);
-        } catch {
-          /* already gone */
-        }
-        clearStaleInstanceLock(INSTANCE_LOCK_FILE);
-      } else {
-        const result = await this.probe(instance.port || PORT);
-        this.assertCurrent(generation);
-        if (result === 'hermit') {
-          this.pid = instance.pid;
-          this.adoptedBuildId = instance.buildId ?? null;
-          this.adoptedRecord = {
-            pid: instance.pid,
-            ...(instance.startedAt ? { startedAt: instance.startedAt } : {}),
-            ...(instance.processStart ? { processStart: instance.processStart } : {}),
-          };
-          this.mode = 'adopted';
-          this.startAdoptedWatch();
-          return 'adopted';
-        }
-        if (result === 'unauthorized') {
-          throw new Error(tr('start.tokenMismatch', { pid: instance.pid }));
-        }
-        if (result === 'foreign') {
-          throw new Error(
-            tr('start.foreignOnRecordedPort', {
-              port: instance.port || PORT,
-              detail: describePortOccupant(),
-            }),
-          );
-        }
-        if (result === 'shuttingDown') {
-          // A previous instance is draining its runs. Wait for it instead of
-          // adopting a dying server or sweeping the children it is still
-          // finishing; the port probe below then finds it down.
-          await waitDead(instance.pid, 8000);
-        } else if (claim === 'live') {
-          // Alive but not answering: a wedged instance whose recorded start
-          // identity still matches. Take the group down, re-checking identity
-          // before escalating so a recycled pid is never killed.
-          killGroup(instance.pid, 'SIGTERM');
-          if (!(await waitDead(instance.pid, 3000)) && instanceClaimStatus(instance) === 'live') {
-            killGroup(instance.pid, 'SIGKILL');
-          }
-          await waitDead(instance.pid, 2000);
-        } else {
-          // `ps` cannot identify the live pid: never signal or clear an owner
-          // we cannot disprove; the spawned server's own guard decides.
-          console.warn(`[server] 无法核对 server.json 记录的 pid=${instance.pid} 的进程身份，保守不终止`);
-        }
-        this.assertCurrent(generation);
+    const lock = readLock();
+    const lockExists = existsSync(INSTANCE_LOCK_FILE);
+    const instanceStatus = instance ? instanceClaimStatus(instance) : null;
+    const lockStatus = lock
+      ? recordedProcessStatus(lock, { requireHermitCommand: !lock.processStart })
+      : lockExists
+        ? 'stale'
+        : null;
+    const cleanup = planStaleCleanup({ instanceStatus, lockStatus });
+    if (cleanup.clearInstance && instance) {
+      try {
+        unlinkSync(INSTANCE_FILE);
+      } catch {
+        /* already gone */
       }
+      this.log('server_stale_claim', { pid: instance.pid, kind: 'server_json', result: 'cleared' });
+    }
+    if (cleanup.clearLock) {
+      clearStaleInstanceLock(INSTANCE_LOCK_FILE);
+      if (lock) this.log('server_stale_claim', { pid: lock.pid, kind: 'lock', result: 'cleared' });
     }
 
-    let portResult = await this.probe();
-    this.assertCurrent(generation);
-    if (portResult === 'shuttingDown') {
-      // `server.json` may already be gone while the port still belongs to a
-      // draining instance; give it the same deadline, then look again.
-      await this.waitShutdown(8000);
+    // Live lock ownership wins over a conflicting server.json. Without a lock,
+    // a live server.json claim is the next authority; an unverifiable claim is
+    // only considered for adopting an already healthy Hermit, never for killing.
+    type Claim = AttachClaimView & {
+      record: { pid: number; processStart?: string; startedAt?: string; bootId?: string };
+    };
+    let claim: Claim | null = null;
+    if (lock && lockStatus === 'live') {
+      const sameInstance = instance && instance.pid === lock.pid;
+      claim = {
+        owner: 'lock',
+        status: 'live',
+        pid: lock.pid,
+        port: PORT,
+        ...(sameInstance && instance.buildId ? { buildId: instance.buildId } : {}),
+        bootId: lock.bootId,
+        ...(lock.processStart ? { processStart: lock.processStart } : {}),
+        startedAt: lock.startedAt,
+        startedAtMs: recordedStartMs(lock),
+        record: {
+          pid: lock.pid,
+          ...(lock.processStart ? { processStart: lock.processStart } : {}),
+          startedAt: lock.startedAt,
+          bootId: lock.bootId,
+        },
+      };
+    } else if (instance && instanceStatus === 'live') {
+      const port = instance.port || PORT;
+      claim = {
+        owner: 'instance',
+        status: 'live',
+        pid: instance.pid,
+        port,
+        ...(instance.buildId ? { buildId: instance.buildId } : {}),
+        ...(instance.bootId ? { bootId: instance.bootId } : {}),
+        ...(instance.processStart ? { processStart: instance.processStart } : {}),
+        ...(instance.startedAt ? { startedAt: instance.startedAt } : {}),
+        startedAtMs: recordedStartMs(instance),
+        record: {
+          pid: instance.pid,
+          ...(instance.processStart ? { processStart: instance.processStart } : {}),
+          ...(instance.startedAt ? { startedAt: instance.startedAt } : {}),
+          ...(instance.bootId ? { bootId: instance.bootId } : {}),
+        },
+      };
+    } else if (instance && instanceStatus === 'unverifiable') {
+      const port = instance.port || PORT;
+      claim = {
+        owner: 'instance',
+        status: 'unverifiable',
+        pid: instance.pid,
+        port,
+        ...(instance.buildId ? { buildId: instance.buildId } : {}),
+        ...(instance.bootId ? { bootId: instance.bootId } : {}),
+        ...(instance.processStart ? { processStart: instance.processStart } : {}),
+        ...(instance.startedAt ? { startedAt: instance.startedAt } : {}),
+        startedAtMs: recordedStartMs(instance),
+        record: {
+          pid: instance.pid,
+          ...(instance.processStart ? { processStart: instance.processStart } : {}),
+          ...(instance.startedAt ? { startedAt: instance.startedAt } : {}),
+          ...(instance.bootId ? { bootId: instance.bootId } : {}),
+        },
+      };
+    } else if (lock && lockStatus === 'unverifiable') {
+      claim = {
+        owner: 'lock',
+        status: 'unverifiable',
+        pid: lock.pid,
+        port: PORT,
+        bootId: lock.bootId,
+        ...(lock.processStart ? { processStart: lock.processStart } : {}),
+        startedAt: lock.startedAt,
+        startedAtMs: recordedStartMs(lock),
+        record: {
+          pid: lock.pid,
+          ...(lock.processStart ? { processStart: lock.processStart } : {}),
+          startedAt: lock.startedAt,
+          bootId: lock.bootId,
+        },
+      };
+    }
+
+    if (claim) {
+      const resolved = await this.resolveClaim(claim, generation, startedAt, new WeakMap());
+      if (resolved === 'adopted') return 'adopted';
       this.assertCurrent(generation);
-      portResult = await this.probe();
     }
-    if (portResult === 'hermit' || portResult === 'unauthorized' || portResult === 'shuttingDown') {
-      throw new Error(tr('start.portHermit', { port: PORT }));
-    }
-    if (portResult === 'foreign') {
-      throw new Error(tr('start.portForeign', { port: PORT, detail: describePortOccupant() }));
+
+    // No live claim owns the port now. Decide from the configured port only:
+    // another Hermit is never adopted/touched, a foreign listener is never
+    // touched, a draining one is waited out, and a free port is spawned.
+    for (;;) {
+      this.assertCurrent(generation);
+      const probe = await this.probeInfo(PORT);
+      this.assertCurrent(generation);
+      const decision = decideUnclaimedPort({
+        probe: probe.result,
+        port: PORT,
+        healthPid: probe.pid,
+        nowMs: Date.now(),
+      });
+      if (decision.action === 'spawn') break;
+      if (decision.action === 'fail') {
+        throw this.attachFailure(decision.reason, decision.port, decision.pid);
+      }
+      if (decision.action === 'wait') {
+        if (decision.reason === 'drain') {
+          this.log('server_attach_waiting', {
+            reason: 'drain',
+            ...(decision.pid !== undefined ? { serverPid: decision.pid } : {}),
+            waitedMs: Math.max(0, Date.now() - startedAt),
+          });
+          while (Date.now() < decision.deadlineMs) {
+            this.assertCurrent(generation);
+            await sleep(WAIT_POLL_MS);
+            this.assertCurrent(generation);
+            const next = await this.probeInfo(PORT);
+            this.assertCurrent(generation);
+            if (next.result !== 'shuttingDown') break;
+          }
+          const after = await this.probeInfo(PORT);
+          this.assertCurrent(generation);
+          if (after.result === 'shuttingDown') {
+            throw this.attachFailure('drain_timeout', PORT, decision.pid);
+          }
+          continue;
+        }
+        // An unclaimed port has no startup grace to wait out.
+        throw this.attachFailure('unverifiable', PORT, decision.pid);
+      }
+      break;
     }
 
     this.assertCurrent(generation);
-    this.spawnServer();
+    try {
+      this.spawnServer();
+    } catch (error) {
+      this.log('server_attach_failed', {
+        reason: 'spawn_failed',
+        port: PORT,
+        ...(this.pid !== null ? { pid: this.pid } : {}),
+      });
+      throw error;
+    }
     const child = this.child;
     try {
-      await this.waitReady(10_000, generation);
+      await this.waitReady(STARTUP_GRACE_MS, generation);
     } catch (error) {
+      if (this.detached) {
+        // detach() only abandons the wait; the freshly spawned server keeps
+        // its own guard and lock and stays alive.
+        throw error;
+      }
+      this.log('server_attach_failed', {
+        reason: 'not_ready',
+        ...(this.pid !== null ? { pid: this.pid } : {}),
+      });
       // A child that never answered must not outlive this failed start: the
       // supervisor would either adopt it or race it on the next attempt.
       await this.discardSpawned();
       throw error;
     }
+    if (this.detached) throw new Error('server start cancelled');
     this.assertCurrent(generation);
     // The port answering is not enough: another Hermit (a stale copy, an
     // adopted server) can hold it while our child exits on the collision.
     if (!child || this.child !== child || !childRunning(child)) {
+      this.log('server_attach_failed', {
+        reason: 'spawn_failed',
+        ...(this.pid !== null ? { pid: this.pid } : {}),
+      });
       await this.discardSpawned();
       throw new Error(tr('start.exited'));
     }
     const health = await this.health();
     this.assertCurrent(generation);
     if (!health || (health.pid !== undefined && health.pid !== this.pid)) {
+      this.log('server_attach_failed', {
+        reason: 'wrong_instance',
+        ...(this.pid !== null ? { pid: this.pid } : {}),
+      });
       await this.discardSpawned();
       throw new Error(tr('start.wrongInstance'));
     }
+    const spawnedPid = this.pid;
+    if (spawnedPid === null) throw new Error(tr('start.exited'));
+    const instanceAfter = readInstance();
+    const processStart = processIdentityOf(spawnedPid)?.lstart ?? instanceAfter?.processStart;
+    this.adoptedRecord = {
+      pid: spawnedPid,
+      ...(processStart ? { processStart } : {}),
+      ...(instanceAfter?.startedAt ? { startedAt: instanceAfter.startedAt } : {}),
+      ...((health.bootId ?? instanceAfter?.bootId) ? { bootId: health.bootId ?? instanceAfter?.bootId } : {}),
+    };
+    this.activePort = PORT;
     this.mode = 'spawned';
     this.supervised = true;
+    this.unverifiableWarned = false;
     this.armStableTimer();
+    this.logAttach('spawned', spawnedPid, startedAt);
     return 'spawned';
   }
 
@@ -523,28 +1063,72 @@ export class LocalServer {
     if (!child.pid) throw new Error(tr('start.spawnFailed'));
     this.child = child;
     this.pid = child.pid;
-    this.adoptedRecord = null;
+    this.adoptedRecord = { pid: child.pid };
     this.adoptedBuildId = this.options.buildId;
     // `unref()` only detaches the handle from the event loop; the exit event
     // still fires, and it is the whole basis of supervision.
-    child.once('exit', (code, signal) => this.handleExit(child, code, signal));
+    this.exitListener = (code, signal) => this.handleExit(child, code, signal);
+    child.once('exit', this.exitListener);
   }
 
   /**
-   * The spawned server is gone. Anything other than `stop()`'s own SIGTERM is
-   * an unexpected exit: bring it back instead of leaving the window talking to
-   * a port nobody listens on.
+   * The spawned server is gone. An exit after an explicit stop marker (or our
+   * own `stop()` call) enters `stopped` and never restarts; anything else is
+   * contested only after re-reading the marker, then restarted with backoff.
    */
   private handleExit(child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
     if (this.child !== child) return;
     this.child = null;
+    const record = this.adoptedRecord;
+    this.exitListener = null;
     this.pid = null;
+    this.adoptedRecord = null;
     this.clearStableTimer();
-    const unexpected = this.supervised && !this.stopping;
+    const unexpected = this.supervised && !this.stopping && !this.detached;
     this.supervised = false;
     if (!unexpected) return;
+    const sid = record?.pid ?? child.pid ?? null;
+    const marker = sid !== null ? readServerStopMarker(STOP_MARKER_FILE) : null;
+    const matched = marker !== null && record !== null && stopMarkerMatchesTarget(marker, record);
+    if (matched && marker) {
+      this.enterStopped(marker);
+      return;
+    }
+    this.log('server_lost', {
+      serverPid: sid ?? 0,
+      mode: 'spawned',
+      reason: 'exit',
+    });
     this.note(`server exited unexpectedly (${signal ? `signal ${signal}` : `code ${code}`}); scheduling restart`);
     this.scheduleRestart();
+  }
+
+  private enterStopped(marker: ServerStopMarker | null): void {
+    this.stopAdoptedWatch();
+    this.clearRestartTimer();
+    this.clearStableTimer();
+    this.pendingRestart = false;
+    this.supervised = false;
+    this.pid = null;
+    this.adoptedRecord = null;
+    this.child = null;
+    this.mode = 'stopped';
+    if (marker) {
+      this.log('server_intentional_stop_detected', {
+        serverPid: marker.pid,
+        requestedAt: marker.requestedAt,
+        reason: marker.reason,
+      });
+      try {
+        this.options.recovery?.onStopped?.({
+          pid: marker.pid,
+          requestedAt: marker.requestedAt,
+          reason: marker.reason,
+        });
+      } catch (callbackError) {
+        console.warn('[server] onStopped 回调失败', callbackError);
+      }
+    }
   }
 
   private canRestart(): boolean {
@@ -574,6 +1158,7 @@ export class LocalServer {
       this.pendingRestart = false;
       const error = new Error(tr('start.gaveUp'));
       this.note('restart budget exhausted; giving up');
+      this.log('server_recovery_gave_up', { attempts: this.attempts, reason: 'budget_exhausted' });
       this.notifyGaveUp(error);
       return;
     }
@@ -604,6 +1189,7 @@ export class LocalServer {
         return;
       }
       if (this.attempts >= MAX_RESTART_ATTEMPTS) {
+        this.log('server_recovery_gave_up', { attempts: this.attempts, reason: 'start_failed' });
         this.notifyGaveUp(failure);
         return;
       }
@@ -614,6 +1200,11 @@ export class LocalServer {
     // own `stop()` takes the child down, and no window reload is wanted.
     if (!this.canRestart()) return;
     this.note(`server recovered on attempt ${this.attempts}`);
+    this.log('server_recovered', {
+      mode: this.mode,
+      serverPid: this.pid ?? 0,
+      attempts: this.attempts,
+    });
     try {
       this.options.recovery?.onRestarted?.();
     } catch (callbackError) {
@@ -630,24 +1221,43 @@ export class LocalServer {
   }
 
   /**
-   * An adopted server is not our child, so `exit` never fires for it. Poll its
-   * pid; when it is gone, fall into the normal restart path, which spawns a
-   * server we do own.
+   * An adopted server is not our child, so `exit` never fires for it. Poll
+   * every 10s, re-checking its recorded process identity (not just pid
+   * liveness) and reading the stop marker before scheduling any restart.
    */
-  private startAdoptedWatch(): void {
+  private startAdoptedWatch(intervalMs = ADOPTED_WATCH_INTERVAL_MS): void {
     this.stopAdoptedWatch();
-    this.adoptedWatch = setInterval(() => {
-      if (this.mode !== 'adopted' || this.pid === null) return;
-      if (isAlive(this.pid)) return;
-      const pid = this.pid;
-      this.pid = null;
-      this.adoptedRecord = null;
-      this.supervised = false;
-      this.stopAdoptedWatch();
-      this.note(`adopted server pid=${pid} is gone; scheduling restart`);
-      this.scheduleRestart();
-    }, 10_000);
+    this.adoptedWatch = setInterval(() => this.checkAdopted(), intervalMs);
     this.adoptedWatch.unref?.();
+  }
+
+  private checkAdopted(): void {
+    if (this.mode !== 'adopted' || this.pid === null || this.adoptedRecord === null) return;
+    const record = this.adoptedRecord;
+    const pid = record.pid;
+    const status = recordedProcessStatus(record, { requireHermitCommand: true });
+    const marker = readServerStopMarker(STOP_MARKER_FILE);
+    const matched = marker !== null && stopMarkerMatchesTarget(marker, markerTargetOf(record));
+    const decision = decideAdoptedLoss(status, matched);
+    if (decision === 'keep_watching') return;
+    if (decision === 'warn_unverifiable') {
+      if (!this.unverifiableWarned) {
+        this.unverifiableWarned = true;
+        this.log('server_identity_unverifiable', { serverPid: pid });
+      }
+      return;
+    }
+    this.stopAdoptedWatch();
+    this.pid = null;
+    this.adoptedRecord = null;
+    this.supervised = false;
+    if (decision === 'stopped') {
+      this.enterStopped(marker);
+      return;
+    }
+    this.note(`adopted server pid=${pid} is gone; scheduling restart`);
+    this.log('server_lost', { serverPid: pid, mode: 'adopted', reason: 'identity_stale' });
+    this.scheduleRestart();
   }
 
   private stopAdoptedWatch(): void {
@@ -716,23 +1326,21 @@ export class LocalServer {
 
   async health(): Promise<ServerHealth | null> {
     if (this.mode === 'external') return null;
-    const token = this.tryReadToken();
-    try {
-      const response = await fetch(`http://127.0.0.1:${PORT}/api/health`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        signal: AbortSignal.timeout(1500),
-      });
-      if (!response.ok) return null;
-      const body = (await response.json()) as Record<string, unknown>;
-      if (body.app !== 'hermit') return null;
-      return {
-        pid: typeof body.pid === 'number' ? body.pid : undefined,
-        activeRuns: typeof body.activeRuns === 'number' ? body.activeRuns : 0,
-        activeTasks: typeof body.activeTasks === 'number' ? body.activeTasks : 0,
-      };
-    } catch {
+    const health = await this.fetchHealthOn(this.activePort);
+    if (!health) {
+      const serverPid = this.pid ?? 0;
+      if (serverPid > 0) {
+        this.healthFailures += 1;
+        const now = Date.now();
+        if (this.healthFailures === 1 || now - this.lastHealthFailedLogAt >= HEALTH_FAILED_LOG_INTERVAL_MS) {
+          this.lastHealthFailedLogAt = now;
+          this.log('server_health_failed', { serverPid, failures: this.healthFailures });
+        }
+      }
       return null;
     }
+    this.healthFailures = 0;
+    return health;
   }
 
   async readToken(timeoutMs = 10_000): Promise<string> {
@@ -745,12 +1353,14 @@ export class LocalServer {
     throw new Error(tr('start.tokenMissing'));
   }
 
-  async waitReady(timeoutMs = 10_000, generation = this.generation): Promise<void> {
+  async waitReady(timeoutMs = STARTUP_GRACE_MS, generation = this.generation): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (generation !== this.generation) throw new Error('server start cancelled');
-      if ((await this.probe()) === 'hermit') return;
-      await sleep(150);
+      const result = await this.probe();
+      if (generation !== this.generation) throw new Error('server start cancelled');
+      if (result === 'hermit') return;
+      await sleep(WAIT_POLL_MS);
     }
     throw new Error(
       tr('start.notReady', {
@@ -760,24 +1370,162 @@ export class LocalServer {
     );
   }
 
-  /** Wait out a draining instance on the port (bounded by its stop budget). */
-  private async waitShutdown(timeoutMs = 8000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if ((await this.probe()) !== 'shuttingDown') return;
-      await sleep(150);
+  private async readCapabilities(port: number): Promise<Set<string> | null> {
+    const token = this.tryReadToken();
+    if (!token) return null;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/meta`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(CAPABILITIES_TIMEOUT_MS),
+      });
+      if (!response.ok) return null;
+      const body = (await response.json()) as { capabilities?: unknown };
+      if (!Array.isArray(body.capabilities)) return null;
+      return new Set(body.capabilities.filter((value): value is string => typeof value === 'string'));
+    } catch {
+      return null;
     }
   }
 
+  private async postStopApi(
+    port: number,
+    confirm: boolean,
+  ): Promise<
+    | { kind: 'accepted' }
+    | { kind: 'draining' }
+    | { kind: 'busy'; counts?: { activeRuns: number; activeTasks: number; activeTerminals: number } }
+    | { kind: 'forbidden'; status: number }
+    | { kind: 'unsupported' }
+    | { kind: 'network_error' }
+  > {
+    const token = this.tryReadToken();
+    if (!token) return { kind: 'network_error' };
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/server/stop`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ confirm }),
+        signal: AbortSignal.timeout(STOP_API_TIMEOUT_MS),
+      });
+      if (response.status === 200) return { kind: 'accepted' };
+      if (response.status === 409) {
+        let counts: { activeRuns: number; activeTasks: number; activeTerminals: number } | undefined;
+        try {
+          const body = (await response.json()) as Record<string, unknown>;
+          if (
+            typeof body.activeRuns === 'number' &&
+            typeof body.activeTasks === 'number' &&
+            typeof body.activeTerminals === 'number'
+          ) {
+            counts = {
+              activeRuns: body.activeRuns,
+              activeTasks: body.activeTasks,
+              activeTerminals: body.activeTerminals,
+            };
+          }
+        } catch {
+          /* legacy/odd body: keep common shape */
+        }
+        return { kind: 'busy', ...(counts ? { counts } : {}) };
+      }
+      if (response.status === 503) return { kind: 'draining' };
+      if (response.status === 401 || response.status === 403) return { kind: 'forbidden', status: response.status };
+      if (response.status === 404 || response.status === 405) return { kind: 'unsupported' };
+      return { kind: 'unsupported' };
+    } catch {
+      return { kind: 'network_error' };
+    }
+  }
+
+  private logStopResult(serverPid: number, result: StopResult): void {
+    this.log('server_stop_result', {
+      serverPid,
+      ok: result.ok,
+      ...(result.method ? { method: result.method } : {}),
+      waitedMs: result.waitedMs,
+      ...(result.reason ? { reason: result.reason } : {}),
+    });
+  }
+
+  private completeStopped(stoppedPid: number | null): void {
+    this.stopAdoptedWatch();
+    this.clearRestartTimer();
+    this.clearStableTimer();
+    this.pendingRestart = false;
+    this.supervised = false;
+    this.stopping = false;
+    this.child = null;
+    this.pid = null;
+    this.adoptedRecord = null;
+    this.mode = 'stopped';
+    const latest = readInstance();
+    if (latest && (!isAlive(latest.pid) || (latest.pid === stoppedPid && instanceClaimStatus(latest) === 'stale'))) {
+      try {
+        unlinkSync(INSTANCE_FILE);
+      } catch {
+        /* already gone */
+      }
+    }
+    if (latest === null || !isAlive(latest.pid)) clearStaleInstanceLock(INSTANCE_LOCK_FILE);
+  }
+
+  private restoreAfterFailedStop(
+    prev: {
+      mode: LocalServer['mode'];
+      supervised: boolean;
+      child: ChildProcess | null;
+      pid: number | null;
+      record: RecordedServer | null;
+      port: number;
+    },
+    result: StopResult,
+  ): StopResult {
+    this.logStopResult(result.pid ?? prev.pid ?? 0, result);
+    if (
+      prev.pid !== null &&
+      isAlive(prev.pid) &&
+      (prev.mode === 'adopted' || prev.mode === 'spawned') &&
+      this.mode !== 'stopped'
+    ) {
+      this.mode = prev.mode;
+      this.supervised = prev.supervised;
+      this.child = prev.child;
+      this.pid = prev.pid;
+      this.adoptedRecord = prev.record;
+      this.activePort = prev.port;
+      this.stopping = false;
+      if (prev.mode === 'adopted') this.startAdoptedWatch();
+    } else {
+      this.stopping = false;
+    }
+    return result;
+  }
+
   /**
-   * SIGTERM the server, give it 8s to finish a turn, then kill the process
-   * group and mop up anything still in the registry.
+   * Explicit stop. Prefers the server's `server_stop` API (local owner header;
+   * `confirm` forwarded for the busy check). Older servers without the
+   * capability fall back to an identity-checked SIGTERM → recheck → SIGKILL,
+   * writing the shared `server.stop.json` first and removing it on failure.
    */
-  async stop(): Promise<void> {
-    if (this.mode === 'external') return;
+  async stop(options: StopOptions = {}): Promise<StopResult> {
+    const startedAt = Date.now();
+    if (this.mode === 'external') {
+      return { ok: true, stopped: false, reason: 'external', waitedMs: 0 };
+    }
+    const confirm = options.confirm !== false;
+    const prev = {
+      mode: this.mode,
+      supervised: this.supervised,
+      child: this.child,
+      pid: this.pid,
+      record: this.adoptedRecord,
+      port: this.activePort,
+    };
     // Cancel a start that is still waiting on a probe or the health check; it
-    // checks the generation before spawning, so quitting cannot be overtaken
-    // by a detached server left behind.
+    // checks the generation before spawning.
     this.generation += 1;
     // A stop is deliberate: the exit that follows must not be read as a crash.
     this.supervised = false;
@@ -789,54 +1537,272 @@ export class LocalServer {
     try {
       const starting = this.starting;
       if (starting) await starting.catch(() => undefined);
-      const instance = readInstance();
-      const pid = this.pid ?? instance?.pid ?? null;
-      const trustedChild = pid !== null && this.child?.pid === pid && childRunning(this.child);
-      const record: RecordedOwner | null =
-        pid === null
-          ? null
-          : this.adoptedRecord?.pid === pid
-            ? this.adoptedRecord
-            : instance?.pid === pid
-              ? instance
-              : null;
-      const recordedOwnerLive = (): boolean =>
-        record
-          ? recordedProcessStatus(record, { requireHermitCommand: true }) === 'live'
-          : pid !== null && isHermitServer(pid) === true;
-      const ours = pid !== null && (trustedChild || recordedOwnerLive());
 
-      if (pid && isAlive(pid) && ours) {
-        killGroup(pid, 'SIGTERM');
-        if (!(await waitDead(pid, 8000))) {
-          // Re-check before SIGKILL: eight seconds is ample time for a dead
-          // server's pid to be handed to someone else.
-          if (trustedChild ? childRunning(this.child) : recordedOwnerLive()) {
-            killGroup(pid, 'SIGKILL');
+      const instance = readInstance();
+      const lock = readLock();
+      const pid: number | null = this.pid ?? instance?.pid ?? lock?.pid ?? null;
+      let record: RecordedServer | null =
+        pid !== null && this.adoptedRecord?.pid === pid ? { ...this.adoptedRecord } : null;
+      if (record === null && pid !== null && instance?.pid === pid) {
+        record = {
+          pid,
+          ...(instance.processStart ? { processStart: instance.processStart } : {}),
+          ...(instance.startedAt ? { startedAt: instance.startedAt } : {}),
+          ...(instance.bootId ? { bootId: instance.bootId } : {}),
+        };
+      }
+      if (record === null && pid !== null && lock?.pid === pid) {
+        record = {
+          pid,
+          ...(lock.processStart ? { processStart: lock.processStart } : {}),
+          startedAt: lock.startedAt,
+          bootId: lock.bootId,
+        };
+      }
+      const trustedChild = pid !== null && this.child?.pid === pid && childRunning(this.child);
+
+      if (pid === null || !isAlive(pid)) {
+        await this.reapRegistered();
+        this.completeStopped(pid);
+        const result: StopResult = {
+          ok: true,
+          stopped: true,
+          method: 'none',
+          ...(pid !== null ? { pid } : {}),
+          waitedMs: Date.now() - startedAt,
+        };
+        this.logStopResult(pid ?? 0, result);
+        return result;
+      }
+
+      const liveIdentity = processIdentityOf(pid);
+      if (record) {
+        record = {
+          ...record,
+          ...(!record.processStart && liveIdentity ? { processStart: liveIdentity.lstart } : {}),
+          ...(!record.bootId && instance?.pid === pid && instance.bootId ? { bootId: instance.bootId } : {}),
+          ...(!record.startedAt && instance?.pid === pid && instance.startedAt
+            ? { startedAt: instance.startedAt }
+            : {}),
+        };
+      } else if (liveIdentity) {
+        record = { pid, processStart: liveIdentity.lstart };
+      }
+
+      const statusNow = (): ReturnType<typeof recordedProcessStatus> => {
+        if (trustedChild) return 'live';
+        if (record) return recordedProcessStatus(record, { requireHermitCommand: true });
+        const verdict = isHermitServer(pid);
+        return verdict === true ? 'live' : verdict === false ? 'stale' : 'unverifiable';
+      };
+      const liveStatus = statusNow();
+      if (liveStatus !== 'live' || record === null) {
+        const result: StopResult = {
+          ok: false,
+          stopped: false,
+          ...(pid !== null ? { pid } : {}),
+          reason: liveStatus === 'unverifiable' ? 'unverifiable' : 'identity_mismatch',
+          waitedMs: Date.now() - startedAt,
+        };
+        return this.restoreAfterFailedStop(prev, result);
+      }
+
+      const targetPid = pid;
+      const targetRecord = record;
+      const markerTarget = markerTargetOf(targetRecord);
+      const targetPort = instance?.pid === targetPid ? instance.port || PORT : prev.port || PORT;
+      const health = await this.fetchHealthOn(targetPort);
+      const counts = {
+        activeRuns: health?.activeRuns ?? 0,
+        activeTasks: health?.activeTasks ?? 0,
+        activeTerminals: health?.activeTerminals ?? 0,
+      };
+      this.log('server_stop_requested', {
+        serverPid: targetPid,
+        ...counts,
+        confirmed: confirm,
+      });
+
+      const clearUnwrittenMarker = (): void => {
+        removeServerStopMarker(STOP_MARKER_FILE, (current) => stopMarkerMatchesTarget(current, markerTarget));
+      };
+      const alreadyStopped = async (): Promise<StopResult> => {
+        await this.reapRegistered();
+        this.completeStopped(targetPid);
+        const result: StopResult = {
+          ok: true,
+          stopped: true,
+          method: 'none',
+          pid: targetPid,
+          waitedMs: Date.now() - startedAt,
+        };
+        this.logStopResult(targetPid, result);
+        return result;
+      };
+      const capabilities = await this.readCapabilities(targetPort);
+      if (capabilities?.has(SERVER_STOP_CAPABILITY)) {
+        const outcome = await this.postStopApi(targetPort, confirm);
+        if (outcome.kind === 'accepted' || outcome.kind === 'draining') {
+          const dead = await waitDead(targetPid, STOP_WAIT_MS);
+          if (dead) {
+            await this.reapRegistered();
+            this.completeStopped(targetPid);
+            const result: StopResult = {
+              ok: true,
+              stopped: true,
+              method: 'api',
+              pid: targetPid,
+              waitedMs: Date.now() - startedAt,
+            };
+            this.logStopResult(targetPid, result);
+            return result;
           }
-          await waitDead(pid, 2000);
+          const result: StopResult = {
+            ok: false,
+            stopped: false,
+            method: 'api',
+            pid: targetPid,
+            reason: outcome.kind === 'draining' ? 'drain_timeout' : 'timeout',
+            waitedMs: Date.now() - startedAt,
+          };
+          return this.restoreAfterFailedStop(prev, result);
         }
-      } else if (pid && isAlive(pid)) {
-        console.warn(`[server] pid=${pid} 与记录的本实例进程身份不符，跳过停止`);
+        if (outcome.kind === 'busy') {
+          const result: StopResult = {
+            ok: false,
+            stopped: false,
+            method: 'api',
+            pid: targetPid,
+            reason: 'busy',
+            ...(outcome.counts ?? counts),
+            waitedMs: Date.now() - startedAt,
+          };
+          return this.restoreAfterFailedStop(prev, result);
+        }
+        if (outcome.kind === 'forbidden') {
+          const result: StopResult = {
+            ok: false,
+            stopped: false,
+            method: 'api',
+            pid: targetPid,
+            reason: outcome.status === 403 ? 'local_owner_required' : 'token_mismatch',
+            waitedMs: Date.now() - startedAt,
+          };
+          return this.restoreAfterFailedStop(prev, result);
+        }
+        // `unsupported` / `network_error`: fall through to the old-server
+        // signal fallback after re-verifying the process identity.
+      }
+
+      // Another shell may have stopped the server while we negotiated (or the
+      // connection dropped as it exited). That is success, not a mismatch.
+      if (!isAlive(targetPid)) return alreadyStopped();
+
+      if (statusNow() !== 'live') {
+        if (!isAlive(targetPid)) return alreadyStopped();
+        const status = statusNow();
+        const result: StopResult = {
+          ok: false,
+          stopped: false,
+          pid: targetPid,
+          reason: status === 'unverifiable' ? 'unverifiable' : 'identity_mismatch',
+          waitedMs: Date.now() - startedAt,
+        };
+        return this.restoreAfterFailedStop(prev, result);
+      }
+
+      const marker: ServerStopMarker = {
+        version: 1,
+        pid: targetPid,
+        ...(targetRecord.bootId ? { bootId: targetRecord.bootId } : {}),
+        ...(targetRecord.processStart ? { processStart: targetRecord.processStart } : {}),
+        ...(targetRecord.startedAt ? { startedAt: targetRecord.startedAt } : {}),
+        requestedAt: new Date().toISOString(),
+        reason: 'SIGTERM',
+      };
+      let wroteMarker = false;
+      try {
+        writeServerStopMarker(STOP_MARKER_FILE, marker);
+        wroteMarker = true;
+      } catch (error) {
+        this.log('server_stop_marker_failed', {
+          serverPid: targetPid,
+          reason: stopMarkerFailureCode(error),
+        });
+      }
+
+      const pgid = processGroupOf(targetPid);
+      killTarget(stopSignalTarget(targetPid, pgid), 'SIGTERM');
+      let method: StopMethod = 'signal';
+      let dead = await waitDead(targetPid, SIGNAL_TERM_WAIT_MS);
+      if (!dead) {
+        const afterTerm = statusNow();
+        if (afterTerm === 'live') {
+          const pgidAfter = processGroupOf(targetPid);
+          killTarget(stopSignalTarget(targetPid, pgidAfter), 'SIGKILL');
+          method = 'sigkill';
+          dead = await waitDead(targetPid, SIGNAL_KILL_WAIT_MS);
+        }
+      }
+      if (!dead) {
+        if (wroteMarker) clearUnwrittenMarker();
+        const after = statusNow();
+        const result: StopResult = {
+          ok: false,
+          stopped: false,
+          method,
+          pid: targetPid,
+          reason: after === 'live' ? 'signal_failed' : after === 'unverifiable' ? 'unverifiable' : 'identity_mismatch',
+          waitedMs: Date.now() - startedAt,
+        };
+        return this.restoreAfterFailedStop(prev, result);
       }
       await this.reapRegistered();
-
-      // The server normally removes its own claim on the way out; this covers a
-      // server killed before it could (or a stale claim naming a mismatched pid).
-      const latest = readInstance();
-      if (latest && (!isAlive(latest.pid) || (latest.pid === pid && instanceClaimStatus(latest) === 'stale'))) {
-        try {
-          unlinkSync(INSTANCE_FILE);
-        } catch {
-          /* already gone */
-        }
-      }
+      this.completeStopped(targetPid);
+      const result: StopResult = {
+        ok: true,
+        stopped: true,
+        method,
+        pid: targetPid,
+        waitedMs: Date.now() - startedAt,
+      };
+      this.logStopResult(targetPid, result);
+      return result;
     } finally {
-      this.pid = null;
-      this.adoptedRecord = null;
-      this.child = null;
       this.stopping = false;
     }
+  }
+
+  /**
+   * Detach the shell from the server: clear timers/watches/exit listeners and
+   * abandon any in-flight startup wait, without signalling or draining the
+   * server. The server keeps running on its own; a later app launch attaches
+   * to it again.
+   */
+  detach(reason: 'quit' | 'update' | 'stop-service' = 'quit'): void {
+    if (this.mode === 'external' || this.detached) return;
+    const previousMode = this.mode;
+    const serverPid = this.pid;
+    this.detached = true;
+    this.generation += 1;
+    this.supervised = false;
+    this.pendingRestart = false;
+    this.clearRestartTimer();
+    this.clearStableTimer();
+    this.stopAdoptedWatch();
+    if (this.child && this.exitListener) {
+      this.child.removeListener('exit', this.exitListener);
+    }
+    this.exitListener = null;
+    this.child = null;
+    this.pid = null;
+    this.adoptedRecord = null;
+    this.mode = previousMode === 'stopped' ? 'stopped' : 'detached';
+    this.log('server_detached', {
+      mode: previousMode,
+      ...(serverPid !== null ? { serverPid } : {}),
+      reason,
+    });
   }
 
   /** Fallback when the server died without reaping its children. */

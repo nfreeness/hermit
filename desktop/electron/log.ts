@@ -52,8 +52,27 @@ export interface DesktopRunMarker {
 
 /** Event level mapping; a periodic soak sample is info, a trouble sample warn. */
 export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLogLevel {
-  if (msg === 'renderer_gone' || msg === 'ui_bundle_missing' || msg === 'ui_bundle_invalid') return 'error';
-  if (msg === 'renderer_unresponsive' || msg === 'ui_load_failed' || msg === 'server_proxy_failed') {
+  if (
+    msg === 'renderer_gone' ||
+    msg === 'ui_bundle_missing' ||
+    msg === 'ui_bundle_invalid' ||
+    msg === 'server_attach_failed' ||
+    msg === 'server_recovery_gave_up'
+  ) {
+    return 'error';
+  }
+  if (msg === 'server_stop_result' && data?.ok === false) return 'error';
+  if (
+    msg === 'renderer_unresponsive' ||
+    msg === 'ui_load_failed' ||
+    msg === 'server_proxy_failed' ||
+    msg === 'server_stale_claim' ||
+    msg === 'server_unresponsive_recovered' ||
+    msg === 'server_lost' ||
+    msg === 'server_health_failed' ||
+    msg === 'server_identity_unverifiable' ||
+    msg === 'server_stop_marker_failed'
+  ) {
     return 'warn';
   }
   if (msg === 'renderer_memory') return data?.periodic === true ? 'info' : 'warn';

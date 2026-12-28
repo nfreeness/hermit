@@ -21,6 +21,8 @@ export const TOKEN_FILE = path.join(HERMIT_HOME, 'token');
 export const INSTANCE_FILE = path.join(HERMIT_HOME, 'server.json');
 /** Exclusive state-dir lock written by the server; `{pid, bootId, startedAt, processStart?}`. */
 export const INSTANCE_LOCK_FILE = path.join(HERMIT_HOME, 'instance.lock');
+/** Explicit-stop intent marker shared with the server (`{version:1, pid, …}`). */
+export const STOP_MARKER_FILE = path.join(HERMIT_HOME, 'server.stop.json');
 export const PROCESSES_FILE = path.join(HERMIT_HOME, 'processes.json');
 export const UPDATE_STATE_FILE = path.join(HERMIT_HOME, 'update-state.json');
 export const PORT = Number(process.env.HERMIT_DESKTOP_PORT) || 8787;
