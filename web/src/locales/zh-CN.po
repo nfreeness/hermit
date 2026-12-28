@@ -1282,8 +1282,8 @@ msgid "上一张"
 msgstr "上一张"
 
 #: src/components/DraftUnconfirmedBar.tsx
-msgid "上一条消息尚未确认进入哪个会话"
-msgstr "上一条消息尚未确认进入哪个会话"
+msgid "上一条消息未确认，内容已保留"
+msgstr "上一条消息未确认，内容已保留"
 
 #: src/components/FsPicker.tsx
 #: src/components/RightSidebar/FilesTab.tsx
@@ -2540,7 +2540,7 @@ msgstr "关闭后隐藏会话行图标。"
 msgid "关闭小结"
 msgstr "关闭小结"
 
-#: src/components/ui/Toast.tsx
+#: src/components/ui/Notice.tsx
 msgid "关闭提示"
 msgstr "关闭提示"
 
@@ -2608,10 +2608,6 @@ msgstr "其他设备可以打开"
 #: src/components/remote/connection-state.ts
 msgid "其他设备暂时无法访问"
 msgstr "其他设备暂时无法访问"
-
-#: src/components/DraftUnconfirmedBar.tsx
-msgid "内容仍保留在草稿中。可以重新检查，或把内容放回输入框。"
-msgstr "内容仍保留在草稿中。可以重新检查，或把内容放回输入框。"
 
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "内容过大，只显示前 1 MB"
@@ -2990,10 +2986,6 @@ msgstr "加载动词"
 #: src/utils/markdown-images.ts
 msgid "加载失败"
 msgstr "加载失败"
-
-#: src/App.tsx
-msgid "加载失败，重试"
-msgstr "加载失败，重试"
 
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "加载子代理…"
@@ -4468,10 +4460,6 @@ msgstr "已创建分叉会话"
 msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
 msgstr "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
 
-#: src/App.tsx
-msgid "已到最早消息"
-msgstr "已到最早消息"
-
 #: src/utils/processActivity.ts
 msgid "已协调子代理"
 msgstr "已协调子代理"
@@ -4958,10 +4946,6 @@ msgstr "当前环境无法复制图片，请另存为"
 #: src/components/message/blocks.tsx
 msgid "当前视图无法填入输入框"
 msgstr "当前视图无法填入输入框"
-
-#: src/App.tsx
-msgid "当前离线，已显示的内容仍可阅读"
-msgstr "当前离线，已显示的内容仍可阅读"
 
 #: src/App.tsx
 msgid "当前离线，无法加载会话"
@@ -8601,13 +8585,13 @@ msgstr "缺少插件 id"
 msgid "缺少项目"
 msgstr "缺少项目"
 
-#: src/components/ConnectionStatusBar.tsx
-msgid "网络不可用，恢复后会自动重连"
-msgstr "网络不可用，恢复后会自动重连"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "网络与登录"
 msgstr "网络与登录"
+
+#: src/components/ConnectionStatusBar.tsx
+msgid "网络已断开，恢复后自动重连"
+msgstr "网络已断开，恢复后自动重连"
 
 #: src/components/remote/NetworkPanel.tsx
 msgid "网络详情"
@@ -9287,10 +9271,6 @@ msgstr "运行时"
 #: src/components/extensions/ExtensionsView.tsx
 msgid "运行时：{0}"
 msgstr "运行时：{0}"
-
-#: src/components/ConnectionStatusBar.tsx
-msgid "运行状态可能不是最新，重连后会自动更新"
-msgstr "运行状态可能不是最新，重连后会自动更新"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "运行该命令输出 Proxy-Authorization 头的值"

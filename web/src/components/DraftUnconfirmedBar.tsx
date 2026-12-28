@@ -2,6 +2,7 @@ import { t } from '@lingui/core/macro';
 import type { SessionSummary } from '@hermit/protocol';
 import type { DraftUnconfirmedReason } from '../state/draftRun';
 import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
 
 export interface DraftUnconfirmedState {
   runId: string;
@@ -35,25 +36,22 @@ export function DraftUnconfirmedBar({
   onOpenCandidate,
 }: Props) {
   return (
-    <div className="draft-unconfirmed" role="status" aria-live="polite" data-draft-unconfirmed={state.reason}>
-      <div className="draft-unconfirmed-copy">
-        <div className="draft-unconfirmed-title">{t`上一条消息尚未确认进入哪个会话`}</div>
-        <div className="draft-unconfirmed-hint">{t`内容仍保留在草稿中。可以重新检查，或把内容放回输入框。`}</div>
-      </div>
-      <div className="draft-unconfirmed-actions">
-        <Button variant="ghost" size="sm" disabled={checking} onClick={onRecheck}>
-          {checking ? t`检查中…` : t`重新检查`}
-        </Button>
-        <Button variant="ghost" size="sm" onClick={onRestore}>
-          {t`放回输入框`}
-        </Button>
-      </div>
+    <div className="draft-unconfirmed" data-draft-unconfirmed={state.reason}>
+      <Notice
+        tone="warning"
+        actions={[
+          { label: checking ? t`检查中…` : t`重新检查`, disabled: checking, onClick: onRecheck },
+          { label: t`放回输入框`, onClick: onRestore },
+        ]}
+      >
+        {t`上一条消息未确认，内容已保留`}
+      </Notice>
       {showCandidates && candidates.length > 0 && (
         <div className="draft-unconfirmed-candidates">
           <div className="draft-unconfirmed-candidates-label">{t`同项目下的最近会话`}</div>
           <div className="draft-unconfirmed-candidate-list">
             {candidates.map((session) => (
-              <Button key={session.id} variant="ghost" size="sm" onClick={() => onOpenCandidate(session)}>
+              <Button key={session.id} variant="quiet" size="sm" onClick={() => onOpenCandidate(session)}>
                 {session.title || t`未命名会话`}
               </Button>
             ))}

@@ -32,6 +32,7 @@ import { PaletteRow } from './ui/PaletteRow';
 import { SlashPalette } from './SlashPalette';
 import { Tip } from './ui/Tooltip';
 import { PopoverLayer } from './ui/PopoverLayer';
+import type { ToastNotify } from './ui/Toast';
 import { ghostMotionAllowed, mountFrozenGhost, visibleGhostRect, type MountedFrozenGhost } from './ui/overlayGhost';
 import { addEnteringKeys, createAttachmentKey, MAX_IMAGES, retainEnteringKeys } from '../state/attachments';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
@@ -222,7 +223,7 @@ interface Props {
   /** Page-level goal bar writes into this composer through these actions. */
   goalActionsRef?: { current: ComposerGoalActions | null };
   onExitPlan: () => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   placeholder: string;
   cwd: string | null;
   /** The conversation being written, which cannot reference itself. */
@@ -712,7 +713,7 @@ export function Composer({
       // written as a reference that reads back as itself. Refuse it instead of
       // silently pointing the runtime at a shorter path.
       if (item.file.path.includes('"')) {
-        onToast(t`无法引用该路径`);
+        onToast(t`无法引用该路径`, { tone: 'error' });
         return;
       }
       editorRef.current?.insertFile({ path: item.file.path, kind: item.file.kind });
@@ -724,7 +725,7 @@ export function Composer({
       referenced.length >= MAX_SESSION_REFERENCES &&
       !referenced.some((reference) => reference.sessionId === item.session.id)
     ) {
-      onToast(t`一条消息最多引用 3 个会话`);
+      onToast(t`一条消息最多引用 3 个会话`, { tone: 'error' });
       return;
     }
     editorRef.current?.insertSession({ sessionId: item.session.id, label: item.session.title });
@@ -735,16 +736,16 @@ export function Composer({
   const acceptDroppedSession = (session: { sessionId: string; label: string }) => {
     const decision = sessionDropDecision(text, session.sessionId, currentSessionId);
     if (decision === 'self') {
-      onToast(t`不能引用当前会话`);
+      onToast(t`不能引用当前会话`, { tone: 'error' });
       return;
     }
     if (decision === 'duplicate') {
-      onToast(t`该会话已在引用中`);
+      onToast(t`该会话已在引用中`, { tone: 'error' });
       editorRef.current?.focus();
       return;
     }
     if (decision === 'limit') {
-      onToast(t`一条消息最多引用 3 个会话`);
+      onToast(t`一条消息最多引用 3 个会话`, { tone: 'error' });
       return;
     }
     editorRef.current?.insertSession({ sessionId: session.sessionId, label: session.label });
@@ -755,11 +756,11 @@ export function Composer({
     const files = Array.from(dataTransfer.files);
     const dropped = classifyDroppedFiles(files, directoriesIn(dataTransfer.items, files), desktopPathForFile);
     if (dropped.folderWithoutPath) {
-      onToast(t`浏览器无法读取文件夹路径，请在桌面 App 中拖入`);
+      onToast(t`浏览器无法读取文件夹路径，请在桌面 App 中拖入`, { tone: 'error' });
       return;
     }
     if (dropped.unsupportedPath) {
-      onToast(t`无法引用该路径`);
+      onToast(t`无法引用该路径`, { tone: 'error' });
       return;
     }
     for (const reference of dropped.references) editorRef.current?.insertFile(reference);
@@ -769,7 +770,7 @@ export function Composer({
   /** Browse into a folder: the query becomes `@that/path/`. */
   const drillMention = (path: string) => {
     if (path.includes('"')) {
-      onToast(t`无法引用该路径`);
+      onToast(t`无法引用该路径`, { tone: 'error' });
       return;
     }
     editorRef.current?.drillMention(path);
@@ -795,12 +796,12 @@ export function Composer({
     const candidates = files.filter((file) => file.type.startsWith('image/'));
     if (candidates.length === 0) return;
     const tooLarge = candidates.filter((file) => file.size > MAX_IMAGE_BYTES);
-    if (tooLarge.length > 0) onToast(t`单张图片不能超过 10 MB`);
+    if (tooLarge.length > 0) onToast(t`单张图片不能超过 10 MB`, { tone: 'error' });
     const accepted = candidates.filter((file) => file.size <= MAX_IMAGE_BYTES);
     const acceptedBytes = accepted.reduce((sum, file) => sum + file.size, 0);
     const batch = acceptedBytes > MAX_BATCH_BYTES;
     const usable = batch ? accepted.slice(0, 1) : accepted;
-    if (batch) onToast(t`一次最多上传 20 MB 图片`);
+    if (batch) onToast(t`一次最多上传 20 MB 图片`, { tone: 'error' });
     if (usable.length === 0) return;
 
     const scope = scopeRef.current;
@@ -822,9 +823,9 @@ export function Composer({
     if (uploaded.length > 0) {
       const addedKeys = onAddImages(uploaded.map((image) => ({ image, key: createAttachmentKey() })));
       if (addedKeys.length > 0) markEntering(addedKeys);
-      if (addedKeys.length < uploaded.length) onToast(t`最多同时附带 ${MAX_IMAGES} 张图片`);
+      if (addedKeys.length < uploaded.length) onToast(t`最多同时附带 ${MAX_IMAGES} 张图片`, { tone: 'error' });
     }
-    if (failure) onToast(failure);
+    if (failure) onToast(failure, { tone: 'error' });
   };
 
   const submit = (mode: 'now' | 'queue' = 'queue') => {

@@ -1587,21 +1587,6 @@
   cursor: default;
 }
 
-.cs-raw-error {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin: 0;
-  color: var(--danger);
-  font-size: var(--text-sm);
-  line-height: 1.5;
-}
-
-.cs-raw-error svg {
-  flex: 0 0 auto;
-  margin-top: 2px;
-}
-
 .cs-field-error {
   align-self: center;
   color: var(--danger);
@@ -1658,12 +1643,11 @@
   font-size: var(--text-base);
 }
 
-/* Placement only: colour and type come from the shared `.hm-toast` tones. */
+/* Placement only: the visible surface comes from the shared Notice. */
 .cs-toast {
   position: sticky;
   bottom: 8px;
   align-self: flex-start;
-  padding: 6px 12px;
 }
 
 .cs-masked {

@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
 import type { AgentBackend, PluginDetailView } from '@hermit/protocol';
 import { api } from '../../api';
-import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
+import { Notice } from '../ui/Notice';
 import { ScrollArea } from '../ui/ScrollArea';
 import { Switch } from '../ui/Switch';
 import { t } from '@lingui/core/macro';
@@ -81,12 +81,13 @@ export function CodexPluginDetailDialog({ backend, id, enabled, pending, onToggl
           {t`正在加载插件详情…`}
         </div>
       ) : error ? (
-        <div className="costs-error" role="alert">
-          <span>{error}</span>
-          <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>
-            {t`重试`}
-          </Button>
-        </div>
+        <Notice
+          tone="danger"
+          detail={error}
+          actions={[{ label: t`重试`, onClick: () => setAttempt((value) => value + 1) }]}
+        >
+          {t`加载失败`}
+        </Notice>
       ) : detail ? (
         <ScrollArea className="ext-plugin-detail-scroll" scroll="auto">
           <div className="ext-plugin-detail">

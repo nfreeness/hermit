@@ -4,6 +4,7 @@ import { api } from '../../api';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { isNearBottom, selectionTouches, viewportMetrics } from '../../utils/scrollFollow';
 import { CopyIcon } from '../Icons';
+import type { ToastNotify } from '../ui/Toast';
 import { t } from '@lingui/core/macro';
 
 const OUTPUT_POLL_MS = 3_000;
@@ -37,7 +38,7 @@ export function TaskOutput({
   version?: number;
   /** A transcript row caps the output shorter than the panel does. */
   compact?: boolean;
-  onToast?: (message: string) => void;
+  onToast?: ToastNotify;
 }) {
   const [output, setOutput] = useState<TaskOutputData | null>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'none'>('loading');
@@ -87,12 +88,16 @@ export function TaskOutput({
 
   const copy = () => {
     if (!output?.output) return;
-    void copyTextToClipboard(output.output).then((ok) => onToast?.(ok ? t`已复制输出` : t`复制失败`));
+    void copyTextToClipboard(output.output).then((ok) =>
+      onToast?.(ok ? t`已复制输出` : t`复制失败`, ok ? undefined : { tone: 'error' }),
+    );
   };
 
   const copyCommand = () => {
     if (!task.command) return;
-    void copyTextToClipboard(task.command).then((ok) => onToast?.(ok ? t`已复制命令` : t`复制失败`));
+    void copyTextToClipboard(task.command).then((ok) =>
+      onToast?.(ok ? t`已复制命令` : t`复制失败`, ok ? undefined : { tone: 'error' }),
+    );
   };
 
   return (

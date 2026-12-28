@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { XIcon } from '../Icons';
-import { t } from '@lingui/core/macro';
+import { Notice, type NoticeTone } from './Notice';
 
-type ToastTone = 'info' | 'error' | 'success';
+export type ToastTone = 'info' | 'error' | 'success';
+
+export interface ToastOptions {
+  tone?: ToastTone;
+  dismissible?: boolean;
+}
+
+export type ToastNotify = (message: string, options?: ToastOptions) => void;
 
 interface ToastAction {
   label: string;
   onClick: () => void;
-  /** `primary` is the dark pill, used for the decision the toast recommends. */
-  tone?: 'ghost' | 'primary';
+  disabled?: boolean;
 }
 
 export interface ToastContent {
@@ -21,6 +26,8 @@ export interface ToastContent {
   actions?: ToastAction[];
   /** Overrides the auto-dismiss delay in ms. */
   duration?: number;
+  /** Show the close button for a non-error toast whose actions live inside the message. */
+  dismissible?: boolean;
 }
 
 interface Props extends Omit<ToastContent, 'message'> {
@@ -40,17 +47,25 @@ interface Snapshot {
   actions?: ToastAction[];
   placement: 'floating' | 'inline';
   duration?: number;
+  dismissible?: boolean;
   className?: string;
   nonce?: number;
 }
 
 const EXIT_MS = 160;
 
+function noticeTone(tone: ToastTone): NoticeTone {
+  if (tone === 'error') return 'danger';
+  if (tone === 'success') return 'success';
+  return 'neutral';
+}
+
 /**
  * Transient feedback. Owns the auto-dismiss timer so callers only keep the
  * message state, the live-region role so every toast reads the same to
  * assistive tech, and the exit delay so hiding animates instead of popping.
- * Visual contract: `.hm-toast` + `tone-*` in controls.css.
+ * The visible surface is the shared `Notice`; the wrapper only places and
+ * animates it (`.hm-toast` in controls.css).
  */
 export function Toast({
   message,
@@ -59,12 +74,13 @@ export function Toast({
   actions,
   placement = 'floating',
   duration,
+  dismissible,
   nonce,
   onDismiss,
   className,
 }: Props) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(() =>
-    message ? { message, tone, icon, actions, placement, duration, className, nonce } : null,
+    message ? { message, tone, icon, actions, placement, duration, dismissible, className, nonce } : null,
   );
   const [leaving, setLeaving] = useState(false);
   const visibleRef = useRef(Boolean(message));
@@ -76,7 +92,7 @@ export function Toast({
   useEffect(() => {
     if (message) {
       visibleRef.current = true;
-      setSnapshot({ message, tone, icon, actions, placement, duration, className, nonce });
+      setSnapshot({ message, tone, icon, actions, placement, duration, dismissible, className, nonce });
       setLeaving(false);
       return;
     }
@@ -117,39 +133,31 @@ export function Toast({
     action.onClick();
   };
 
+  // Only dismissible when closing is a real choice: errors (may be important
+  // enough to clear), action toasts (undo/refresh) and inline-action toasts
+  // opted in by the caller. Auto-fading success and info toasts do not get an X.
+  const showDismiss =
+    Boolean(onDismiss) &&
+    (snapshot.tone === 'error' || Boolean(snapshot.actions?.length) || Boolean(snapshot.dismissible));
+
   return (
     <div
       key={`${typeof snapshot.message === 'string' ? snapshot.message : ''}:${snapshot.nonce ?? 0}`}
       className={classes}
-      role={snapshot.tone === 'error' ? 'alert' : 'status'}
-      aria-live={snapshot.tone === 'error' ? 'assertive' : 'polite'}
     >
-      {snapshot.icon && <span className="hm-toast-icon">{snapshot.icon}</span>}
-      <span className="hm-toast-message">{snapshot.message}</span>
-      {snapshot.actions && snapshot.actions.length > 0 && (
-        <span className="hm-toast-actions">
-          {snapshot.actions.map((action) => (
-            <button
-              key={action.label}
-              type="button"
-              className={`hm-toast-action ${action.tone === 'primary' ? 'is-primary' : ''}`}
-              onClick={() => runAction(action)}
-            >
-              {action.label}
-            </button>
-          ))}
-        </span>
-      )}
-      {onDismiss && (
-        <button
-          type="button"
-          className="hm-toast-close"
-          aria-label={t`关闭提示`}
-          onClick={() => dismissRef.current?.()}
-        >
-          <XIcon size={14} />
-        </button>
-      )}
+      <Notice
+        tone={noticeTone(snapshot.tone)}
+        icon={snapshot.icon}
+        actions={snapshot.actions?.map((action) => ({
+          label: action.label,
+          disabled: action.disabled,
+          onClick: () => runAction(action),
+        }))}
+        onDismiss={showDismiss ? () => dismissRef.current?.() : undefined}
+        floating
+      >
+        <span className="hm-toast-message">{snapshot.message}</span>
+      </Notice>
     </div>
   );
 }

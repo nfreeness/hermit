@@ -1,6 +1,6 @@
 import type { ComponentProps } from 'react';
 
-type Variant = 'primary' | 'ghost' | 'icon';
+type Variant = 'primary' | 'ghost' | 'quiet' | 'icon';
 
 interface Props extends ComponentProps<'button'> {
   variant?: Variant;

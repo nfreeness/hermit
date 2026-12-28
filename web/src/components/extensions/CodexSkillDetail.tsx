@@ -1,6 +1,7 @@
 import type { AgentBackend, CodexSkillInfo } from '@hermit/protocol';
 import { Button } from '../ui/Button';
 import { Switch } from '../ui/Switch';
+import type { ToastNotify } from '../ui/Toast';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { t } from '@lingui/core/macro';
 import { ExtDetailHead, Tag, codexSkillScopeLabel, requestKey, writableScope } from './shared';
@@ -15,7 +16,7 @@ interface Props {
   pluginName: string | null;
   pending: ReadonlySet<string>;
   onToggle: (next: boolean) => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   onClose: () => void;
 }
 
@@ -32,7 +33,7 @@ export function CodexSkillDetail({ backend, skill, cwd, pluginName, pending, onT
 
   const copy = async (text: string, message: string) => {
     const ok = await copyTextToClipboard(text);
-    onToast(ok ? message : t`复制失败`);
+    onToast(ok ? message : t`复制失败`, ok ? undefined : { tone: 'error' });
   };
 
   return (

@@ -10,6 +10,7 @@ import {
 } from '../../api';
 import { serverNowMs } from '../../state/serverClock';
 import { listJoin } from '../../utils/list-join';
+import type { ToastNotify } from '../ui/Toast';
 import { deviceName } from './device-format';
 import { describeReachability, isReachable, onlineCount, originOf, sortDevices } from './connection-state';
 import { t } from '@lingui/core/macro';
@@ -17,7 +18,7 @@ import { t } from '@lingui/core/macro';
 interface Options {
   /** Bumped by the server's `devices_changed`: pair, rename, revoke, connect. */
   devicesRevision?: number;
-  onToast?: (message: string) => void;
+  onToast?: ToastNotify;
 }
 
 export type PairingPhase = 'idle' | 'live' | 'success' | 'closing';
@@ -455,7 +456,7 @@ export function useRemoteConnection({ devicesRevision = 0, onToast }: Options) {
       void loadDevices();
     } catch (failure) {
       setConfirmRevoke(null);
-      onToast?.(failure instanceof Error ? failure.message : String(failure));
+      onToast?.(failure instanceof Error ? failure.message : String(failure), { tone: 'error' });
     } finally {
       setRevoking(false);
     }
@@ -476,7 +477,7 @@ export function useRemoteConnection({ devicesRevision = 0, onToast }: Options) {
       setEditingId(null);
       void loadDevices();
     } catch (failure) {
-      onToast?.(failure instanceof Error ? failure.message : String(failure));
+      onToast?.(failure instanceof Error ? failure.message : String(failure), { tone: 'error' });
     } finally {
       setSavingLabel(false);
     }

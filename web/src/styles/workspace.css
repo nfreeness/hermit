@@ -900,46 +900,6 @@
   color: var(--text-soft);
 }
 
-.notice {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  line-height: 1.4;
-  padding: 6px 12px;
-  font-size: 12.5px;
-  color: var(--muted);
-  background: var(--bg-subtle);
-  border: var(--line-width) solid var(--border);
-  /* Not a pill: a notice can wrap onto several lines on a phone, and a 9999px
-     radius turns the ends into semicircles — the bar visibly "deforms" with
-     the text. A fixed surface radius keeps every notice the same shape. */
-  border-radius: var(--radius-surface);
-}
-
-.notice span {
-  min-width: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.notice-success {
-  /* Goal completion is a status line, not a celebration: keep it in the same
-     neutral chip language as the other status bars. */
-  color: var(--text-secondary);
-  background: var(--surface-chip);
-  border-color: var(--border-default);
-}
-
-.notice-warning {
-  color: var(--warning);
-  background: var(--warning-soft);
-  border-color: color-mix(in srgb, var(--warning) 24%, transparent);
-}
-
-.notice-info {
-  color: var(--text-soft);
-}
-
 /* Compression is a marker on the timeline, not a card: same 24px rhythm,
    16px leading slot and grey ink as a process row, so it interrupts the
    transcript without competing with the messages on either side. */
@@ -2668,9 +2628,6 @@ button.model-picker-prompt:hover {
 
 .approval-handoff-error {
   margin-top: 8px;
-  font-size: var(--text-sm);
-  line-height: 1.5;
-  color: var(--danger);
 }
 
 .approval-condition {
@@ -3247,12 +3204,6 @@ button.message-session-ref:hover .ref-label {
   color: var(--danger);
 }
 
-.notice-error {
-  color: var(--danger);
-  background: var(--danger-soft);
-  border-color: color-mix(in srgb, var(--danger) 25%, transparent);
-}
-
 /* ------------------------------- welcome -------------------------------- */
 
 .welcome {
@@ -3294,110 +3245,34 @@ img.welcome-icon {
 /* -------------------------- transcript hints ---------------------------- */
 
 .center-hint {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  text-align: center;
-  color: var(--muted);
-  font-size: 13px;
-  margin-top: 12vh;
+  width: fit-content;
+  max-width: min(480px, calc(100% - 32px));
+  margin: 12vh auto 0;
 }
 
-/* A chunk that never arrived: the retry sits under the message. */
-.center-hint.is-error {
-  flex-direction: column;
-}
-
-/* Manual history entry. It overlays the transcript's top edge without taking
-   layout space: only the button accepts pointer events, so the rows behind it
-   stay scrollable and the list never jumps when it appears or disappears. */
-.older-entry {
+/* Status rows share one overlay stack at the transcript's top edge. The stack
+   never takes layout space and lets pointer events through, so rows behind it
+   stay scrollable; only the notices themselves are interactive. */
+.transcript-notices {
   position: absolute;
   top: 6px;
   left: 50%;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  max-width: calc(100% - 24px);
   transform: translateX(-50%);
-  z-index: 5;
   pointer-events: none;
 }
 
-.older-entry button {
+.transcript-notices:empty {
+  display: none;
+}
+
+.transcript-notices > * {
+  max-width: 100%;
   pointer-events: auto;
-  height: 24px;
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-elevated);
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.older-entry button:hover:not(:disabled) {
-  background: var(--surface-elevated);
-  color: var(--text-primary);
-}
-
-.older-entry .older-status {
-  display: inline-flex;
-  align-items: center;
-  height: 24px;
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-elevated);
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-/* A failed background refresh keeps painted rows on screen and reports itself
-   here instead of covering them with a terminal panel. */
-.transcript-status {
-  position: absolute;
-  top: 6px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 6;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  max-width: calc(100% - 24px);
-  padding: 3px 6px 3px 10px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-pill);
-  background: var(--surface-elevated);
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 16px;
-}
-
-.transcript-status span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.transcript-status .btn-ghost.small {
-  flex: none;
-}
-
-.transcript-status ~ .older-entry {
-  top: 38px;
-}
-
-/* An open-status bar and a restore notice can both be present; stack them. */
-.transcript-status + .transcript-status {
-  top: 38px;
-}
-
-.transcript-status ~ .transcript-status ~ .transcript-status {
-  top: 70px;
-}
-
-.transcript-status ~ .transcript-status ~ .transcript-status ~ .transcript-status {
-  top: 102px;
-}
-
-.transcript-status + .transcript-status ~ .older-entry {
-  top: 70px;
 }

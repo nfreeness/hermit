@@ -4,6 +4,7 @@ import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { Dialog } from '../ui/Dialog';
 import { Switch } from '../ui/Switch';
+import type { ToastNotify } from '../ui/Toast';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { t } from '@lingui/core/macro';
 import {
@@ -33,7 +34,7 @@ interface Props {
   pending: ReadonlySet<string>;
   onToggle: (request: ExtensionToggleRequest, cwd: string | null) => void;
   onUninstall: (id: string, installScope: PluginInstall['installScope'], cwd: string | null) => Promise<boolean>;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   onClose: () => void;
 }
 
@@ -77,7 +78,7 @@ export function PluginDialog({
 
   const copy = async (text: string, message: string) => {
     const ok = await copyTextToClipboard(text);
-    onToast(ok ? message : t`复制失败`);
+    onToast(ok ? message : t`复制失败`, ok ? undefined : { tone: 'error' });
   };
 
   const confirmMessage = (copy: PluginInstall): string => {

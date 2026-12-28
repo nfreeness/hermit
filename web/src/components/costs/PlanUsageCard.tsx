@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { PlanUsageErrorCode, PlanUsageExtra, PlanUsageRow, PlanUsageSnapshot } from '@hermit/protocol';
-import { Button } from '../ui/Button';
 import { Tip } from '../ui/Tooltip';
+import { Notice } from '../ui/Notice';
 import {
   formatDateTime,
   formatDurationMinutes,
@@ -230,23 +230,17 @@ export function PlanUsageCard({ plan, refreshing, onRetry }: Props) {
           {extra && <div className="costs-quota-extra">{extra}</div>}
         </>
       ) : (
-        <div className="costs-plan-empty">
+        <Notice tone="danger" className="costs-plan-empty" actions={[{ label: t`重试`, onClick: onRetry }]}>
           {errorText(plan.errorCode)}
-          <Button size="sm" onClick={onRetry}>
-            {t`重试`}
-          </Button>
-        </div>
+        </Notice>
       )}
 
       {plan.errorCode && hasData && (
-        <div className="costs-plan-stale" role="status">
+        <Notice tone="warning" className="costs-plan-stale" actions={[{ label: t`重试`, onClick: onRetry }]}>
           {t`刷新失败：`}
           {errorText(plan.errorCode)}
           {t`。仍显示上次数据`}
-          <Button size="sm" onClick={onRetry}>
-            {t`重试`}
-          </Button>
-        </div>
+        </Notice>
       )}
     </section>
   );

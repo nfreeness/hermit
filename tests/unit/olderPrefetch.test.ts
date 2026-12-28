@@ -242,28 +242,26 @@ test('T23: manual retry bypasses the failure cooldown, automatic retry stays bou
   assert.equal(olderRetryAllowed(retryAt, failedAt + 1, true), true);
 });
 
-test('T23: manual entry copy, loading and start feedback are wired', () => {
+test('T23: manual entry copy, loading and failure feedback are wired', () => {
   const app = readFileSync(new URL('../../web/src/App.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../../web/src/styles/workspace.css', import.meta.url), 'utf8');
   assert.match(app, /className="older-entry"/);
-  assert.match(app, /aria-label=\{t`加载失败，重试`\}/);
-  assert.match(app, /onClick=\{retryOlder\}/);
+  assert.match(app, /onClick:\s*retryOlder/);
   assert.match(app, /beginOlderFetch\(id, 'reader', true\)/);
-  assert.match(app, /type="button"/);
   assert.match(app, /data-older-state="loading"/);
   assert.match(app, /data-older-state="failure"/);
-  assert.match(app, /data-older-state="start"/);
   assert.match(app, /正在加载更早消息/);
-  assert.match(app, /已到最早消息/);
+  assert.match(app, /更早的消息加载失败/);
+  assert.doesNotMatch(app, /data-older-state="start"/);
+  assert.doesNotMatch(app, /已到最早消息/);
   assert.doesNotMatch(app, /older-loading/);
-  assert.match(css, /\.older-entry\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*none;/s);
-  assert.match(css, /\.older-entry button\s*\{[^}]*pointer-events:\s*auto;/s);
-  assert.match(css, /\.older-entry \.older-status\s*\{/);
+  assert.match(css, /\.transcript-notices\s*\{[^}]*position:\s*absolute;[^}]*pointer-events:\s*none;/s);
+  assert.match(css, /\.transcript-notices > \*\s*\{[^}]*pointer-events:\s*auto;/s);
   assert.doesNotMatch(css, /older-loading/);
   for (const locale of ['zh-CN', 'en', 'zh-TW']) {
     const po = readFileSync(new URL(`../../web/src/locales/${locale}.po`, import.meta.url), 'utf8');
-    assert.match(po, /msgid "加载失败，重试"/);
     assert.match(po, /msgid "正在加载更早消息…"/);
-    assert.match(po, /msgid "已到最早消息"/);
+    assert.match(po, /msgid "更早的消息加载失败"/);
+    assert.doesNotMatch(po, /^msgid "已到最早消息"/m);
   }
 });

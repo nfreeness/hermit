@@ -20,6 +20,7 @@ import { disposeTerminal, fitTerminal, resetTerminal, writeTerminal } from './xt
 import { useTerminalSocket, type TerminalSocketStatus } from './useTerminalSocket';
 import { t } from '@lingui/core/macro';
 import { errorText } from '../../i18n/server-errors';
+import type { ToastNotify } from '../ui/Toast';
 
 /**
  * Tabs this window closed whose shell the server has not confirmed gone.
@@ -86,7 +87,7 @@ interface ProviderProps {
   /** Conversation whose tabs this window is showing. */
   sessionKey: string;
   cwd: string | null;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   /** The phone shell connects only when its workbench can actually show one. */
   terminalSocketEnabled?: boolean;
   children: ReactNode;
@@ -196,7 +197,7 @@ export function TerminalEngineProvider({
       if (tabs.length >= MAX_TABS_PER_SESSION) {
         // The store would drop the oldest tab without terminating its shell, so
         // refuse the add instead of leaving an invisible process behind.
-        toastRef.current(t`每个会话最多 ${MAX_TABS_PER_SESSION} 个终端`);
+        toastRef.current(t`每个会话最多 ${MAX_TABS_PER_SESSION} 个终端`, { tone: 'error' });
         return;
       }
       const id = newTerminalId();
@@ -454,7 +455,7 @@ export function TerminalEngineProvider({
             disposeTerminal(id);
             removeTerminalTab(id);
           }
-          toastRef.current(errorText(message.code, message.message, message.detail));
+          toastRef.current(errorText(message.code, message.message, message.detail), { tone: 'error' });
           return;
         }
         default:

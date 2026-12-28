@@ -1283,12 +1283,15 @@ test('same-origin and cross-origin save actions stay away from navigating the ap
   copyMode = 'abort';
   await lightbox.getByRole('button', { name: '复制图片' }).click();
   await expect(page.locator('.hm-toast')).toContainText('复制失败');
+  await expect(page.locator('.hm-toast')).toHaveClass(/is-error/);
+  await expect(page.locator('.hm-toast .hm-notice-close')).toBeVisible();
   await expect(lightbox).toBeVisible();
 
   // A non-2xx response asks the reader to save the image instead.
   copyMode = 'http-error';
   await lightbox.getByRole('button', { name: '复制图片' }).click();
   await expect(page.locator('.hm-toast')).toContainText('图片读取失败，请另存为');
+  await expect(page.locator('.hm-toast')).toHaveClass(/is-error/);
   await expect(lightbox).toBeVisible();
   expectNoUnexpectedErrors(errors);
 });

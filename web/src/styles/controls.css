@@ -119,6 +119,33 @@
   color: var(--danger);
 }
 
+/* ------------------------------ quiet ----------------------------------- */
+
+/* Borderless light-fill action for notices and quiet inline rows: the action
+   stays available without the visual weight of an outlined button. */
+.btn-quiet {
+  height: 31px;
+  padding: 0 12px;
+  border: 0;
+  background: var(--surface-hover-strong);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.btn-quiet:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--surface-hover-strong) 82%, var(--text-primary));
+}
+
+.btn-quiet:active:not(:disabled) {
+  background: color-mix(in srgb, var(--surface-hover-strong) 72%, var(--text-primary));
+}
+
+.btn-quiet.small {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
 /* ----------------------------- primary --------------------------------- */
 
 .btn-primary {
@@ -467,38 +494,124 @@
   color: var(--text-primary);
 }
 
-/* -------------------------------- toast --------------------------------- */
+/* ------------------------------- notice --------------------------------- */
 
 /*
- * Transient feedback (`components/ui/Toast.tsx`). One surface for both
- * placements: `.is-floating` pins it to the top-centre of the window, the
- * in-flow `.cs-toast` keeps the same pill inside settings.
+ * One status surface shared by inline errors, dock rows, transcript overlays
+ * and toasts. The bar and icon stay neutral in every tone; meaning lives in
+ * the wording, the icon shape and the ARIA role. A light fill replaces the
+ * outline, and the fixed single-line height keeps the same corner shape
+ * whether an action sits at the end or not.
  */
-.hm-toast {
-  display: inline-flex;
+.hm-notice {
+  display: flex;
   align-items: center;
-  gap: 9px;
-  padding: var(--toast-padding);
-  border: var(--line-width) solid var(--border-default);
-  border-radius: var(--toast-radius);
-  background: var(--surface-elevated);
-  box-shadow: var(--shadow-toast);
+  gap: 10px;
+  min-width: 0;
+  min-height: 38px;
+  padding: 5px 12px;
+  border-radius: var(--radius-surface);
+  background: var(--surface-chip);
   color: var(--text-primary);
-  font-size: var(--text-sm);
-  line-height: 1.35;
+  font-size: var(--text-base);
+  line-height: 1.45;
 }
 
-.hm-toast-icon {
-  display: inline-grid;
-  place-items: center;
-  flex: 0 0 auto;
+.hm-notice-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+/* The icon centers on the message's first line: when the notice has only one
+   line it centers in the bar, and details still start under the text. */
+.hm-notice-body.has-icon {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  column-gap: 10px;
+}
+
+.hm-notice-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 1.45em;
+  flex: none;
   color: var(--text-secondary);
 }
 
-/* A result confirms the action; the icon carries the outcome colour instead of
-   tinting the whole pill, which would read as a warning surface. */
-.hm-toast-icon .hm-toast-success-icon {
-  color: var(--success);
+.hm-notice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.hm-notice-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hm-notice-detail {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.hm-notice-actions {
+  display: flex;
+  align-items: center;
+  align-self: center;
+  flex: none;
+  gap: 6px;
+}
+
+.hm-notice-close {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-circle);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.hm-notice-close:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+/* Raised above scrolling content or other surfaces. */
+.hm-notice.is-floating {
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+}
+
+/* -------------------------------- toast --------------------------------- */
+
+/*
+ * Transient feedback (`components/ui/Toast.tsx`). The visible surface is the
+ * shared `Notice` primitive; this wrapper only places and animates it.
+ * `.is-floating` pins it to the top-centre of the window, while the in-flow
+ * `.cs-toast` keeps the same surface inside settings.
+ */
+.hm-toast {
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.hm-toast .hm-notice {
+  max-width: 100%;
 }
 
 .hm-toast-message {
@@ -521,99 +634,19 @@
   text-decoration: underline;
 }
 
-.hm-toast-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-}
-
-.hm-toast-action {
-  height: 30px;
-  padding: 0 13px;
-  border: 0;
-  border-radius: var(--radius-control);
-  background: var(--surface-hover-strong);
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--text-sm);
-  font-weight: 500;
-  white-space: nowrap;
-  transition:
-    background-color var(--motion-fast) var(--motion-ease-move),
-    color var(--motion-fast) var(--motion-ease-move);
-}
-
-.hm-toast-action:hover {
-  background: color-mix(in srgb, var(--surface-elevated) 88%, var(--text-primary));
-}
-
-.hm-toast-action.is-primary {
-  background: var(--accent);
-  color: var(--accent-cta-fg);
-}
-
-.hm-toast-action.is-primary:hover {
-  background: var(--accent-cta-bg-hover);
-}
-
-.hm-toast-close {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-circle);
-  background: transparent;
-  color: var(--text-tertiary);
-  transition:
-    background-color var(--motion-fast) var(--motion-ease-move),
-    color var(--motion-fast) var(--motion-ease-move);
-}
-
-.hm-toast-close:hover {
-  background: var(--surface-hover);
-  color: var(--text-primary);
-}
-
-.hm-toast.tone-success {
-  border-color: color-mix(in srgb, var(--success) 32%, transparent);
-  background: var(--success-soft);
-  color: var(--success);
-}
-
-.hm-toast.tone-success .hm-toast-icon,
-.hm-toast.tone-success .hm-toast-close {
-  color: var(--success);
-}
-
-/* A refused action must read as a refusal, not as a save that happened. */
-.hm-toast.tone-error {
-  border-color: color-mix(in srgb, var(--danger) 32%, transparent);
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.hm-toast.tone-error .hm-toast-icon,
-.hm-toast.tone-error .hm-toast-close {
-  color: var(--danger);
-}
-
 .hm-toast.is-floating {
   position: fixed;
-  top: 50px;
-  left: 50%;
+  /* Keep transient feedback below any notices already occupying the top
+     stack, and on the chat pane's center line instead of the viewport's. */
+  top: max(50px, calc(var(--top-notices-bottom, 0px) + 6px));
+  left: var(--top-notices-center, 50%);
   bottom: auto;
-  /* `left: 50%` alone leaves only half the viewport as the shrink-to-fit
-     width; a toast with actions then wraps to one character per line. Size to
-     the content instead and let `max-width` do the wrapping. */
+  /* A percentage `left` alone leaves only half the viewport as the
+     shrink-to-fit width; a toast with actions then wraps to one character per
+     line. Size to the content instead and let `max-width` do the wrapping. */
   width: max-content;
   transform: translateX(-50%);
   max-width: min(560px, calc(100vw - 32px));
-  padding: 8px 10px 8px 14px;
-  box-shadow: var(--shadow-popover);
   z-index: var(--z-toast);
   animation: toast-in 0.22s var(--motion-ease-out);
 }
@@ -760,10 +793,6 @@
 .cs-badge,
 .cs-history-tag {
   border-radius: var(--radius-pill);
-}
-
-.cs-toast {
-  border-radius: var(--toast-radius);
 }
 
 /*

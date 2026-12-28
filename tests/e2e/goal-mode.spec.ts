@@ -29,7 +29,7 @@ test('a goal the CLI already achieved is not shown as active', async ({ page, re
 
   await page.goto(`/session/${MET_GOAL_SESSION}${TOKEN_QUERY}`);
   await expect(page.locator('.messages')).toBeVisible();
-  await expect(page.locator('.notice-success', { hasText: '目标已达成' })).toHaveCount(1);
+  await expect(page.locator('.hm-notice.tone-success', { hasText: '目标已达成' })).toHaveCount(1);
   // An achieved goal is cleared in Claude Code, so the goal bar may not keep
   // showing it as running.
   await expect(page.locator('.goal-bar')).toHaveCount(0);

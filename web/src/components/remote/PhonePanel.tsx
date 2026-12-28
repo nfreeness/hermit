@@ -4,6 +4,7 @@ import { clearTokenFromNative, isMobileApp, openMobileConnect } from '../../mobi
 import { ConfirmDialog } from '../ConfirmDialog';
 import { CopyAction, selectContents } from './CopyAction';
 import { Tip } from '../ui/Tooltip';
+import { Notice } from '../ui/Notice';
 import { dateOf, deviceName, identityLine } from './device-format';
 import { t } from '@lingui/core/macro';
 
@@ -103,9 +104,9 @@ export function PhonePanel({ self, origin }: Props) {
           </div>
         )}
         {exitError && (
-          <p className="remote-phone-error" role="alert">
+          <Notice tone="danger" className="remote-phone-error">
             {exitError}
-          </p>
+          </Notice>
         )}
       </section>
 

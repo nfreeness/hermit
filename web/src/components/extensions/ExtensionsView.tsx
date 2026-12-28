@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentBackend, AgentBackendInfo, ExtensionModuleView, ProjectInfo } from '@hermit/protocol';
 import { EXTENSION_MODULE_ORDER } from '@hermit/protocol';
 import { Button } from '../ui/Button';
+import { Notice } from '../ui/Notice';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { Select } from '../ui/Select';
 import { Skeleton } from '../ui/Skeleton';
 import { Tip } from '../ui/Tooltip';
+import type { ToastNotify } from '../ui/Toast';
 import { MobileRootHeader } from '../mobile/MobileShell';
 import { EngineMark } from '../EngineMark';
 import { RefreshIcon, SearchIcon } from '../Icons';
@@ -43,7 +45,7 @@ interface Props {
   projects: ProjectInfo[];
   /** Runtimes this build knows; more than one provider gets a switcher. */
   backends?: AgentBackendInfo[] | null;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   /** Phone root page: a compact navigation bar owns the title. */
   phone?: boolean;
 }
@@ -474,13 +476,9 @@ export function ExtensionsView({
       <div className="ext-body">
         {!snapshot && ext.error && (
           <div className="ext-error-wrap">
-            <div className="costs-error" role="alert">
-              <strong>{t`加载失败`}</strong>
-              <span>{ext.error}</span>
-              <Button size="sm" onClick={() => void ext.refresh()}>
-                {t`重试`}
-              </Button>
-            </div>
+            <Notice tone="danger" detail={ext.error} actions={[{ label: t`重试`, onClick: () => void ext.refresh() }]}>
+              {t`加载失败`}
+            </Notice>
           </div>
         )}
 
@@ -490,13 +488,13 @@ export function ExtensionsView({
           )
         ) : !snapshot.available ? (
           <div className="ext-error-wrap">
-            <div className="costs-error" role="alert">
-              <strong>{t`无法读取 ${backendName(selected)} 的扩展`}</strong>
-              <span>{snapshot.unavailableReason ?? t`这个运行时暂时不可用`}</span>
-              <Button size="sm" onClick={() => void ext.refresh()}>
-                {t`重试`}
-              </Button>
-            </div>
+            <Notice
+              tone="danger"
+              detail={snapshot.unavailableReason ?? t`这个运行时暂时不可用`}
+              actions={[{ label: t`重试`, onClick: () => void ext.refresh() }]}
+            >
+              {t`无法读取 ${backendName(selected)} 的扩展`}
+            </Notice>
           </div>
         ) : activeView && lazyIds.has(activeView.id) && !(activeView.id in lazyViews) ? (
           <ExtensionsSkeleton kind={activeView.kind} label={t`正在加载 ${viewLabel(activeView)}…`} />

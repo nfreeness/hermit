@@ -20,6 +20,7 @@ import { CheckIcon, ChevronDown, ChevronRight, CopyIcon, PencilIcon, QuestionIco
 import { Markdown } from './Markdown';
 import { Tip } from './ui/Tooltip';
 import { TipGroup, TipItem } from './ui/TooltipGroup';
+import { Notice } from './ui/Notice';
 import { awaitsModelResponse, toolRowLabel } from '../utils/tools';
 import { processKindOfActivity, type TurnActivity } from '../utils/activity';
 import { formatMessageTime } from '../utils/time';
@@ -374,11 +375,20 @@ export const MessageItem = memo(function MessageItem({
 
   if (item.kind === 'notice') {
     return (
-      <div className={`notice notice-${item.level}`}>
-        {item.level === 'error' && <XIcon size={13} />}
-        {item.level === 'success' && <CheckIcon size={13} />}
-        <span>{item.code ? errorText(item.code, item.text, item.detail) : item.text}</span>
-      </div>
+      <Notice
+        live={false}
+        tone={
+          item.level === 'error'
+            ? 'danger'
+            : item.level === 'warning'
+              ? 'warning'
+              : item.level === 'success'
+                ? 'success'
+                : 'neutral'
+        }
+      >
+        {item.code ? errorText(item.code, item.text, item.detail) : item.text}
+      </Notice>
     );
   }
 

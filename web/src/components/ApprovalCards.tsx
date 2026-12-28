@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { ApprovalRequest } from '@hermit/protocol';
 import { CheckIcon, ClipboardListIcon, PlanIcon, TargetIcon, XIcon } from './Icons';
 import { Markdown } from './Markdown';
+import { Notice } from './ui/Notice';
 import { t } from '@lingui/core/macro';
 
 function planOptionLabel(mode: string): string {
@@ -127,9 +128,9 @@ export function PlanHandoffCard({
       <div className="approval-handoff-body">{t`计划共 ${steps} 步，批准后会退出计划模式并作为下一轮发送。`}</div>
 
       {error && (
-        <div className="approval-handoff-error" role="alert">
+        <Notice tone="danger" className="approval-handoff-error">
           {error}
-        </div>
+        </Notice>
       )}
 
       <div className="approval-actions">

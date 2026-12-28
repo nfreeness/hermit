@@ -9,12 +9,13 @@ import { ReachabilityStrip } from './ReachabilityStrip';
 import { isReachable } from './connection-state';
 import { deviceName } from './device-format';
 import { useRemoteConnection } from './useRemoteConnection';
+import type { ToastNotify } from '../ui/Toast';
 import { t } from '@lingui/core/macro';
 
 interface Props {
   /** Bumped when a paired device appears, leaves or is renamed. */
   devicesRevision: number;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   /** The phone shell only reads this page: device management stays on the
       computer even when the browser is not itself a paired device. */
   phoneView?: boolean;

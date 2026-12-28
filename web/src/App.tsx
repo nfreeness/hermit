@@ -159,7 +159,8 @@ import { TerminalPanel } from './components/terminal/TerminalPanel';
 import { TerminalEngineProvider, requestTerminalTab } from './components/terminal/TerminalEngine';
 import { MobileChatHeader, MobileDetailHeader, MobileShell, type MobileTab } from './components/mobile/MobileShell';
 import { TokenGate } from './components/TokenGate';
-import { Toast, type ToastContent } from './components/ui/Toast';
+import { Toast, type ToastContent, type ToastNotify } from './components/ui/Toast';
+import { Notice } from './components/ui/Notice';
 import { ScrollArea } from './components/ui/ScrollArea';
 import { Tip } from './components/ui/Tooltip';
 import { MOBILE_QUERY, TOUCH_QUERY, useMediaQuery } from './utils/media';
@@ -223,7 +224,7 @@ import {
   TurnViewContext,
   bindRevealLatestRow,
   revealLatestReady,
-  createTurnViewStore,
+  type createTurnViewStore,
   revealLatestMatches,
   turnViewStoreForScope,
   type RevealLatestIntent,
@@ -423,7 +424,6 @@ import {
   CostIcon,
   DownloadIcon,
   ExtensionsIcon,
-  LoaderCircleIcon,
   MessageIcon,
   MonitorSmartphoneIcon,
   SettingsIcon,
@@ -756,7 +756,7 @@ type WorkbenchPaneProps = {
   onOpenBottomTerminal?: () => void;
   onToggleMaximize: () => void;
   onClose: () => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 };
 
 /**
@@ -1902,8 +1902,8 @@ export default function App() {
     stickRef,
     liveRowIdsRef,
     detailGoalRef,
-    (error) => setToast(error instanceof Error ? error.message : String(error)),
-    (message) => setToast(message),
+    (error) => setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' }),
+    (message) => setToast({ message, tone: 'error' }),
   );
   const {
     projects,
@@ -2232,6 +2232,104 @@ export default function App() {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const chatPaneInnerRef = useRef<HTMLDivElement | null>(null);
   const chatDockRef = useRef<HTMLDivElement | null>(null);
+  const topNoticesNodeRef = useRef<HTMLDivElement | null>(null);
+  const topNoticesObserverRef = useRef<ResizeObserver | null>(null);
+  const syncTopNoticesOffset = useCallback(() => {
+    const node = topNoticesNodeRef.current;
+    const host = node?.parentElement ?? null;
+    const root = document.documentElement;
+    const clear = () => {
+      root.style.removeProperty('--top-notices-bottom');
+      root.style.removeProperty('--top-notices-center');
+    };
+    if (!node || !host) {
+      clear();
+      return;
+    }
+    // Ancestor animations (mobile page slide) apply `transform`; subtract
+    // translations so the measured center and bottom are the settled layout,
+    // not the current animation frame.
+    const measure = (el: HTMLElement) => {
+      const raw = el.getBoundingClientRect();
+      let dx = 0;
+      let dy = 0;
+      for (let current: HTMLElement | null = el; current; current = current.parentElement) {
+        if (current === document.documentElement) break;
+        const transform = getComputedStyle(current).transform;
+        if (transform && transform !== 'none') {
+          const matrix = new DOMMatrixReadOnly(transform);
+          dx += matrix.m41;
+          dy += matrix.m42;
+        }
+      }
+      const left = raw.left - dx;
+      const top = raw.top - dy;
+      return { left, top, right: left + raw.width, bottom: top + raw.height, width: raw.width, height: raw.height };
+    };
+    const hostRect = measure(host);
+    if (hostRect.width === 0 || hostRect.height === 0 || hostRect.right <= 0 || hostRect.left >= window.innerWidth) {
+      clear();
+      return;
+    }
+    root.style.setProperty('--top-notices-center', `${Math.round(hostRect.left + hostRect.width / 2)}px`);
+    if (node.childElementCount === 0) {
+      root.style.removeProperty('--top-notices-bottom');
+      return;
+    }
+    const rect = measure(node);
+    if (
+      rect.width === 0 ||
+      rect.height === 0 ||
+      rect.bottom <= 0 ||
+      rect.top >= window.innerHeight ||
+      rect.right <= 0 ||
+      rect.left >= window.innerWidth
+    ) {
+      root.style.removeProperty('--top-notices-bottom');
+      return;
+    }
+    root.style.setProperty('--top-notices-bottom', `${Math.ceil(rect.bottom)}px`);
+  }, []);
+  const setTopNoticesNode = useCallback(
+    (node: HTMLDivElement | null) => {
+      topNoticesObserverRef.current?.disconnect();
+      topNoticesObserverRef.current = null;
+      topNoticesNodeRef.current = node;
+      if (!node) {
+        document.documentElement.style.removeProperty('--top-notices-bottom');
+        document.documentElement.style.removeProperty('--top-notices-center');
+        return;
+      }
+      const observer = new ResizeObserver(syncTopNoticesOffset);
+      observer.observe(node);
+      if (node.parentElement) observer.observe(node.parentElement);
+      topNoticesObserverRef.current = observer;
+      syncTopNoticesOffset();
+    },
+    [syncTopNoticesOffset],
+  );
+  useLayoutEffect(() => {
+    syncTopNoticesOffset();
+  }, [view, isMobile, syncTopNoticesOffset]);
+  useEffect(() => {
+    const onAncestorMotionEnd = (event: Event) => {
+      const node = topNoticesNodeRef.current;
+      if (node && event.target instanceof Node && event.target.contains(node)) syncTopNoticesOffset();
+    };
+    window.addEventListener('resize', syncTopNoticesOffset);
+    window.visualViewport?.addEventListener('resize', syncTopNoticesOffset);
+    window.addEventListener('animationend', onAncestorMotionEnd);
+    window.addEventListener('transitionend', onAncestorMotionEnd);
+    return () => {
+      window.removeEventListener('resize', syncTopNoticesOffset);
+      window.visualViewport?.removeEventListener('resize', syncTopNoticesOffset);
+      window.removeEventListener('animationend', onAncestorMotionEnd);
+      window.removeEventListener('transitionend', onAncestorMotionEnd);
+      topNoticesObserverRef.current?.disconnect();
+      document.documentElement.style.removeProperty('--top-notices-bottom');
+      document.documentElement.style.removeProperty('--top-notices-center');
+    };
+  }, [syncTopNoticesOffset]);
   /**
    * The row the reader left the tail at, and the rows shown when it was taken.
    * `stopFollowing` records it; the count is always derived from the current
@@ -3480,6 +3578,7 @@ export default function App() {
         reason: DraftRollbackReason;
         code?: string;
         message?: string;
+        tone?: ToastContent['tone'];
         actions?: ToastContent['actions'];
         sent?: { text: string; images: readonly ImageRef[] };
       },
@@ -3515,7 +3614,11 @@ export default function App() {
         ...(options.code ? { code: options.code } : {}),
       });
       if (options.message !== undefined) {
-        setToast({ message: options.message, ...(options.actions ? { actions: options.actions } : {}) });
+        setToast({
+          message: options.message,
+          ...(options.tone ? { tone: options.tone } : {}),
+          ...(options.actions ? { actions: options.actions } : {}),
+        });
       }
       return true;
     },
@@ -3542,6 +3645,7 @@ export default function App() {
         reason: decision.reason,
         ...(code ? { code } : {}),
         ...(message !== undefined ? { message } : {}),
+        ...(decision.reason === 'turn_end_error' ? { tone: 'error' as const } : {}),
         sent: { text: draft.sentText, images: draft.sentImages },
       });
     },
@@ -3735,7 +3839,10 @@ export default function App() {
     }
   }, [activeProjectPath, activeSessionId]);
 
-  const notify = useCallback((message: string) => setToast(message), []);
+  const notify = useCallback<ToastNotify>(
+    (message, options) => setToast(options ? { message, ...options } : message),
+    [setToast],
+  );
 
   const [recoveryDismissed, setRecoveryDismissed] = useState<string | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
@@ -3753,7 +3860,7 @@ export default function App() {
     () =>
       onConfigRecoveryRequired((error) => {
         setRecoveryDismissed(null);
-        setToast(error.message);
+        setToast({ message: error.message, tone: 'error' });
         void refreshList();
       }),
     [refreshList, setToast],
@@ -3780,7 +3887,7 @@ export default function App() {
                   ? error.message
                   : t`处理配置恢复失败`;
             setRecoveryError(detail);
-            setToast(detail);
+            setToast({ message: detail, tone: 'error' });
           },
         });
         if (!result.ok) return;
@@ -3807,7 +3914,7 @@ export default function App() {
     } catch (error) {
       const detail = error instanceof Error ? error.message : t`重新检查失败`;
       setRecoveryError(detail);
-      setToast(detail);
+      setToast({ message: detail, tone: 'error' });
     } finally {
       setRecoveryBusy(false);
     }
@@ -3842,7 +3949,7 @@ export default function App() {
         .catch((error: unknown) => {
           if (controller.signal.aborted) return;
           if (seq !== subagentFetchSeq.current || activeSessionRef.current !== sessionId) return;
-          notify(error instanceof Error ? error.message : t`加载子代理失败`);
+          setToast({ message: error instanceof Error ? error.message : t`加载子代理失败`, tone: 'error' });
         })
         .finally(() => {
           if (seq === subagentFetchSeq.current && activeSessionRef.current === sessionId) {
@@ -4768,7 +4875,7 @@ export default function App() {
       if (seq === systemPromptsSeqRef.current) setSystemPrompts(next);
     } catch (error) {
       if (seq === systemPromptsSeqRef.current) {
-        setToast(error instanceof Error ? error.message : String(error));
+        setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
       }
     }
   }, [setToast]);
@@ -4824,7 +4931,7 @@ export default function App() {
     const configured = preferences.defaultSystemPromptIds?.['claude-code'];
     if (configured && !isBuiltinPromptId(backends, configured) && systemPrompts.corrupt) {
       corruptPromptWarningShownRef.current = true;
-      setToast(t`提示词库已损坏，新会话已改用内置默认提示词`);
+      setToast({ message: t`提示词库已损坏，新会话已改用内置默认提示词`, tone: 'error' });
     }
   }, [activeSessionId, backends, preferences, systemPrompts, setToast]);
 
@@ -5147,20 +5254,14 @@ export default function App() {
     detail?.hasMoreBefore === true &&
     olderPrefetch.sessionId === activeSessionId &&
     olderPrefetch.stopReason === 'failure';
-  // Lightweight top feedback: a fetch in flight, and the start of history once
-  // the loaded top is reached with nothing older on the server.
+  // Lightweight top feedback: a fetch in flight and the manual retry when the
+  // server stopped the prefetch. Reaching the start of history is not a state
+  // worth announcing.
   const showOlderLoading =
     olderSurfaceReady &&
     detail?.hasMoreBefore === true &&
     (loadingOlder || pendingOlder !== null || loadingForward) &&
     !stickRef.current;
-  const showOlderStart =
-    olderSurfaceReady &&
-    detail?.hasMoreBefore !== true &&
-    scrolledFromTop &&
-    !stickRef.current &&
-    !loadingOlder &&
-    !loadingForward;
 
   const questionTools = useMemo(() => viewRowQuestionTools(mergedRows), [mergedRows]);
 
@@ -6139,7 +6240,6 @@ export default function App() {
   // the tasks the CLI keeps alive remain.
   const paused = Boolean(viewRun && !viewRun.ended && viewRun.paused);
   const working = running && !paused;
-  const hasKnownRun = running || Object.values(runsState.runs).some((run) => !run.ended);
   // A live run blocked on a permission, question or approval keeps the legacy
   // turn header; the action label belongs to the session list.
   const requiresAction = Boolean(
@@ -6277,7 +6377,7 @@ export default function App() {
       const timer = window.setTimeout(() => {
         controlTimersRef.current.delete(sessionId);
         clearPendingControl(sessionId);
-        setToast(controlFailureToast());
+        setToast({ message: controlFailureToast(), tone: 'error' });
         void refreshList();
         void refreshDetail(sessionId, true);
       }, CONTROL_ACTION_TIMEOUT_MS);
@@ -6290,13 +6390,15 @@ export default function App() {
       } catch (error) {
         clearPendingControl(sessionId);
         const code = error instanceof ApiError && typeof error.body?.code === 'string' ? error.body.code : null;
-        setToast(
-          error instanceof ApiError
-            ? errorText(code, error.message)
-            : error instanceof Error
-              ? error.message
-              : controlFailureToast(),
-        );
+        setToast({
+          message:
+            error instanceof ApiError
+              ? errorText(code, error.message)
+              : error instanceof Error
+                ? error.message
+                : controlFailureToast(),
+          tone: 'error',
+        });
         void refreshList();
         void refreshDetail(sessionId, true);
       }
@@ -6930,9 +7032,9 @@ export default function App() {
       activeSessionRef.current = null;
       setActiveSessionId(null);
       setDraftSystemPromptPick(undefined);
-      setToast(t`会话不存在或已被删除`);
+      setToast({ message: t`会话不存在或已被删除`, tone: 'error' });
     } else {
-      setToast(t`会话暂时无法加载，请稍后重试`);
+      setToast({ message: t`会话暂时无法加载，请稍后重试`, tone: 'error' });
     }
     clearMissing();
   }, [missingSessionId, structureVersion, retryMissingDetail]);
@@ -7129,7 +7231,7 @@ export default function App() {
       if (goalTurn && !options?.command) {
         const problem = goalDraftError(trimmed, sentImages.length > 0);
         if (problem) {
-          setToast(problem);
+          setToast({ message: problem, tone: 'error' });
           return false;
         }
       }
@@ -7307,7 +7409,7 @@ export default function App() {
         draftRef.current = null;
         setDraftRunId(null);
       }
-      setToast({ message, ...(actions ? { actions } : {}) });
+      setToast({ message, tone: 'error', ...(actions ? { actions } : {}) });
     },
     [applyComposerText, clientStores, invalidateDraftReconcile],
   );
@@ -7319,7 +7421,7 @@ export default function App() {
         await refreshList();
         setToast(t`已清除损坏的提示词绑定，可以重新发送`);
       } catch (error) {
-        setToast(error instanceof Error ? error.message : String(error));
+        setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
       }
     },
     [refreshList, setToast],
@@ -7331,7 +7433,6 @@ export default function App() {
       return [
         {
           label: code === 'system_prompt_binding_write_failed' ? t`清除写入失败的绑定` : t`清除损坏的绑定`,
-          tone: 'primary',
           onClick: () => void repairPromptBinding(sessionId),
         },
       ];
@@ -7829,7 +7930,7 @@ export default function App() {
         }
         const interrupted = message.interrupted ?? [];
         if (interrupted.some((entry) => entry.sessionId === activeSessionRef.current)) {
-          setToast(t`上次生成因服务端重启中断`);
+          setToast({ message: t`上次生成因服务端重启中断`, tone: 'error' });
         }
         return;
       }
@@ -7895,6 +7996,7 @@ export default function App() {
           const actions = promptRepairActions(message.code, message.sessionId);
           setToast({
             message: errorText(message.code, message.error, message.detail),
+            tone: 'error',
             ...(actions ? { actions } : {}),
           });
           // A goal clear sent into a run that ended (or refused it) falls back
@@ -7910,7 +8012,7 @@ export default function App() {
       if (message.type === 'run_interrupted') {
         dispatch({ type: 'event', message });
         if (activeSessionRef.current === message.sessionId) {
-          setToast(t`上次生成因服务端重启中断`);
+          setToast({ message: t`上次生成因服务端重启中断`, tone: 'error' });
         }
         return;
       }
@@ -7959,7 +8061,7 @@ export default function App() {
           activeSessionRef.current = null;
           setActiveSessionId(null);
           setDraftSystemPromptPick(undefined);
-          setToast(t`当前会话已被删除`);
+          setToast({ message: t`当前会话已被删除`, tone: 'error' });
         }
         removeSessionLocal(message.sessionId);
         return;
@@ -8129,6 +8231,7 @@ export default function App() {
                 reason: 'turn_end_error',
                 ...(code ? { code } : {}),
                 message: errorText(code, message.error, message.detail ?? run?.errorDetail),
+                tone: 'error',
               });
               return;
             }
@@ -8180,6 +8283,7 @@ export default function App() {
             reason: 'rejected',
             ...(message.code ? { code: message.code } : {}),
             message: messageText,
+            tone: 'error',
             ...(actions ? { actions } : {}),
           });
         } else {
@@ -8197,6 +8301,7 @@ export default function App() {
         const actions = promptRepairActions(message.code, message.sessionId);
         setToast({
           message: errorText(message.code, message.message, message.detail),
+          tone: 'error',
           ...(actions ? { actions } : {}),
         });
       }
@@ -8260,7 +8365,9 @@ export default function App() {
       if (message.type === 'error' && message.runId && !message.rejected) {
         const repairTarget = message.sessionId ?? runsRef.current.runs[message.runId]?.sessionId;
         const actions = promptRepairActions(message.code, repairTarget);
-        if (actions) setToast({ message: errorText(message.code, message.message, message.detail), actions });
+        if (actions) {
+          setToast({ message: errorText(message.code, message.message, message.detail), tone: 'error', actions });
+        }
       }
       dispatch({ type: 'event', message });
       // Any frame that taught the run its session id (session_init, a status
@@ -8399,7 +8506,7 @@ export default function App() {
     webUpdateNotifiedRef.current = webUpdateBuild;
     setToast({
       message: t`Hermit 有新版本`,
-      actions: [{ label: t`刷新`, tone: 'primary', onClick: () => location.reload() }],
+      actions: [{ label: t`刷新`, onClick: () => location.reload() }],
       duration: 12_000,
     });
   }, [webUpdateBuild, setToast]);
@@ -9151,7 +9258,7 @@ export default function App() {
     (sessionId: string | null) => {
       if (desktopBridge) {
         void desktopBridge.openWindow(sessionId).catch(() => {
-          setToast(t`无法打开新窗口`);
+          setToast({ message: t`无法打开新窗口`, tone: 'error' });
         });
         return;
       }
@@ -9800,7 +9907,7 @@ export default function App() {
       await refreshList();
       newChat(project.path);
     } catch (error) {
-      setToast(error instanceof Error ? error.message : String(error));
+      setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
     }
   };
 
@@ -9816,7 +9923,7 @@ export default function App() {
       const projectPath = await desktopBridge.pickDirectory();
       if (projectPath) await addProject(projectPath);
     } catch (error) {
-      setToast(error instanceof Error ? error.message : String(error));
+      setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
     }
   };
 
@@ -9831,7 +9938,7 @@ export default function App() {
       await refreshList();
     } catch (error) {
       overrideProjectName(project.id, null);
-      setToast(error instanceof Error ? error.message : String(error));
+      setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
     }
   };
 
@@ -9839,7 +9946,7 @@ export default function App() {
     try {
       await api.openProjectInFileManager(project.id);
     } catch (error) {
-      setToast(error instanceof Error ? error.message : String(error));
+      setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
     }
   };
 
@@ -10026,7 +10133,8 @@ export default function App() {
                   </button>
                 </Trans>
               ),
-              icon: <CheckIcon size={15} className="hm-toast-success-icon" />,
+              icon: <CheckIcon size={14} />,
+              dismissible: true,
               // Leaves time to undo or jump to the archived list.
               duration: 8000,
             });
@@ -10034,7 +10142,6 @@ export default function App() {
             setToast({
               message: t`会话已恢复`,
               tone: 'success',
-              icon: <CheckIcon size={15} />,
             });
           }
         },
@@ -10066,7 +10173,7 @@ export default function App() {
       // parent row, one that can only truncate by turn uses the turn id.
       const parentId = item.parentId ?? item.editTurnId;
       if (!parentId) {
-        setToast(t`第一条消息没有可恢复的父链，不能修改`);
+        setToast({ message: t`第一条消息没有可恢复的父链，不能修改`, tone: 'error' });
         return;
       }
       const runId = uid();
@@ -10194,7 +10301,7 @@ export default function App() {
         pendingBottomRef.current = true;
         setToast(
           result.systemPromptWarning === 'binding_write_failed'
-            ? t`已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词`
+            ? { message: t`已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词`, tone: 'error' }
             : (options.toast ?? t`已创建分叉会话`),
         );
       } catch (error) {
@@ -10204,12 +10311,16 @@ export default function App() {
           // state, and leave the retry to the reader.
           void refreshList();
           void refreshDetail(sessionId, true);
-          setToast(errorText(code, error instanceof Error ? error.message : t`分叉会话失败`));
+          setToast({
+            message: errorText(code, error instanceof Error ? error.message : t`分叉会话失败`),
+            tone: 'error',
+          });
           return;
         }
         const actions = promptRepairActions(code, sessionId);
         setToast({
           message: error instanceof Error ? error.message : t`分叉会话失败`,
+          tone: 'error',
           ...(actions ? { actions } : {}),
         });
       }
@@ -10219,7 +10330,7 @@ export default function App() {
 
   const forkSession = (session: SessionSummary, title?: string) => {
     if (session.control) {
-      setToast(errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`));
+      setToast({ message: errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`), tone: 'error' });
       return Promise.resolve();
     }
     return runFork(session.id, title ? { title } : {});
@@ -10288,13 +10399,13 @@ export default function App() {
         setDraftSystemPromptPick(undefined);
       }
       setConfirm(null);
-      setToast({ message: t`会话已删除`, icon: <TrashIcon size={15} /> });
+      setToast({ message: t`会话已删除`, icon: <TrashIcon size={14} /> });
       void refreshList();
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
-        setToast(t`运行中的会话需要先停止，请再确认一次`);
+        setToast({ message: t`运行中的会话需要先停止，请再确认一次`, tone: 'error' });
       } else {
-        setToast(error instanceof Error ? error.message : String(error));
+        setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
       }
     } finally {
       endPreferenceWrite(ticket);
@@ -10327,7 +10438,7 @@ export default function App() {
       setConfirm(null);
       await refreshList();
     } catch (error) {
-      setToast(error instanceof Error ? error.message : String(error));
+      setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
     } finally {
       setConfirmBusy(false);
     }
@@ -10350,7 +10461,7 @@ export default function App() {
       return;
     }
     if (controlled) {
-      setToast(errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`));
+      setToast({ message: errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`), tone: 'error' });
       return;
     }
     const current = activeRunForSession(runsState, activeSessionId);
@@ -10399,7 +10510,7 @@ export default function App() {
       return;
     }
     if (controlled) {
-      setToast(errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`));
+      setToast({ message: errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`), tone: 'error' });
       return;
     }
     const current = activeRunForSession(runsState, sessionId);
@@ -10602,7 +10713,7 @@ export default function App() {
     // its binding even before `session_started` promotes the session, so the
     // same lock applies while that run is in flight.
     if (activeSessionRef.current || draftRunId) {
-      setToast(t`已创建会话不能切换系统提示词`);
+      setToast({ message: t`已创建会话不能切换系统提示词`, tone: 'error' });
       return;
     }
     setDraftSystemPromptPick(id);
@@ -10728,13 +10839,16 @@ export default function App() {
         setCapabilities(result);
         setCapabilitiesError(null);
         if (result.models.length === 0) {
-          setToast(t`暂时无法获取模型列表，请检查 ${backendName(capabilitiesBackend)} 是否可用`);
+          setToast({
+            message: t`暂时无法获取模型列表，请检查 ${backendName(capabilitiesBackend)} 是否可用`,
+            tone: 'error',
+          });
         }
       })
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         setCapabilitiesError(message);
-        setToast(message);
+        setToast({ message, tone: 'error' });
       })
       .finally(() => setRefreshingModels(false));
   };
@@ -10808,7 +10922,7 @@ export default function App() {
     if (goalTurn) {
       const problem = goalDraftError(trimmed, sentImages.length > 0);
       if (problem) {
-        setToast(problem);
+        setToast({ message: problem, tone: 'error' });
         return;
       }
     }
@@ -10912,7 +11026,7 @@ export default function App() {
 
   const copySessionId = (session: SessionSummary) => {
     void copyTextToClipboard(session.id).then((ok) => {
-      setToast(ok ? t`已复制会话 ID` : t`复制失败`);
+      setToast(ok ? t`已复制会话 ID` : { message: t`复制失败`, tone: 'error' });
     });
   };
 
@@ -10921,7 +11035,7 @@ export default function App() {
     try {
       await api.revealSessionFile(session.id);
     } catch (error) {
-      setToast(error instanceof Error ? error.message : String(error));
+      setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
     }
   };
 
@@ -10967,7 +11081,7 @@ export default function App() {
           onGap: () => {
             if (gapNotified) return;
             gapNotified = true;
-            setToast(t`部分内容尚未写入，仅导出已落盘内容`);
+            setToast({ message: t`部分内容尚未写入，仅导出已落盘内容`, tone: 'error' });
           },
         });
         saved = await downloadExportStream(
@@ -10981,7 +11095,7 @@ export default function App() {
       }
       setToast(format === 'markdown' ? t`已导出 Markdown` : t`已导出 HTML`);
     } catch (error) {
-      setToast(error instanceof Error ? error.message : t`导出失败`);
+      setToast({ message: error instanceof Error ? error.message : t`导出失败`, tone: 'error' });
     } finally {
       exportInFlightRef.current = false;
     }
@@ -11052,7 +11166,7 @@ export default function App() {
         if (result.revealed) setToast(fileManagerRevealedToast(fileManagerPlatform()));
       })
       .catch((error) => {
-        setToast(error instanceof Error ? error.message : t`无法打开文件`);
+        setToast({ message: error instanceof Error ? error.message : t`无法打开文件`, tone: 'error' });
       });
   }, []);
 
@@ -11101,7 +11215,7 @@ export default function App() {
         }
       }
       const ok = await copyTextToClipboard(value);
-      setToast(ok ? t`路径已复制` : t`复制失败`);
+      setToast(ok ? t`路径已复制` : { message: t`复制失败`, tone: 'error' });
     },
     [setToast],
   );
@@ -11117,7 +11231,7 @@ export default function App() {
         await api.revealFile(base, path);
         setToast(fileManagerRevealedToast(fileManagerPlatform()));
       } catch (error) {
-        setToast(error instanceof Error ? error.message : t`无法打开文件`);
+        setToast({ message: error instanceof Error ? error.message : t`无法打开文件`, tone: 'error' });
       }
     },
     [setToast],
@@ -11140,7 +11254,7 @@ export default function App() {
         if (result.revealed) setToast(fileManagerRevealedToast(fileManagerPlatform()));
       })
       .catch((error) => {
-        setToast(error instanceof Error ? error.message : t`无法打开文件`);
+        setToast({ message: error instanceof Error ? error.message : t`无法打开文件`, tone: 'error' });
       });
   };
 
@@ -11552,6 +11666,7 @@ export default function App() {
       icon={toast?.icon}
       actions={toast?.actions}
       duration={toast?.duration}
+      dismissible={toast?.dismissible}
       nonce={toast?.id}
       onDismiss={() => setToast(null)}
     />
@@ -12005,18 +12120,18 @@ export default function App() {
   const newContentText = newContentCount === 1 ? t`1 条新内容` : t`${newContentCount} 条新内容`;
   const bottomLabel = newContentCount > 0 ? t`回到底部，${newContentText}` : t`回到底部`;
   const hasVisibleContent = hasVisibleOpenContent(openState);
+  // Offline is explained once by ConnectionStatusBar in the top notice stack;
+  // the transcript overlay only reports content that failed or could not be
+  // confirmed while the connection itself is not the story.
   const showOpenStatus =
     hasVisibleContent &&
-    (openState.degraded !== undefined ||
-      openState.phase === 'failed' ||
-      openState.phase === 'offline' ||
-      openState.phase === 'missing');
+    (openState.degraded !== undefined || openState.phase === 'failed' || openState.phase === 'missing') &&
+    openState.phase !== 'offline' &&
+    openState.degraded?.kind !== 'offline';
   const openStatusText =
-    openState.degraded?.kind === 'offline' || openState.phase === 'offline'
-      ? t`当前离线，已显示的内容仍可阅读`
-      : openState.phase === 'missing'
-        ? t`暂时无法确认会话更新，已显示的内容仍可阅读`
-        : t`会话更新失败，已显示的内容仍可阅读`;
+    openState.phase === 'missing'
+      ? t`暂时无法确认会话更新，已显示的内容仍可阅读`
+      : t`会话更新失败，已显示的内容仍可阅读`;
   const chatPane = (
     <CommandCatalogProvider entries={commandEntries}>
       <ProseLinkProvider
@@ -12227,38 +12342,32 @@ export default function App() {
             {loading ? null : openState.phase === 'reading-cache' && !hasVisibleContent ? (
               <div className="center-hint" aria-hidden="true" />
             ) : openState.phase === 'waiting' && rows.length === 0 && !hasVisibleContent && !optimisticDraft ? (
-              <div className="center-hint" role="status" aria-live="polite">
-                <LoaderCircleIcon size={14} className="focus-spinner" />
-                <span>{t`加载会话…`}</span>
-              </div>
+              <Notice tone="neutral" loading className="center-hint">
+                {t`加载会话…`}
+              </Notice>
             ) : openState.phase === 'missing' && !hasVisibleContent ? (
-              <div className="center-hint is-error" role="alert">
-                <span>{t`会话不存在或已被删除`}</span>
-                {openState.retryable && (
-                  <button className="btn-ghost small" onClick={retryOpen}>
-                    {t`重试`}
-                  </button>
-                )}
-                <button className="btn-ghost small" onClick={() => setActiveSessionId(null)}>
-                  {t`返回`}
-                </button>
-              </div>
+              <Notice
+                tone="danger"
+                className="center-hint is-error"
+                actions={[
+                  ...(openState.retryable ? [{ label: t`重试`, onClick: retryOpen }] : []),
+                  { label: t`返回`, onClick: () => setActiveSessionId(null) },
+                ]}
+              >
+                {t`会话不存在或已被删除`}
+              </Notice>
             ) : openState.phase === 'failed' && !hasVisibleContent ? (
-              <div className="center-hint is-error" role="alert">
-                <span>{t`会话加载失败`}</span>
-                {openState.retryable && (
-                  <button className="btn-ghost small" onClick={retryOpen}>
-                    {t`重试`}
-                  </button>
-                )}
-              </div>
+              <Notice
+                tone="danger"
+                className="center-hint is-error"
+                actions={openState.retryable ? [{ label: t`重试`, onClick: retryOpen }] : undefined}
+              >
+                {t`会话加载失败`}
+              </Notice>
             ) : openState.phase === 'offline' && !hasVisibleContent ? (
-              <div className="center-hint is-error" role="alert">
-                <span>{t`当前离线，无法加载会话`}</span>
-                <button className="btn-ghost small" onClick={retryOpen}>
-                  {t`重试`}
-                </button>
-              </div>
+              <Notice tone="danger" className="center-hint is-error" actions={[{ label: t`重试`, onClick: retryOpen }]}>
+                {t`当前离线，无法加载会话`}
+              </Notice>
             ) : rows.length === 0 && !activeSessionId && !optimisticDraft ? (
               <NewChatView
                 projects={projects}
@@ -12320,16 +12429,16 @@ export default function App() {
                     const row = item.row;
                     if (row.kind === 'historyNotice') {
                       return (
-                        <div className="notice notice-info" key={row.key} data-transcript-row={row.key}>
-                          <span>{transcriptNoticeText(row.key)}</span>
-                        </div>
+                        <Notice key={row.key} tone="neutral" live={false} data-transcript-row={row.key}>
+                          {transcriptNoticeText(row.key)}
+                        </Notice>
                       );
                     }
                     if (row.kind === 'interruptNotice') {
                       return (
-                        <div className="notice notice-warning" key={row.key} data-transcript-row={row.key}>
-                          <span>{transcriptNoticeText(row.key)}</span>
-                        </div>
+                        <Notice key={row.key} tone="warning" live={false} data-transcript-row={row.key}>
+                          {transcriptNoticeText(row.key)}
+                        </Notice>
                       );
                     }
                     if (row.kind === 'running') {
@@ -12462,83 +12571,79 @@ export default function App() {
             )}
           </ScrollArea>
 
-          {showOpenStatus && (
-            <div
-              className="transcript-status"
-              role="status"
-              aria-live="polite"
-              data-open-status={openState.degraded?.kind ?? openState.phase}
-            >
-              <span>{openStatusText}</span>
-              <button type="button" className="btn-ghost small" onClick={retryOpen}>
-                {t`重试`}
-              </button>
-            </div>
-          )}
+          {/* Overlays above the transcript without taking layout space. All
+          transient rows share one stack so they never need absolute offsets. */}
+          <div className="transcript-notices" ref={setTopNoticesNode}>
+            <ConnectionStatusBar status={socket.status} onRetry={socket.reconnect} />
+            {showOpenStatus && (
+              <Notice
+                className="transcript-status"
+                tone="warning"
+                data-open-status={openState.degraded?.kind ?? openState.phase}
+                actions={[{ label: t`重试`, onClick: retryOpen }]}
+              >
+                {openStatusText}
+              </Notice>
+            )}
 
-          {restorePrompt && restorePrompt.sessionId === activeSessionId && (
-            <div
-              className="transcript-status"
-              role="status"
-              aria-live="polite"
-              data-restore-status={restorePrompt.reason}
-            >
-              <span>{restorePrompt.reason === 'budget' ? t`更早的消息尚未加载完` : t`更早的消息加载失败`}</span>
-              <button type="button" className="btn-ghost small" onClick={retryRestore}>
-                {t`继续加载`}
-              </button>
-            </div>
-          )}
+            {restorePrompt && restorePrompt.sessionId === activeSessionId && (
+              <Notice
+                className="transcript-status"
+                tone="warning"
+                data-restore-status={restorePrompt.reason}
+                actions={[{ label: t`继续加载`, onClick: retryRestore }]}
+              >
+                {restorePrompt.reason === 'budget' ? t`更早的消息尚未加载完` : t`更早的消息加载失败`}
+              </Notice>
+            )}
 
-          {outlineShowError && activeSessionId && (
-            <div className="transcript-status" role="status" aria-live="polite" data-outline-status="error">
-              <span>{t`消息导航加载失败`}</span>
-              <button type="button" className="btn-ghost small" onClick={() => void refreshOutline(activeSessionId)}>
-                {t`重试`}
-              </button>
-            </div>
-          )}
+            {outlineShowError && activeSessionId && (
+              <Notice
+                className="transcript-status"
+                tone="warning"
+                data-outline-status="error"
+                actions={[{ label: t`重试`, onClick: () => void refreshOutline(activeSessionId) }]}
+              >
+                {t`消息导航加载失败`}
+              </Notice>
+            )}
 
-          {jumpNotice && jumpNotice.sessionId === activeSessionId && (
-            <div className="transcript-status" role="status" aria-live="polite" data-jump-status={jumpNotice.reason}>
-              {jumpNotice.reason === 'budget' ? (
-                <>
-                  <span>{t`该消息尚未加载`}</span>
-                  <button type="button" className="btn-ghost small" onClick={retryOutlineJump}>
-                    {t`继续加载到该消息`}
-                  </button>
-                </>
-              ) : jumpNotice.reason === 'failed' ? (
-                <>
-                  <span>{t`无法跳转到该消息`}</span>
-                  <button type="button" className="btn-ghost small" onClick={retryOutlineJump}>
-                    {t`重试`}
-                  </button>
-                </>
-              ) : (
-                <span>{t`该消息已不存在`}</span>
-              )}
-            </div>
-          )}
+            {jumpNotice && jumpNotice.sessionId === activeSessionId && (
+              <Notice
+                className="transcript-status"
+                tone={jumpNotice.reason === 'exhausted' ? 'neutral' : 'warning'}
+                data-jump-status={jumpNotice.reason}
+                actions={
+                  jumpNotice.reason === 'budget'
+                    ? [{ label: t`继续加载到该消息`, onClick: retryOutlineJump }]
+                    : jumpNotice.reason === 'failed'
+                      ? [{ label: t`重试`, onClick: retryOutlineJump }]
+                      : undefined
+                }
+              >
+                {jumpNotice.reason === 'budget'
+                  ? t`该消息尚未加载`
+                  : jumpNotice.reason === 'failed'
+                    ? t`无法跳转到该消息`
+                    : t`该消息已不存在`}
+              </Notice>
+            )}
 
-          {/* Top history feedback overlays the pane without taking layout
-          space: loading is a quiet status, a failure is the manual retry
-          button, and reaching the start is a subtle end marker. */}
-          {showOlderLoading ? (
-            <div className="older-entry" role="status" aria-live="polite" data-older-state="loading">
-              <span className="older-status">{t`正在加载更早消息…`}</span>
-            </div>
-          ) : showOlderEntry ? (
-            <div className="older-entry" data-older-state="failure">
-              <button type="button" className="btn-ghost small" aria-label={t`加载失败，重试`} onClick={retryOlder}>
-                {t`加载失败，重试`}
-              </button>
-            </div>
-          ) : showOlderStart ? (
-            <div className="older-entry" role="status" data-older-state="start">
-              <span className="older-status">{t`已到最早消息`}</span>
-            </div>
-          ) : null}
+            {showOlderLoading ? (
+              <Notice tone="neutral" loading className="older-entry" data-older-state="loading">
+                {t`正在加载更早消息…`}
+              </Notice>
+            ) : showOlderEntry ? (
+              <Notice
+                tone="warning"
+                className="older-entry"
+                data-older-state="failure"
+                actions={[{ label: t`重试`, onClick: retryOlder }]}
+              >
+                {t`更早的消息加载失败`}
+              </Notice>
+            ) : null}
+          </div>
 
           {findOpen && activeSessionId && (
             <FindBar
@@ -12633,18 +12738,6 @@ export default function App() {
             )}
 
             <div className={`composer${draftMode ? ' composer-draft' : ''}`}>
-              {unconfirmedDraft && (
-                <DraftUnconfirmedBar
-                  state={unconfirmedDraft}
-                  checking={draftRechecking}
-                  candidates={unconfirmedCandidates}
-                  showCandidates={isMobile}
-                  onRecheck={recheckDraftRun}
-                  onRestore={restoreUnconfirmedDraft}
-                  onOpenCandidate={(session) => selectSession(session, 'candidate')}
-                />
-              )}
-              <ConnectionStatusBar status={socket.status} onRetry={socket.reconnect} hasKnownRun={hasKnownRun} />
               {goal?.active && canGoal && (
                 <GoalBar
                   goal={goal}
@@ -12668,6 +12761,17 @@ export default function App() {
                 />
               )}
               {controlled && <QueueReadOnlyStrip queue={queue} />}
+              {unconfirmedDraft && (
+                <DraftUnconfirmedBar
+                  state={unconfirmedDraft}
+                  checking={draftRechecking}
+                  candidates={unconfirmedCandidates}
+                  showCandidates={isMobile}
+                  onRecheck={recheckDraftRun}
+                  onRestore={restoreUnconfirmedDraft}
+                  onOpenCandidate={(session) => selectSession(session, 'candidate')}
+                />
+              )}
               {sessionControl ? (
                 <SessionHoldDock
                   control={sessionControl}

@@ -3,10 +3,12 @@ import type { BillingMode, CostProjectSummary, ProjectInfo, SessionSummary } fro
 import { PlanUsageCard } from './PlanUsageCard';
 import { CostsSkeleton } from './CostsSkeleton';
 import { Button } from '../ui/Button';
+import { Notice } from '../ui/Notice';
 import { DateRangePicker } from '../ui/DateRangePicker';
 import { ScrollArea } from '../ui/ScrollArea';
 import { Select } from '../ui/Select';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
+import type { ToastNotify } from '../ui/Toast';
 import { useServerClock } from '../../state/serverClock';
 import { useClientStores } from '../../state/clientStoreContext';
 import { useLocale } from '../../i18n/LocaleProvider';
@@ -50,7 +52,7 @@ interface Props {
   /** Bumped by the app when a transcript changed; no polling. */
   revision: number;
   onOpenSession: (session: SessionSummary) => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   /** Opens the merge dialog for a cost row's real project path. */
   onMergeProject?: (source: CostProjectSummary) => void;
   /**
@@ -135,7 +137,7 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
   const openSession = (id: string) => {
     const session = sessionStore.getStructureSnapshot().find((item) => item.id === id);
     if (session) onOpenSession(session);
-    else onToast(t`这个会话不在当前列表中，可能已归档或已删除`);
+    else onToast(t`这个会话不在当前列表中，可能已归档或已删除`, { tone: 'error' });
   };
 
   const busy = loading || refreshing || planLoading || planRefreshing;
@@ -366,22 +368,36 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
           <PlanUsageCard plan={plan} refreshing={planRefreshing} onRetry={() => void loadPlan({ force: true })} />
 
           {error && (
-            <div className="costs-error" role="alert">
-              <strong>{t`加载失败`}</strong>
-              <span>{error}</span>
-              <Button size="sm" disabled={refreshing || retryAfterMs > 0} onClick={() => void load({ force: true })}>
-                {t`重试`}
-              </Button>
-            </div>
+            <Notice
+              tone="danger"
+              className="costs-error"
+              detail={error}
+              actions={[
+                {
+                  label: t`重试`,
+                  disabled: refreshing || retryAfterMs > 0,
+                  onClick: () => void load({ force: true }),
+                },
+              ]}
+            >
+              {t`加载失败`}
+            </Notice>
           )}
 
           {!error && stale && (
-            <div className="costs-plan-stale" role="status">
-              <span>{t`费用摘要更新失败，显示的是上次结果`}</span>
-              <Button size="sm" disabled={refreshing || retryAfterMs > 0} onClick={() => void load({ force: true })}>
-                {t`重试`}
-              </Button>
-            </div>
+            <Notice
+              tone="warning"
+              className="costs-plan-stale"
+              actions={[
+                {
+                  label: t`重试`,
+                  disabled: refreshing || retryAfterMs > 0,
+                  onClick: () => void load({ force: true }),
+                },
+              ]}
+            >
+              {t`费用摘要更新失败，显示的是上次结果`}
+            </Notice>
           )}
 
           {loading && !summary ? (

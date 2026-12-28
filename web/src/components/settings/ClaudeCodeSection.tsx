@@ -7,6 +7,7 @@ import { useServerClock } from '../../state/serverClock';
 import { CheckIcon, ChevronDown, FolderIcon, GlobeIcon, InfoIcon, RefreshIcon, WarningIcon, XIcon } from '../Icons';
 import { Dialog } from '../ui/Dialog';
 import { Input } from '../ui/Input';
+import { Notice } from '../ui/Notice';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { Select } from '../ui/Select';
 import { Switch } from '../ui/Switch';
@@ -1047,10 +1048,9 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
               }}
             />
             {rawError ? (
-              <p className="cs-raw-error" role="alert">
-                <WarningIcon size={13} />
+              <Notice tone="danger" className="cs-raw-error">
                 {rawError}
-              </p>
+              </Notice>
             ) : (
               <p className="cs-raw-hint">{t`Claude Code 只接受标准 JSON；注释和尾逗号会让它丢弃整个文件。`}</p>
             )}
@@ -1136,7 +1136,7 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
       <Toast
         message={toast}
         tone={toastIsError ? 'error' : 'info'}
-        icon={toastIsError ? <WarningIcon size={13} /> : <CheckIcon size={13} />}
+        icon={toastIsError ? <WarningIcon size={14} /> : <CheckIcon size={14} />}
         placement="inline"
         duration={2600}
         className="cs-toast"

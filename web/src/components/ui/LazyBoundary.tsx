@@ -1,7 +1,7 @@
 import { Component, Suspense } from 'react';
 import type { ErrorInfo, ReactNode } from 'react';
 import { t } from '@lingui/core/macro';
-import { Button } from './Button';
+import { Notice } from './Notice';
 
 interface Props {
   /** Shown while the chunk is in flight; usually the view's own skeleton. */
@@ -35,12 +35,13 @@ export class LazyBoundary extends Component<Props, State> {
   render(): ReactNode {
     if (this.state.failed) {
       return (
-        <div className="center-hint is-error" role="alert">
-          <span>{t`加载失败`}</span>
-          <Button size="sm" onClick={() => window.location.reload()}>
-            {t`刷新页面`}
-          </Button>
-        </div>
+        <Notice
+          tone="danger"
+          className="center-hint is-error"
+          actions={[{ label: t`刷新页面`, onClick: () => window.location.reload() }]}
+        >
+          {t`加载失败`}
+        </Notice>
       );
     }
     return <Suspense fallback={this.props.fallback}>{this.props.children}</Suspense>;

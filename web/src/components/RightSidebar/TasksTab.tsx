@@ -13,6 +13,7 @@ import { Tip } from '../ui/Tooltip';
 import { ProcessRow } from '../process/ProcessRow';
 import { ProcessIcon } from '../process/ProcessIcon';
 import { TaskOutput } from '../process/TaskOutput';
+import type { ToastNotify } from '../ui/Toast';
 import { t } from '@lingui/core/macro';
 
 /**
@@ -65,7 +66,7 @@ export function TasksTab({
   onStopTask: (taskId: string) => void;
   onPreviewImage?: (sources: string[], index: number, name?: string) => void;
   onPreviewFile?: (path: string) => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }) {
   /** A subagent's own conversation; commands expand inside the list instead. */
   const [selected, setSelected] = useState<string | null>(null);
@@ -195,7 +196,7 @@ export function TasksTab({
     }
     if (!loading && (tasks.length > 0 || agents.length > 0)) {
       appliedFocus.current = focusNonce;
-      onToast(t`没有找到这个任务`);
+      onToast(t`没有找到这个任务`, { tone: 'error' });
     }
   }, [focusTaskId, focusAgentId, focusNonce, items, loading, tasks.length, agents.length, onToast]);
 
@@ -315,7 +316,7 @@ function ProcessListRow({
   runId: string | null;
   onActivate: (item: ProcessItem) => void;
   onStopTask: (taskId: string) => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }) {
   // A task started by another app is read-only here: Hermit has no handle on
   // that process, only the transcript's record. A settled task has nothing
@@ -400,7 +401,7 @@ function ProcessDetail({
   onStopTask: (taskId: string) => void;
   onPreviewImage?: (sources: string[], index: number, name?: string) => void;
   onPreviewFile?: (path: string) => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }) {
   const agent = item.agent;
   const task = item.task;
@@ -466,7 +467,7 @@ function AgentTranscript({
   showInternalEvents: boolean;
   onPreviewFile?: (path: string) => void;
   onPreviewImage?: (sources: string[], index: number, name?: string) => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }) {
   const [detail, setDetail] = useState<SubagentDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -491,7 +492,9 @@ function AgentTranscript({
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
-        if (!cancelled) onToast(error instanceof Error ? error.message : t`加载子代理详情失败`);
+        if (!cancelled) {
+          onToast(error instanceof Error ? error.message : t`加载子代理详情失败`, { tone: 'error' });
+        }
       })
       .finally(() => {
         if (!cancelled) setDetailLoading(false);
@@ -574,7 +577,7 @@ function TaskInline({
   sessionId: string;
   task: BackgroundTaskInfo;
   version: number;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }) {
   return (
     <div className="process-expanded">

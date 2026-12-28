@@ -1,23 +1,22 @@
 import { useEffect, useState } from 'react';
 import { t } from '@lingui/core/macro';
 import type { ConnectionStatus } from '../connectionController';
-import { Button } from './ui/Button';
+import { Notice } from './ui/Notice';
 
 interface Props {
   status: ConnectionStatus;
   onRetry: () => void;
-  /** The window still shows a run it last saw active; its state may be stale. */
-  hasKnownRun: boolean;
 }
 
 /** How long an initial `connecting` may take before it deserves a row. */
 const CONNECTING_SHOW_DELAY_MS = 1500;
 
 /**
- * One restrained inline row above the composer: only shown when the reader
- * needs to know why sending is paused or that what they see may be stale.
+ * One restrained inline notice above the composer: only shown when the reader
+ * needs to know why sending is paused. The browser being offline explains
+ * itself and recovers on its own; a reconnect that has begun offers retry.
  */
-export function ConnectionStatusBar({ status, onRetry, hasKnownRun }: Props) {
+export function ConnectionStatusBar({ status, onRetry }: Props) {
   const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine));
   const [showConnecting, setShowConnecting] = useState(false);
 
@@ -47,24 +46,23 @@ export function ConnectionStatusBar({ status, onRetry, hasKnownRun }: Props) {
   if (status === 'recovering' && online) return null;
   if (status === 'connecting' && !showConnecting) return null;
 
-  const networkDown = !online;
-  const message = networkDown
-    ? t`网络不可用，恢复后会自动重连`
-    : status === 'reconnecting'
-      ? t`连接已断开，正在重连…`
-      : t`正在连接…`;
-  const staleHint = hasKnownRun && !networkDown && status === 'reconnecting';
-
+  if (!online) {
+    return (
+      <Notice tone="neutral" className="connection-status">
+        {t`网络已断开，恢复后自动重连`}
+      </Notice>
+    );
+  }
+  if (status === 'reconnecting') {
+    return (
+      <Notice tone="warning" className="connection-status" actions={[{ label: t`重试`, onClick: onRetry }]}>
+        {t`连接已断开，正在重连…`}
+      </Notice>
+    );
+  }
   return (
-    <div className="connection-status" role="status" aria-live="polite">
-      <span className="connection-status-dot" aria-hidden="true" />
-      <span className="connection-status-text">
-        {message}
-        {staleHint && <span className="connection-status-hint">{t`运行状态可能不是最新，重连后会自动更新`}</span>}
-      </span>
-      <Button variant="ghost" size="sm" className="connection-status-retry" onClick={onRetry}>
-        {t`重试`}
-      </Button>
-    </div>
+    <Notice tone="neutral" loading className="connection-status">
+      {t`正在连接…`}
+    </Notice>
   );
 }

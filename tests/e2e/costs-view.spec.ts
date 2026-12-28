@@ -822,7 +822,7 @@ test.describe('phone', () => {
       await expect(stale).toBeVisible();
       await expect(page.locator('.mobile-costs-status')).toHaveCount(0);
 
-      await stale.locator('.mobile-costs-retry').click();
+      await stale.getByRole('button', { name: '重试' }).click();
       await expect.poll(() => route.count()).toBe(stopped + 1);
       expect(route.requests.at(-1)!.searchParams.get('force')).toBe('1');
       await expect(stale).toHaveCount(0);

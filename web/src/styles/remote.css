@@ -525,9 +525,7 @@
 }
 
 .remote-phone-error {
-  margin: 12px 0 0;
-  color: var(--danger);
-  font-size: var(--text-sm);
+  margin-top: 12px;
 }
 
 /* ------------------------------ pairing --------------------------------- */

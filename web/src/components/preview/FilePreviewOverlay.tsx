@@ -10,6 +10,7 @@ import { CodeBlock } from '../ui/CodeBlock';
 import { CopyIcon, ExternalIcon, FileSearchIcon, XIcon } from '../Icons';
 import { Markdown } from '../Markdown';
 import { Tip } from '../ui/Tooltip';
+import type { ToastNotify } from '../ui/Toast';
 import { t } from '@lingui/core/macro';
 
 export interface FileTarget {
@@ -24,7 +25,7 @@ interface Props {
   onClose: () => void;
   onOpenImage?: (url: string, name: string) => void;
   onOpenInRightBar?: (path: string) => void;
-  onToast?: (message: string) => void;
+  onToast?: ToastNotify;
 }
 
 function errorMessage(error: unknown): string {
@@ -131,7 +132,7 @@ export function FilePreviewOverlay({ target, onClose, onOpenImage, onOpenInRight
 
   const copyPath = async () => {
     const ok = await copyTextToClipboard(target.path);
-    onToast?.(ok ? t`路径已复制` : t`复制失败`);
+    onToast?.(ok ? t`路径已复制` : t`复制失败`, ok ? undefined : { tone: 'error' });
   };
 
   return createPortal(

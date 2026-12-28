@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { AgentBackend, SkillContent } from '@hermit/protocol';
 import { api } from '../../api';
 import { ScrollArea } from '../ui/ScrollArea';
+import { Notice } from '../ui/Notice';
 import { Markdown } from '../Markdown';
 import { t } from '@lingui/core/macro';
 import { errorMessage, stripFrontmatter } from './shared';
@@ -49,9 +50,7 @@ export function SkillContentPreview({ content, error, loading }: ReturnType<type
           {t`正在加载 SKILL.md…`}
         </div>
       ) : error ? (
-        <div className="costs-error" role="alert">
-          <span>{error}</span>
-        </div>
+        <Notice tone="danger">{error}</Notice>
       ) : content ? (
         <Markdown text={stripFrontmatter(content.content)} />
       ) : null}

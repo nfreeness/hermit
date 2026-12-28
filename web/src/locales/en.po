@@ -1282,8 +1282,8 @@ msgid "上一张"
 msgstr "Previous image"
 
 #: src/components/DraftUnconfirmedBar.tsx
-msgid "上一条消息尚未确认进入哪个会话"
-msgstr "The last message isn't confirmed as belonging to a session yet"
+msgid "上一条消息未确认，内容已保留"
+msgstr "Last message unconfirmed; content kept"
 
 #: src/components/FsPicker.tsx
 #: src/components/RightSidebar/FilesTab.tsx
@@ -2540,7 +2540,7 @@ msgstr "Hides session row icons."
 msgid "关闭小结"
 msgstr "Dismiss summary"
 
-#: src/components/ui/Toast.tsx
+#: src/components/ui/Notice.tsx
 msgid "关闭提示"
 msgstr "Dismiss"
 
@@ -2608,10 +2608,6 @@ msgstr "Other devices can open it"
 #: src/components/remote/connection-state.ts
 msgid "其他设备暂时无法访问"
 msgstr "Other devices can't reach it right now"
-
-#: src/components/DraftUnconfirmedBar.tsx
-msgid "内容仍保留在草稿中。可以重新检查，或把内容放回输入框。"
-msgstr "The content stays in the draft. Recheck, or put it back in the composer."
 
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "内容过大，只显示前 1 MB"
@@ -2990,10 +2986,6 @@ msgstr "Loading verb"
 #: src/utils/markdown-images.ts
 msgid "加载失败"
 msgstr "Load failed"
-
-#: src/App.tsx
-msgid "加载失败，重试"
-msgstr "Retry loading earlier messages"
 
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "加载子代理…"
@@ -4468,10 +4460,6 @@ msgstr "Forked session created"
 msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
 msgstr "Created a forked session, but its prompt binding was not written; the new session may keep the original session's prompt."
 
-#: src/App.tsx
-msgid "已到最早消息"
-msgstr "Start of conversation reached"
-
 #: src/utils/processActivity.ts
 msgid "已协调子代理"
 msgstr "Coordinated subagents"
@@ -4958,10 +4946,6 @@ msgstr "This environment cannot copy images. Save it instead."
 #: src/components/message/blocks.tsx
 msgid "当前视图无法填入输入框"
 msgstr "Can't fill the input in the current view"
-
-#: src/App.tsx
-msgid "当前离线，已显示的内容仍可阅读"
-msgstr "You're offline. The displayed content is still readable."
 
 #: src/App.tsx
 msgid "当前离线，无法加载会话"
@@ -8601,13 +8585,13 @@ msgstr "Missing plugin ID"
 msgid "缺少项目"
 msgstr "Project is required"
 
-#: src/components/ConnectionStatusBar.tsx
-msgid "网络不可用，恢复后会自动重连"
-msgstr "Network unavailable. Reconnecting when it returns."
-
 #: src/components/settings/claude-code/schema.ts
 msgid "网络与登录"
 msgstr "Network and login"
+
+#: src/components/ConnectionStatusBar.tsx
+msgid "网络已断开，恢复后自动重连"
+msgstr "Network offline; reconnects automatically when it returns"
 
 #: src/components/remote/NetworkPanel.tsx
 msgid "网络详情"
@@ -9287,10 +9271,6 @@ msgstr "Runtime"
 #: src/components/extensions/ExtensionsView.tsx
 msgid "运行时：{0}"
 msgstr "Runtime: {0}"
-
-#: src/components/ConnectionStatusBar.tsx
-msgid "运行状态可能不是最新，重连后会自动更新"
-msgstr "Run status may be out of date; it refreshes after reconnecting."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "运行该命令输出 Proxy-Authorization 头的值"

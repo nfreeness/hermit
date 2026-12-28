@@ -24,6 +24,7 @@ import type {
   SkillOverride,
 } from '@hermit/protocol';
 import { Button } from '../ui/Button';
+import type { ToastNotify } from '../ui/Toast';
 import { Input } from '../ui/Input';
 import { PuzzleIcon, SearchIcon, XIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
@@ -152,7 +153,7 @@ export interface ModulePageProps {
   /** Replace or remove one MCP server the user's own config defines. */
   onWriteMcp: (name: string, config: McpServerConfig) => Promise<boolean>;
   onRemoveMcp: (name: string) => Promise<boolean>;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }
 
 /** The groups a module declares; one group when the provider omitted them. */

@@ -4,6 +4,7 @@ import { api } from '../../api';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
+import { Notice } from '../ui/Notice';
 import { Input } from '../ui/Input';
 import { ScrollArea } from '../ui/ScrollArea';
 import { Switch } from '../ui/Switch';
@@ -190,12 +191,13 @@ export function CodexMcpDialog({ backend, server, pending, onSave, onRemove, onC
             {t`正在读取 MCP 配置…`}
           </div>
         ) : error && !config ? (
-          <div className="costs-error" role="alert">
-            <span>{error}</span>
-            <Button size="sm" onClick={() => setAttempt((value) => value + 1)}>
-              {t`重试`}
-            </Button>
-          </div>
+          <Notice
+            tone="danger"
+            detail={error}
+            actions={[{ label: t`重试`, onClick: () => setAttempt((value) => value + 1) }]}
+          >
+            {t`加载失败`}
+          </Notice>
         ) : config ? (
           <ScrollArea className="ext-mcp-form-scroll" scroll="auto">
             <div className="ext-mcp-form">
@@ -269,11 +271,7 @@ export function CodexMcpDialog({ backend, server, pending, onSave, onRemove, onC
               {[...env, ...headers].some((entry) => entry.redacted) && (
                 <p className="ext-mcp-hint">{t`显示为 [redacted] 的值保持原样；删除该行才会移除它。`}</p>
               )}
-              {error && (
-                <p className="ext-mcp-hint cs-error" role="alert">
-                  {error}
-                </p>
-              )}
+              {error && <Notice tone="danger">{error}</Notice>}
             </div>
           </ScrollArea>
         ) : null}

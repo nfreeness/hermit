@@ -323,12 +323,29 @@ CSS 约定：
   只在发送清空、切会话或组件卸载时立即清理；图片 chip 的新增进场动画由
   `composer.css` 的 `.image-chip.is-entering` 负责，reduced-motion 下关闭。
 
-提示（Toast）现状：
+状态提示（Notice）与 Toast 现状：
 
-- `components/ui/Toast.tsx` 负责语义与计时：`tone="info"` → `role="status"`,
+- `components/ui/Notice.tsx` 是常驻状态提示的唯一表面：会话内联错误、输入框上方未确认
+  草稿、聊天区顶部叠层里的连接与会话状态、浮层 Toast 共用 `.hm-notice`。
+- 聊天区顶部提示叠层（`.transcript-notices`）居中于聊天区，按顺序纵向排列连接状态与会话
+  状态；叠层把聊天区中心线和自身底边写到 `--top-notices-center` / `--top-notices-bottom`，
+  浮层 Toast 用同一中心线并据此下移，既不左右错开也不与顶部提示重叠。测量排除祖先
+  过渡/动画中的 `transform` 位移，并在动画结束后重测，手机页面滑入期间也按落定布局定位。
+- 视觉契约 `.hm-notice`：无边框、浅色填充（`--surface-chip`），浮层用
+  `--surface-elevated` + `--shadow-popover`；固定 38px 最小高度与 `--radius-surface`
+  圆角，加不加按钮形状一致；图标只读中性色，语义由图标形状、文案与
+  `role`/`aria-live` 表达；操作用 `Button variant="quiet" size="sm"`（24px 无边框浅底）。
+  历史 transcript 提示（`historyNotice`/`interruptNotice` 与消息行里的 notice）用
+  `live={false}`，避免虚拟滚动重新挂载时作为 live region 重复播报旧提示。
+- 关闭按钮（X）只在「用户可以真正关掉」时有意义：常驻状态提示不给自己加 X（由状态
+  变化、重试或操作解决）；Toast 只在错误或带操作（撤销、刷新，含归档提示里的行内操作）
+  时显示 X，自动消失的普通成功/信息提示不显示。
+- `components/ui/Toast.tsx` 负责语义与计时：`tone="info"` → `role="status"`，
   `tone="error"` → `role="alert"`；到点自动消失，调用方只保留 message 状态。
-- 视觉契约 `.hm-toast` + `.tone-info` / `.tone-error`；`is-floating` 是应用底部胶囊，
-  设置页用 `.cs-toast` 保留内容区内的 sticky 位置。
+  Toast 表面复用 `Notice`，`.hm-toast` 只负责浮层定位与进出场动画；设置页用
+  `.cs-toast` 保留内容区内的 sticky 位置。
+- 提示不是越多越好：只给需要用户操作或解释阻塞的状态；瞬时结果走 Toast，
+  进度在延迟后短暂出现；不提示「已到最早」之类的正常边界。
 
 **浮层选择**（按需要用户做什么决定）：
 

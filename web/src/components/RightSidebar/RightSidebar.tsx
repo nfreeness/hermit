@@ -22,6 +22,7 @@ import type {
   TurnInfo,
 } from '@hermit/protocol';
 import type { ResolvedTheme } from '../../theme/appearance';
+import type { ToastNotify } from '../ui/Toast';
 import { supportsFeature } from '../../utils/backend';
 import {
   EllipsisIcon,
@@ -516,7 +517,7 @@ interface RightSidebarProps {
   onOpenBottomTerminal?: () => void;
   onToggleMaximize: () => void;
   onClose: () => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }
 
 export function RightSidebar({

@@ -509,6 +509,8 @@ test('a rejected send restores its text through the existing path and clears the
     message: '服务端拒绝',
   });
   await expect(page.locator('.hm-toast')).toContainText('服务端拒绝');
+  await expect(page.locator('.hm-toast')).toHaveClass(/is-error/);
+  await expect(page.locator('.hm-toast .hm-notice-close')).toBeVisible();
   await expect(page.locator('.composer-input')).toContainText(text);
 
   await mock.close();
@@ -715,10 +717,11 @@ test('offline keeps the composer editable, shows the reconnect row, and gates se
   await mock.close();
   const status = page.locator('.connection-status');
   await expect(status).toBeVisible();
-  await expect(status).toContainText('网络不可用，恢复后会自动重连');
+  await expect(page.locator('.transcript-notices .connection-status')).toBeVisible();
+  await expect(status).toContainText('网络已断开，恢复后自动重连');
   await expect(status).toHaveAttribute('role', 'status');
   await expect(status).toHaveAttribute('aria-live', 'polite');
-  await expect(status.locator('.connection-status-retry')).toBeVisible();
+  await expect(status.locator('button')).toHaveCount(0);
 
   const input = page.locator('.composer-input');
   const text = '离线保留的草稿';
@@ -728,10 +731,20 @@ test('offline keeps the composer editable, shows the reconnect row, and gates se
   await expect(send).toBeEnabled();
   const before = runCount(mock);
   await send.click();
-  await expect(page.locator('.hm-toast')).toContainText('连接已断开，正在重连，输入已保留');
+  const toast = page.locator('.hm-toast.is-floating');
+  await expect(toast).toContainText('连接已断开，正在重连，输入已保留');
+  await expect(toast.locator('.hm-notice-close')).toHaveCount(0);
+  await expect
+    .poll(async () => {
+      const [statusBox, toastBox] = await Promise.all([status.boundingBox(), toast.boundingBox()]);
+      if (!statusBox || !toastBox) return false;
+      const centerDelta = Math.abs(statusBox.x + statusBox.width / 2 - (toastBox.x + toastBox.width / 2));
+      return toastBox.y >= statusBox.y + statusBox.height && centerDelta <= 2;
+    })
+    .toBe(true);
   await expect(input).toHaveText(text);
   expect(runCount(mock)).toBe(before);
-  await expect(status.locator('.connection-status-retry')).toBeVisible();
+  await expect(status.locator('button')).toHaveCount(0);
 });
 
 test('a send during the brief recovery window keeps the input without claiming a disconnect', async ({ page }) => {
@@ -2002,5 +2015,72 @@ test.describe('mobile draft', () => {
       activity: { kind: 'reply', text: '最终结果' },
     });
     await expect(preview).toHaveText('回复：最终结果');
+  });
+});
+
+test.describe('mobile top notice stack', () => {
+  test.use({
+    viewport: { width: 390, height: 844 },
+    hasTouch: true,
+    isMobile: true,
+    reducedMotion: 'no-preference',
+  });
+
+  test('top notices and a toast keep the chat center and stack across the page slide', async ({ page }) => {
+    const mock = await installSocket(page);
+    await page.goto(`/${TOKEN_QUERY}`);
+    await expect(page.locator('.mobile-sessions-page')).toBeVisible();
+    const group = page.locator('.mobile-sessions-page .project-group:has(.project-count)').first();
+    await expect(group).toBeVisible();
+    const toggle = group.locator('.project-toggle');
+    if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+    const row = group.locator('.project-sessions .session-row').first();
+    await expect(row).toBeVisible();
+    if (!(await row.getAttribute('data-session-id'))) throw new Error('mobile session row has no id');
+
+    // Warm the session detail cache so the second push mounts the chat page immediately.
+    await row.click();
+    await expect(page.locator('.mobile-chat-page .composer-input')).toBeVisible();
+    await page.getByRole('button', { name: '返回会话' }).click();
+    await expect(page.locator('.mobile-chat-page')).toHaveCount(0);
+
+    mock.setOffline(true);
+    await markBrowserOffline(page);
+    await mock.close();
+    await page.waitForTimeout(80);
+    await row.click();
+    const status = page.locator('.transcript-notices .connection-status');
+    await expect(status).toBeVisible();
+    await expect
+      .poll(async () =>
+        page.evaluate(() => {
+          const root = getComputedStyle(document.documentElement);
+          const center = parseFloat(root.getPropertyValue('--top-notices-center'));
+          const bottom = parseFloat(root.getPropertyValue('--top-notices-bottom'));
+          const chat = document.querySelector('.chat-pane-inner')?.getBoundingClientRect();
+          const notice = document.querySelector('.transcript-notices .connection-status')?.getBoundingClientRect();
+          if (!chat || !notice) return false;
+          const chatCenter = chat.left + chat.width / 2;
+          return Math.abs(center - chatCenter) <= 1 && bottom >= notice.bottom - 1;
+        }),
+      )
+      .toBe(true);
+
+    const input = page.locator('.composer-input');
+    await input.click();
+    await input.fill('手机叠层避让');
+    const send = page.locator('.composer-right .send-btn:not(.stop)');
+    await expect(send).toBeEnabled();
+    await send.click();
+    const toast = page.locator('.hm-toast.is-floating');
+    await expect(toast).toContainText('连接已断开，正在重连，输入已保留');
+    await expect
+      .poll(async () => {
+        const [statusBox, toastBox] = await Promise.all([status.boundingBox(), toast.boundingBox()]);
+        if (!statusBox || !toastBox) return false;
+        const centerDelta = Math.abs(statusBox.x + statusBox.width / 2 - (toastBox.x + toastBox.width / 2));
+        return toastBox.y >= statusBox.y + statusBox.height && centerDelta <= 2;
+      })
+      .toBe(true);
   });
 });

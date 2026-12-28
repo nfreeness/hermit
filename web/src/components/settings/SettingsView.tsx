@@ -26,6 +26,7 @@ import {
   SquareActivityIcon,
 } from '../Icons';
 import { hasAvailableBackend } from '../../utils/backend-tabs';
+import type { ToastNotify } from '../ui/Toast';
 import { MobileDetailHeader, MobileRootHeader } from '../mobile/MobileShell';
 import { HarnessLogo } from '../HarnessLogo';
 import { AboutSection } from './AboutSection';
@@ -97,7 +98,7 @@ interface Props {
   defaultSystemPromptIds: Partial<Record<AgentBackend, string>>;
   onDefaultSystemPromptChange: (backend: AgentBackend, id: string) => void;
   onRefreshSystemPrompts: () => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   projects: ProjectInfo[];
   projectMerges: ProjectMerge[];
   onUnmergeProject: (from: string) => void;

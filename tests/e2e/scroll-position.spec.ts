@@ -961,9 +961,9 @@ test('a single jump to the top without a wheel loads history to the first marker
  * server at once, not disappear into the cooldown guard.
  */
 const FAILED_RETRY_COPY = [
-  { locale: 'zh-CN', label: '加载失败，重试', action: 'enter' },
-  { locale: 'en', label: 'Retry loading earlier messages', action: 'click' },
-  { locale: 'zh-TW', label: '載入失敗，重試', action: 'enter' },
+  { locale: 'zh-CN', label: '重试', action: 'enter' },
+  { locale: 'en', label: 'Retry', action: 'click' },
+  { locale: 'zh-TW', label: '重試', action: 'enter' },
 ] as const;
 
 for (const { locale, label, action } of FAILED_RETRY_COPY) {
@@ -1007,7 +1007,7 @@ for (const { locale, label, action } of FAILED_RETRY_COPY) {
     const entry = page.locator('.older-entry button');
     await expect(entry).toBeVisible({ timeout: 10_000 });
     await expect(entry).toHaveText(label);
-    await expect(entry).toHaveAttribute('aria-label', label);
+    await expect(entry).toHaveAccessibleName(label);
 
     // The cooldown is 2s; one press right after the failure must still send.
     await entry.focus();

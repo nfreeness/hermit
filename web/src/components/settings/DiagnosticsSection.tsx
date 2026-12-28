@@ -25,10 +25,11 @@ import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { Select } from '../ui/Select';
+import type { ToastNotify } from '../ui/Toast';
 import { t } from '@lingui/core/macro';
 
 interface Props {
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }
 
 type LogLevelFilter = 'all' | ServerLogLevel;
@@ -180,7 +181,7 @@ export function DiagnosticsSection({ onToast }: Props) {
       setStatus(next);
       setStatusFailed(false);
     } catch (error) {
-      onToast(error instanceof Error && error.message ? error.message : t`操作失败`);
+      onToast(error instanceof Error && error.message ? error.message : t`操作失败`, { tone: 'error' });
     } finally {
       setStatusBusy(false);
     }
@@ -262,9 +263,10 @@ export function DiagnosticsSection({ onToast }: Props) {
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
-      if (error instanceof ApiError) onToast(error.message);
-      else if (error instanceof UnauthorizedError) onToast(errorText('unauthorized', t`导出诊断包失败`));
-      else onToast(t`导出诊断包失败`);
+      if (error instanceof ApiError) onToast(error.message, { tone: 'error' });
+      else if (error instanceof UnauthorizedError) {
+        onToast(errorText('unauthorized', t`导出诊断包失败`), { tone: 'error' });
+      } else onToast(t`导出诊断包失败`, { tone: 'error' });
     } finally {
       setExporting(false);
     }
@@ -275,9 +277,9 @@ export function DiagnosticsSection({ onToast }: Props) {
     if (!opener) return;
     try {
       const opened = await opener();
-      if (!opened) onToast(t`无法打开日志目录`);
+      if (!opened) onToast(t`无法打开日志目录`, { tone: 'error' });
     } catch {
-      onToast(t`无法打开日志目录`);
+      onToast(t`无法打开日志目录`, { tone: 'error' });
     }
   };
 

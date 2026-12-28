@@ -38,6 +38,8 @@ import { DateRangePicker } from '../ui/DateRangePicker';
 import { ScrollArea } from '../ui/ScrollArea';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { Select } from '../ui/Select';
+import { Notice } from '../ui/Notice';
+import type { ToastNotify } from '../ui/Toast';
 import { MobileCostsSectionsSkeleton, MobileCostsSkeleton } from './MobileCostsSkeleton';
 import { Tip } from '../ui/Tooltip';
 import { ArrowDownIcon, ArrowUpIcon, InfoIcon, RefreshIcon } from '../Icons';
@@ -67,7 +69,7 @@ interface Props {
   projects: ProjectInfo[];
   revision: number;
   onOpenSession: (session: SessionSummary) => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   active: boolean;
 }
 
@@ -93,7 +95,7 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
   const openSession = (id: string) => {
     const session = sessionStore.getStructureSnapshot().find((item) => item.id === id);
     if (session) onOpenSession(session);
-    else onToast(t`这个会话不在当前列表中，可能已归档或已删除`);
+    else onToast(t`这个会话不在当前列表中，可能已归档或已删除`, { tone: 'error' });
   };
 
   const { summary } = data;
@@ -232,32 +234,36 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
           )}
 
           {data.error && (
-            <div className="mobile-costs-error" role="alert">
-              <strong>{t`加载失败`}</strong>
-              <span>{data.error}</span>
-              <button
-                type="button"
-                className="mobile-costs-retry"
-                disabled={data.refreshing || data.retryAfterMs > 0}
-                onClick={() => void data.load({ force: true })}
-              >
-                {t`重试`}
-              </button>
-            </div>
+            <Notice
+              tone="danger"
+              className="mobile-costs-error"
+              detail={data.error}
+              actions={[
+                {
+                  label: t`重试`,
+                  disabled: data.refreshing || data.retryAfterMs > 0,
+                  onClick: () => void data.load({ force: true }),
+                },
+              ]}
+            >
+              {t`加载失败`}
+            </Notice>
           )}
 
           {!data.error && data.stale && (
-            <div className="mobile-costs-stale" role="status">
-              <span>{t`费用摘要更新失败，显示的是上次结果`}</span>
-              <button
-                type="button"
-                className="mobile-costs-retry"
-                disabled={data.refreshing || data.retryAfterMs > 0}
-                onClick={() => void data.load({ force: true })}
-              >
-                {t`重试`}
-              </button>
-            </div>
+            <Notice
+              tone="warning"
+              className="mobile-costs-stale"
+              actions={[
+                {
+                  label: t`重试`,
+                  disabled: data.refreshing || data.retryAfterMs > 0,
+                  onClick: () => void data.load({ force: true }),
+                },
+              ]}
+            >
+              {t`费用摘要更新失败，显示的是上次结果`}
+            </Notice>
           )}
 
           {data.loading && !summary ? (

@@ -9,6 +9,7 @@ import type {
 import { api } from '../../api';
 import { t } from '@lingui/core/macro';
 import { errorMessage, mcpRemoveKey, mcpWriteKey, requestKey, uninstallKey, writableScope } from './shared';
+import type { ToastNotify } from '../ui/Toast';
 import { ExtensionSnapshotCache, extensionSnapshotKey, snapshotIsStale } from './snapshotCache';
 
 interface Options {
@@ -23,7 +24,7 @@ interface Options {
    * come from this list, so adding, hiding or renaming a project must refetch.
    */
   projectsKey: string;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }
 
 /** Re-read after the window comes back, at most this often. */
@@ -154,7 +155,9 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
         const message = errorMessage(cause, t`加载失败`);
         // A scan the user asked for reports its failure even when old rows
         // stay on screen; a background revalidation stays silent.
-        if (options?.notifyFailure) toastRef.current(errorMessage(cause, t`刷新失败`));
+        if (options?.notifyFailure) {
+          toastRef.current(errorMessage(cause, t`刷新失败`), { tone: 'error' });
+        }
         // A request with nothing to show reports its failure; otherwise the
         // stale scan stays on screen until a later refresh succeeds.
         if (!cache.get(requestKey)) setErrorState({ key: requestKey, message });
@@ -252,7 +255,7 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
       // Claude's MCP switch is per project; Codex writes one machine-wide
       // user config, so its rows carry no project.
       if (isMcp && !projectPath && backend === 'claude-code') {
-        toastRef.current(t`缺少项目`);
+        toastRef.current(t`缺少项目`, { tone: 'error' });
         return;
       }
 
@@ -266,7 +269,7 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
             ? request.scope
             : writableScope(projectPath);
       if (!scopeToWrite) {
-        toastRef.current(t`缺少扩展范围`);
+        toastRef.current(t`缺少扩展范围`, { tone: 'error' });
         return;
       }
 
@@ -284,7 +287,7 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
         // so this window reads them again in the background.
         if (backend === 'codex' && request.kind === 'plugin') void loadRef.current({ force: true });
       } catch (cause) {
-        toastRef.current(errorMessage(cause, t`修改失败`));
+        toastRef.current(errorMessage(cause, t`修改失败`), { tone: 'error' });
       } finally {
         markPending(key, false);
       }
@@ -304,7 +307,7 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
         toastRef.current(t`已卸载`);
         return true;
       } catch (cause) {
-        toastRef.current(errorMessage(cause, t`卸载失败`));
+        toastRef.current(errorMessage(cause, t`卸载失败`), { tone: 'error' });
         return false;
       } finally {
         markPending(key, false);
@@ -324,7 +327,7 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
         toastRef.current(t`已保存`);
         return true;
       } catch (cause) {
-        toastRef.current(errorMessage(cause, t`保存失败`));
+        toastRef.current(errorMessage(cause, t`保存失败`), { tone: 'error' });
         return false;
       } finally {
         markPending(mcpWriteKey(name), false);
@@ -344,7 +347,7 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
         toastRef.current(t`已卸载`);
         return true;
       } catch (cause) {
-        toastRef.current(errorMessage(cause, t`卸载失败`));
+        toastRef.current(errorMessage(cause, t`卸载失败`), { tone: 'error' });
         return false;
       } finally {
         markPending(mcpRemoveKey(name), false);
@@ -362,7 +365,7 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
       setWriteRevision((value) => value + 1);
       toastRef.current(t`已重新加载 MCP 配置`);
     } catch (cause) {
-      toastRef.current(errorMessage(cause, t`重新加载失败`));
+      toastRef.current(errorMessage(cause, t`重新加载失败`), { tone: 'error' });
     } finally {
       markPending(MCP_RELOAD_PENDING_KEY, false);
     }

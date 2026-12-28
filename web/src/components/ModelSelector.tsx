@@ -28,6 +28,7 @@ import { Tip } from './ui/Tooltip';
 import { SegmentedTabs } from './ui/SegmentedTabs';
 import { Select } from './ui/Select';
 import { RangeSlider } from './ui/RangeSlider';
+import type { ToastNotify } from './ui/Toast';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 
 /** The slider's leftmost item is Hermit's "do not override", not a level. */
@@ -107,7 +108,7 @@ interface Props {
   promptLocked: boolean;
   onPromptChange: (id: string) => void;
   onManagePrompts: () => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   onChange: (value: string | null) => void;
   onEffortChange: (value: string | null) => void;
   onRefresh: () => void;
@@ -292,7 +293,7 @@ export function ModelSelector({
   );
   const choosePrompt = (id: string) => {
     if (promptLocked) {
-      onToast(t`已创建会话不能切换系统提示词`);
+      onToast(t`已创建会话不能切换系统提示词`, { tone: 'error' });
       return;
     }
     onPromptChange(id);

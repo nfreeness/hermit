@@ -1614,15 +1614,6 @@
   color: var(--text-secondary);
 }
 
-.mobile-costs-stale {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 0;
-  color: var(--text-secondary);
-  font-size: 13px;
-}
-
 .mobile-costs-range {
   flex: 0 1 auto;
   min-width: 0;
@@ -2041,30 +2032,6 @@
   color: var(--text-tertiary);
   font-size: 12px;
   text-align: center;
-}
-
-.mobile-costs-error {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 14px 0;
-  color: var(--danger);
-  font-size: 13px;
-}
-
-.mobile-costs-retry {
-  align-self: flex-start;
-  height: 36px;
-  padding: 0 14px;
-  border: var(--line-width) solid var(--border-default);
-  border-radius: var(--radius-control);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-}
-
-.mobile-costs-retry:disabled {
-  opacity: 0.5;
 }
 
 /* The first scan's placeholder, in the phone's own order: one big number,

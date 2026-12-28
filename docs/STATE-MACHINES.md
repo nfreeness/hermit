@@ -328,6 +328,6 @@
 - 退避：`min(800ms * 2^n, 5s)` × 随机 `[0.5, 1]`；`hello` 完成并稳定在线 10s 后才把重试计数清零；手动重试与恢复事件立即单飞 attempt。4001 在可刷新桌面令牌时重连，否则与 4002 一样进入 `unauthorized`；4003 走普通重连；1006 先经 HTTP 健康检查区分令牌失效。
 - 外部时钟：定时器正常运行时由控制器自身定时器推进 attempt deadline、退避、探测、心跳与稳定窗口（浏览器、移动壳、旧桌面壳不需要 `tick`）；桌面壳主进程另按窗口的保活声明每 10s 发 `hermit:keepalive-tick(now)`，`tick(now)` 与内部定时器共用同一 deadline 判定，同时检查 pending probe、attempt deadline、到期退避、稳定窗口与心跳，因此隐藏窗口渲染定时器被冻结时仍能推进重连/超时替换，重复触发不会二次替换。主进程在 `powerMonitor.resume`/`unlock-screen`、窗口 show/restore/focus 发 `hermit:desktop-resume`，渲染层归一为 `hermit:resume`；旧壳缺方法时静默降级。
 - 离线动作：连接未 `online` 时所有产生服务端状态或外部动作的入口（发送、插话、队列、停止、审批/提问/权限、plan handoff、模型/推理档/模式切换、刷新能力等）不发帧、不乐观改本地状态，保留输入；`recovering` 期间提示「连接正在恢复，请稍后再试」/「…刚才的内容未发送，稍后重试」，`reconnecting` 期间提示「连接已断开，正在重连」/「…输入已保留」；`Composer` 只按无项目/无 cwd 等真实条件禁用。断线按 §13 回退未确认发送并提示放回输入框（`recovering` 时用「连接正在恢复，上一条消息尚未确认，已放回输入框」），新 `hello` 清空旧 in-flight；无离线 outbox/自动重发。
-- 状态条：聊天区 composer 上方一条 `role="status"`/`aria-live="polite"` 内联提示（重连中/网络不可用/重试，已知运行态时附「运行状态可能不是最新」），首次 `connecting` 1.5s 内完成不显示；`recovering` 且浏览器在线时不显示（短暂恢复静默），浏览器离线时仍显示「网络不可用」；`unauthorized` 仍走既有鉴权界面。
+- 状态条：聊天区顶部提示叠层里一条 `role="status"`/`aria-live="polite"` 内联提示，与会话状态提示按顺序纵向错开，浮层 Toast 让到叠层下方：浏览器离线时显示中性「网络已断开，恢复后自动重连」且无操作按钮（网络恢复自动消失）；`reconnecting` 显示「连接已断开，正在重连…」并配「重试」；首次 `connecting` 1.5s 内完成不显示，超时后显示中性加载行；`recovering` 且浏览器在线时不显示（短暂恢复静默）；`unauthorized` 仍走既有鉴权界面。
 - 日志：`ws_status`（`previous`/`status`/`reason`）、`ws_reconnect`（`attempt`/`delayMs`/`reason`）、`ws_ticket_failed`、`ws_open`、`ws_closed`、`ws_handler_failed`；不记消息正文、草稿或附件名。
 

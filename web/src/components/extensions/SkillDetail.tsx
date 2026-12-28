@@ -1,6 +1,7 @@
 import type { AgentBackend, ExtensionToggleRequest, SkillInfo, SkillOverride } from '@hermit/protocol';
 import { Button } from '../ui/Button';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
+import type { ToastNotify } from '../ui/Toast';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { t } from '@lingui/core/macro';
 import {
@@ -24,7 +25,7 @@ interface Props {
   writeScope: 'user' | 'local';
   pending: ReadonlySet<string>;
   onToggle: (request: ExtensionToggleRequest) => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
   onClose: () => void;
 }
 
@@ -78,7 +79,7 @@ export function SkillDetail({
 
   const copy = async (text: string, message: string) => {
     const ok = await copyTextToClipboard(text);
-    onToast(ok ? message : t`复制失败`);
+    onToast(ok ? message : t`复制失败`, ok ? undefined : { tone: 'error' });
   };
 
   return (

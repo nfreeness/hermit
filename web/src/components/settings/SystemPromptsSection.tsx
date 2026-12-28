@@ -7,6 +7,7 @@ import { Input } from '../ui/Input';
 import { Textarea } from '../ui/Textarea';
 import { PlusIcon, TrashIcon, XIcon } from '../Icons';
 import { RowMenu } from '../ui/RowMenu';
+import type { ToastNotify } from '../ui/Toast';
 import { SettingActionRow, SettingPicker } from './SettingRows';
 import { backendName } from '../../utils/backend';
 import { builtinPromptChoices, builtinPromptId, isBuiltinPromptId } from '../../utils/prompts';
@@ -21,7 +22,7 @@ interface Props {
   onDefaultChange: (backend: AgentBackend, id: string) => void;
   /** Re-read the library after a write, instead of waiting for the broadcast. */
   onRefresh: () => void;
-  onToast: (message: string) => void;
+  onToast: ToastNotify;
 }
 
 interface Draft {
@@ -86,7 +87,7 @@ export function SystemPromptsSection({
       const detail = await api.systemPrompt(prompt.id);
       setDraft({ id: detail.id, name: detail.name ?? '', text: detail.text });
     } catch (caught) {
-      onToast(caught instanceof Error ? caught.message : String(caught));
+      onToast(caught instanceof Error ? caught.message : String(caught), { tone: 'error' });
     } finally {
       setLoadingText(false);
     }
@@ -132,7 +133,7 @@ export function SystemPromptsSection({
       setConfirmDelete(null);
       onRefresh();
     } catch (caught) {
-      onToast(caught instanceof Error ? caught.message : String(caught));
+      onToast(caught instanceof Error ? caught.message : String(caught), { tone: 'error' });
       setConfirmDelete(null);
     } finally {
       setSaving(false);

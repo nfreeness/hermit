@@ -593,9 +593,14 @@ test('client history notice counts the same mounted and unmounted', async ({ pag
   await input.fill('更早的消息');
   await expect(count).toHaveText('1/1', { timeout: 10_000 });
   await expect.poll(async () => (await mountedRowKeys(page)).includes('notice:history')).toBe(true);
-  await expect(page.locator('.notice.notice-info[data-transcript-row="notice:history"]')).toHaveText(
-    '更早的消息已被运行时在压缩时删除，无法显示',
-  );
+  const historyNotice = page.locator('.hm-notice.tone-neutral[data-transcript-row="notice:history"]');
+  await expect(historyNotice).toHaveText('更早的消息已被运行时在压缩时删除，无法显示');
+  expect(
+    await historyNotice.evaluate((element) => ({
+      role: element.getAttribute('role'),
+      live: element.getAttribute('aria-live'),
+    })),
+  ).toEqual({ role: null, live: null });
   await expect
     .poll(async () => (await activeHighlightText(page)).some((text) => text.includes('更早的消息')))
     .toBe(true);
@@ -633,9 +638,14 @@ test('client interrupt notice counts the same mounted and unmounted', async ({ p
   await input.fill('上次生成');
   await expect(count).toHaveText('1/1', { timeout: 10_000 });
   await expect.poll(async () => (await mountedRowKeys(page)).includes('notice:interrupt')).toBe(true);
-  await expect(page.locator('.notice.notice-warning[data-transcript-row="notice:interrupt"]')).toHaveText(
-    '上次生成因服务端重启中断',
-  );
+  const interruptNotice = page.locator('.hm-notice.tone-warning[data-transcript-row="notice:interrupt"]');
+  await expect(interruptNotice).toHaveText('上次生成因服务端重启中断');
+  expect(
+    await interruptNotice.evaluate((element) => ({
+      role: element.getAttribute('role'),
+      live: element.getAttribute('aria-live'),
+    })),
+  ).toEqual({ role: null, live: null });
   await expect.poll(async () => (await activeHighlightText(page)).some((text) => text.includes('上次生成'))).toBe(true);
   await page.waitForTimeout(400);
   await expect(count).toHaveText('1/1');

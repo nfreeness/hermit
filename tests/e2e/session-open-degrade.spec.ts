@@ -205,7 +205,7 @@ test('a cold open without content still fails to the full-page panel and retries
   await expect(page.getByText(SHORT_ANSWER)).toBeVisible();
 });
 
-test('offline keeps painted transcript and shows a non-blocking status that recovers online', async ({
+test('offline keeps painted transcript without a duplicate transcript notice and recovers online', async ({
   page,
   context,
 }) => {
@@ -220,14 +220,16 @@ test('offline keeps painted transcript and shows a non-blocking status that reco
   await context.setOffline(true);
   await clickSidebarSession(page, SESSION);
   await expect(page.getByText(SHORT_ANSWER)).toBeVisible();
-  const status = page.locator('.transcript-status[data-open-status="offline"]');
-  await expect(status).toBeVisible({ timeout: 10_000 });
+  // The composer's connection bar owns the offline message; the transcript
+  // overlay must not repeat it while cached content stays readable.
+  await expect(page.locator('.connection-status')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.transcript-status[data-open-status="offline"]')).toHaveCount(0);
   await expect(page.locator('.center-hint.is-error')).toHaveCount(0);
   await expect(page.getByText(SHORT_ANSWER)).toBeVisible();
 
   await context.setOffline(false);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
-  await expect(status).toHaveCount(0, { timeout: 10_000 });
+  await expect(page.locator('.connection-status')).toHaveCount(0, { timeout: 10_000 });
   await expect(page.getByText(SHORT_ANSWER)).toBeVisible();
   await expect(page.locator('.center-hint.is-error')).toHaveCount(0);
 });

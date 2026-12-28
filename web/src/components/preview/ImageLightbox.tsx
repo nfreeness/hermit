@@ -5,6 +5,7 @@ import { imageSaveMode, swipeDirection } from '../../utils/image-gallery';
 import { useOverlayBack } from '../../utils/overlayBack';
 import { ChevronDown, CopyIcon, DownloadIcon, RotateCcwIcon, XIcon, ZoomInIcon, ZoomOutIcon } from '../Icons';
 import { Tip } from '../ui/Tooltip';
+import type { ToastNotify } from '../ui/Toast';
 import { t } from '@lingui/core/macro';
 
 export interface LightboxState {
@@ -21,7 +22,7 @@ interface Props {
   state: LightboxState | null;
   onClose: () => void;
   onIndexChange?: (index: number) => void;
-  onToast?: (message: string) => void;
+  onToast?: ToastNotify;
 }
 
 const MIN_ZOOM = 1;
@@ -219,7 +220,7 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
 
   const copy = () => {
     if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
-      onToast?.(t`当前环境无法复制图片，请另存为`);
+      onToast?.(t`当前环境无法复制图片，请另存为`, { tone: 'error' });
       return;
     }
     // The write has to start inside the click: Safari drops the user
@@ -230,10 +231,10 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
     try {
       void navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]).then(
         () => onToast?.(t`图片已复制`),
-        (error: unknown) => onToast?.(error instanceof ImageCopyError ? error.message : t`复制失败`),
+        (error: unknown) => onToast?.(error instanceof ImageCopyError ? error.message : t`复制失败`, { tone: 'error' }),
       );
     } catch {
-      onToast?.(t`复制失败`);
+      onToast?.(t`复制失败`, { tone: 'error' });
     }
   };
 

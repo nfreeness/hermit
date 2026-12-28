@@ -1869,6 +1869,7 @@ test('header menu, shortcuts and archive undo stay instant', async ({ page, requ
     await page.keyboard.press(`${MOD_KEY}+Shift+KeyA`);
     const toast = page.locator('.hm-toast').last();
     await expect(toast).toContainText('会话已归档');
+    await expect(toast.locator('.hm-notice-close')).toBeVisible();
     await page.waitForTimeout(620);
     probe = await readProbe(page);
     expect(probe.ghosts).toEqual([]);
