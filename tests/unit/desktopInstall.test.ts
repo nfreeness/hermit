@@ -161,6 +161,9 @@ test('planLaunch uses open for the normal install and direct spawn with isolated
     HERMIT_DESKTOP_USER_DATA: '/tmp/hermit-userdata',
     HERMIT_DESKTOP_STAGE_DIR: '/tmp/hermit-stage',
     HERMIT_LOG_LEVEL: 'info',
+    CLAUDE_BIN: '/tmp/fake-claude-cli.mjs',
+    CLAUDE_CONFIG_DIR: '/tmp/hermit-claude',
+    CODEX_HOME: '/tmp/hermit-codex',
     UNRELATED_SECRET: 'must-not-be-forwarded',
   };
   const isolated = planLaunch({ appPath, isolated: true, env });
@@ -171,6 +174,9 @@ test('planLaunch uses open for the normal install and direct spawn with isolated
   assert.equal(isolated.env.HERMIT_DESKTOP_PORT, '18787');
   assert.equal(isolated.env.HERMIT_DESKTOP_USER_DATA, '/tmp/hermit-userdata');
   assert.equal(isolated.env.HERMIT_DESKTOP_STAGE_DIR, '/tmp/hermit-stage');
+  assert.equal(isolated.env.CLAUDE_BIN, '/tmp/fake-claude-cli.mjs');
+  assert.equal(isolated.env.CLAUDE_CONFIG_DIR, '/tmp/hermit-claude');
+  assert.equal(isolated.env.CODEX_HOME, '/tmp/hermit-codex');
   assert.equal(isolated.env.UNRELATED_SECRET, undefined);
   for (const key of ['HERMIT_DESKTOP_HOME', 'HERMIT_DESKTOP_PORT', 'HERMIT_DESKTOP_USER_DATA']) {
     assert.ok(PASS_THROUGH_ENV_KEYS.includes(key));

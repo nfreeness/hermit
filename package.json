@@ -69,6 +69,7 @@
     "desktop:dist:all:fast": "pnpm -C desktop dist:all:fast",
     "desktop:release": "pnpm -C desktop release",
     "desktop:install": "node desktop/scripts/install.mjs",
+    "desktop:verify-lifecycle": "node scripts/desktop-lifecycle-acceptance.mjs",
     "app:android": "node app/android/gradle.mjs assembleProdDebug",
     "app:android:dev": "node app/android/gradle.mjs assembleDevDebug",
     "app:android:install": "node app/android/gradle.mjs installProdDebug",
