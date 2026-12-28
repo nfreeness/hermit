@@ -6080,6 +6080,10 @@ msgstr "無法讀取費用資料"
 msgid "无法跳转到该消息"
 msgstr "無法跳轉到該訊息"
 
+#: src/i18n/server-errors.ts
+msgid "无法连接 Hermit 服务，请稍后重试"
+msgstr "無法連線 Hermit 服務，請稍後再試"
+
 #: src/i18n/desktop-update.ts
 msgid "无法连接更新服务器，请检查网络。"
 msgstr "無法連線更新伺服器，請檢查網路。"

@@ -131,6 +131,7 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   request_malformed: () => t`请求格式错误`,
   internal_error: () => t`服务器内部错误`,
   unauthorized: () => t`未授权，请重新配对`,
+  server_unreachable: () => t`无法连接 Hermit 服务，请稍后重试`,
   remote_probe_failed: () => t`无法探测远程入口`,
   upload_too_large: () => t`单次上传不能超过 20MB`,
   upload_failed: () => t`上传失败`,

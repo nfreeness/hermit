@@ -3248,6 +3248,8 @@ export type ServerErrorCode =
   | 'request_malformed'
   | 'internal_error'
   | 'unauthorized'
+  /** The desktop shell's local-UI proxy could not reach the server process. */
+  | 'server_unreachable'
   | 'remote_probe_failed'
   | 'upload_too_large'
   | 'upload_failed'

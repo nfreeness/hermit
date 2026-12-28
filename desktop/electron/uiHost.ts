@@ -265,7 +265,7 @@ export function createUiRequestHandler(options: UiHandlerOptions): (request: Req
         path: url.pathname.slice(0, MAX_LOGGED_PATH),
         error: errorCode(error),
       });
-      return new Response(JSON.stringify({ error: 'server unreachable' }), {
+      return new Response(JSON.stringify({ error: '无法连接 Hermit 服务，请稍后重试', code: 'server_unreachable' }), {
         status: 502,
         headers: {
           ...securityHeaders(bundle.plainCsp),

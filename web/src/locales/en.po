@@ -6080,6 +6080,10 @@ msgstr "Could not read usage data"
 msgid "无法跳转到该消息"
 msgstr "Could not jump to this message"
 
+#: src/i18n/server-errors.ts
+msgid "无法连接 Hermit 服务，请稍后重试"
+msgstr "Can't reach the Hermit service. Try again shortly."
+
 #: src/i18n/desktop-update.ts
 msgid "无法连接更新服务器，请检查网络。"
 msgstr "Can't reach the update server. Check your connection."

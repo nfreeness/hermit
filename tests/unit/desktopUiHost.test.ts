@@ -402,7 +402,12 @@ test('logs proxy failures without query, token or body', async () => {
     }),
   );
   assert.equal(response.status, 502);
-  assert.deepEqual(await response.json(), { error: 'server unreachable' });
+  // The UI translates from the stable code; the body never carries an English
+  // sentence for the user to see.
+  assert.deepEqual(await response.json(), {
+    error: '无法连接 Hermit 服务，请稍后重试',
+    code: 'server_unreachable',
+  });
   assert.equal(logs.length, 1);
   assert.equal(logs[0]?.event, 'server_proxy_failed');
   assert.deepEqual(logs[0]?.data, {

@@ -13,6 +13,7 @@ test('known server codes replace the fallback with the localized message', () =>
   // The server uses this code for "this runtime does not run that mode"; the
   // translated sentence must say the same thing, not "unknown mode".
   assert.equal(errorText('permission_mode_unknown', 'fallback'), '这个运行时不支持该权限模式');
+  assert.equal(errorText('server_unreachable', 'fallback'), '无法连接 Hermit 服务，请稍后重试');
 });
 
 test('a capability the runtime does not declare reads as a sentence, not the server payload', () => {
