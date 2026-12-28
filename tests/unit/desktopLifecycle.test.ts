@@ -35,6 +35,17 @@ import {
   writeServerStopMarker as serverWriteMarker,
 } from '../../server/src/state/stop-marker.ts';
 import { setDesktopLocale, tr } from '../../desktop/electron/localeCore.ts';
+import {
+  devQuitConfirmDetail,
+  hasActiveWork,
+  normalizeCounts,
+  packagedQuitReason,
+  restartConfirmDetail,
+  stopConfirmDetail,
+  stopFailureText,
+  stoppedDialogChoice,
+  trayServerItems,
+} from '../../desktop/electron/shellPolicy.ts';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-lifecycle-'));
 test.after(() => {
@@ -348,7 +359,29 @@ test('desktop and server stop marker implementations share one schema', () => {
 test('new lifecycle copy exists in all three desktop locales', () => {
   for (const locale of ['zh-CN', 'en', 'zh-TW'] as const) {
     assert.equal(setDesktopLocale(locale), true);
-    for (const key of ['start.unverifiable', 'start.drainTimeout']) {
+    for (const key of [
+      'start.unverifiable',
+      'start.drainTimeout',
+      'tray.stopService',
+      'tray.startService',
+      'tray.stoppingService',
+      'dialog.stopServiceTitle',
+      'dialog.stopServiceBody',
+      'dialog.stopServiceDetail',
+      'dialog.stopServiceFailed',
+      'dialog.stopServiceFailedDetail',
+      'dialog.serviceStopped',
+      'dialog.serviceStoppedDetail',
+      'dialog.startService',
+      'dialog.startFailedHint',
+      'dialog.devQuitTitle',
+      'dialog.devQuitBody',
+      'dialog.busyTitle',
+      'dialog.busyBody',
+      'dialog.stopReasonBusy',
+      'count.terminals.one',
+      'count.terminals.other',
+    ]) {
       assert.notEqual(tr(key, { pid: 42, port: 8787 }), key, `${locale}:${key}`);
     }
     assert.match(tr('start.unverifiable', { pid: 42 }), /42/);
@@ -360,4 +393,53 @@ test('new lifecycle copy exists in all three desktop locales', () => {
   assert.match(tr('start.unverifiable', { pid: 42 }), /無法核對/);
   setDesktopLocale('en');
   assert.match(tr('start.unverifiable', { pid: 42 }), /Could not verify/);
+  setDesktopLocale('zh-CN');
+});
+
+/* ------------------------------ shell policy ------------------------------- */
+
+test('busy counts cover runs, tasks and terminals', () => {
+  assert.equal(hasActiveWork(null), false);
+  assert.equal(hasActiveWork({ activeRuns: 0, activeTasks: 0, activeTerminals: 0 }), false);
+  assert.equal(hasActiveWork({ activeRuns: 1, activeTasks: 0 }), true);
+  assert.equal(hasActiveWork({ activeRuns: 0, activeTasks: 1 }), true);
+  assert.equal(hasActiveWork({ activeRuns: 0, activeTasks: 0, activeTerminals: 1 }), true);
+  assert.deepEqual(normalizeCounts({ activeRuns: 2 }), { activeRuns: 2, activeTasks: 0, activeTerminals: 0 });
+});
+
+test('tray server items never offer stop in dev and offer start only when stopped', () => {
+  assert.deepEqual(trayServerItems({ dev: true, stopped: false, stopping: false }), ['restart']);
+  assert.deepEqual(trayServerItems({ dev: true, stopped: true, stopping: false }), ['restart']);
+  assert.deepEqual(trayServerItems({ dev: false, stopped: false, stopping: false }), ['restart', 'stop']);
+  assert.deepEqual(trayServerItems({ dev: false, stopped: false, stopping: true }), ['restart', 'stopping']);
+  assert.deepEqual(trayServerItems({ dev: false, stopped: true, stopping: false }), ['start']);
+});
+
+test('packaged quit reason separates updates from ordinary quits and stopped dialog defaults to start', () => {
+  assert.equal(packagedQuitReason(false), 'quit');
+  assert.equal(packagedQuitReason(true), 'update');
+  assert.equal(stoppedDialogChoice(0), 'start');
+  assert.equal(stoppedDialogChoice(1), 'quit');
+  assert.equal(stoppedDialogChoice(-1), 'quit');
+});
+
+test('stop confirmation copy lists sessions, tasks and terminals and names the interruption', () => {
+  for (const locale of ['zh-CN', 'en', 'zh-TW'] as const) {
+    setDesktopLocale(locale);
+    const counts = { activeRuns: 2, activeTasks: 1, activeTerminals: 3 };
+    const stop = stopConfirmDetail(counts);
+    assert.match(stop, /2/);
+    assert.match(stop, /1/);
+    assert.match(stop, /3/);
+    assert.notEqual(stop, '');
+    assert.notEqual(restartConfirmDetail(counts), '');
+    assert.notEqual(devQuitConfirmDetail({ activeRuns: 2, activeTasks: 1 }), '');
+    for (const reason of ['busy', 'identity_mismatch', 'token_mismatch', 'timeout', 'signal_failed']) {
+      assert.notEqual(stopFailureText(reason), reason, `${locale}:${reason}`);
+    }
+    assert.equal(stopFailureText('custom_reason'), 'custom_reason');
+  }
+  setDesktopLocale('zh-CN');
+  assert.match(stopConfirmDetail({ activeRuns: 1, activeTasks: 2, activeTerminals: 3 }), /终端/);
+  assert.match(devQuitConfirmDetail({ activeRuns: 1, activeTasks: 2 }), /退出会停止/);
 });

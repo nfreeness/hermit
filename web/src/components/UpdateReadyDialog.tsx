@@ -8,8 +8,9 @@ import { t } from '@lingui/core/macro';
  *
  * It replaces the 12-second toast that used to announce `ready`: the download
  * already expressed intent to update, so the only remaining question is when
- * to restart. The text names the consequence — running sessions and tasks are
- * terminated — because main no longer asks a second time when installing.
+ * to restart. The text states that only the app restarts — the local service
+ * and its running sessions/tasks keep going — because main no longer asks a
+ * second time when installing.
  */
 export function UpdateReadyDialog() {
   const open = useUpdateReadyPrompt();
@@ -21,7 +22,7 @@ export function UpdateReadyDialog() {
     <ConfirmDialog
       open
       title={t`v${version} 已下载`}
-      message={t`重启以完成更新。正在运行的会话和任务会被终止。`}
+      message={t`重启以完成更新。只重启应用，运行中的会话和任务会继续。`}
       confirmLabel={t`重启并更新`}
       cancelLabel={t`稍后`}
       onConfirm={() => {

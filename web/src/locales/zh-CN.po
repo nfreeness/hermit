@@ -9863,8 +9863,8 @@ msgid "重启以完成更新"
 msgstr "重启以完成更新"
 
 #: src/components/UpdateReadyDialog.tsx
-msgid "重启以完成更新。正在运行的会话和任务会被终止。"
-msgstr "重启以完成更新。正在运行的会话和任务会被终止。"
+msgid "重启以完成更新。只重启应用，运行中的会话和任务会继续。"
+msgstr "重启以完成更新。只重启应用，运行中的会话和任务会继续。"
 
 #: src/components/UpdateReadyDialog.tsx
 #: src/i18n/desktop-update.ts

@@ -45,6 +45,16 @@ import {
 } from './paths.js';
 import { createTray, refreshTray } from './tray.js';
 import {
+  devQuitConfirmDetail,
+  hasActiveWork,
+  normalizeCounts,
+  packagedQuitReason,
+  restartConfirmDetail,
+  stopConfirmDetail,
+  stopFailureText,
+  stoppedDialogChoice,
+} from './shellPolicy.js';
+import {
   STARTUP_CACHE_VERSION,
   readStartupCache,
   sanitizeAppearance,
@@ -54,7 +64,7 @@ import {
   type StartupCache,
 } from './startupCache.js';
 import { DeferredLoads, replacesDocument } from './startupFlow.js';
-import { countText, setDesktopLocale, tr } from './locale.js';
+import { setDesktopLocale, tr } from './locale.js';
 import {
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
@@ -166,8 +176,14 @@ const crashDialogs = new Set<number>();
 const unresponsiveDialogs = new Set<number>();
 
 let quitting = false;
-/** The async quit drain owns the answer; repeated before-quit events must wait for it. */
-let quitDraining = false;
+/** A Squirrel install is in flight; the quit event labels `desktop_stopped` update. */
+let updateQuitting = false;
+/** An explicit tray stop is waiting for the server to exit. */
+let stoppingService = false;
+/** A start/restart action is in flight so double clicks do not race. */
+let startingService = false;
+/** The service-stopped dialog is showing; later loss events wait for its answer. */
+let serviceDialogOpen = false;
 let tray: Electron.Tray | null = null;
 /** `server.start()` has finished; a window may now be created and loaded. */
 let serverReady = false;
@@ -206,19 +222,24 @@ const updateMock = app.isPackaged ? null : updateMockMode(process.env.HERMIT_UPD
 const updateSupported = updateMock !== null || (app.isPackaged && process.platform === 'darwin');
 let updater: UpdateCoordinator | null = null;
 let updateAdapter: UpdateAdapter | null = null;
-/** The server was drained for Squirrel.Mac and has not been brought back yet. */
-let installDrained = false;
 
 const server = new LocalServer({
   dev: isDev,
   envPath: loginShellPath(),
   buildId: `desktop@${app.getVersion()}`,
+  appVersion: app.getVersion(),
   recovery: {
     // A restart must never race the quit handshake: once quitting starts,
     // `before-quit` owns the server's lifetime.
     canRestart: () => !quitting,
-    onRestarted: () => void reloadAfterRecovery(),
+    onRestarted: () => {
+      refreshTray();
+      void reloadAfterRecovery();
+    },
     onGaveUp: (error, attempts) => void reportServerGaveUp(error, attempts),
+    // Another shell (or our own API stop) stopped the service explicitly:
+    // show the stopped state and wait for an explicit "Start Service".
+    onStopped: () => handleServerStopped(),
   },
 });
 
@@ -1080,14 +1101,6 @@ function reportServerGaveUp(error: Error, attempts: number): void {
     .catch(() => undefined);
 }
 
-/** "3 sessions and 2 background tasks" in the active shell language. */
-function runningSummary(runs: number, tasks: number): string {
-  return tr('dialog.busyBody', {
-    sessions: countText('sessions', runs),
-    tasks: countText('tasks', tasks),
-  });
-}
-
 /* -------------------------------- quit ----------------------------------- */
 
 /**
@@ -1114,6 +1127,7 @@ async function externalHealth(): Promise<ServerHealth | null> {
       return {
         activeRuns: typeof body.activeRuns === 'number' ? body.activeRuns : 0,
         activeTasks: typeof body.activeTasks === 'number' ? body.activeTasks : 0,
+        activeTerminals: typeof body.activeTerminals === 'number' ? body.activeTerminals : 0,
       };
     } catch {
       /* try the next candidate */
@@ -1127,27 +1141,28 @@ async function externalHealth(): Promise<ServerHealth | null> {
  * inside `before-quit`, so a timer keeps this fresh instead of the quit path
  * waiting on the network.
  */
-let devBusy: ServerHealth = { activeRuns: 0, activeTasks: 0 };
+let devBusy: ServerHealth = { activeRuns: 0, activeTasks: 0, activeTerminals: 0 };
 
 async function refreshDevBusy(): Promise<void> {
   const health = await externalHealth();
   if (health) devBusy = health;
 }
 
-/** The packaged app's question, answered from the cached dev reading. */
+/** The dev shell's quit question, answered from the cached reading. */
 function confirmDevQuit(): boolean {
-  if (devBusy.activeRuns <= 0 && devBusy.activeTasks <= 0) return true;
+  if (!hasActiveWork(devBusy)) return true;
   const choice = dialog.showMessageBoxSync({
     type: 'warning',
     buttons: [tr('dialog.cancel'), tr('dialog.quit')],
     defaultId: 0,
     cancelId: 0,
-    message: tr('dialog.busyTitle'),
-    detail: runningSummary(devBusy.activeRuns, devBusy.activeTasks),
+    message: tr('dialog.devQuitTitle'),
+    detail: devQuitConfirmDetail(devBusy),
   });
   return choice === 1;
 }
 
+/** Explicit restart asks before stopping: only this path interrupts tasks. */
 async function confirmStopIfBusy(): Promise<boolean> {
   if (server.external) return true;
   let health: ServerHealth | null = null;
@@ -1157,17 +1172,156 @@ async function confirmStopIfBusy(): Promise<boolean> {
     return true;
   }
   if (!health) return true;
-  if (health.activeRuns <= 0 && health.activeTasks <= 0) return true;
+  if (!hasActiveWork(health)) return true;
 
   const { response } = await dialog.showMessageBox({
     type: 'warning',
-    buttons: [tr('dialog.cancel'), tr('dialog.quit')],
+    buttons: [tr('dialog.cancel'), tr('dialog.restartService')],
     defaultId: 0,
     cancelId: 0,
     message: tr('dialog.busyTitle'),
-    detail: runningSummary(health.activeRuns, health.activeTasks),
+    detail: restartConfirmDetail(health),
   });
   return response === 1;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function reloadAllWindows(): Promise<void> {
+  // Every window gets a fresh token and keeps its own path; a reload that
+  // went through `appUrl()` would reset a secondary window to `/`.
+  for (const win of windowList()) {
+    if (deferredLoads.has(win.id)) {
+      await recoverDeferredWindow(win);
+      continue;
+    }
+    const target = windowTargets.get(win.id) ?? win.webContents.getURL();
+    await loadWindow(win, await freshUrl(target));
+  }
+}
+
+async function startLocalService(): Promise<boolean> {
+  if (server.external) {
+    await dialog.showMessageBox({
+      type: 'info',
+      message: tr('dialog.devManaged'),
+      detail: tr('dialog.devManagedDetail'),
+    });
+    return false;
+  }
+  if (startingService || stoppingService) return false;
+  startingService = true;
+  try {
+    await server.start();
+    await reloadAllWindows();
+    return true;
+  } catch (error) {
+    await dialog.showMessageBox({
+      type: 'error',
+      message: tr('dialog.restartFailed'),
+      detail: `${errorMessage(error)}\n\n${tr('dialog.startFailedHint', { log: DESKTOP_LOG_FILE })}`,
+    });
+    return false;
+  } finally {
+    startingService = false;
+    refreshTray();
+  }
+}
+
+function handleServerStopped(): void {
+  if (quitting || serviceDialogOpen) return;
+  serviceDialogOpen = true;
+  refreshTray();
+  void dialog
+    .showMessageBox({
+      type: 'info',
+      message: tr('dialog.serviceStopped'),
+      detail: tr('dialog.serviceStoppedDetail'),
+      buttons: [tr('dialog.startService'), tr('dialog.quit')],
+      defaultId: 0,
+      cancelId: 1,
+    })
+    .then(async ({ response }) => {
+      if (stoppedDialogChoice(response) === 'start') {
+        await startLocalService();
+      } else {
+        app.quit();
+      }
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      serviceDialogOpen = false;
+    });
+}
+
+function stopFailureDetail(result: { reason?: string }): string {
+  return tr('dialog.stopServiceFailedDetail', {
+    error: stopFailureText(result.reason),
+    log: DESKTOP_LOG_FILE,
+  });
+}
+
+/**
+ * Explicit tray stop. The user's click is the only place the packaged shell
+ * signals the server to stop: ask when tasks are running, then let the
+ * server's own API drain it and exit the shell afterwards.
+ */
+async function stopLocalService(): Promise<void> {
+  if (server.external) {
+    await dialog.showMessageBox({
+      type: 'info',
+      message: tr('dialog.devManaged'),
+      detail: tr('dialog.devManagedDetail'),
+    });
+    return;
+  }
+  if (stoppingService || startingService) return;
+  if (server.stopped) {
+    handleServerStopped();
+    return;
+  }
+  stoppingService = true;
+  refreshTray();
+  try {
+    let result = await server.stop({ confirm: false });
+    if (!result.ok && result.reason === 'busy') {
+      const counts = normalizeCounts(result);
+      const { response } = await dialog.showMessageBox({
+        type: 'warning',
+        buttons: [tr('dialog.cancel'), tr('dialog.stopService')],
+        defaultId: 0,
+        cancelId: 0,
+        message: tr('dialog.stopServiceTitle'),
+        detail: stopConfirmDetail(counts),
+      });
+      if (response !== 1) return;
+      result = await server.stop({ confirm: true });
+    }
+    if (!result.ok) {
+      if (result.reason === 'external') return;
+      await dialog.showMessageBox({
+        type: 'error',
+        message: tr('dialog.stopServiceFailed'),
+        detail: stopFailureDetail(result),
+      });
+      return;
+    }
+    quitting = true;
+    server.detach('stop-service');
+    markDesktopCleanExit('stop-service');
+    app.quit();
+  } catch (error) {
+    await dialog.showMessageBox({
+      type: 'error',
+      message: tr('dialog.stopServiceFailed'),
+      detail: stopFailureDetail({ reason: errorMessage(error) }),
+    });
+  } finally {
+    stoppingService = false;
+    refreshTray();
+  }
 }
 
 function quitApp(): void {
@@ -1183,33 +1337,25 @@ function broadcastUpdate(state: UpdatePresentation): void {
     win.webContents.send('hermit:update-state', state);
   }
   // Squirrel.Mac reports a failed installation asynchronously, after
-  // `quitAndInstall()` has already returned. Restore the server and the quit
-  // handshake here so the window is not left pointing at a dead port.
-  if (installDrained && state.phase === 'error' && state.failedOperation === 'install') {
-    void recoverInstallFailure();
-  }
-}
-
-async function recoverInstallFailure(): Promise<void> {
-  if (!installDrained) return;
-  installDrained = false;
-  quitting = false;
-  try {
-    await server.start();
-  } catch {
-    /* the supervisor reports the restart failure */
+  // `quitAndInstall()` has already returned. If the process is still alive,
+  // release the install guard so the user can retry; the server was never
+  // stopped, so it stays online.
+  if (updateQuitting && state.phase === 'error' && state.failedOperation === 'install') {
+    updateQuitting = false;
+    quitting = false;
   }
 }
 
 /**
  * The install half of the update. The coordinator has already validated that a
- * package is ready; this owns the parts only the shell can do: asking about
- * running sessions, draining the server and handing off to Squirrel.Mac.
+ * package is ready; this owns the parts only the shell can do: handing off to
+ * Squirrel.Mac. Quitting for an update only detaches the shell — the server
+ * and its running tasks keep going.
  */
 async function installUpdate(): Promise<InstallResult> {
-  // The quit handshake already owns the server; do not start an install in
-  // the middle of it.
-  if (quitting) return 'cancelled';
+  // The quit handshake already owns the app; do not start an install in the
+  // middle of it.
+  if (quitting || updateQuitting) return 'cancelled';
   if (updateMock) {
     // A dev shell can be in the background when the update finishes; without
     // focus macOS resolves the message box immediately instead of showing it.
@@ -1230,36 +1376,13 @@ async function installUpdate(): Promise<InstallResult> {
     });
     return 'cancelled';
   }
-  // No busy confirmation here: the install dialog that led to this call has
-  // already told the user that running sessions and tasks will be terminated.
-  // A second system prompt would ask the same question after the decision was
-  // made. Ordinary quits still confirm; this path is only the explicit update
-  // restart.
-
-  quitting = true;
+  updateQuitting = true;
   try {
-    await server.stop();
-  } catch {
-    quitting = false;
-    return 'failed';
-  }
-  installDrained = true;
-  try {
-    updateAdapter?.install();
+    if (!updateAdapter) throw new Error('updater unavailable');
+    updateAdapter.install();
     return 'installed';
   } catch {
-    // Keep the downloaded package; bring the server back so the window is not
-    // left pointing at a dead port. A Squirrel error that already went through
-    // `broadcastUpdate` has done this, so only recover if that has not run.
-    if (installDrained) {
-      installDrained = false;
-      quitting = false;
-      try {
-        await server.start();
-      } catch {
-        /* the supervisor reports the restart failure */
-      }
-    }
+    updateQuitting = false;
     return 'failed';
   }
 }
@@ -2209,25 +2332,27 @@ async function restartServer(): Promise<void> {
     });
     return;
   }
+  if (startingService || stoppingService) return;
+  // A stopped service has no tasks to interrupt; the explicit tray action is
+  // just the start the user asked for.
+  if (server.stopped || server.mode === 'detached') {
+    await startLocalService();
+    return;
+  }
   if (!(await confirmStopIfBusy())) return;
+  startingService = true;
   try {
     await server.restart();
-    // Every window gets a fresh token and keeps its own path; a reload that
-    // went through `appUrl()` would reset a secondary window to `/`.
-    for (const win of windowList()) {
-      if (deferredLoads.has(win.id)) {
-        await recoverDeferredWindow(win);
-        continue;
-      }
-      const target = windowTargets.get(win.id) ?? win.webContents.getURL();
-      await loadWindow(win, await freshUrl(target));
-    }
+    await reloadAllWindows();
   } catch (error) {
     await dialog.showMessageBox({
       type: 'error',
       message: tr('dialog.restartFailed'),
-      detail: error instanceof Error ? error.message : String(error),
+      detail: `${errorMessage(error)}\n\n${tr('dialog.startFailedHint', { log: DESKTOP_LOG_FILE })}`,
     });
+  } finally {
+    startingService = false;
+    refreshTray();
   }
 }
 
@@ -2294,6 +2419,20 @@ if (!gotLock) {
     process.exit(1);
   });
 
+  // The installer and system stop the shell with SIGTERM. Only the shell
+  // exits: detach clears our timers/listeners without signalling the server.
+  process.on('SIGTERM', () => {
+    if (quitting) return;
+    quitting = true;
+    if (server.external) {
+      markDesktopCleanExit('SIGTERM');
+    } else {
+      server.detach(updateQuitting ? 'update' : 'quit');
+      markDesktopCleanExit('SIGTERM');
+    }
+    app.quit();
+  });
+
   app.on('second-instance', () => showWindow());
 
   app.on('activate', () => showWindow());
@@ -2310,22 +2449,11 @@ if (!gotLock) {
   });
 
   app.on('before-quit', (event) => {
-    if (quitting) {
-      // A repeated Cmd+Q while the drain is still running must not let the app
-      // exit early: keep deferring until the in-flight handshake finishes.
-      if (quitDraining) {
-        event.preventDefault();
-        return;
-      }
-      // Squirrel's quitAndInstall reaches the normal quit event after the
-      // install path already drained the server.
-      if (installDrained) markDesktopCleanExit('quit');
-      return;
-    }
+    if (quitting) return;
     // Dev: the server belongs to `pnpm dev`, so there is nothing to stop here
     // and the quit must stay synchronous — an async chain made Cmd+Q and the
-    // Dock's quit look unresponsive. Ask the same question the packaged app
-    // asks, from the cached reading, then let the supervisor stop everything.
+    // Dock's quit look unresponsive. Ask the running-tasks question from the
+    // cached reading, then let the supervisor stop everything.
     if (server.external) {
       if (!confirmDevQuit()) {
         event.preventDefault();
@@ -2335,33 +2463,12 @@ if (!gotLock) {
       markDesktopCleanExit('quit');
       return;
     }
-    event.preventDefault();
+    // Packaged/ordinary exit only leaves the shell: the server belongs to the
+    // state directory and keeps running for the next launch or the browser.
     quitting = true;
-    quitDraining = true;
-    void (async () => {
-      let go = true;
-      try {
-        go = await confirmStopIfBusy();
-      } catch {
-        go = true; // never wedge the app on a failed health check
-      }
-      if (!go) {
-        quitting = false; // user cancelled: back to a quittable state
-        quitDraining = false;
-        // A crash during the dialog was not restarted because quitting was
-        // in progress; pick it up now that the quit is off.
-        server.resumeSupervision();
-        return;
-      }
-      try {
-        await server.stop();
-      } catch {
-        /* best effort; quit anyway */
-      }
-      quitDraining = false;
-      markDesktopCleanExit('quit');
-      app.quit();
-    })();
+    const reason = packagedQuitReason(updateQuitting);
+    server.detach(reason);
+    markDesktopCleanExit(reason);
   });
 
   void app.whenReady().then(async () => {
@@ -2467,7 +2574,10 @@ if (!gotLock) {
         }
       }
     } catch (error) {
-      dialog.showErrorBox(tr('dialog.cannotStart'), error instanceof Error ? error.message : String(error));
+      dialog.showErrorBox(
+        tr('dialog.cannotStart'),
+        `${errorMessage(error)}\n\n${tr('dialog.startFailedHint', { log: DESKTOP_LOG_FILE })}`,
+      );
       abortDesktopSession();
       app.exit(1);
       return;
@@ -2475,8 +2585,8 @@ if (!gotLock) {
 
     serverReady = true;
     serverReadyAt = Date.now();
-    // After the server is up: the install path drains it, and a check should
-    // never compete with the first window's boot.
+    // After the server is up: a check should never compete with the first
+    // window's boot, and the install path only detaches the shell.
     setupUpdater();
     const primary = await primaryPromise;
     logShell('server_ready', primary, { sinceStartMs: serverReadyAt - shellStartedAt });
@@ -2531,6 +2641,9 @@ if (!gotLock) {
         openInBrowser: () => void openInBrowser(),
         openConnectionSettings: () => void openConnectionSettings(),
         restartServer: () => void restartServer(),
+        stopService: () => void stopLocalService(),
+        serverStopped: () => server.stopped,
+        stoppingService: () => stoppingService,
         quit: quitApp,
         port: TRAY_PORT,
       },

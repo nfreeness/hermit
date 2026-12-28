@@ -61,7 +61,7 @@ export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLo
   ) {
     return 'error';
   }
-  if (msg === 'server_stop_result' && data?.ok === false) return 'error';
+  if (msg === 'server_stop_result' && data?.ok === false && data?.reason !== 'busy') return 'error';
   if (
     msg === 'renderer_unresponsive' ||
     msg === 'ui_load_failed' ||

@@ -526,7 +526,8 @@ export class LocalServer {
   private attachFailure(reason: AttachFailureReason, port: number, pid?: number): Error {
     this.log('server_attach_failed', {
       reason,
-      port,
+      serverPort: port,
+      appVersion: this.appVersion(),
       ...(pid !== undefined ? { pid } : {}),
     });
     if (reason === 'token_mismatch') return new Error(tr('start.tokenMismatch', { pid: pid ?? 0 }));
@@ -907,7 +908,8 @@ export class LocalServer {
     } catch (error) {
       this.log('server_attach_failed', {
         reason: 'spawn_failed',
-        port: PORT,
+        serverPort: PORT,
+        appVersion: this.appVersion(),
         ...(this.pid !== null ? { pid: this.pid } : {}),
       });
       throw error;
@@ -923,6 +925,8 @@ export class LocalServer {
       }
       this.log('server_attach_failed', {
         reason: 'not_ready',
+        serverPort: PORT,
+        appVersion: this.appVersion(),
         ...(this.pid !== null ? { pid: this.pid } : {}),
       });
       // A child that never answered must not outlive this failed start: the
@@ -937,6 +941,8 @@ export class LocalServer {
     if (!child || this.child !== child || !childRunning(child)) {
       this.log('server_attach_failed', {
         reason: 'spawn_failed',
+        serverPort: PORT,
+        appVersion: this.appVersion(),
         ...(this.pid !== null ? { pid: this.pid } : {}),
       });
       await this.discardSpawned();
@@ -947,6 +953,8 @@ export class LocalServer {
     if (!health || (health.pid !== undefined && health.pid !== this.pid)) {
       this.log('server_attach_failed', {
         reason: 'wrong_instance',
+        serverPort: PORT,
+        appVersion: this.appVersion(),
         ...(this.pid !== null ? { pid: this.pid } : {}),
       });
       await this.discardSpawned();

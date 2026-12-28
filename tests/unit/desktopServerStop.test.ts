@@ -223,7 +223,7 @@ test('busy server answers 409 and LocalServer keeps it running without a marker 
 
   const stopResult = events(log, 'server_stop_result');
   assert.equal(stopResult.length, 1);
-  assert.equal(stopResult[0]?.level, 'error');
+  assert.equal(stopResult[0]?.level, 'info');
   assert.equal(stopResult[0]?.data?.reason, 'busy');
   assert.equal(events(log, 'server_stop_marker_failed').length, 0);
 });

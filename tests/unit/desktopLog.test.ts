@@ -144,6 +144,7 @@ test('event level mapping follows the gate semantics', () => {
   assert.equal(desktopEventLevel('server_attach_failed', { reason: 'token_mismatch' }), 'error');
   assert.equal(desktopEventLevel('server_recovery_gave_up'), 'error');
   assert.equal(desktopEventLevel('server_stop_result', { ok: false }), 'error');
+  assert.equal(desktopEventLevel('server_stop_result', { ok: false, reason: 'busy' }), 'info');
   assert.equal(desktopEventLevel('server_stop_result', { ok: true }), 'info');
   assert.equal(desktopEventLevel('server_lost'), 'warn');
   assert.equal(desktopEventLevel('server_unresponsive_recovered'), 'warn');
@@ -474,35 +475,51 @@ test('main.ts installs the session and handlers only in the lock-held branch', (
 
   const beforeQuitStart = heldBranch.indexOf("app.on('before-quit'");
   const beforeQuit = heldBranch.slice(beforeQuitStart, heldBranch.indexOf('void app.whenReady()', beforeQuitStart));
-  assert.equal((beforeQuit.match(/markDesktopCleanExit\('quit'\)/g) ?? []).length, 3);
-  assert.ok(beforeQuit.includes("if (installDrained) markDesktopCleanExit('quit');"));
-  const externalStart = beforeQuit.indexOf('if (server.external)');
-  const external = beforeQuit.slice(
-    externalStart,
-    beforeQuit.indexOf('event.preventDefault();\n    quitting = true;', externalStart),
-  );
-  assert.ok(external.includes("markDesktopCleanExit('quit')"));
-  const stopIndex = beforeQuit.indexOf('await server.stop()');
-  assert.ok(beforeQuit.lastIndexOf("markDesktopCleanExit('quit')") > stopIndex);
+  // Dev quit keeps the synchronous cached-health confirmation; the server is
+  // owned by `pnpm dev`.
+  assert.ok(beforeQuit.includes('if (!confirmDevQuit()) {'));
+  assert.ok(beforeQuit.includes("markDesktopCleanExit('quit')"));
+  // Packaged quit only detaches the shell and exits: no busy prompt, no
+  // server.stop() drain, and the reason distinguishes quit/update.
+  const detachIndex = beforeQuit.indexOf('server.detach(reason);');
+  const cleanIndex = beforeQuit.indexOf('markDesktopCleanExit(reason);');
+  assert.ok(detachIndex >= 0 && cleanIndex > detachIndex);
+  assert.ok(beforeQuit.includes('const reason = packagedQuitReason(updateQuitting);'));
+  for (const forbidden of ['quitDraining', 'installDrained', 'recoverInstallFailure', 'await server.stop()']) {
+    assert.equal(main.includes(forbidden), false, forbidden);
+  }
 
-  // A repeated Cmd+Q during the async drain is deferred, not allowed to skip
-  // the clean-exit marker and app.quit().
-  const drainReentry = beforeQuit.indexOf('if (quitDraining) {');
-  const quitDrainingSet = beforeQuit.indexOf('quitDraining = true;');
-  assert.ok(drainReentry >= 0 && drainReentry < beforeQuit.indexOf('if (installDrained) markDesktopCleanExit'));
-  const reentrySlice = beforeQuit.slice(drainReentry, beforeQuit.indexOf('if (installDrained)'));
-  assert.ok(reentrySlice.includes('event.preventDefault();'));
-  assert.ok(quitDrainingSet > beforeQuit.indexOf('event.preventDefault();\n    quitting = true;'));
-  assert.ok(beforeQuit.includes('quitDraining = false;\n      markDesktopCleanExit'));
-  assert.ok(
-    beforeQuit.includes(
-      'quitting = false; // user cancelled: back to a quittable state\n        quitDraining = false;',
-    ),
-  );
+  // SIGTERM from the installer/system exits only the shell.
+  const signalHandler = heldBranch.indexOf("process.on('SIGTERM'");
+  assert.ok(signalHandler > beginIndex);
+  const signal = heldBranch.slice(signalHandler, heldBranch.indexOf('});', signalHandler));
+  assert.ok(signal.includes('server.detach('));
+  assert.ok(signal.includes("markDesktopCleanExit('SIGTERM')"));
+  assert.ok(signal.includes('app.quit()'));
+
+  // The update install path never stops the server: it only sets the update
+  // guard, calls Squirrel and resets on synchronous failure.
+  const installStart = main.indexOf('async function installUpdate');
+  const installBody = main.slice(installStart, main.indexOf('function setupUpdater', installStart));
+  assert.ok(installBody.includes('updateQuitting = true;'));
+  assert.ok(installBody.includes('updateAdapter.install();'));
+  assert.ok(installBody.includes('updateQuitting = false;'));
+  assert.equal(installBody.includes('server.stop()'), false);
+  assert.equal(installBody.includes('server.start()'), false);
+
+  // Squirrel.Mac can report install failure asynchronously after
+  // quitAndInstall() returns; the shell releases the guard without touching
+  // the still-running server.
+  const broadcastStart = main.indexOf('function broadcastUpdate');
+  const broadcastBody = main.slice(broadcastStart, main.indexOf('async function installUpdate', broadcastStart));
+  assert.ok(broadcastBody.includes("state.failedOperation === 'install'"));
+  assert.ok(broadcastBody.includes('updateQuitting = false;'));
+  assert.ok(broadcastBody.includes('quitting = false;'));
+  assert.equal(broadcastBody.includes('server.'), false);
 
   // A failed server.start() clears the run marker before exiting 1 so the next
   // launch does not report a startup failure as an unclean previous exit.
-  const startCatch = heldBranch.indexOf("dialog.showErrorBox(tr('dialog.cannotStart')");
+  const startCatch = heldBranch.indexOf("tr('dialog.cannotStart')");
   const abortIndex = heldBranch.indexOf('abortDesktopSession();', startCatch);
   const exitIndex2 = heldBranch.indexOf('app.exit(1)', startCatch);
   assert.ok(startCatch >= 0 && abortIndex > startCatch && exitIndex2 > abortIndex);
