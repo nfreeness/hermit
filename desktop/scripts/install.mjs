@@ -1,33 +1,49 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isHermitServerCommand, processIdentityOf, recordedProcessStatus } from '../electron/processIdentity.ts';
-import { argValue, machOFor, resolveTargetArch } from './arch.mjs';
+import {
+  isHermitServerCommand as isHermitServerCommandForInstall,
+  processIdentityOf,
+} from '../electron/processIdentity.ts';
+import { machOFor, resolveTargetArch } from './arch.mjs';
+import {
+  DEFAULT_APP_NAME,
+  EXIT_CODES,
+  classifyProcesses,
+  dryRunLines,
+  evaluateAttach,
+  exitCodeForOutcome,
+  isAppMainCommand,
+  isAppMainForPath,
+  manualRollbackSteps,
+  parseLogLines,
+  planInterruptedRecovery,
+  planLaunch,
+  planRollback,
+  resolveAppTarget,
+  shellPidsForPath,
+  shouldKeepBackup,
+  stagingPaths,
+} from './installPolicy.mjs';
 
 /**
- * 把打好的 Hermit.app 安全地替换到 /Applications。
+ * 把打好的 Hermit.app 安全地替换到目标路径（默认 /Applications/Hermit.app）。
  *
- *   pnpm desktop:install                  # 装本机架构刚打好的包
- *   pnpm desktop:install --arch=x64       # 装 Intel 包
- *   pnpm desktop:install --dry-run        # 只报告会做什么，不动机器
- *   pnpm desktop:install --force          # 有会话在跑也继续（会中断它们）
+ *   pnpm desktop:install                     # 装本机架构刚打好的包
+ *   pnpm desktop:install --arch=x64          # 装 Intel 包
+ *   pnpm desktop:install --dry-run           # 只报告会做什么，不动机器
+ *   pnpm desktop:install --force             # 跳过等待旧壳优雅退出，直接结束壳
+ *   pnpm desktop:install --app-path <APP>    # 隔离验收用的目标 App 路径
  *
- * 替换一个正在运行的 App 是 2026-11-05 正式环境白屏的直接原因：当时的流程用
- * pgrep 判断旧实例是否退出（那个环境下 pgrep 看不到进程），随后 rm -rf 覆盖
- * 了仍在运行的 bundle，又把仍在监听 8787 的 server 当成旧进程 kill 掉。
+ * 服务挂在状态目录下（独立于壳进程）：安装只结束旧壳、替换 App、启动新壳并
+ * 校验它附着到仍在运行的 server（或无 server 时由新壳拉起）。安装不会停止
+ * server、不等待端口释放、也不因活跃会话/任务而拒绝安装。
  *
- * 这个脚本把每一步都做成可验证的：
- *   1. 用 ps 找出所有正在运行的 Hermit 副本（不只是 /Applications 这份），
- *      用 /api/health 确认 server 真的在服务；
- *   2. 有会话在跑、token 不匹配、或 App 拒绝退出时默认中止，--force 才继续；
- *   3. 先让 App 自己退出（走 before-quit，会停 server、回收子进程），
- *      不退出就中止（--force 才升级信号，且每次升级前复核 pid 身份）；
- *   4. 复制到同卷临时目录、校验签名后替换；两次 rename 之间仍有极短窗口，
- *      所以启动时会自动恢复遗留的备份；
- *   5. 启动新 App 后不仅要求 /api/health 通过，还要求应答的 server 确实从
- *      刚安装的路径启动，避免旧副本抢答造成“假成功”。
+ * 隔离验收（设置 HERMIT_DESKTOP_HOME / HERMIT_DESKTOP_PORT / HERMIT_DESKTOP_USER_DATA）
+ * 必须显式提供 /Applications 之外的目标 App；启动时直接 spawn App 可执行文件以
+ * 保留隔离环境变量，不经过会丢变量的 `open -a`。
  */
 
 const desktop = fileURLToPath(new URL('..', import.meta.url));
@@ -37,29 +53,49 @@ const expectedMachO = machOFor(targetArch);
 const dryRun = process.argv.includes('--dry-run');
 const force = process.argv.includes('--force');
 
-const APP_NAME = 'Hermit.app';
-const APP_PATH = path.join('/Applications', APP_NAME);
 const PORT = Number(process.env.HERMIT_DESKTOP_PORT) || 8787;
 const HERMIT_HOME = process.env.HERMIT_DESKTOP_HOME || path.join(os.homedir(), '.hermit-ai');
 const TOKEN_FILE = path.join(HERMIT_HOME, 'token');
 const INSTANCE_FILE = path.join(HERMIT_HOME, 'server.json');
-const PROCESSES_FILE = path.join(HERMIT_HOME, 'processes.json');
 const LOG_FILE = path.join(HERMIT_HOME, 'logs', 'server.log');
+const DESKTOP_LOG_FILE = path.join(HERMIT_HOME, 'logs', 'desktop.log');
 
-const sourceArg = argValue(process.argv, 'source');
+function argValueEither(argv, name) {
+  const prefix = `--${name}=`;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg.startsWith(prefix)) return arg.slice(prefix.length);
+    if (arg === `--${name}`) return argv[index + 1] ?? null;
+  }
+  return null;
+}
+
+const targetResult = resolveAppTarget({
+  appPathArg: argValueEither(process.argv, 'app-path'),
+  env: process.env,
+  homeDir: os.homedir(),
+});
+if (!targetResult.ok) {
+  console.error(`[install] ${targetResult.reason}`);
+  process.exit(EXIT_CODES.failed);
+}
+const target = targetResult;
+const APP_PATH = target.appPath;
+const APP_NAME = target.appName;
+
+const sourceArg = argValueEither(process.argv, 'source');
 const source = sourceArg
   ? path.resolve(repoRoot, sourceArg)
-  : path.join(desktop, 'dist', `mac-${targetArch}`, APP_NAME);
+  : path.join(desktop, 'dist', `mac-${targetArch}`, DEFAULT_APP_NAME);
 
 const log = (message) => console.log(`[install] ${message}`);
 const warn = (message) => console.warn(`[install] ${message}`);
-
-function fail(message) {
-  console.error(`[install] ${message}`);
-  process.exit(1);
-}
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function fail(message, code = EXIT_CODES.failed) {
+  console.error(`[install] ${message}`);
+  process.exit(code);
+}
 
 function run(command, args) {
   execFileSync(command, args, { cwd: repoRoot, stdio: 'inherit' });
@@ -67,6 +103,24 @@ function run(command, args) {
 
 function capture(command, args) {
   return execFileSync(command, args, { cwd: repoRoot, encoding: 'utf8' });
+}
+
+function safeProcessTable() {
+  try {
+    return processTable();
+  } catch {
+    return [];
+  }
+}
+
+function processTable() {
+  const output = capture('ps', ['-A', '-o', 'pid=,command=']);
+  const rows = [];
+  for (const line of output.split('\n')) {
+    const match = line.trim().match(/^(\d+)\s+(.*)$/);
+    if (match) rows.push({ pid: Number(match[1]), command: match[2] });
+  }
+  return rows;
 }
 
 function isAlive(pid) {
@@ -78,64 +132,10 @@ function isAlive(pid) {
   }
 }
 
-async function waitGone(pid, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isAlive(pid)) return true;
-    await sleep(150);
-  }
-  return !isAlive(pid);
-}
-
-async function waitAllGone(pids, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (pids.every((pid) => !isAlive(pid))) return true;
-    await sleep(150);
-  }
-  return pids.every((pid) => !isAlive(pid));
-}
-
-/** `ps` is the only process lookup we trust here: pgrep silently missed the
- *  running app in the incident this script exists to prevent. */
-function processTable() {
-  const output = capture('ps', ['-A', '-o', 'pid=,command=']);
-  const rows = [];
-  for (const line of output.split('\n')) {
-    const match = line.trim().match(/^(\d+)\s+(.*)$/);
-    if (match) rows.push({ pid: Number(match[1]), command: match[2] });
-  }
-  return rows;
-}
-
-const APP_MAIN = /\/Hermit\.app\/Contents\/MacOS\/Hermit(?:\s|$)/;
-
-/**
- * Every running Hermit window, from any path. A translocated copy in
- * ~/Downloads shares the bundle id, the token and port 8787; quitting only
- * /Applications would leave that copy answering the health check.
- */
-function appMainPids() {
-  return processTable()
-    .filter((row) => APP_MAIN.test(row.command))
-    .filter((row) => !row.command.includes('server/src/index.ts'))
-    .map((row) => row.pid);
-}
-
-function isAppMain(pid) {
-  if (!Number.isInteger(pid) || !isAlive(pid)) return false;
-  try {
-    const command = capture('ps', ['-p', String(pid), '-o', 'command=']).trim();
-    return APP_MAIN.test(command) && !command.includes('server/src/index.ts');
-  } catch {
-    return false;
-  }
-}
-
-function isHermitServer(pid) {
+function isHermitServerPid(pid) {
   if (!Number.isInteger(pid) || !isAlive(pid)) return false;
   const identity = processIdentityOf(pid);
-  return identity !== null && isHermitServerCommand(identity.command);
+  return identity !== null && isHermitServerCommandForInstall(identity.command);
 }
 
 function instanceRecord() {
@@ -152,10 +152,6 @@ function instanceRecord() {
   } catch {
     return null;
   }
-}
-
-function instancePid() {
-  return instanceRecord()?.pid ?? null;
 }
 
 /** Who holds the port, if anyone. Foreign listeners are a hard stop. */
@@ -198,152 +194,6 @@ async function health() {
   }
 }
 
-function pgidOf(pid) {
-  try {
-    const value = Number(capture('ps', ['-p', String(pid), '-o', 'pgid=']).trim());
-    return Number.isInteger(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Epoch milliseconds the process started, from `ps -o etime=`. */
-function startedAtOf(pid) {
-  let etime = '';
-  try {
-    etime = capture('ps', ['-p', String(pid), '-o', 'etime=']).trim();
-  } catch {
-    return Number.NaN;
-  }
-  const match = etime.match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/);
-  if (!match) return Number.NaN;
-  const [, days, hours, minutes, seconds] = match;
-  const age = (Number(days) || 0) * 86_400 + (Number(hours) || 0) * 3_600 + Number(minutes) * 60 + Number(seconds);
-  return Date.now() - age * 1_000;
-}
-
-/**
- * Kill whatever the server registered before it died. `processes.json`
- * outlives a crash and macOS recycles pids, so a record is trusted only when
- * the process started when the record says it did and still sits in the
- * recorded group.
- */
-async function reapRegistered() {
-  let records = [];
-  try {
-    const value = JSON.parse(readFileSync(PROCESSES_FILE, 'utf8'));
-    records = Array.isArray(value?.processes) ? value.processes : [];
-  } catch {
-    return;
-  }
-  const ownGroup = pgidOf(process.pid);
-  const targets = new Set();
-  for (const record of records) {
-    const pid = record?.pid;
-    if (!Number.isInteger(pid) || !isAlive(pid)) continue;
-    const recordedStart = Date.parse(record.startedAt);
-    const actualStart = startedAtOf(pid);
-    if (
-      !Number.isFinite(recordedStart) ||
-      !Number.isFinite(actualStart) ||
-      Math.abs(actualStart - recordedStart) > 10_000
-    ) {
-      warn(`跳过 pid=${pid}：启动时间与登记不符（pid 可能已被复用）`);
-      continue;
-    }
-    const pgid = pgidOf(pid);
-    if (Number.isInteger(record.pgid) && pgid === record.pgid && pgid !== ownGroup) {
-      targets.add(-pgid);
-    } else {
-      warn(`跳过 pid=${pid}：已不在登记的进程组里`);
-    }
-  }
-  if (targets.size === 0) return;
-  const signalAll = (signal) => {
-    for (const target of targets) {
-      try {
-        process.kill(target, signal);
-      } catch {
-        /* already gone */
-      }
-    }
-  };
-  signalAll('SIGTERM');
-  await sleep(500);
-  signalAll('SIGKILL');
-}
-
-async function stopServer() {
-  const record = instanceRecord();
-  if (!record || !isAlive(record.pid)) return true;
-  const pid = record.pid;
-  if (recordedProcessStatus(record, { requireHermitCommand: true }) !== 'live') {
-    warn(`server.json 记录的 pid=${pid} 与进程身份不符或无法核对，跳过`);
-    return true;
-  }
-  log(`停止 server pid=${pid}`);
-  // The server is spawned detached, so it leads its own group; confirm that
-  // before signalling `-pid`, which otherwise names some other group.
-  const signalTarget = pgidOf(pid) === pid ? -pid : pid;
-  try {
-    process.kill(signalTarget, 'SIGTERM');
-  } catch {
-    /* already gone */
-  }
-  if (!(await waitGone(pid, 10_000))) {
-    // The pid may have exited and been recycled while we waited; never SIGKILL
-    // a number whose recorded identity no longer matches.
-    if (recordedProcessStatus(record, { requireHermitCommand: true }) !== 'live') return true;
-    warn('server 10s 内没有退出，发送 SIGKILL');
-    try {
-      process.kill(signalTarget, 'SIGKILL');
-    } catch {
-      /* already gone */
-    }
-    await waitGone(pid, 2_000);
-  }
-  await reapRegistered();
-  return !isAlive(pid);
-}
-
-/**
- * Ask every running copy to quit through its own before-quit. If one refuses
- * (the user cancelled its confirmation, or automation is denied) the install
- * stops unless --force: force-killing here would interrupt the very sessions
- * the health check could not rule out.
- */
-async function quitApps(pids) {
-  for (const pid of pids) log(`退出正在运行的 Hermit（pid=${pid}）`);
-  try {
-    execFileSync('osascript', ['-e', 'quit app "Hermit"'], {
-      stdio: 'ignore',
-      timeout: 5000,
-    });
-  } catch {
-    warn('osascript 没能退出 Hermit（可能是自动化权限或它在等待确认）');
-  }
-  if (await waitAllGone(pids, 12_000)) return true;
-
-  if (!force) {
-    fail(
-      'Hermit 没有退出：它可能在等你确认，或没有自动化权限。\n' +
-        '请手动退出 Hermit 后重试。确认要中断运行中的会话才加 --force。',
-    );
-  }
-
-  warn('--force：Hermit 未退出，发送 SIGTERM');
-  for (const pid of pids) {
-    if (isAppMain(pid)) process.kill(pid, 'SIGTERM');
-  }
-  if (await waitAllGone(pids, 3_000)) return true;
-
-  warn('Electron 忽略 SIGTERM，发送 SIGKILL');
-  for (const pid of pids) {
-    if (isAppMain(pid)) process.kill(pid, 'SIGKILL');
-  }
-  return waitAllGone(pids, 2_000);
-}
-
 function verifyBundle(appPath) {
   const binary = path.join(appPath, 'Contents', 'MacOS', 'Hermit');
   if (!existsSync(appPath)) throw new Error(`找不到 ${appPath}`);
@@ -368,120 +218,342 @@ function verifyBundle(appPath) {
   }
 }
 
-function installBundle() {
-  const staging = path.join('/Applications', `.${APP_NAME}.installing-${process.pid}`);
-  const backup = path.join('/Applications', `.${APP_NAME}.backup-${Date.now()}`);
-  rmSync(staging, { recursive: true, force: true });
-
-  try {
-    log(`复制到 ${staging}`);
-    // ditto 保留签名所需的扩展属性；cp -R 在部分文件系统上会丢掉它们。
-    run('ditto', [source, staging]);
-    verifyBundle(staging);
-  } catch (error) {
-    rmSync(staging, { recursive: true, force: true });
-    throw error;
-  }
-
-  const hadOld = existsSync(APP_PATH);
-  if (hadOld) {
-    log(`备份旧版本到 ${backup}`);
-    renameSync(APP_PATH, backup);
-  }
-  try {
-    // 同卷 rename 保证不会出现半新半旧的 bundle；两次 rename 之间仍有一个
-    // 极短窗口，进程若在那时死掉，下次启动由 recoverInterruptedSwap() 补回。
-    renameSync(staging, APP_PATH);
-  } catch (error) {
-    if (hadOld && existsSync(backup)) renameSync(backup, APP_PATH);
-    rmSync(staging, { recursive: true, force: true });
-    throw error;
-  }
-  return hadOld ? backup : null;
+function versionFromBundle(appPath) {
+  const version = capture('plutil', [
+    '-extract',
+    'CFBundleShortVersionString',
+    'raw',
+    path.join(appPath, 'Contents', 'Info.plist'),
+  ]).trim();
+  if (!version) throw new Error(`无法从 ${appPath}/Contents/Info.plist 读取版本号`);
+  return version;
 }
 
 /** Finish a swap that a crash interrupted between the two renames. */
 function recoverInterruptedSwap() {
   let entries = [];
   try {
-    entries = readdirSync('/Applications');
+    entries = readdirSync(target.parentDir);
   } catch {
     return;
   }
-
-  const stale = entries.filter((name) => name.startsWith(`.${APP_NAME}.installing-`));
-  for (const name of stale) {
-    const full = path.join('/Applications', name);
+  const mtimes = {};
+  for (const name of entries) {
+    if (!name.startsWith(`.${APP_NAME}.installing-`) && !name.startsWith(`.${APP_NAME}.backup-`)) continue;
     try {
-      if (Date.now() - statSync(full).mtimeMs > 3_600_000) rmSync(full, { recursive: true, force: true });
+      mtimes[name] = statSync(path.join(target.parentDir, name)).mtimeMs;
+    } catch {
+      /* race with another cleanup */
+    }
+  }
+  const plan = planInterruptedRecovery({
+    entries,
+    appName: APP_NAME,
+    appExists: existsSync(APP_PATH),
+    nowMs: Date.now(),
+    mtimes,
+  });
+  for (const name of plan.removeStaging) {
+    try {
+      rmSync(path.join(target.parentDir, name), { recursive: true, force: true });
     } catch {
       /* best effort */
     }
   }
-
-  const backups = entries.filter((name) => name.startsWith(`.${APP_NAME}.backup-`)).sort();
-  if (backups.length === 0) return;
-  if (existsSync(APP_PATH)) {
-    for (const name of backups) warn(`遗留备份 /Applications/${name}（新版本已就位，可手工删除）`);
+  if (plan.restoreBackup) {
+    const backupPath = path.join(target.parentDir, plan.restoreBackup);
+    try {
+      renameSync(backupPath, APP_PATH);
+      warn(`上次安装在替换途中中断，已恢复 ${backupPath} -> ${APP_PATH}`);
+    } catch (error) {
+      warn(`恢复中断备份失败（${backupPath}）：${error.message}`);
+    }
     return;
   }
-  const newest = backups.at(-1);
-  renameSync(path.join('/Applications', newest), APP_PATH);
-  warn(`上次安装在替换途中中断，已恢复 /Applications/${newest} -> ${APP_PATH}`);
-}
-
-function expectedBuildId() {
-  try {
-    const version = capture('plutil', [
-      '-extract',
-      'CFBundleShortVersionString',
-      'raw',
-      path.join(APP_PATH, 'Contents', 'Info.plist'),
-    ]).trim();
-    return version ? `desktop@${version}` : null;
-  } catch {
-    return null;
+  for (const name of plan.warnBackups) {
+    warn(`遗留备份 ${path.join(target.parentDir, name)}（新版本已就位，可手工删除）`);
   }
 }
 
-/** The answering server must be the one this bundle just spawned. */
-function serverRunsInstalledBundle(pid) {
-  if (!Number.isInteger(pid)) return false;
-  try {
-    const command = capture('ps', ['-p', String(pid), '-o', 'command=']).trim();
-    return command.includes(`${APP_PATH}/Contents/`) && command.includes('server/src/index.ts');
-  } catch {
-    return false;
-  }
-}
-
-async function waitForInstalled(timeoutMs) {
-  const expected = expectedBuildId();
-  let reason = '没有应答';
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const result = await health();
-    if (!result.ok) {
-      reason = result.status ? `HTTP ${result.status}` : '没有应答';
-    } else if (expected && result.body?.buildId !== expected) {
-      reason = `buildId=${result.body?.buildId ?? '?'}，期望 ${expected}`;
-    } else if (!serverRunsInstalledBundle(result.body?.pid)) {
-      reason = `应答的 server pid=${result.body?.pid ?? '?'} 不是从 ${APP_PATH} 启动的`;
-    } else {
-      return { ok: true, body: result.body };
+/**
+ * Stop old app shells only. Never touches the server or its children and never
+ * waits for the port: the new shell attaches to the still-running server.
+ */
+async function stopShells(pids, filterPath, { graceMs = 5000, forceKillWait = false } = {}) {
+  const targets = [];
+  for (const pid of [...new Set(pids)]) {
+    if (!isAlive(pid)) continue;
+    const identity = processIdentityOf(pid);
+    if (!identity) {
+      warn(`跳过 pid=${pid}：无法读取进程身份，不发送信号`);
+      targets.push({ pid, identity: null });
+      continue;
     }
+    const matches = filterPath ? isAppMainForPath(identity.command, filterPath) : isAppMainCommand(identity.command);
+    if (!matches || isHermitServerCommandForInstall(identity.command)) {
+      warn(`跳过 pid=${pid}：已不是目标 Hermit 壳进程`);
+      continue;
+    }
+    targets.push({ pid, identity });
+  }
+  const stillSame = (item) => {
+    if (!item.identity || !isAlive(item.pid)) return false;
+    const now = processIdentityOf(item.pid);
+    if (!now || now.lstart !== item.identity.lstart) return false;
+    return filterPath
+      ? isAppMainForPath(now.command, filterPath)
+      : isAppMainCommand(now.command) && !isHermitServerCommandForInstall(now.command);
+  };
+  const running = () => targets.filter(stillSame);
+  const waitGone = async (timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (running().length === 0) return true;
+      await sleep(150);
+    }
+    return running().length === 0;
+  };
+
+  for (const item of running()) {
+    log(`退出旧壳（pid=${item.pid}）`);
+    try {
+      process.kill(item.pid, 'SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+  if (forceKillWait) {
+    warn('--force：跳过等待旧壳优雅退出，直接结束仍存活的壳');
+  } else if (await waitGone(graceMs)) {
+    return true;
+  }
+
+  const survivors = running();
+  if (survivors.length === 0) return true;
+  for (const item of survivors) {
+    // Re-verify the pid right before the escalation; a recycled pid must survive.
+    if (!stillSame(item)) continue;
+    warn(`旧壳 pid=${item.pid} 未在等待时间内退出，发送 SIGKILL`);
+    try {
+      process.kill(item.pid, 'SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }
+  if (await waitGone(3000)) return true;
+  return running().length === 0;
+}
+
+function installBundle(paths) {
+  rmSync(paths.staging, { recursive: true, force: true });
+  log(`复制到 ${paths.staging}`);
+  try {
+    // ditto preserves extended attributes required by the signature.
+    run('ditto', [source, paths.staging]);
+    verifyBundle(paths.staging);
+  } catch (error) {
+    rmSync(paths.staging, { recursive: true, force: true });
+    throw error;
+  }
+
+  const hadOld = existsSync(APP_PATH);
+  if (hadOld) {
+    log(`备份旧版本到 ${paths.backup}`);
+    renameSync(APP_PATH, paths.backup);
+  }
+  try {
+    // Same-volume rename keeps the swap atomic; the tiny window between the two
+    // renames is recovered by recoverInterruptedSwap() on the next run.
+    renameSync(paths.staging, APP_PATH);
+  } catch (error) {
+    if (hadOld && existsSync(paths.backup)) {
+      try {
+        renameSync(paths.backup, APP_PATH);
+      } catch (restoreError) {
+        error.rollbackFailed = true;
+        error.backup = paths.backup;
+        error.restoreError = restoreError;
+      }
+    }
+    rmSync(paths.staging, { recursive: true, force: true });
+    throw error;
+  }
+  return hadOld ? paths.backup : null;
+}
+
+async function launchApp() {
+  const plan = planLaunch({ appPath: APP_PATH, isolated: target.isolated, env: process.env });
+  if (plan.mode === 'open') {
+    execFileSync(plan.command, plan.args, { cwd: repoRoot, stdio: 'ignore' });
+    return;
+  }
+  if (!existsSync(plan.command)) throw new Error(`找不到可执行文件：${plan.command}`);
+  const child = spawn(plan.command, plan.args, {
+    cwd: repoRoot,
+    env: { ...process.env, ...plan.env },
+    detached: true,
+    stdio: 'ignore',
+  });
+  await new Promise((resolve, reject) => {
+    child.once('spawn', resolve);
+    child.once('error', reject);
+  });
+  child.unref();
+}
+
+function readAdditionalLogLines(file, state, sinceMs) {
+  let buffer;
+  try {
+    buffer = readFileSync(file);
+  } catch {
+    return [];
+  }
+  if (buffer.length < state.offset) state.offset = 0; // rotated or truncated
+  if (buffer.length <= state.offset) return [];
+  const chunk = buffer.subarray(state.offset).toString('utf8');
+  const lastNewline = chunk.lastIndexOf('\n');
+  if (lastNewline === -1) return [];
+  const complete = chunk.slice(0, lastNewline + 1);
+  state.offset += Buffer.byteLength(complete, 'utf8');
+  return parseLogLines(complete).filter((line) => {
+    if (typeof line.ts !== 'string') return true;
+    const ts = Date.parse(line.ts);
+    return !Number.isFinite(ts) || ts >= sinceMs;
+  });
+}
+
+function serverIdentityMatches(pid, beforeIdentity) {
+  if (!beforeIdentity) return false;
+  const live = processIdentityOf(pid);
+  return Boolean(live && isHermitServerCommandForInstall(live.command) && live.lstart === beforeIdentity.lstart);
+}
+
+async function waitForAttach({
+  expectedVersion,
+  expectedPort,
+  expectedMode,
+  beforeServerPid,
+  beforeIdentity,
+  logState,
+  launchedAt,
+  timeoutMs = 25_000,
+}) {
+  const collectedLogLines = [];
+  let reason = '等待新 App 启动';
+  const deadline = launchedAt + timeoutMs;
+  for (;;) {
+    collectedLogLines.push(...readAdditionalLogLines(DESKTOP_LOG_FILE, logState, launchedAt));
+    const rows = safeProcessTable();
+    const shellRunning = shellPidsForPath(rows, APP_PATH).length > 0;
+    const currentHealth = await health();
+    const identityMatches =
+      beforeServerPid !== null && beforeServerPid !== undefined
+        ? serverIdentityMatches(beforeServerPid, beforeIdentity)
+        : true;
+    const evaluation = evaluateAttach({
+      shellRunning,
+      health: currentHealth,
+      logLines: collectedLogLines,
+      expectedVersion,
+      expectedPort,
+      expectedMode,
+      beforeServerPid,
+      identityMatches,
+    });
+    if (evaluation.done) {
+      return { ok: true, ...evaluation, health: currentHealth.body };
+    }
+    reason = evaluation.reason;
+    if (Date.now() >= deadline) break;
     await sleep(300);
   }
   return { ok: false, reason };
 }
 
-function printLogTail() {
+function redact(line, key) {
+  let result = String(line).replace(/Bearer\s+\S+/g, 'Bearer [redacted]');
+  if (key) result = result.replaceAll(key, '[redacted]');
+  return result;
+}
+
+function printLogTail(file, label) {
   try {
-    const lines = readFileSync(LOG_FILE, 'utf8').trimEnd().split('\n').slice(-15);
-    console.error(lines.join('\n'));
+    const key = token();
+    const lines = readFileSync(file, 'utf8').trimEnd().split('\n').slice(-15);
+    if (lines.length === 0) return;
+    console.error(`[install] ${label} 尾部（脱敏）：`);
+    for (const line of lines) console.error(`  ${redact(line, key)}`);
   } catch {
     /* no log yet */
   }
+}
+
+function printManualSteps(backupPath) {
+  const shownBackup = backupPath ?? path.join(target.parentDir, `.${APP_NAME}.backup-*`);
+  console.error('[install] 回滚未能自动完成，需要人工处理。');
+  console.error(`[install] 旧版本备份：${backupPath ?? '(未找到备份)'}`);
+  console.error('[install] 人工步骤：');
+  for (const step of manualRollbackSteps({
+    appPath: APP_PATH,
+    backupPath: shownBackup,
+    isolated: target.isolated,
+  })) {
+    console.error(`  ${step}`);
+  }
+  console.error('[install] server 未被安装脚本停止，仍在运行。');
+}
+
+function launchInstruction() {
+  const plan = planLaunch({ appPath: APP_PATH, isolated: target.isolated, env: process.env });
+  return plan.mode === 'open'
+    ? `open -a "${APP_PATH}"`
+    : `用同样的 HERMIT_DESKTOP_* 环境变量直接运行 "${plan.command}"`;
+}
+
+async function rollbackAfterFailure({ backup, hadOld, paths }) {
+  const newPids = shellPidsForPath(safeProcessTable(), APP_PATH);
+  if (newPids.length > 0) {
+    const stopped = await stopShells(newPids, APP_PATH, { graceMs: 1500 });
+    if (!stopped) warn('新壳未能在回滚前完全退出，继续尝试恢复旧 App');
+  }
+  const plan = planRollback({ hadOld, backupExists: Boolean(backup && existsSync(backup)) });
+  if (plan.action === 'none') {
+    log('安装前没有旧版本可回滚；新壳已结束，server 未被停止');
+    try {
+      rmSync(paths.staging, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+    return exitCodeForOutcome('failed');
+  }
+  if (plan.action === 'manual') {
+    printManualSteps(backup);
+    return plan.exitCode;
+  }
+
+  try {
+    if (existsSync(APP_PATH)) rmSync(APP_PATH, { recursive: true, force: true });
+    renameSync(backup, APP_PATH);
+  } catch (error) {
+    console.error(`[install] 恢复旧 App 失败：${error.message}`);
+    printManualSteps(backup);
+    return exitCodeForOutcome('rollback_failed');
+  }
+  try {
+    rmSync(paths.staging, { recursive: true, force: true });
+  } catch {
+    /* best effort */
+  }
+  try {
+    await launchApp();
+    log('已重新启动旧版本 App（附着同一个仍在运行的 server）');
+  } catch (error) {
+    console.error(`[install] 旧 App 已恢复到 ${APP_PATH}，但重新启动失败：${error.message}`);
+    console.error(`[install] 请手动启动旧版本：${launchInstruction()}`);
+    return exitCodeForOutcome('rollback_failed');
+  }
+  log('回滚完成：旧 App 已恢复并重启；server 未被停止');
+  return plan.exitCode;
 }
 
 /* --------------------------------- main ---------------------------------- */
@@ -491,106 +563,175 @@ if (!existsSync(source)) {
 }
 
 log(`源 ${source}`);
-const appPids = appMainPids();
-const runningHealth = await health();
-const listener = portListener();
+log(`目标 ${APP_PATH}${target.isolated ? '（隔离验收模式）' : ''}`);
 
-if (listener && !isHermitServer(listener.pid)) {
+const initialRows = safeProcessTable();
+const appPids = target.isolated ? shellPidsForPath(initialRows, APP_PATH) : classifyProcesses(initialRows).appPids;
+const listener = portListener();
+if (listener && !isHermitServerPid(listener.pid)) {
   fail(`端口 ${PORT} 被其他程序占用（pid=${listener.pid} ${listener.command}），先处理它`);
 }
-
-log(
-  appPids.length === 0
-    ? 'Hermit 没有在运行'
-    : `Hermit 正在运行（pid=${appPids.join(', ')}）${
-        runningHealth.ok ? `，server pid=${runningHealth.body?.pid}` : '，server 当前无响应'
-      }`,
-);
-
-if (runningHealth.status === 401 || runningHealth.status === 403) {
-  if (!force) {
-    fail(`server 在运行但 token 不匹配，无法确认是否有会话在跑。\n检查 ${TOKEN_FILE}，或确认后用 --force。`);
-  }
-  warn('token 不匹配，无法确认会话状态，按 --force 继续');
+const beforeHealth = await health();
+if (beforeHealth.status === 401 || beforeHealth.status === 403) {
+  fail(
+    `server 在运行但 token 不匹配（HTTP ${beforeHealth.status}），无法确认健康状态。\n` +
+      `检查 ${TOKEN_FILE}；--force 不会绕过 token 校验。`,
+  );
 }
+if (beforeHealth.status === 200 && !beforeHealth.ok) {
+  fail(`端口 ${PORT} 的 /api/health 不是 Hermit 应答，先处理占用程序`);
+}
+const hadServer = beforeHealth.ok;
+const beforeServerPid =
+  hadServer && typeof beforeHealth.body?.pid === 'number' && Number.isFinite(beforeHealth.body.pid)
+    ? beforeHealth.body.pid
+    : null;
+const beforeIdentity = beforeServerPid !== null ? processIdentityOf(beforeServerPid) : null;
+const beforeRecord = instanceRecord();
+const expectedMode = hadServer ? 'adopted' : 'spawned';
 
-if (runningHealth.ok) {
-  const activeRuns = Number(runningHealth.body?.activeRuns) || 0;
-  const activeTasks = Number(runningHealth.body?.activeTasks) || 0;
-  if ((activeRuns > 0 || activeTasks > 0) && !force) {
-    fail(
-      `还有 ${activeRuns} 个会话、${activeTasks} 个后台任务在运行。\n` +
-        '等它们结束，或用 --force 强制安装（会中断它们）。',
-    );
-  }
-  if (activeRuns > 0 || activeTasks > 0) {
-    warn(`--force：安装会中断 ${activeRuns} 个会话、${activeTasks} 个后台任务`);
-  }
+if (appPids.length === 0) {
+  log('当前没有运行中的目标 Hermit 壳');
+} else {
+  log(`发现运行中的 Hermit 壳（pid=${appPids.join(', ')}）；只退出壳，不会停掉 server`);
+}
+if (hadServer) {
+  const activeRuns = Number(beforeHealth.body?.activeRuns) || 0;
+  const activeTasks = Number(beforeHealth.body?.activeTasks) || 0;
+  const activeTerminals = Number(beforeHealth.body?.activeTerminals) || 0;
+  log(
+    `server 运行中（pid=${beforeServerPid ?? '?'} build=${beforeHealth.body?.buildId ?? '?'}` +
+      `；活跃会话 ${activeRuns}、任务 ${activeTasks}、终端 ${activeTerminals}），` +
+      '安装不会中断它们',
+  );
+} else {
+  log('当前没有可用的 Hermit server；新 App 启动后会自行拉起 server');
+}
+if (beforeRecord && beforeServerPid !== null && beforeRecord.pid !== beforeServerPid) {
+  warn(`server.json 记录的 pid=${beforeRecord.pid} 与健康应答 pid=${beforeServerPid} 不一致，以健康应答为准`);
 }
 
 if (dryRun) {
-  log('--dry-run：不会退出、替换或启动任何东西。将执行：');
-  if (appPids.length > 0) {
-    log(`  1. 退出 Hermit（pid=${appPids.join(', ')}）；拒绝退出则中止，--force 才升级信号`);
+  for (const line of dryRunLines({
+    appPath: APP_PATH,
+    source,
+    appPids,
+    beforeHealth,
+    hadServer,
+    isolated: target.isolated,
+    force,
+  })) {
+    log(line);
   }
-  if (runningHealth.ok || instancePid() !== null) log('  2. 停止 server，并回收它登记的进程');
-  log(`  3. ditto 到 /Applications 临时目录，校验签名后替换 ${APP_PATH}`);
-  log('  4. 启动新 App，确认应答的 server 确实从新 bundle 启动');
-  process.exit(0);
+  process.exit(exitCodeForOutcome('dry-run'));
+}
+if (force) {
+  warn('--force 只跳过等待旧壳优雅退出，不再表示中断会话或任务。');
 }
 
 recoverInterruptedSwap();
 
 if (appPids.length > 0) {
-  if (!(await quitApps(appPids))) fail('无法退出正在运行的 Hermit，安装未完成');
+  const ok = await stopShells(appPids, target.isolated ? APP_PATH : null, {
+    graceMs: 5000,
+    forceKillWait: force,
+  });
+  if (!ok) {
+    fail('无法结束正在运行的旧 Hermit 壳，安装未完成（server 未被停止）');
+  }
 }
 
-if (!(await stopServer())) fail('server 仍在运行，安装未完成');
-
-// The port must be free before the new app tries to bind it.
-for (let attempt = 0; attempt < 40; attempt += 1) {
-  const holder = portListener();
-  if (!holder) break;
-  if (attempt === 39) fail(`端口 ${PORT} 仍被 pid=${holder.pid} 占用，安装未完成`);
-  await sleep(250);
-}
-
-let backup;
+const paths = stagingPaths({ appPath: APP_PATH, pid: process.pid, nowMs: Date.now() });
+const hadOld = existsSync(APP_PATH);
+let backup = null;
 try {
-  backup = installBundle();
+  backup = installBundle(paths);
 } catch (error) {
-  fail(
-    `替换 App 失败：${error.message}\n` +
-      `旧版本若已备份，请检查 /Applications/.${APP_NAME}.backup-* 并手工移回 ${APP_PATH}`,
-  );
+  if (error?.rollbackFailed) {
+    console.error(`[install] 替换 App 失败且恢复旧版本失败：${error.message}`);
+    printManualSteps(error.backup ?? paths.backup);
+    process.exit(exitCodeForOutcome('rollback_failed'));
+  }
+  console.error(`[install] 替换 App 失败：${error.message}`);
+  if (hadOld) {
+    console.error(`[install] 旧版本备份：${paths.backup}（若旧 App 不在 ${APP_PATH}，请按备份路径手工移回）`);
+  }
+  process.exit(exitCodeForOutcome('failed'));
 }
 log(`已安装到 ${APP_PATH}`);
 
-log('启动新版本');
+let launchedAt = Date.now();
+let logState = { offset: 0 };
 try {
-  run('open', ['-a', APP_PATH]);
-} catch (error) {
-  fail(`启动失败：${error.message}\n旧版本备份：${backup ?? '(无)'}`);
+  logState = { offset: statSync(DESKTOP_LOG_FILE).size };
+} catch {
+  logState = { offset: 0 };
 }
 
-const result = await waitForInstalled(25_000);
-if (!result.ok) {
-  console.error(`[install] 新版本 25s 内没有通过健康检查：${result.reason}。日志尾部：`);
-  printLogTail();
-  if (backup) {
-    console.error('[install] 回滚步骤（先退出新版本，再换回旧包）：');
-    console.error('  osascript -e \'quit app "Hermit"\'');
-    console.error(`  rm -rf "${APP_PATH}" && mv "${backup}" "${APP_PATH}"`);
-    console.error(`  open -a "${APP_PATH}"`);
+let expectedVersion = null;
+let launchError = null;
+try {
+  expectedVersion = versionFromBundle(APP_PATH);
+  log(`启动新版本（期望版本 ${expectedVersion}）`);
+  launchedAt = Date.now();
+  // Re-read the size right before launch so a slow write between the two calls
+  // cannot hide the new server_attach line.
+  try {
+    logState = { offset: statSync(DESKTOP_LOG_FILE).size };
+  } catch {
+    logState = { offset: 0 };
   }
-  process.exit(1);
+  await launchApp();
+} catch (error) {
+  launchError = error;
 }
+
+let result;
+if (launchError || !expectedVersion) {
+  result = {
+    ok: false,
+    reason: launchError ? `启动新 App 失败：${launchError.message}` : '无法读取新版本号',
+  };
+} else {
+  result = await waitForAttach({
+    expectedVersion,
+    expectedPort: PORT,
+    expectedMode,
+    beforeServerPid,
+    beforeIdentity,
+    logState,
+    launchedAt,
+    timeoutMs: 25_000,
+  });
+}
+
+if (!result.ok) {
+  console.error(`[install] 新版本 25s 内没有通过附着校验：${result.reason}`);
+  printLogTail(DESKTOP_LOG_FILE, 'desktop.log');
+  printLogTail(LOG_FILE, 'server.log');
+  const code = await rollbackAfterFailure({ backup, hadOld, paths });
+  process.exit(code);
+}
+
+const attachData = result.attach?.data ?? {};
+log(
+  `附着校验通过：mode=${attachData.mode} appVersion=${attachData.appVersion} ` +
+    `serverPid=${attachData.serverPid} serverPort=${attachData.serverPort} build=${result.buildId ?? '?'}`,
+);
 
 if (backup) {
-  try {
-    rmSync(backup, { recursive: true, force: true });
-  } catch {
-    warn(`未能删除备份 ${backup}，可手工清理`);
+  if (shouldKeepBackup({ hadOld, hadServer })) {
+    warn(`旧版本备份保留在 ${backup}（旧 server 仍以旧 App 二进制运行；确认旧 server 退出后可手工删除）`);
+  } else {
+    try {
+      rmSync(backup, { recursive: true, force: true });
+    } catch {
+      warn(`未能删除备份 ${backup}，可手工清理`);
+    }
   }
 }
-log(`完成：server pid=${result.body.pid ?? '?'} build=${result.body.buildId ?? '?'} ` + `http://127.0.0.1:${PORT}`);
+log(
+  `完成：server pid=${result.serverPid} build=${result.buildId ?? '?'} ` +
+    `app=${expectedVersion} mode=${attachData.mode} http://127.0.0.1:${PORT}`,
+);
+process.exit(exitCodeForOutcome('success'));
