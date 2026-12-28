@@ -1290,7 +1290,9 @@ async function stopLocalService(): Promise<void> {
   try {
     let result = await server.stop({ confirm: false });
     if (!result.ok && result.reason === 'busy') {
-      const counts = normalizeCounts(result);
+      const hasCounts =
+        result.activeRuns !== undefined || result.activeTasks !== undefined || result.activeTerminals !== undefined;
+      const counts = hasCounts ? normalizeCounts(result) : null;
       const { response } = await dialog.showMessageBox({
         type: 'warning',
         buttons: [tr('dialog.cancel'), tr('dialog.stopService')],

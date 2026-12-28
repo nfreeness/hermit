@@ -41,7 +41,8 @@ function countValues(counts: ActivityCounts | null | undefined): {
 }
 
 export function stopConfirmDetail(counts: ActivityCounts | null | undefined): string {
-  return `${tr('dialog.stopServiceBody', countValues(counts))}\n${tr('dialog.stopServiceDetail')}`;
+  const body = counts ? tr('dialog.stopServiceBody', countValues(counts)) : tr('dialog.stopServiceUnknownBody');
+  return `${body}\n${tr('dialog.stopServiceDetail')}`;
 }
 
 export function restartConfirmDetail(counts: ActivityCounts | null | undefined): string {

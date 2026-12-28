@@ -367,6 +367,7 @@ test('new lifecycle copy exists in all three desktop locales', () => {
       'tray.stoppingService',
       'dialog.stopServiceTitle',
       'dialog.stopServiceBody',
+      'dialog.stopServiceUnknownBody',
       'dialog.stopServiceDetail',
       'dialog.stopServiceFailed',
       'dialog.stopServiceFailedDetail',
@@ -432,6 +433,10 @@ test('stop confirmation copy lists sessions, tasks and terminals and names the i
     assert.match(stop, /1/);
     assert.match(stop, /3/);
     assert.notEqual(stop, '');
+    const unknown = stopConfirmDetail(null);
+    assert.notEqual(unknown, '');
+    assert.equal(/undefined|NaN/.test(unknown), false);
+    assert.notEqual(unknown, stopConfirmDetail({ activeRuns: 0, activeTasks: 0, activeTerminals: 0 }));
     assert.notEqual(restartConfirmDetail(counts), '');
     assert.notEqual(devQuitConfirmDetail({ activeRuns: 2, activeTasks: 1 }), '');
     for (const reason of ['busy', 'identity_mismatch', 'token_mismatch', 'timeout', 'signal_failed']) {

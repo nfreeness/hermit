@@ -253,6 +253,98 @@ test('legacy server without server_stop falls back to marker + SIGTERM; another 
   assert.equal(events(log, 'server_stop_result').filter((line) => line.data?.ok === true).length, 1);
 });
 
+test('legacy busy server refuses unconfirmed signal stop and only stops after confirmation', async () => {
+  const { result, log } = await runScenario('stop-fallback-busy');
+  assert.equal(result.mode, 'adopted');
+  assert.equal(result.first.ok, false);
+  assert.equal(result.first.stopped, false);
+  assert.equal(result.first.reason, 'busy');
+  assert.equal(result.first.method, undefined);
+  assert.equal(result.first.activeRuns, 1);
+  assert.equal(result.first.activeTasks, 2);
+  assert.equal(result.first.activeTerminals, 0);
+  assert.equal(result.aliveAfterBusy, true);
+  assert.equal(result.markerAfterBusy, false);
+  assert.equal(result.signalsAfterBusy, '');
+  assert.equal(result.modeAfterBusy, 'adopted');
+
+  assert.equal(result.second.ok, true);
+  assert.equal(result.second.stopped, true);
+  assert.equal(result.second.method, 'signal');
+  assert.equal(result.dead, true);
+  assert.equal(result.modeAfter, 'stopped');
+  assert.equal(result.signalsAfterConfirm, 'SIGTERM\n');
+  assert.equal(result.marker.reason, 'SIGTERM');
+  assert.equal(result.marker.pid, result.serverPid);
+
+  const stopResult = events(log, 'server_stop_result');
+  assert.equal(stopResult.length, 2);
+  assert.equal(stopResult[0]?.data?.reason, 'busy');
+  assert.equal(stopResult[0]?.data?.ok, false);
+  assert.equal(stopResult[1]?.data?.ok, true);
+  assert.equal(stopResult[1]?.data?.method, 'signal');
+});
+
+for (const scenario of ['stop-meta-fail-busy', 'stop-meta-timeout-busy', 'stop-meta-error-busy']) {
+  test(`${scenario}: capability probe failure never bypasses busy confirmation`, async () => {
+    const { result } = await runScenario(scenario, 60_000);
+    assert.equal(result.mode, 'adopted');
+    assert.equal(result.first.ok, false);
+    assert.equal(result.first.reason, 'busy');
+    assert.equal(result.first.stopped, false);
+    assert.equal(result.first.activeRuns, 1);
+    assert.equal(result.first.activeTasks, 2);
+    assert.equal(result.first.activeTerminals, 1);
+    assert.equal(result.aliveAfterBusy, true);
+    assert.equal(result.markerAfterBusy, false);
+    assert.equal(result.signalsAfterBusy, '');
+    assert.equal(result.modeAfterBusy, 'adopted');
+
+    assert.equal(result.second.ok, true);
+    assert.equal(result.second.stopped, true);
+    assert.equal(result.second.method, 'signal');
+    assert.equal(result.dead, true);
+    assert.equal(result.signalsAfterConfirm, 'SIGTERM\n');
+    assert.equal(result.marker.reason, 'SIGTERM');
+  });
+}
+
+test('unreadable health on a legacy server asks for confirmation without inventing counts', async () => {
+  const { result, log } = await runScenario('stop-health-unavailable');
+  assert.equal(result.mode, 'adopted');
+  assert.equal(result.first.ok, false);
+  assert.equal(result.first.reason, 'busy');
+  assert.equal(result.first.stopped, false);
+  assert.equal(result.first.activeRuns, undefined);
+  assert.equal(result.first.activeTasks, undefined);
+  assert.equal(result.first.activeTerminals, undefined);
+  assert.equal(result.aliveAfterBusy, true);
+  assert.equal(result.markerAfterBusy, false);
+  assert.equal(result.signalsAfterBusy, '');
+  assert.equal(result.modeAfterBusy, 'adopted');
+
+  assert.equal(result.second.ok, true);
+  assert.equal(result.second.method, 'signal');
+  assert.equal(result.dead, true);
+  assert.equal(result.signalsAfterConfirm, 'SIGTERM\n');
+  assert.equal(result.marker.reason, 'SIGTERM');
+  const stopResult = events(log, 'server_stop_result');
+  assert.equal(stopResult[0]?.data?.reason, 'busy');
+});
+
+test('idle legacy server still stops directly with confirm:false', async () => {
+  const { result } = await runScenario('stop-fallback-old-idle');
+  assert.equal(result.mode, 'adopted');
+  assert.equal(result.result.ok, true);
+  assert.equal(result.result.stopped, true);
+  assert.equal(result.result.method, 'signal');
+  assert.equal(result.dead, true);
+  assert.equal(result.signals, 'SIGTERM\n');
+  assert.equal(result.modeAfter, 'stopped');
+  assert.equal(result.marker.reason, 'SIGTERM');
+  assert.equal(result.marker.pid, result.serverPid);
+});
+
 test('detach releases the shell without stopping the server or writing a stop marker', async () => {
   const { result, log } = await runScenario('detach');
   assert.equal(result.mode, 'adopted');

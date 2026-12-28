@@ -152,9 +152,14 @@ async function waitRealServerHealthy(port: number, timeoutMs = 20_000): Promise<
 
 const FAKE_SERVER_SOURCE = `
 import http from 'node:http';
+import { appendFileSync, existsSync } from 'node:fs';
 const port = Number(process.env.PORT);
 const mode = process.env.FAKE_STOP_MODE || 'legacy';
 const bootId = process.env.FAKE_BOOT_ID || '';
+const signalLog = process.env.FAKE_SIGNAL_LOG || '';
+const healthFlag = process.env.FAKE_HEALTH_FLAG || '';
+const probeFailure = mode === 'meta-fail-busy' || mode === 'meta-timeout-busy' || mode === 'meta-error-busy';
+const busyHealth = mode === 'legacy-busy' || probeFailure;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url || '/', 'http://127.0.0.1');
   const json = (status, body) => {
@@ -162,17 +167,25 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify(body));
   };
   if (url.pathname === '/api/health') {
+    if (healthFlag && existsSync(healthFlag)) return json(503, { error: 'unavailable' });
     return json(200, {
       app: 'hermit',
       pid: process.pid,
       ...(bootId ? { bootId } : {}),
-      activeRuns: 0,
-      activeTasks: 0,
+      activeRuns: busyHealth ? 1 : 0,
+      activeTasks: busyHealth ? 2 : 0,
       ...(mode === 'busy' ? { activeTerminals: 0 } : {}),
+      ...(probeFailure ? { activeTerminals: 1 } : {}),
     });
   }
   if (url.pathname === '/api/meta') {
     if (mode === 'busy') return json(200, { capabilities: ['server_stop'] });
+    if (mode === 'meta-fail-busy') return json(500, { error: 'internal' });
+    if (mode === 'meta-error-busy') {
+      req.socket.destroy();
+      return;
+    }
+    if (mode === 'meta-timeout-busy') return;
     return json(404, { error: 'not found' });
   }
   if (url.pathname === '/api/server/stop' && req.method === 'POST') {
@@ -190,19 +203,24 @@ const server = http.createServer((req, res) => {
   return json(404, { error: 'not found' });
 });
 server.listen(port, '127.0.0.1');
-const stop = () => {
+const stop = (signal) => {
+  if (signalLog) appendFileSync(signalLog, signal + '\\n');
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 200).unref();
 };
-process.on('SIGTERM', stop);
-process.on('SIGINT', stop);
+process.on('SIGTERM', () => stop('SIGTERM'));
+process.on('SIGINT', () => stop('SIGINT'));
 setInterval(() => {}, 1000);
 `;
 
+type FakeMode = 'legacy' | 'busy' | 'legacy-busy' | 'meta-fail-busy' | 'meta-timeout-busy' | 'meta-error-busy';
+
 interface FakeOptions {
-  mode?: 'legacy' | 'busy';
+  mode?: FakeMode;
   bootId?: string;
   writeLock?: boolean;
+  signalLog?: string;
+  healthFlag?: string;
 }
 
 async function startFakeServer(
@@ -215,6 +233,8 @@ async function startFakeServer(
   const env = serverChildEnv(port);
   env.FAKE_STOP_MODE = options.mode ?? 'legacy';
   if (options.bootId) env.FAKE_BOOT_ID = options.bootId;
+  if (options.signalLog) env.FAKE_SIGNAL_LOG = options.signalLog;
+  if (options.healthFlag) env.FAKE_HEALTH_FLAG = options.healthFlag;
   const child = spawn(process.execPath, ['--import', 'tsx', script], {
     cwd: serverRoot,
     env,
@@ -411,6 +431,98 @@ async function scenarioStopFallbackOld(): Promise<unknown> {
   };
 }
 
+function readText(file: string): string {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+async function runStopFallbackBusy(mode: FakeMode): Promise<unknown> {
+  const signalLog = path.join(HERMIT_HOME, 'fake-signals.log');
+  const fake = await startFakeServer(PORT, { mode, signalLog });
+  const server = makeServer();
+  const started = await server.start();
+  const first = await server.stop({ confirm: false });
+  await sleep(300);
+  const aliveAfterBusy = isAlive(fake.pid);
+  const markerAfterBusy = existsSync(STOP_MARKER_FILE);
+  const signalsAfterBusy = readText(signalLog);
+  const modeAfterBusy = server.mode;
+  const second = await server.stop({ confirm: true });
+  const dead = await waitDead(fake.pid);
+  return {
+    mode: started,
+    port: PORT,
+    first,
+    aliveAfterBusy,
+    markerAfterBusy,
+    signalsAfterBusy,
+    modeAfterBusy,
+    second,
+    dead,
+    signalsAfterConfirm: readText(signalLog),
+    modeAfter: server.mode,
+    marker: readJson(STOP_MARKER_FILE),
+    serverPid: fake.pid,
+    log: readDesktopLog(),
+  };
+}
+
+async function scenarioStopHealthUnavailable(): Promise<unknown> {
+  const signalLog = path.join(HERMIT_HOME, 'fake-signals.log');
+  const healthFlag = path.join(HERMIT_HOME, 'fail-health');
+  const fake = await startFakeServer(PORT, { mode: 'legacy', signalLog, healthFlag });
+  const server = makeServer();
+  const started = await server.start();
+  writeFileSync(healthFlag, '1');
+  const first = await server.stop({ confirm: false });
+  await sleep(300);
+  const aliveAfterBusy = isAlive(fake.pid);
+  const markerAfterBusy = existsSync(STOP_MARKER_FILE);
+  const signalsAfterBusy = readText(signalLog);
+  const modeAfterBusy = server.mode;
+  const second = await server.stop({ confirm: true });
+  const dead = await waitDead(fake.pid);
+  return {
+    mode: started,
+    port: PORT,
+    first,
+    aliveAfterBusy,
+    markerAfterBusy,
+    signalsAfterBusy,
+    modeAfterBusy,
+    second,
+    dead,
+    signalsAfterConfirm: readText(signalLog),
+    modeAfter: server.mode,
+    marker: readJson(STOP_MARKER_FILE),
+    serverPid: fake.pid,
+    log: readDesktopLog(),
+  };
+}
+
+async function scenarioStopFallbackOldIdle(): Promise<unknown> {
+  const signalLog = path.join(HERMIT_HOME, 'fake-signals.log');
+  const fake = await startFakeServer(PORT, { mode: 'legacy', signalLog });
+  const server = makeServer();
+  const started = await server.start();
+  const result = await server.stop({ confirm: false });
+  const dead = await waitDead(fake.pid);
+  return {
+    mode: started,
+    port: PORT,
+    result,
+    dead,
+    signals: readText(signalLog),
+    modeAfter: server.mode,
+    marker: readJson(STOP_MARKER_FILE),
+    serverPid: fake.pid,
+    log: readDesktopLog(),
+  };
+}
+
 async function scenarioDetach(): Promise<unknown> {
   const child = startRealServer(PORT);
   await waitRealServerHealthy(PORT);
@@ -465,6 +577,12 @@ const scenarios: Record<string, () => Promise<unknown>> = {
   'concurrent-stop': scenarioConcurrentStop,
   'stop-busy': scenarioStopBusy,
   'stop-fallback-old': scenarioStopFallbackOld,
+  'stop-fallback-old-idle': scenarioStopFallbackOldIdle,
+  'stop-fallback-busy': () => runStopFallbackBusy('legacy-busy'),
+  'stop-meta-fail-busy': () => runStopFallbackBusy('meta-fail-busy'),
+  'stop-meta-timeout-busy': () => runStopFallbackBusy('meta-timeout-busy'),
+  'stop-meta-error-busy': () => runStopFallbackBusy('meta-error-busy'),
+  'stop-health-unavailable': scenarioStopHealthUnavailable,
   detach: scenarioDetach,
   'dev-external': scenarioDevExternal,
 };

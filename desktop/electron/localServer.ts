@@ -1515,8 +1515,11 @@ export class LocalServer {
   /**
    * Explicit stop. Prefers the server's `server_stop` API (local owner header;
    * `confirm` forwarded for the busy check). Older servers without the
-   * capability fall back to an identity-checked SIGTERM → recheck → SIGKILL,
-   * writing the shared `server.stop.json` first and removing it on failure.
+   * capability (or when the capability probe fails) fall back to an
+   * identity-checked SIGTERM → recheck → SIGKILL after the same busy check
+   * against `/api/health` (`!confirm` refuses active work or unreadable
+   * health), writing the shared `server.stop.json` first and removing it on
+   * failure.
    */
   async stop(options: StopOptions = {}): Promise<StopResult> {
     const startedAt = Date.now();
@@ -1682,7 +1685,7 @@ export class LocalServer {
             method: 'api',
             pid: targetPid,
             reason: 'busy',
-            ...(outcome.counts ?? counts),
+            ...(outcome.counts ?? (health ? counts : {})),
             waitedMs: Date.now() - startedAt,
           };
           return this.restoreAfterFailedStop(prev, result);
@@ -1717,6 +1720,37 @@ export class LocalServer {
           waitedMs: Date.now() - startedAt,
         };
         return this.restoreAfterFailedStop(prev, result);
+      }
+
+      // Signal fallback (legacy server without server_stop, or the capability
+      // probe failed): apply the same busy rule as the API before writing a
+      // marker or signalling. Without confirmation, never signal a server that
+      // reports active work; if health could not be read the counts are
+      // unknown, so ask first as well instead of silently interrupting work.
+      if (!confirm) {
+        if (!health) {
+          const result: StopResult = {
+            ok: false,
+            stopped: false,
+            pid: targetPid,
+            reason: 'busy',
+            waitedMs: Date.now() - startedAt,
+          };
+          return this.restoreAfterFailedStop(prev, result);
+        }
+        if (counts.activeRuns > 0 || counts.activeTasks > 0 || counts.activeTerminals > 0) {
+          const result: StopResult = {
+            ok: false,
+            stopped: false,
+            pid: targetPid,
+            reason: 'busy',
+            activeRuns: counts.activeRuns,
+            activeTasks: counts.activeTasks,
+            activeTerminals: counts.activeTerminals,
+            waitedMs: Date.now() - startedAt,
+          };
+          return this.restoreAfterFailedStop(prev, result);
+        }
       }
 
       const marker: ServerStopMarker = {
