@@ -26,7 +26,21 @@ import {
 import { MAX_RESTART_ATTEMPTS, STABLE_AFTER_MS, restartDelay } from './restartPolicy.js';
 import { tr } from './localeCore.js';
 import { logDesktopEvent } from './log.js';
-import { directStageLayout, ensureRuntime, type RuntimeLayout } from './runtime.js';
+import {
+  descriptorFromLayout,
+  directStageLayout,
+  ensureRuntimeAsync,
+  layoutFromDescriptor,
+  layoutIsComplete,
+  type RuntimeLayout,
+} from './runtime.js';
+import { readUpgradeLock, readUpgradeState } from './upgradeState.js';
+import {
+  detectSwitchInProgress,
+  isLockHeld as isLockHeldLocal,
+  selectStartupLayout,
+  type UpgradeStateV1,
+} from './upgradePolicy.js';
 import {
   ADOPTED_WATCH_INTERVAL_MS,
   CAPABILITIES_TIMEOUT_MS,
@@ -98,8 +112,12 @@ interface ProcessRecord {
 export interface ServerHealth {
   pid?: number;
   bootId?: string;
+  buildId?: string;
+  runtimeBuildKey?: string;
+  runtimeBuiltAt?: string;
   activeRuns: number;
   activeTasks: number;
+  /** Absent on servers that predate terminal accounting. */
   activeTerminals?: number;
 }
 
@@ -110,6 +128,8 @@ export interface StopOptions {
    * user's answer so a busy server can answer 409.
    */
   confirm?: boolean;
+  /** Deferred upgrade asks the server to record a switch marker. */
+  intent?: 'switch';
 }
 
 export type StopMethod = 'api' | 'signal' | 'sigkill' | 'none';
@@ -372,10 +392,19 @@ export interface LocalServerOptions {
   /** App version written to `server_attach` for the installer check. */
   appVersion?: string;
   recovery?: ServerRecoveryHandlers;
+  /**
+   * Packaged shell: prepare this app's own runtime layout off the startup
+   * attach path (injected by main, memoized so parallel starts share it).
+   */
+  ensureOwnRuntime?: () => Promise<RuntimeLayout>;
+  /** Test/embedding hook overriding the §4.4 layout selection. */
+  resolveSpawnLayout?: (own: RuntimeLayout) => Promise<RuntimeLayout | null> | RuntimeLayout | null;
+  /** How long a spawn waits for another shell's switch lock to clear. */
+  lockGuardTimeoutMs?: number;
 }
 
 export class LocalServer {
-  mode: 'adopted' | 'spawned' | 'external' | 'stopped' | 'detached' = 'stopped';
+  mode: 'adopted' | 'spawned' | 'external' | 'stopped' | 'detached' | 'switching' = 'stopped';
   private pid: number | null = null;
   private child: ChildProcess | null = null;
   private readonly options: LocalServerOptions;
@@ -411,6 +440,16 @@ export class LocalServer {
   private healthFailures = 0;
   private lastHealthFailedLogAt = 0;
   private unverifiableWarned = false;
+  /** Explicit layout for `startWithLayout` / rollback. */
+  private explicitLayout: RuntimeLayout | null = null;
+  /** Memoized own runtime preparation (shared across starts). */
+  private ownLayoutPromise: Promise<RuntimeLayout> | null = null;
+  /** lstart of the child we spawned, to reject reused pids on discard. */
+  private spawnedStart: string | null = null;
+  /** Poll timer while another shell performs a deferred switch. */
+  private switchTimer: NodeJS.Timeout | null = null;
+  private switchOldPid: number | null = null;
+  private switchLogged = false;
 
   constructor(options: LocalServerOptions) {
     this.options = options;
@@ -479,12 +518,16 @@ export class LocalServer {
       if (!response.ok) return null;
       const body = (await response.json()) as Record<string, unknown>;
       if (body.app !== 'hermit') return null;
+      if (typeof body.activeRuns !== 'number' || typeof body.activeTasks !== 'number') return null;
       return {
         pid: typeof body.pid === 'number' ? body.pid : undefined,
         ...(typeof body.bootId === 'string' ? { bootId: body.bootId } : {}),
-        activeRuns: typeof body.activeRuns === 'number' ? body.activeRuns : 0,
-        activeTasks: typeof body.activeTasks === 'number' ? body.activeTasks : 0,
-        activeTerminals: typeof body.activeTerminals === 'number' ? body.activeTerminals : 0,
+        ...(typeof body.buildId === 'string' ? { buildId: body.buildId } : {}),
+        ...(typeof body.runtimeBuildKey === 'string' ? { runtimeBuildKey: body.runtimeBuildKey } : {}),
+        ...(typeof body.runtimeBuiltAt === 'string' ? { runtimeBuiltAt: body.runtimeBuiltAt } : {}),
+        activeRuns: body.activeRuns,
+        activeTasks: body.activeTasks,
+        ...(typeof body.activeTerminals === 'number' ? { activeTerminals: body.activeTerminals } : {}),
       };
     } catch {
       return null;
@@ -496,6 +539,7 @@ export class LocalServer {
     // An explicit start after detach or an explicit stop is a fresh user
     // intent: re-arm supervision and ignore any stale stop marker.
     this.detached = false;
+    this.clearSwitchTimer();
     // A second call while our own child is up must not fall through to the
     // probe, which would "adopt" that child and stop trusting its exit event.
     if (this.mode === 'spawned' && this.supervised && childRunning(this.child)) {
@@ -505,6 +549,52 @@ export class LocalServer {
       this.starting = null;
     });
     return this.starting;
+  }
+
+  /**
+   * Start or adopt using an explicit runtime layout (deferred upgrade target
+   * or rollback). `runStart` keeps its cleanup/wait path; spawn uses this
+   * layout directly instead of selecting or copying the current stage.
+   */
+  async startWithLayout(layout: RuntimeLayout): Promise<'adopted' | 'spawned' | 'external'> {
+    if (this.starting) return this.starting;
+    this.detached = false;
+    this.clearSwitchTimer();
+    this.explicitLayout = layout;
+    this.starting = this.runStart().finally(() => {
+      this.explicitLayout = null;
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  /** Public view of the attached server for the upgrade coordinator. */
+  identitySnapshot(): {
+    mode: LocalServer['mode'];
+    pid: number | null;
+    port: number;
+    bootId?: string;
+    processStart?: string;
+    startedAt?: string;
+    buildId: string | null;
+  } {
+    return {
+      mode: this.mode,
+      pid: this.pid,
+      port: this.activePort,
+      ...(this.adoptedRecord?.bootId ? { bootId: this.adoptedRecord.bootId } : {}),
+      ...(this.adoptedRecord?.processStart ? { processStart: this.adoptedRecord.processStart } : {}),
+      ...(this.adoptedRecord?.startedAt ? { startedAt: this.adoptedRecord.startedAt } : {}),
+      buildId: this.adoptedBuildId,
+    };
+  }
+
+  /** Capability set of the currently attached server, or null when unknown. */
+  async capabilities(): Promise<Set<string> | null> {
+    if (this.mode === 'external' || this.mode === 'stopped' || this.mode === 'detached' || this.mode === 'switching') {
+      return null;
+    }
+    return this.readCapabilities(this.activePort);
   }
 
   private assertCurrent(generation: number): void {
@@ -530,17 +620,25 @@ export class LocalServer {
       appVersion: this.appVersion(),
       ...(pid !== undefined ? { pid } : {}),
     });
-    if (reason === 'token_mismatch') return new Error(tr('start.tokenMismatch', { pid: pid ?? 0 }));
+    const withCode = (error: Error, code: string): Error => {
+      (error as Error & { code?: string }).code = code;
+      return error;
+    };
+    if (reason === 'token_mismatch')
+      return withCode(new Error(tr('start.tokenMismatch', { pid: pid ?? 0 })), 'token_mismatch');
     if (reason === 'port_foreign') {
-      return new Error(
-        pid !== undefined
-          ? tr('start.foreignOnRecordedPort', { port, detail: describePortOccupant() })
-          : tr('start.portForeign', { port, detail: describePortOccupant() }),
+      return withCode(
+        new Error(
+          pid !== undefined
+            ? tr('start.foreignOnRecordedPort', { port, detail: describePortOccupant() })
+            : tr('start.portForeign', { port, detail: describePortOccupant() }),
+        ),
+        'port_foreign',
       );
     }
-    if (reason === 'port_hermit') return new Error(tr('start.portHermit', { port }));
-    if (reason === 'drain_timeout') return new Error(tr('start.drainTimeout', { port }));
-    return new Error(tr('start.unverifiable', { pid: pid ?? 0 }));
+    if (reason === 'port_hermit') return withCode(new Error(tr('start.portHermit', { port })), 'port_hermit');
+    if (reason === 'drain_timeout') return withCode(new Error(tr('start.drainTimeout', { port })), 'drain_timeout');
+    return withCode(new Error(tr('start.unverifiable', { pid: pid ?? 0 })), 'unverifiable');
   }
 
   /** Log the attach result exactly once with the installer-facing fields. */
@@ -735,6 +833,14 @@ export class LocalServer {
   }
 
   private async runStart(): Promise<'adopted' | 'spawned' | 'external'> {
+    for (let pass = 0; pass < 3; pass += 1) {
+      const result = await this.runStartOnce();
+      if (result !== 'retry') return result;
+    }
+    throw errorWithCode(new Error('server start retry exhausted'), 'instance_busy');
+  }
+
+  private async runStartOnce(): Promise<'adopted' | 'spawned' | 'external' | 'retry'> {
     if (this.options.dev) {
       this.mode = 'external';
       return 'external';
@@ -903,8 +1009,15 @@ export class LocalServer {
     }
 
     this.assertCurrent(generation);
+    // Another shell may be switching runtimes: wait for its lock to clear or
+    // for the new server to appear before choosing/spawning a layout.
+    const guard = await this.spawnGuard(generation);
+    this.assertCurrent(generation);
+    if (guard === 'retry') return 'retry';
+
+    let layout: RuntimeLayout | null;
     try {
-      this.spawnServer();
+      layout = await this.resolveSpawnLayout();
     } catch (error) {
       this.log('server_attach_failed', {
         reason: 'spawn_failed',
@@ -912,19 +1025,33 @@ export class LocalServer {
         appVersion: this.appVersion(),
         ...(this.pid !== null ? { pid: this.pid } : {}),
       });
-      throw error;
+      throw errorWithCode(error instanceof Error ? error : new Error(String(error)), 'spawn_failed');
+    }
+    let spawnedLayout: RuntimeLayout | null = null;
+    try {
+      spawnedLayout = await this.spawnServer(layout);
+    } catch (error) {
+      const code = errorWithCode(error instanceof Error ? error : new Error(String(error)), 'spawn_failed');
+      this.log('server_attach_failed', {
+        reason: upgradeErrorCodeOf(code) ?? 'spawn_failed',
+        serverPort: PORT,
+        appVersion: this.appVersion(),
+        ...(this.pid !== null ? { pid: this.pid } : {}),
+      });
+      throw code;
     }
     const child = this.child;
     try {
-      await this.waitReady(STARTUP_GRACE_MS, generation);
+      await this.waitReady(STARTUP_GRACE_MS, generation, child);
     } catch (error) {
       if (this.detached) {
         // detach() only abandons the wait; the freshly spawned server keeps
         // its own guard and lock and stays alive.
         throw error;
       }
+      const code = upgradeErrorCodeOf(error) ?? 'not_ready';
       this.log('server_attach_failed', {
-        reason: 'not_ready',
+        reason: code,
         serverPort: PORT,
         appVersion: this.appVersion(),
         ...(this.pid !== null ? { pid: this.pid } : {}),
@@ -932,7 +1059,7 @@ export class LocalServer {
       // A child that never answered must not outlive this failed start: the
       // supervisor would either adopt it or race it on the next attempt.
       await this.discardSpawned();
-      throw error;
+      throw errorWithCode(error instanceof Error ? error : new Error(String(error)), code);
     }
     if (this.detached) throw new Error('server start cancelled');
     this.assertCurrent(generation);
@@ -940,17 +1067,27 @@ export class LocalServer {
     // adopted server) can hold it while our child exits on the collision.
     if (!child || this.child !== child || !childRunning(child)) {
       this.log('server_attach_failed', {
-        reason: 'spawn_failed',
+        reason: 'exited',
         serverPort: PORT,
         appVersion: this.appVersion(),
         ...(this.pid !== null ? { pid: this.pid } : {}),
       });
       await this.discardSpawned();
-      throw new Error(tr('start.exited'));
+      throw errorWithCode(new Error(tr('start.exited')), 'exited');
     }
     const health = await this.health();
     this.assertCurrent(generation);
-    if (!health || (health.pid !== undefined && health.pid !== this.pid)) {
+    if (!health) {
+      this.log('server_attach_failed', {
+        reason: 'health_invalid',
+        serverPort: PORT,
+        appVersion: this.appVersion(),
+        ...(this.pid !== null ? { pid: this.pid } : {}),
+      });
+      await this.discardSpawned();
+      throw errorWithCode(new Error(tr('start.wrongInstance')), 'health_invalid');
+    }
+    if (health.pid !== undefined && health.pid !== this.pid) {
       this.log('server_attach_failed', {
         reason: 'wrong_instance',
         serverPort: PORT,
@@ -958,10 +1095,20 @@ export class LocalServer {
         ...(this.pid !== null ? { pid: this.pid } : {}),
       });
       await this.discardSpawned();
-      throw new Error(tr('start.wrongInstance'));
+      throw errorWithCode(new Error(tr('start.wrongInstance')), 'wrong_instance');
+    }
+    if (spawnedLayout && !this.spawnedRuntimeMatches(spawnedLayout, health, this.pid)) {
+      this.log('server_attach_failed', {
+        reason: 'runtime_mismatch',
+        serverPort: PORT,
+        appVersion: this.appVersion(),
+        ...(this.pid !== null ? { pid: this.pid } : {}),
+      });
+      await this.discardSpawned();
+      throw errorWithCode(new Error(tr('start.wrongInstance')), 'runtime_mismatch');
     }
     const spawnedPid = this.pid;
-    if (spawnedPid === null) throw new Error(tr('start.exited'));
+    if (spawnedPid === null) throw errorWithCode(new Error(tr('start.exited')), 'exited');
     const instanceAfter = readInstance();
     const processStart = processIdentityOf(spawnedPid)?.lstart ?? instanceAfter?.processStart;
     this.adoptedRecord = {
@@ -974,41 +1121,134 @@ export class LocalServer {
     this.mode = 'spawned';
     this.supervised = true;
     this.unverifiableWarned = false;
+    if (spawnedLayout?.buildId) this.adoptedBuildId = spawnedLayout.buildId;
     this.armStableTimer();
     this.logAttach('spawned', spawnedPid, startedAt);
     return 'spawned';
   }
 
-  private spawnServer(): void {
-    mkdirSync(LOG_DIR, { recursive: true });
-    rotateLog();
+  private async getOwnLayout(): Promise<RuntimeLayout> {
+    if (this.ownLayoutPromise) return this.ownLayoutPromise;
+    const promise = (async () => {
+      if (process.env.HERMIT_DESKTOP_STAGE_DIR) {
+        const stage = stageServerDir();
+        const sourceEntry = path.join(stage, 'src', 'index.ts');
+        if (!existsSync(sourceEntry)) throw new Error(tr('start.serverMissing', { stage }));
+        return directStageLayout(stage, this.options.buildId);
+      }
+      if (this.options.ensureOwnRuntime) return this.options.ensureOwnRuntime();
+      const stage = stageServerDir();
+      const sourceEntry = path.join(stage, 'src', 'index.ts');
+      if (!existsSync(sourceEntry)) throw new Error(tr('start.serverMissing', { stage }));
+      return ensureRuntimeAsync({
+        stageRoot: path.dirname(stage),
+        home: HERMIT_HOME,
+        buildId: this.options.buildId,
+      });
+    })();
+    this.ownLayoutPromise = promise;
+    promise.catch(() => {
+      if (this.ownLayoutPromise === promise) this.ownLayoutPromise = null;
+    });
+    return promise;
+  }
 
-    const stage = stageServerDir();
-    const sourceEntry = path.join(stage, 'src', 'index.ts');
-    if (!existsSync(sourceEntry)) {
-      throw new Error(tr('start.serverMissing', { stage }));
-    }
-
-    // Packaged builds run the server from a copy under the state directory so
-    // replacing the app bundle never removes files the running server may
-    // still load. An explicit stage override stays in place for dev/acceptance.
-    let layout: RuntimeLayout;
+  private async resolveSpawnLayout(): Promise<RuntimeLayout> {
+    if (this.explicitLayout) return this.explicitLayout;
+    let own: RuntimeLayout;
     try {
-      layout = process.env.HERMIT_DESKTOP_STAGE_DIR
-        ? directStageLayout(stage, this.options.buildId)
-        : ensureRuntime({
-            stageRoot: path.dirname(stage),
-            home: HERMIT_HOME,
-            buildId: this.options.buildId,
-          });
+      own = await this.getOwnLayout();
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       this.note(`server runtime unavailable: ${detail}`);
-      throw new Error(tr('start.runtimeUnavailable', { detail }));
+      throw errorWithCode(new Error(tr('start.runtimeUnavailable', { detail })), 'spawn_failed');
     }
-    this.note(`server runtime ready build=${layout.buildKey} path=${layout.buildDir}`);
+    if (this.options.resolveSpawnLayout) {
+      const resolved = await this.options.resolveSpawnLayout(own);
+      return resolved ?? own;
+    }
+    const read = readUpgradeState(HERMIT_HOME);
+    const state: UpgradeStateV1 | null = read.state ?? null;
+    if (!state) return own;
+    const ownDescriptor = descriptorFromLayout(own, HERMIT_HOME);
+    const selectable = (pending: UpgradeStateV1['pending']): RuntimeLayout | null => {
+      const selection = selectStartupLayout({
+        pending,
+        active: state.active,
+        own: ownDescriptor,
+        isValid: (descriptor) => {
+          const layout = layoutFromDescriptor(HERMIT_HOME, descriptor);
+          return layout !== null && layoutIsComplete(layout);
+        },
+      });
+      if (selection.source === 'own') return own;
+      const layout = layoutFromDescriptor(HERMIT_HOME, selection.descriptor);
+      if (!layout || !layoutIsComplete(layout)) return null;
+      if (layout.runtimeDir && own.runtimeDir && layout.runtimeDir === own.runtimeDir) return own;
+      return layout;
+    };
+    const selected = selectable(state.pending);
+    if (selected) return selected;
+    // A paused rollback-failed pending may carry a fallback; retry with a
+    // pending view that exposes it even if status is paused.
+    if (state.pending?.fallback) {
+      const fallback = selectable({ ...state.pending, status: 'pending' });
+      if (fallback) return fallback;
+    }
+    return own;
+  }
+
+  private async spawnGuard(generation: number): Promise<'proceed' | 'retry'> {
+    const read = readUpgradeLock(HERMIT_HOME);
+    if (read.status !== 'present') return 'proceed';
+    if (!isLockHeldLocal(read.holder)) return 'proceed';
+    if (read.lock.owner.pid === process.pid) return 'proceed';
+    // Own runtime comparison: an old shell must not spawn its own runtime
+    // while another shell is switching to a newer target.
+    let own: RuntimeLayout | null = null;
+    try {
+      own = await this.getOwnLayout();
+    } catch {
+      own = null;
+    }
+    if (own && own.buildKey === read.lock.target.buildKey) return 'proceed';
+    const deadline = Date.now() + (this.options.lockGuardTimeoutMs ?? 30_000);
+    while (Date.now() < deadline) {
+      this.assertCurrent(generation);
+      const probe = await this.probeInfo(PORT);
+      this.assertCurrent(generation);
+      if (probe.result === 'hermit') return 'retry';
+      const current = readUpgradeLock(HERMIT_HOME);
+      if (current.status !== 'present' || !isLockHeldLocal(current.holder) || current.lock.owner.pid === process.pid) {
+        return 'proceed';
+      }
+      await sleep(150);
+    }
+    throw errorWithCode(new Error('server switch in progress'), 'instance_busy');
+  }
+
+  private spawnedRuntimeMatches(layout: RuntimeLayout, health: ServerHealth, pid: number | null): boolean {
+    if (health.runtimeBuildKey !== undefined) {
+      return health.runtimeBuildKey === layout.buildKey;
+    }
+    if (health.buildId !== undefined && layout.buildId && health.buildId !== layout.buildId) return false;
+    if (pid === null) return false;
+    const identity = processIdentityOf(pid);
+    if (!identity) return true;
+    return identity.command.includes(layout.entry);
+  }
+
+  private async spawnServer(layoutOverride: RuntimeLayout | null): Promise<RuntimeLayout> {
+    mkdirSync(LOG_DIR, { recursive: true });
+    rotateLog();
+
+    const layout = layoutOverride ?? (await this.resolveSpawnLayout());
     const entry = layout.entry;
     const cwd = layout.serverDir;
+    if (!existsSync(entry)) {
+      throw errorWithCode(new Error(tr('start.serverMissing', { stage: cwd })), 'spawn_failed');
+    }
+    this.note(`server runtime ready build=${layout.buildKey} path=${layout.buildDir}`);
 
     const env: NodeJS.ProcessEnv = { ...process.env };
     // The shell that launched the app may carry experiments; the formal
@@ -1030,6 +1270,8 @@ export class LocalServer {
       'HERMIT_REMOTE',
       'HERMIT_OWNER',
       'HERMIT_BUILD_ID',
+      'HERMIT_RUNTIME_BUILD_KEY',
+      'HERMIT_RUNTIME_BUILT_AT',
       'HERMIT_KEEP_AWAKE',
       'HERMIT_LOG_FILE',
       // The shell reads HERMIT_LOG_LEVEL for its own log; the formal server
@@ -1040,6 +1282,7 @@ export class LocalServer {
     ]) {
       delete env[key];
     }
+    const buildId = layout.buildId || this.options.buildId;
     Object.assign(env, {
       ELECTRON_RUN_AS_NODE: '1',
       PATH: this.options.envPath,
@@ -1049,9 +1292,13 @@ export class LocalServer {
       HERMIT_CONFIG_FILE: path.join(HERMIT_HOME, 'config.json'),
       HERMIT_OWNER: 'desktop',
       HERMIT_KEEP_AWAKE: '1',
-      HERMIT_BUILD_ID: this.options.buildId,
+      HERMIT_BUILD_ID: buildId,
       HERMIT_LOG_FILE: LOG_FILE,
     });
+    if (layout.runtimeDir) {
+      env.HERMIT_RUNTIME_BUILD_KEY = layout.buildKey;
+      if (layout.builtAt) env.HERMIT_RUNTIME_BUILT_AT = layout.builtAt;
+    }
 
     const fd = openSync(LOG_FILE, 'a');
     let child;
@@ -1068,15 +1315,17 @@ export class LocalServer {
       closeSync(fd);
     }
     child.unref();
-    if (!child.pid) throw new Error(tr('start.spawnFailed'));
+    if (!child.pid) throw errorWithCode(new Error(tr('start.spawnFailed')), 'spawn_failed');
     this.child = child;
     this.pid = child.pid;
     this.adoptedRecord = { pid: child.pid };
-    this.adoptedBuildId = this.options.buildId;
+    this.adoptedBuildId = buildId;
+    this.spawnedStart = processIdentityOf(child.pid)?.lstart ?? null;
     // `unref()` only detaches the handle from the event loop; the exit event
     // still fires, and it is the whole basis of supervision.
     this.exitListener = (code, signal) => this.handleExit(child, code, signal);
     child.once('exit', this.exitListener);
+    return layout;
   }
 
   /**
@@ -1098,6 +1347,17 @@ export class LocalServer {
     const sid = record?.pid ?? child.pid ?? null;
     const marker = sid !== null ? readServerStopMarker(STOP_MARKER_FILE) : null;
     const matched = marker !== null && record !== null && stopMarkerMatchesTarget(marker, record);
+    const lockRead = readUpgradeLock(HERMIT_HOME);
+    const switching = detectSwitchInProgress({
+      serverPid: sid,
+      marker: marker ? { reason: marker.reason, matches: matched } : null,
+      lock: lockRead.status === 'present' ? lockRead.lock : null,
+      lockHolder: lockRead.status === 'present' ? lockRead.holder : null,
+    });
+    if (switching.switching && sid !== null) {
+      this.enterSwitching(sid, switching.reason ?? 'lock');
+      return;
+    }
     if (matched && marker) {
       this.enterStopped(marker);
       return;
@@ -1112,6 +1372,7 @@ export class LocalServer {
   }
 
   private enterStopped(marker: ServerStopMarker | null): void {
+    this.clearSwitchTimer();
     this.stopAdoptedWatch();
     this.clearRestartTimer();
     this.clearStableTimer();
@@ -1256,6 +1517,20 @@ export class LocalServer {
       return;
     }
     this.stopAdoptedWatch();
+    const lockRead = readUpgradeLock(HERMIT_HOME);
+    const switching = detectSwitchInProgress({
+      serverPid: pid,
+      marker: marker ? { reason: marker.reason, matches: matched } : null,
+      lock: lockRead.status === 'present' ? lockRead.lock : null,
+      lockHolder: lockRead.status === 'present' ? lockRead.holder : null,
+    });
+    if (switching.switching) {
+      this.pid = null;
+      this.adoptedRecord = null;
+      this.supervised = false;
+      this.enterSwitching(pid, switching.reason ?? 'lock');
+      return;
+    }
     this.pid = null;
     this.adoptedRecord = null;
     this.supervised = false;
@@ -1266,6 +1541,79 @@ export class LocalServer {
     this.note(`adopted server pid=${pid} is gone; scheduling restart`);
     this.log('server_lost', { serverPid: pid, mode: 'adopted', reason: 'identity_stale' });
     this.scheduleRestart();
+  }
+
+  private clearSwitchTimer(): void {
+    if (this.switchTimer) {
+      clearTimeout(this.switchTimer);
+      this.switchTimer = null;
+    }
+  }
+
+  /**
+   * Another shell is switching runtimes: do not treat the old server's exit
+   * as a crash or explicit stop. Wait for the lock to clear, then attach to
+   * the new server (or recover via the normal preferred-layout start).
+   */
+  private enterSwitching(oldPid: number, reason: 'marker_switch' | 'lock'): void {
+    this.stopAdoptedWatch();
+    this.clearRestartTimer();
+    this.clearStableTimer();
+    this.pendingRestart = false;
+    this.supervised = false;
+    this.stopping = false;
+    this.child = null;
+    this.pid = null;
+    this.adoptedRecord = null;
+    this.mode = 'switching';
+    if (this.switchOldPid !== oldPid) this.switchLogged = false;
+    this.switchOldPid = oldPid;
+    if (!this.switchLogged) {
+      this.switchLogged = true;
+      this.log('server_switch_detected', { serverPid: oldPid, reason });
+    }
+    this.scheduleSwitchPoll();
+  }
+
+  private scheduleSwitchPoll(): void {
+    this.clearSwitchTimer();
+    if (this.mode !== 'switching') return;
+    this.switchTimer = setTimeout(() => {
+      this.switchTimer = null;
+      void this.pollSwitching();
+    }, WAIT_POLL_MS);
+    this.switchTimer.unref?.();
+  }
+
+  private async pollSwitching(): Promise<void> {
+    if (this.mode !== 'switching') return;
+    const read = readUpgradeLock(HERMIT_HOME);
+    if (read.status === 'present' && isLockHeldLocal(read.holder) && read.lock.previous.pid === this.switchOldPid) {
+      const probe = await this.probeInfo(PORT);
+      if (this.mode !== 'switching') return;
+      if (probe.result === 'hermit') {
+        // New server answers while lock is still held; a normal start adopts it.
+        this.finishSwitching();
+        return;
+      }
+      this.scheduleSwitchPoll();
+      return;
+    }
+    this.finishSwitching();
+  }
+
+  private finishSwitching(): void {
+    this.clearSwitchTimer();
+    if (this.mode !== 'switching') return;
+    this.mode = 'stopped';
+    void this.start().catch((error) => {
+      if (this.mode === 'external' || this.detached) return;
+      const message = error instanceof Error ? error.message : String(error);
+      this.note(`server switch recovery start failed: ${message}`);
+      this.log('server_lost', { serverPid: this.switchOldPid ?? 0, mode: 'adopted', reason: 'switch_recovery_failed' });
+      this.supervised = true;
+      this.scheduleRestart();
+    });
   }
 
   private stopAdoptedWatch(): void {
@@ -1282,15 +1630,24 @@ export class LocalServer {
     const wasStopping = this.stopping;
     this.stopping = true;
     try {
-      killGroup(pid, 'SIGTERM');
-      if (!(await waitDead(pid, 3_000)) && childRunning(child)) killGroup(pid, 'SIGKILL');
-      await waitDead(pid, 2_000);
+      // Never signal a pid we no longer own: if the child handle has already
+      // exited the pid may belong to an unrelated process by now.
+      if (childRunning(child)) {
+        const live = processIdentityOf(pid);
+        const identityOk = !live || !this.spawnedStart || live.lstart === this.spawnedStart;
+        if (identityOk) {
+          killGroup(pid, 'SIGTERM');
+          if (!(await waitDead(pid, 3_000)) && childRunning(child)) killGroup(pid, 'SIGKILL');
+          await waitDead(pid, 2_000);
+        }
+      }
     } finally {
       // Only clear what this call owned: another start may have installed a
       // newer child while the old one was being discarded.
       if (this.child === child) {
         this.child = null;
         this.pid = null;
+        this.spawnedStart = null;
       }
       this.stopping = wasStopping;
     }
@@ -1361,20 +1718,43 @@ export class LocalServer {
     throw new Error(tr('start.tokenMissing'));
   }
 
-  async waitReady(timeoutMs = STARTUP_GRACE_MS, generation = this.generation): Promise<void> {
+  async waitReady(
+    timeoutMs = STARTUP_GRACE_MS,
+    generation = this.generation,
+    child?: ChildProcess | null,
+  ): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (generation !== this.generation) throw new Error('server start cancelled');
+      if (child && !childRunning(child)) {
+        const code = child.exitCode === 75 ? 'instance_busy' : 'exited';
+        throw errorWithCode(
+          new Error(code === 'instance_busy' ? tr('start.portHermit', { port: PORT }) : tr('start.exited')),
+          code,
+        );
+      }
       const result = await this.probe();
       if (generation !== this.generation) throw new Error('server start cancelled');
-      if (result === 'hermit') return;
+      if (result === 'hermit') {
+        if (child && !childRunning(child)) {
+          const code = child.exitCode === 75 ? 'instance_busy' : 'exited';
+          throw errorWithCode(
+            new Error(code === 'instance_busy' ? tr('start.portHermit', { port: PORT }) : tr('start.exited')),
+            code,
+          );
+        }
+        return;
+      }
       await sleep(WAIT_POLL_MS);
     }
-    throw new Error(
-      tr('start.notReady', {
-        seconds: Math.round(timeoutMs / 1000),
-        log: LOG_FILE,
-      }),
+    throw errorWithCode(
+      new Error(
+        tr('start.notReady', {
+          seconds: Math.round(timeoutMs / 1000),
+          log: LOG_FILE,
+        }),
+      ),
+      'not_ready',
     );
   }
 
@@ -1398,6 +1778,7 @@ export class LocalServer {
   private async postStopApi(
     port: number,
     confirm: boolean,
+    intent?: 'switch',
   ): Promise<
     | { kind: 'accepted' }
     | { kind: 'draining' }
@@ -1415,7 +1796,7 @@ export class LocalServer {
           Authorization: `Bearer ${token}`,
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ confirm }),
+        body: JSON.stringify({ confirm, ...(intent ? { intent } : {}) }),
         signal: AbortSignal.timeout(STOP_API_TIMEOUT_MS),
       });
       if (response.status === 200) return { kind: 'accepted' };
@@ -1459,6 +1840,7 @@ export class LocalServer {
   }
 
   private completeStopped(stoppedPid: number | null): void {
+    this.clearSwitchTimer();
     this.stopAdoptedWatch();
     this.clearRestartTimer();
     this.clearStableTimer();
@@ -1527,6 +1909,7 @@ export class LocalServer {
       return { ok: true, stopped: false, reason: 'external', waitedMs: 0 };
     }
     const confirm = options.confirm !== false;
+    const intent = options.intent;
     const prev = {
       mode: this.mode,
       supervised: this.supervised,
@@ -1538,6 +1921,7 @@ export class LocalServer {
     // Cancel a start that is still waiting on a probe or the health check; it
     // checks the generation before spawning.
     this.generation += 1;
+    this.clearSwitchTimer();
     // A stop is deliberate: the exit that follows must not be read as a crash.
     this.supervised = false;
     this.stopping = true;
@@ -1632,6 +2016,7 @@ export class LocalServer {
         serverPid: targetPid,
         ...counts,
         confirmed: confirm,
+        ...(intent ? { intent } : {}),
       });
 
       const clearUnwrittenMarker = (): void => {
@@ -1652,7 +2037,7 @@ export class LocalServer {
       };
       const capabilities = await this.readCapabilities(targetPort);
       if (capabilities?.has(SERVER_STOP_CAPABILITY)) {
-        const outcome = await this.postStopApi(targetPort, confirm);
+        const outcome = await this.postStopApi(targetPort, confirm, intent);
         if (outcome.kind === 'accepted' || outcome.kind === 'draining') {
           const dead = await waitDead(targetPid, STOP_WAIT_MS);
           if (dead) {
@@ -1760,7 +2145,7 @@ export class LocalServer {
         ...(targetRecord.processStart ? { processStart: targetRecord.processStart } : {}),
         ...(targetRecord.startedAt ? { startedAt: targetRecord.startedAt } : {}),
         requestedAt: new Date().toISOString(),
-        reason: 'SIGTERM',
+        reason: intent === 'switch' ? 'switch' : 'SIGTERM',
       };
       let wroteMarker = false;
       try {
@@ -1831,6 +2216,7 @@ export class LocalServer {
     this.pendingRestart = false;
     this.clearRestartTimer();
     this.clearStableTimer();
+    this.clearSwitchTimer();
     this.stopAdoptedWatch();
     if (this.child && this.exitListener) {
       this.child.removeListener('exit', this.exitListener);
@@ -1899,6 +2285,19 @@ export class LocalServer {
     await this.stop();
     await this.start();
   }
+}
+
+function errorWithCode(error: Error, code: string): Error {
+  (error as Error & { code?: string }).code = code;
+  return error;
+}
+
+function upgradeErrorCodeOf(error: unknown): string | undefined {
+  if (error && typeof error === 'object') {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && code.length > 0) return code;
+  }
+  return undefined;
 }
 
 function rotateLog(): void {

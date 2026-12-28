@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * Real isolated-process integration tests for deferred server upgrades: two
+ * real runtime layouts under a temporary home, real Hermit servers, and the
+ * Electron-free coordinator. Nothing touches ~/.hermit-ai or /Applications.
+ */
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, '../..');
+const harness = fileURLToPath(new URL('./fixtures/serverUpgradeHarness.ts', import.meta.url));
+const tsxCli = path.join(repoRoot, 'server', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+
+const tempDirs: string[] = [];
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close((error) => (error ? reject(error) : resolve(port)));
+    });
+  });
+}
+
+function isolatedEnv(home: string, port: number): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('HERMIT_') || key === 'PORT' || key === 'HOST' || key === 'NODE_TEST_CONTEXT') {
+      delete env[key];
+    }
+  }
+  env.HERMIT_DESKTOP_HOME = home;
+  env.HERMIT_DESKTOP_PORT = String(port);
+  env.HERMIT_LOG_LEVEL = 'info';
+  env.HERMIT_TERMINAL_DISABLED = '1';
+  env.CLAUDE_CONFIG_DIR = path.join(home, 'claude');
+  env.CODEX_HOME = path.join(home, 'codex');
+  return env;
+}
+
+async function runScenario(name: string, timeoutMs = 60_000): Promise<Record<string, any>> {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-upgrade-'));
+  tempDirs.push(home);
+  const port = await freePort();
+  const child = spawn(process.execPath, [tsxCli, harness, name], {
+    cwd: repoRoot,
+    env: isolatedEnv(home, port),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => {
+    stdout += String(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += String(chunk);
+  });
+  const code = await new Promise<number | null>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* gone */
+      }
+      reject(new Error(`scenario ${name} timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+    }, timeoutMs);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('exit', (exitCode) => {
+      clearTimeout(timer);
+      resolve(exitCode);
+    });
+  });
+  if (code !== 0) {
+    throw new Error(`scenario ${name} exited ${code}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+  }
+  const marker = '__RESULT__';
+  const line = stdout
+    .split('\n')
+    .reverse()
+    .find((entry) => entry.startsWith(marker));
+  if (!line) throw new Error(`scenario ${name} produced no result\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+  return JSON.parse(line.slice(marker.length)) as Record<string, any>;
+}
+
+test('auto switch: register pending, busy lock defers, idle tick switches runtime and clears pending', async () => {
+  const result = await runScenario('auto-switch');
+  assert.equal(result.modeOld, 'spawned');
+  assert.equal(result.modeNew, 'adopted');
+  assert.equal(result.lockBusy, true);
+  assert.equal(result.busyDeferred, true);
+  assert.equal(result.afterObserve.pending.target.buildKey, 'keyB000000000002');
+  assert.equal(result.afterObserve.pending.attempts, 0);
+  assert.equal(result.registered, true);
+  assert.equal(result.mismatch.relation, 'older');
+  assert.equal(result.mismatch.serverBuildId, 'desktop@0.2.2');
+  assert.equal(result.mismatch.appBuildId, 'desktop@0.2.3');
+  assert.equal(result.completed, true);
+  assert.equal(result.switched, true);
+  assert.equal(result.oldDead, true);
+  assert.notEqual(result.newPid, result.oldPid);
+  assert.equal(result.newHealth.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.newHealth.buildId, 'desktop@0.2.3');
+  assert.equal(result.instance.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyB000000000002');
+});
+
+test('start failure rolls back to the previous runtime and records backoff', async () => {
+  const result = await runScenario('rollback');
+  assert.equal(result.oldDead, true);
+  assert.notEqual(result.newPid, result.oldPid);
+  assert.equal(result.health.runtimeBuildKey, 'keyA000000000001');
+  assert.equal(result.state.pending.status, 'backoff');
+  assert.equal(result.state.pending.attempts, 1);
+  assert.equal(result.state.pending.lastAttempt.result, 'rolled_back');
+  assert.equal(result.state.pending.lastAttempt.rolledBack, true);
+  assert.equal(result.state.pending.lastAttempt.reason, 'exited');
+  assert.equal(result.state.active.buildKey, 'keyA000000000001');
+  assert.equal(result.rolledBack.reason, 'exited');
+  assert.equal(result.rolledBack.oldRuntimeBuildKey, 'keyA000000000001');
+  assert.ok(result.failed.some((entry: any) => entry.phase === 'start' && entry.reason === 'exited'));
+});
+
+test('rollback failure pauses with fallback and normal start restores the fallback layout', async () => {
+  const result = await runScenario('rollback-failure');
+  assert.equal(result.pausedState.pending.status, 'paused');
+  assert.equal(result.pausedState.pending.lastAttempt.result, 'failed');
+  assert.equal(result.pausedState.pending.lastAttempt.reason, 'rollback_exited');
+  assert.equal(result.pausedState.pending.fallback.buildKey, 'keyA000000000001');
+  assert.equal(result.rollbackFailedLog.msg, 'server_upgrade_rollback_failed');
+  assert.equal(result.rollbackFailedLevel, 'error');
+  assert.equal(result.recovery, 'spawned');
+  assert.notEqual(result.recoveredPid, result.oldPid);
+  assert.equal(result.recoveredHealth.runtimeBuildKey, 'keyA000000000001');
+});
+
+test('stale upgrade lock is reclaimed without aborting the running old server', async () => {
+  const result = await runScenario('stale-lock-recovery');
+  assert.equal(result.lockAfter.status, 'missing');
+  assert.deepEqual(result.recovered, [{ result: 'aborted', ownerPid: 999999 }]);
+  assert.equal(result.state.pending.status, 'pending');
+});
+
+test('backoff wakes at nextEligibleAt even when poll interval is long', async () => {
+  const result = await runScenario('backoff-wake');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyB000000000002');
+  assert.ok(result.elapsed < 5000, `elapsed ${result.elapsed}ms`);
+  assert.notEqual(result.newPid, result.oldPid);
+});
+
+test('write-failed registration is retried by the permanent tick and then switches', async () => {
+  const result = await runScenario('discover-and-retry');
+  assert.equal(result.stateWhileBroken.state, null);
+  assert.equal(result.registeredCount, 1);
+  assert.equal(result.completed, true);
+  assert.equal(result.health.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyB000000000002');
+});
+
+test('B1: old shell spawning a newer layout reports the layout buildId everywhere', async () => {
+  const result = await runScenario('b1-buildid');
+  assert.equal(result.mode, 'spawned');
+  assert.equal(result.health.buildId, 'desktop@0.2.3');
+  assert.equal(result.health.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.instance.buildId, 'desktop@0.2.3');
+  assert.equal(result.instance.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.marker.buildId, 'desktop@0.2.3');
+  assert.equal(result.attach.serverBuildId, 'desktop@0.2.3');
+  assert.equal(result.snapshot.buildId, 'desktop@0.2.3');
+});

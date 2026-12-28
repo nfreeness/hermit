@@ -11,6 +11,13 @@ macOS 桌面壳、远程入口、手机 Web 适配和后台任务面板的实现
 - **桌面壳附着与停止**：`LocalServer` 启动时先核对 `instance.lock`/`server.json` 的进程身份并探测端口：健康的 Hermit 直接附着（不复制 runtime），陈旧文件清理，foreign/unauthorized 不碰，启动宽限内只等待、超宽限才按身份核对 SIGTERM→复核→SIGKILL；附着后每 10s 核对身份并先读 `server.stop.json`，见匹配标记进入 `stopped` 而不重启，身份不匹配/不可核对时保守告警不杀。显式 `stop({confirm})` 优先调用 `server_stop` API（409 busy 交回调用方确认、503 draining 等待 pid 退出）；无该能力或能力探测失败时在信号回退前按 `/api/health` 计数做同样的忙碌检查（`!confirm` 且会话/任务/终端非零或 health 不可读时返回 busy，不写标记不发信号），空闲或 `confirm:true` 才写 `server.stop.json`（`reason:'SIGTERM'`）并发信号，失败清理；`detach()` 只解除壳侧监听/等待，不杀 server、不写标记，供退出/更新流程使用。附着到较早构建的健康 server 时写 `server_build_mismatch`（`serverBuildId`/`appBuildId`），窗口加载后发一条非阻塞系统通知（不弹模态框阻塞主进程），空闲时可通过托盘「重启服务」切换。
 - **防休眠**：桌面壳以 `HERMIT_KEEP_AWAKE=1` 启动 server，macOS 下用 `caffeinate -i -s -w <pid>` 阻止空闲/系统睡眠，随 server 退出自动释放。
 
+## 延迟运行时升级（切片 A/B 已落地范围）
+
+- 打包壳启动时并行把自身 stage 准备到内容寻址 runtime 副本（`server_runtime_prepared`），附着旧 server 时不立即重启；若本壳 runtime 比运行中 server 新，登记 `runtime/upgrade.json` 的 `pending`（同 buildKey 只更新 `active`、不登记；`server_build_mismatch` 记 `relation`），旧壳不会覆盖或降级更新的 pending。
+- 协调器 `ServerUpgradeCoordinator`（Electron-free，常驻 10s + 0–2s 抖动 unref tick）只在空闲（`/api/health` 的 runs/tasks/terminals 全为 0 且具备 `server_stop`）且锁可用时切换：持 `runtime/upgrade.lock` → `LocalServer.stop({confirm:false, intent:'switch'})` → 核对 `server.stop.json` 意图（用户显式停止抢先则 `user_stopped` 保留 pending）→ `startWithLayout(target)` 并校验 health/server.json/buildId/runtimeBuildKey → 更新 `active`、清 `pending`。启动失败回滚旧布局并退避，回滚失败进入 `paused` 并保留 `fallback`，普通启动优先恢复 fallback。
+- `LocalServer.start()`/崩溃恢复按 `selectStartupLayout` 选择已落盘有效布局（未尝试的 pending target / active / own；失败过的 target 不再作普通 spawn 首选）；`spawnGuard` 等待他壳持有的切换锁或新 server 出现；识别 switch marker/锁后进入 `switching` 等待并重附着；`startWithLayout` 用布局自身 buildId 写 `HERMIT_BUILD_ID`，health、server.json、server_attach 与 active 一致。开发壳与 `HERMIT_DESKTOP_STAGE_DIR` 模式禁用延迟升级。
+- 托盘/手动立即切换/降级 UI/文案与验收 E–H 留给后续切片 C/D；协调器已预留 `requestSwitch({manual:true})` 与状态回调接口。
+
 ## 远程入口
 
 - server 提供 `GET /api/remote`：本机 owner、端口、Tailscale 状态、HTTPS/HTTP 入口与首选方式。HTTPS 入口通过带 token 的自探针验证，并核对 `/api/health` 的 `pid` 确实是本进程，避免 serve 指向另一台 Hermit。

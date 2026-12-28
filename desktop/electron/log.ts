@@ -57,7 +57,8 @@ export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLo
     msg === 'ui_bundle_missing' ||
     msg === 'ui_bundle_invalid' ||
     msg === 'server_attach_failed' ||
-    msg === 'server_recovery_gave_up'
+    msg === 'server_recovery_gave_up' ||
+    msg === 'server_upgrade_rollback_failed'
   ) {
     return 'error';
   }
@@ -71,7 +72,12 @@ export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLo
     msg === 'server_lost' ||
     msg === 'server_health_failed' ||
     msg === 'server_identity_unverifiable' ||
-    msg === 'server_stop_marker_failed'
+    msg === 'server_stop_marker_failed' ||
+    msg === 'server_runtime_prepare_failed' ||
+    msg === 'server_upgrade_failed' ||
+    msg === 'server_upgrade_rolled_back' ||
+    msg === 'server_upgrade_lock_recovered' ||
+    msg === 'server_upgrade_state_invalid'
   ) {
     return 'warn';
   }

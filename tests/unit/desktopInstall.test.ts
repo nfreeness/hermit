@@ -261,7 +261,7 @@ test('parseLogLines and findMatchingAttach enforce the B4 serverPort field and e
   const failureBlocks = [...localServerSource.matchAll(/server_attach_failed',\s*\{([\s\S]*?)\}\);/g)].map(
     (match) => match[1],
   );
-  assert.equal(failureBlocks.length, 5);
+  assert.ok(failureBlocks.length >= 5);
   for (const block of failureBlocks) {
     assert.match(block, /serverPort:/);
     assert.match(block, /appVersion:/);

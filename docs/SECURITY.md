@@ -62,6 +62,8 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 
 ## 7. 审计与日志
 
+- 延迟升级不新增权限面：`POST /api/server/stop` 仍只接受本机 owner header，`intent:'switch'` 只是白名单内的意图字段并写入 marker/审计/日志；`runtime/upgrade.json`、`runtime/upgrade.lock` 与 `server.stop.json` 均为 `STATE_DIR/runtime/` 下 0600 原子写文件，仅含进程身份、buildKey/buildId、相对 runtimeDir 与时间，不含 token、消息正文或绝对路径；日志只记原因码与计数。
+
 - 安全事件追加写入 `<STATE_DIR>/audit.log`（0600）：令牌轮换、设备配对/改名/撤销、配对失败、被拒绝的来源、远程连接建立与断开、显式停止服务（`server.stop_requested` / `server.stop_rejected`，记 actor、活跃计数、来源地址与原因，不含 token 或正文）。
 - 写满 2MB 后转存为 `audit.log.1`，只保留一代。
 - 未鉴权的配对失败按来源每分钟最多记一条，避免刷爆日志。

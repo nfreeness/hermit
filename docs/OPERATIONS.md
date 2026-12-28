@@ -79,8 +79,10 @@
 | `inventory.json` | 按运行时与目录缓存的技能/命令清单投影（可丢弃，冷启动先用它再后台刷新） |
 | `queue.json` / `runs.json` | 排队消息与活跃 run 的恢复记录 |
 | `run-spool/` | 活跃 run 超过内存上限后的 append-only 溢写（目录 0700、文件 0600）；run 结束/取消/会话删除/关闭时删除（worker 故障时由主线程兜底并随恢复扫描清理），启动时清理孤立或不完整尾部文件；非用户数据，停服后可安全删除 |
-| `server.json` | 当前实例的 pid、端口、归属、构建标识、`bootId` 与进程启动标识（`processStart` 为 `ps -o lstart=` 记录值，`ps` 不可用或失败时省略；旧文件可能没有 `bootId`/`processStart`） |
-| `server.stop.json` | 显式停止意图标记（0600，原子写）：`{version:1, pid, bootId?, processStart?, startedAt?, requestedAt, reason}`，`reason` 为 `api`/`SIGTERM`/`SIGINT`；API 或信号停止由 server 写，旧 server 信号回退由桌面壳写并在未能停止时删除；server 提交新 boot 后删除旧标记，桌面壳启动前只清理身份陈旧/不匹配的标记 |
+| `server.json` | 当前实例的 pid、端口、归属、构建标识、`bootId` 与进程启动标识（`processStart` 为 `ps -o lstart=` 记录值，`ps` 不可用或失败时省略；旧文件可能没有 `bootId`/`processStart`）；server 读得到 runtime marker 时另含可选 `runtimeBuildKey`/`runtimeBuiltAt` |
+| `server.stop.json` | 显式停止意图标记（0600，原子写）：`{version:1, pid, bootId?, processStart?, startedAt?, requestedAt, reason}`，`reason` 为 `api`/`switch`/`SIGTERM`/`SIGINT`；API 或信号停止由 server 写，旧 server 信号回退由桌面壳写并在未能停止时删除；server 提交新 boot 后删除旧标记，桌面壳启动前只清理身份陈旧/不匹配的标记 |
+| `runtime/upgrade.json` | 延迟升级状态（0600，原子写，schema v1）：`{version:1, active?, pending?}`，记录活动/待切换 runtime 的 buildKey/buildId/相对 runtimeDir/pid/bootId 与退避/尝试记录；不含 token、正文或绝对路径；损坏或未知版本按无状态并记 `server_upgrade_state_invalid` |
+| `runtime/upgrade.lock` | 切换/短临界区互斥锁（0600，`wx` 创建）：`{version:1, owner, acquiredAt, target, previous, manual}`；陈旧按 owner 进程身份判断并可回收，切换结束释放 |
 | `instance.lock` | 服务端对状态目录的独占所有权锁（0600，原子创建）：`{pid,bootId,startedAt,processStart?}`（`processStart` 为取得锁时 `ps -o lstart=` 记录的进程启动标识，`ps` 不可用或失败时省略）；提交启动前取得到退出，正常/异常退出释放；陈旧判据是进程身份而非仅 pid 存活：pid 已退出，或存活进程的启动标识不匹配（pid 被复用）／旧格式锁的命令行不是 Hermit server 时由下次启动回收 |
 | `processes.json` | server 启动的 run 与终端进程面包屑 |
 | `runtime/` | 打包版从 App 内 `stage` 复制出的 server/web 运行时：`runtime/deps/<depsKey>/node_modules` 按依赖内容共享，`runtime/<buildId>-<platform>-<arch>-<buildKey>/` 是某次构建的代码与 web 副本（`.hermit-runtime.json` 标记就绪）；server 进程从副本启动，替换 App 不会删除旧目录。这里的 `web` 副本只服务浏览器与手机，桌面窗口加载 App 自带的 `Resources/ui`。`HERMIT_DESKTOP_STAGE_DIR` 覆盖时原地运行 stage，不复制 |
@@ -236,6 +238,8 @@ pnpm desktop:dist --no-notarize  # 出 dmg，但不签名、不公证
 ## 4. 排错
 
 ### 日志
+
+- 桌面壳延迟升级（`desktop.log`）：`server_runtime_prepared`（info）、`server_runtime_prepare_failed`（warn）、`server_upgrade_registered`/`server_upgrade_cleared`/`server_upgrade_skipped`/`server_upgrade_started`/`server_upgrade_deferred`/`server_upgrade_completed`/`server_switch_detected`（info）、`server_upgrade_failed`/`server_upgrade_rolled_back`/`server_upgrade_lock_recovered`/`server_upgrade_state_invalid`（warn）、`server_upgrade_rollback_failed`（error）、`server_build_mismatch`（info，带 `relation`）；只记 buildKey/buildId/pid/原因/耗时与计数，不记 token、正文、完整命令或环境变量。`server_build_mismatch` 在同 buildKey 不同 buildId 时也记录 `relation:'same'`。
 
 结构化日志分三个来源，共用同一种行格式：
 

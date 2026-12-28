@@ -24,6 +24,8 @@ import {
 } from './crashRecovery.js';
 import { installDockIcon } from './dock-icon.js';
 import { LocalServer, type ServerHealth } from './localServer.js';
+import { ServerUpgradeCoordinator } from './serverUpgrade.js';
+import { ensureRuntimeAsync, resolveStageManifest, type RuntimeLayout } from './runtime.js';
 import {
   abortDesktopSession,
   beginDesktopSession,
@@ -36,12 +38,14 @@ import {
   DESKTOP_LOG_FILE,
   DEV_HOME,
   DEV_PORT,
+  HERMIT_HOME,
   LOG_DIR,
   LOG_FILE,
   PORT,
   TOKEN_FILE,
   UPDATE_STATE_FILE,
   loginShellPath,
+  stageServerDir,
 } from './paths.js';
 import { createTray, refreshTray } from './tray.js';
 import {
@@ -226,11 +230,68 @@ const updateSupported = updateMock !== null || (app.isPackaged && process.platfo
 let updater: UpdateCoordinator | null = null;
 let updateAdapter: UpdateAdapter | null = null;
 
+const upgradeEnabled = !isDev && !process.env.HERMIT_DESKTOP_STAGE_DIR;
+let ownRuntimePromise: Promise<RuntimeLayout> | null = null;
+
+function ownRuntimeReused(buildId: string): boolean {
+  try {
+    const stageRoot = path.dirname(stageServerDir());
+    const manifest = resolveStageManifest(stageRoot, process.platform, process.arch);
+    const safeId = buildId.replace(/[^A-Za-z0-9._@-]+/g, '_');
+    const name = `${safeId}-${process.platform}-${process.arch}-${manifest.buildKey}`;
+    return existsSync(path.join(HERMIT_HOME, 'runtime', name, '.hermit-runtime.json'));
+  } catch {
+    return false;
+  }
+}
+
+/** Packaged shell: prepare this app's own runtime off the startup attach path. */
+function ensureOwnRuntimeForShell(): Promise<RuntimeLayout> {
+  if (ownRuntimePromise) return ownRuntimePromise;
+  const buildId = `desktop@${app.getVersion()}`;
+  const startedAt = Date.now();
+  const reused = ownRuntimeReused(buildId);
+  const promise = (async () => {
+    const stageRoot = path.dirname(stageServerDir());
+    try {
+      const layout = await ensureRuntimeAsync({
+        stageRoot,
+        home: HERMIT_HOME,
+        buildId,
+      });
+      logDesktopEvent('server_runtime_prepared', undefined, {
+        buildKey: layout.buildKey,
+        buildId: layout.buildId,
+        appVersion: app.getVersion(),
+        ...(layout.builtAt ? { builtAt: layout.builtAt } : {}),
+        platform: layout.platform,
+        arch: layout.arch,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        reused,
+      });
+      return layout;
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+          ? (error as { code: string }).code
+          : 'runtime_copy_failed';
+      logDesktopEvent('server_runtime_prepare_failed', undefined, { reason: code, buildId });
+      throw error;
+    }
+  })();
+  ownRuntimePromise = promise;
+  promise.catch(() => {
+    if (ownRuntimePromise === promise) ownRuntimePromise = null;
+  });
+  return promise;
+}
+
 const server = new LocalServer({
   dev: isDev,
   envPath: loginShellPath(),
   buildId: `desktop@${app.getVersion()}`,
   appVersion: app.getVersion(),
+  ensureOwnRuntime: ensureOwnRuntimeForShell,
   recovery: {
     // A restart must never race the quit handshake: once quitting starts,
     // `before-quit` owns the server's lifetime.
@@ -238,11 +299,36 @@ const server = new LocalServer({
     onRestarted: () => {
       refreshTray();
       void reloadAfterRecovery();
+      void upgradeCoordinator.observeAttached();
     },
     onGaveUp: (error, attempts) => void reportServerGaveUp(error, attempts),
     // Another shell (or our own API stop) stopped the service explicitly:
     // show the stopped state and wait for an explicit "Start Service".
     onStopped: () => handleServerStopped(),
+  },
+});
+
+const upgradeCoordinator = new ServerUpgradeCoordinator({
+  home: HERMIT_HOME,
+  localServer: server,
+  getOwnRuntime: ensureOwnRuntimeForShell,
+  buildId: `desktop@${app.getVersion()}`,
+  appVersion: app.getVersion(),
+  enabled: upgradeEnabled,
+  isQuitting: () => quitting,
+  onUpgraded: () => {
+    refreshTray();
+    void reloadAfterRecovery();
+  },
+  onRolledBack: () => {
+    refreshTray();
+    void reloadAfterRecovery();
+  },
+  onRollbackFailed: () => {
+    refreshTray();
+  },
+  onStateChanged: () => {
+    refreshTray();
   },
 });
 
@@ -1218,6 +1304,7 @@ async function startLocalService(): Promise<boolean> {
   startingService = true;
   try {
     await server.start();
+    await upgradeCoordinator.observeAttached();
     await reloadAllWindows();
     return true;
   } catch (error) {
@@ -1314,6 +1401,7 @@ async function stopLocalService(): Promise<void> {
       return;
     }
     quitting = true;
+    upgradeCoordinator.dispose();
     server.detach('stop-service');
     markDesktopCleanExit('stop-service');
     app.quit();
@@ -2348,6 +2436,7 @@ async function restartServer(): Promise<void> {
   startingService = true;
   try {
     await server.restart();
+    await upgradeCoordinator.observeAttached();
     await reloadAllWindows();
   } catch (error) {
     await dialog.showMessageBox({
@@ -2429,6 +2518,7 @@ if (!gotLock) {
   process.on('SIGTERM', () => {
     if (quitting) return;
     quitting = true;
+    upgradeCoordinator.dispose();
     if (server.external) {
       markDesktopCleanExit('SIGTERM');
     } else {
@@ -2471,6 +2561,7 @@ if (!gotLock) {
     // Packaged/ordinary exit only leaves the shell: the server belongs to the
     // state directory and keeps running for the next launch or the browser.
     quitting = true;
+    upgradeCoordinator.dispose();
     const reason = packagedQuitReason(updateQuitting);
     server.detach(reason);
     markDesktopCleanExit(reason);
@@ -2557,6 +2648,7 @@ if (!gotLock) {
     // paints the cached skeleton immediately; a login-item window stays blank
     // and unloaded until the user first shows it.
     const primaryPromise = createWindow({ primary: true, show: showOnStart, deferLoad: true });
+    if (upgradeEnabled) void ensureOwnRuntimeForShell().catch(() => undefined);
 
     let olderServiceBuild: string | null = null;
     try {
@@ -2570,15 +2662,14 @@ if (!gotLock) {
       if (mode === 'adopted' && server.serverBuildId) {
         const current = `desktop@${app.getVersion()}`;
         if (server.serverBuildId !== current) {
-          // Not blocking: an idle restart picks up the new build. Log now; the
-          // non-modal notice is attached to the loaded window below.
+          // Not blocking: the upgrade coordinator registers a pending switch
+          // when this shell's runtime is newer; the non-modal notice is
+          // attached to the loaded window below.
           olderServiceBuild = server.serverBuildId;
-          logDesktopEvent('server_build_mismatch', undefined, {
-            serverBuildId: olderServiceBuild,
-            appBuildId: current,
-          });
         }
       }
+      upgradeCoordinator.start();
+      await upgradeCoordinator.observeAttached();
     } catch (error) {
       dialog.showErrorBox(
         tr('dialog.cannotStart'),
