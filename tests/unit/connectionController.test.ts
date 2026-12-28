@@ -103,6 +103,7 @@ class FakeSocket {
 
 interface HarnessOptions {
   onMessage?: (message: unknown) => void;
+  onHello?: () => void;
   onHandlerError?: (error: unknown) => void;
   createTicket?: (signal: AbortSignal) => Promise<string>;
   tokenAccepted?: () => Promise<boolean>;
@@ -130,6 +131,9 @@ function createHarness(options: HarnessOptions = {}) {
     onMessage: (message) => {
       messages.push(message as unknown as Record<string, unknown>);
       options.onMessage?.(message);
+    },
+    onHello: () => {
+      options.onHello?.();
     },
     onStatus: (status, previous, reason) => events.push(`status:${previous}->${status}:${reason}`),
     onOffline: (recovering) => events.push(recovering ? 'offline:recovering' : 'offline'),
@@ -202,6 +206,36 @@ test('online opens only after the complete hello handler returns and commits', a
     true,
   );
   assert.deepEqual(statuses, ['online']);
+});
+
+test('onHello runs once per connection and again after reconnect; a throwing hook cannot fail hello', async () => {
+  let calls = 0;
+  const harness = createHarness({ onHello: () => (calls += 1) });
+  const socket = await bringOnline(harness);
+  assert.equal(calls, 1);
+  // Duplicate hello on the same connection attempt must not re-trigger.
+  socket.receive({ type: 'hello', connectionId: 'conn-1' });
+  harness.flushDeferred();
+  assert.equal(calls, 1);
+  // A reconnect gets a fresh attempt and triggers once more.
+  socket.serverClose(1006);
+  harness.controller.retryNow('manual');
+  await flush();
+  const second = harness.sockets.at(-1)!;
+  second.open();
+  second.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.currentStatus, 'online');
+  assert.equal(calls, 2);
+
+  const throwing = createHarness({
+    onHello: () => {
+      throw new Error('boom');
+    },
+  });
+  await bringOnline(throwing);
+  assert.equal(throwing.controller.currentStatus, 'online');
+  assert.equal(throwing.controller.isProtocolReady, true);
 });
 
 test('hello chunks reassemble; an invalid chunk and an old generation are ignored', async () => {

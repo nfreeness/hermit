@@ -161,6 +161,32 @@ test('loadServerCapabilities reports failures with stable reasons and never thro
   ]);
 });
 
+test('a failed forced refresh keeps the previously loaded capabilities', async () => {
+  let mode: 'first' | 'fail' | 'empty' = 'first';
+  globalThis.fetch = (async () => {
+    if (mode === 'fail') return responseJson({ error: 'unavailable' }, 503);
+    if (mode === 'empty') return responseJson({ capabilities: [] });
+    return responseJson({ capabilities: ['resync', 'view_subscription'] });
+  }) as typeof fetch;
+  const { report, logs } = captureLogs();
+
+  await loadServerCapabilities({ log: report as never });
+  assert.equal(serverSupports('resync'), true);
+  assert.equal(serverSupports('view_subscription'), true);
+
+  mode = 'fail';
+  await loadServerCapabilities({ force: true, log: report as never });
+  assert.equal(serverSupports('resync'), true, 'failed refresh must not reset to baseline');
+  assert.equal(serverSupports('view_subscription'), true);
+  assert.deepEqual(logs, [{ level: 'warn', msg: 'server_meta_invalid', data: { reason: 'http_503' } }]);
+
+  mode = 'empty';
+  await loadServerCapabilities({ force: true, log: report as never });
+  assert.equal(serverSupports('resync'), false, 'a successful refresh replaces the set');
+  assert.equal(serverSupports('view_subscription'), false);
+  assert.equal(logs.length, 1);
+});
+
 test('a forced load ignores a slower older response', async () => {
   const first = deferred<Response>();
   const second = deferred<Response>();

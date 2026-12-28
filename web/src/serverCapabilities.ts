@@ -89,13 +89,15 @@ function metaFailureReason(error: unknown): string | null {
   return 'unavailable';
 }
 
-/** Load `/api/meta` once per token; older servers simply omit the field. */
+/**
+ * Load `/api/meta` once per token; older servers simply omit the field.
+ * A forced refresh (token change or WS hello/reconnect) only replaces the
+ * current set once the request succeeds: a failed refresh keeps the previous
+ * capabilities instead of collapsing to the baseline and logs the reason.
+ */
 export function loadServerCapabilities(options: { force?: boolean; log?: LogFn } = {}): Promise<void> {
   if (pendingLoad && !options.force) return pendingLoad;
-  if (options.force) {
-    capabilities = new Set<string>();
-    generation += 1;
-  }
+  if (options.force) generation += 1;
   const requestGeneration = generation;
   const report = options.log ?? logClientEvent;
   const load = api
@@ -121,7 +123,6 @@ export function installServerCapabilities(): void {
   if (installed) return;
   installed = true;
   onTokenChange(() => {
-    capabilities = new Set<string>();
     void loadServerCapabilities({ force: true });
   });
   if (getToken()) void loadServerCapabilities();

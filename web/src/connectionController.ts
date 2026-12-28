@@ -66,6 +66,11 @@ export interface ConnectionControllerDeps {
   createSocket(url: string): SocketLike;
   /** Every complete server message, including `hello`. */
   onMessage(message: ServerMsg): void;
+  /**
+   * Called once per connection attempt when its first `hello` completes, so
+   * HTTP capability state can refresh after a server switch / reconnect.
+   */
+  onHello?(): void;
   onStatus?(status: ConnectionStatus, previous: ConnectionStatus, reason: string): void;
   /**
    * Called synchronously when an online connection stops being online.
@@ -716,6 +721,11 @@ export class ConnectionController {
           attempt.deadline = null;
           this.clearAttemptDeadline();
           this.protocolReady = true;
+          try {
+            this.deps.onHello?.();
+          } catch {
+            /* a refresh hook must never fail the hello handshake */
+          }
           if (typeof message.connectionId === 'string') {
             this.deps.onConnectionId?.(message.connectionId);
             if (!attempt.openLogged) {
