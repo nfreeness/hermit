@@ -25,6 +25,7 @@ README 只放介绍、功能、快速开始和架构摘要；实现细节与规�
 | 看桌面自动更新、发布资产与清单 | [DESKTOP-UPDATE.md](DESKTOP-UPDATE.md) |
 | 看设备令牌与配对码设计 | [DEVICE-TOKENS.md](DEVICE-TOKENS.md) |
 | 看会话视图解析与计划折叠 | [CONVERSATION-INTEGRITY.md](CONVERSATION-INTEGRITY.md) |
+| 改核心路径前确认各模块必须成立的核心体验不变量与守卫 | [EXPERIENCE.md](EXPERIENCE.md) |
 | 改费用统计、接入新的用量来源 | [COSTS.md](COSTS.md) |
 | 做高风险改动前的审查 | [REVIEW.md](REVIEW.md) |
 | 确认某能力与 CLI 的对应关系或差异 | [CLI-PARITY.md](CLI-PARITY.md) |
@@ -63,7 +64,7 @@ README 只放介绍、功能、快速开始和架构摘要；实现细节与规�
 
 - **一条事实只有一个家**：当前行为写 `docs/` 正文；决定理由写 `decisions/`；过程写 `tmp/`、issue 或 PR；版本变化写 `CHANGELOG.md`。
 - 改代码导致文档失真时，同一次提交里一起改；移动内容时修复链接。相对链接与标题锚点由 `pnpm check:docs` 检查。
-- 新文档先判断归属：面向使用者的操作放 `USAGE.md` / `REMOTE-ACCESS.md` / `OPERATIONS.md`；实现细节放 `ARCHITECTURE.md` 或对应专题；规范放 `CSS-ARCHITECTURE.md` / `SECURITY.md` / `COPY.md`；审查规则放 `REVIEW.md`；CLI 能力对照放 `CLI-PARITY.md`。
+- 新文档先判断归属：核心体验不变量放 `EXPERIENCE.md`（具体机制仍归对应专题，不重复推导）；面向使用者的操作放 `USAGE.md` / `REMOTE-ACCESS.md` / `OPERATIONS.md`；实现细节放 `ARCHITECTURE.md` 或对应专题；规范放 `CSS-ARCHITECTURE.md` / `SECURITY.md` / `COPY.md`；审查规则放 `REVIEW.md`；CLI 能力对照放 `CLI-PARITY.md`。
 - 单篇超过约 300 行再考虑拆专题，避免为了目录而目录。
 - 不建全仓 `INDEX.md`；上面的读者入口只做路由，不逐文件登记。目录本身就是索引。
 - 删除优先于追认：过时的规则、已完成的状态、被取代的方案直接删掉；需要留证据的放 `tmp/` 或决策记录。

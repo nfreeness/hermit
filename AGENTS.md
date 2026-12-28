@@ -33,6 +33,7 @@
 
 ## 不变量
 
+- 用户可感知的核心体验承诺与模块基线见 [`docs/EXPERIENCE.md`](docs/EXPERIENCE.md)；破坏其中不变量按回归处理。
 - 服务端单点执行，WebSocket 广播；广播含会话、运行状态与任务状态，视图状态（终端、布局、当前会话、滚动）留在窗口本地。
 - 终端在服务端执行，归创建它的窗口独占；关 tab 即终止。
 - 各运行时的会话存储默认只读（如 `~/.claude/projects`），唯一例外是用户主动触发的该运行时原生重命名/删除。
@@ -61,7 +62,7 @@
 
 ## 工作流
 
-1. 动手前按改动面查 [`docs/README.md`](docs/README.md) 的读者入口，并按 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#合并与验证分档) 选档。先定性：确认症状属于哪一层、同类问题还有没有别的入口，再修根因并补最低层回归测试；不要只修报告的单个症状。完成前按 [`docs/REVIEW.md`](docs/REVIEW.md) 自审 diff，涉及多端、运行时或已有数据时过一遍 [`docs/VERIFY.md`](docs/VERIFY.md) 的横切清单。
+1. 动手前按改动面查 [`docs/README.md`](docs/README.md) 的读者入口，并按 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#合并与验证分档) 选档。先做 5 行问题定性（≤5 行写进任务或分析即可）：用户期望什么；第一处做错的层在哪（从真实入口复现，不按报告转述）；单点错误还是模型 / 不变量被破坏；有哪些同类表现或入口；修法落在哪一层。对照 [`docs/EXPERIENCE.md`](docs/EXPERIENCE.md) 判断破坏的是哪条核心体验不变量；模型错位按收敛任务重做模型，不做单点补丁。修根因并补最低层回归测试，不要只修报告的单个症状。完成前按 [`docs/REVIEW.md`](docs/REVIEW.md) 自审 diff，涉及多端、运行时或已有数据时过一遍 [`docs/VERIFY.md`](docs/VERIFY.md) 的横切清单。
 2. 实现与验证按 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#合并与验证分档) 选档；`pnpm verify` 是 CI/全量检查，不要求每次改动都跑。交互、布局、可视结果以及语义 / 运行时改动的验证按 [`docs/VERIFY.md`](docs/VERIFY.md) 实际操作并留证据；删除或替换文件、导出、组件、CSS 类后跑 `pnpm deadcode`，本次改动产生的未使用项同一次清理。验证跟着改动走，不留给提交。
 3. 「提交」只做提交：看清改动范围、按逻辑拆分、写 `type(scope): 中文描述`；不改代码、不补验证，合并、推送、修问题只在明确要求时做。改动没有验证证据时在汇报里写明「未验证」。
 4. 同一次提交更新受影响文档：只更新受影响的契约（行为、不变量、状态机、权限、日志事件、性能预算、操作步骤）；实现细节和过程不写进 `docs/`。能机检的规则落脚本或 CI；规则与任务冲突时明确提出，不默默绕过。
