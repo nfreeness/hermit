@@ -6,15 +6,12 @@
 
 ## 验证分配
 
-分档见 [`DEVELOPMENT.md`](DEVELOPMENT.md#合并与验证分档)。
-
-- **本地（每个改动）**：受影响包的检查、最低层回归测试和实际运行证据。快车道用 `pnpm merge:local` 跑非性能、非 e2e 的本地门禁；`pnpm verify` 是 CI 与全量检查，不要求每次提交都跑。
-- **合并 CI（标准/高风险）**：PR 或 `pnpm merge:ci` 在托管 runner（GitHub Ubuntu + Namespace macOS）按改动范围跑 verify 与 e2e；绿了才合并。
-- **夜间/发版**：`main-full`、`flake-watch`、`perf-gate`、`perf-desktop` 与月度 `soak` 在定时或手动触发时运行；性能、桌面壳和长时间稳定性回归由 nightly 兜底，发版前必须最近一次通过。PR 与合并 CI 不跑自托管重型门禁。
+分档、各档验证分工与合并门禁见 [`DEVELOPMENT.md`](DEVELOPMENT.md#合并与验证分档)。
 
 ## 通用规则
 
 - 优先用现有入口：`pnpm dev`、`pnpm test:e2e`、各包脚本。不另写 harness。
+- 验证以实际运行输出为准；失败先复现确认根因，不能以「既有 / 不是本次引入 / 隔离重跑通过」结案，要写明依据与归属。子代理或会话自述不算验证。
 - 复用已在跑的 dev：Vite 热更新能反映改动就直接验证；只有 dev 没开、改的是 server 或构建配置，或热更新没生效时才启动/重启。
 - 不写 Hermit 自己的正式状态（`~/.hermit-ai`）：用 e2e 沙箱或 dev 实例。手动起的 dev 与会话层仍读真实 `~/.claude`，不要手动删除/重命名/fork；`pnpm test:e2e` 的沙箱自带生成语料（`tests/e2e/corpus.ts`、`tests/e2e/codex-corpus.ts`），不读也不写真实 `~/.claude` / `~/.codex`。临时起隔离实例时同时设置 `HERMIT_STATE_DIR` 与 `HERMIT_DATA_DIR`（必要时再设 `HERMIT_CONFIG_FILE`）；dev 的数据目录默认就在自己的状态目录里，不会写进 `~/.hermit-ai`。
 - dev 的端口、状态目录和 token 以实例目录下的 `instance.json` 为准（只在实例运行时存在）：在 worktree 里默认是 `<worktree>/tmp/dev-state/instance.json`，主仓库是 `~/.hermit-ai-dev/instance.json`。自定义 Vite 端口由 `HERMIT_WEB_PORT` 声明后会通过 Origin 校验，不需要再设 `HERMIT_ALLOWED_ORIGINS`。

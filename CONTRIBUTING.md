@@ -43,31 +43,11 @@ HERMIT_NO_DESKTOP=1 pnpm dev   # 无窗口环境
 pnpm verify
 ```
 
-它依次执行：Biome 检查 → 文档链接检查 → CSS 未引用检查 → deadcode（knip）→ 四个包的类型检查 → 单元测试 → server 测试 → web 构建（含 token、形状、滚动条、i18n 检查）→ 发布构建剥离检查。CI 在 ubuntu 与 macos 上跑同一组命令，并另跑 e2e 与 PR 标题校验；性能、桌面壳和 8h soak 门禁由维护者的夜间/发版前任务运行，不在 PR 上触发。CI 会按改动范围选择检查：只改文档时只跑格式与文档链接检查，改到 server 才跑 server 测试，改到 web 或协议才跑全量 e2e；完整规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)。
-
-只改了某一块时，可以用更快的单包命令：
-
-```bash
-pnpm check                       # Biome 格式与 lint
-pnpm check:docs                  # Markdown 相对链接与标题锚点
-pnpm check:css                   # CSS 未引用选择器/变量
-pnpm deadcode                    # 未使用的文件、导出与依赖
-pnpm typecheck                   # server + web + desktop + tests 类型检查
-pnpm test:unit                   # 纯逻辑单测
-pnpm test:server                 # server 内与实现同目录的测试
-pnpm -C web exec tsc --noEmit    # 只检查 web
-pnpm build                       # 只构建 web
-```
-
-三个额外约定：
-
-- **UI 改动要实际运行**。dev 开着且热更新生效时直接点一遍受影响的交互；没开，或改的是不热更新的部分，再启动/重启 dev。确认布局与浅深色都正常；只跑 typecheck 不算验证。
-- **e2e 自带语料**。`pnpm test:e2e` 在沙箱里生成确定的会话（`tests/e2e/corpus.ts`），不读本机 `~/.claude`，干净检出与 CI 跑同一批断言。报告里不应出现新的 `test.skip`；需要新形状就在语料里造。
-- **e2e 失败先找根因**。本地 `pnpm test:e2e` 不重试，比 CI 更严；不要用加长等待、重试或 skip 把用例变绿。CI 的一次重试只吸收偶发，重试后才通过的用例会被记为 flake，仍需按根因修。见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)。
+`pnpm verify` 包含的检查与按改动范围选择检查的规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)，常用与单包命令见 [§2](docs/DEVELOPMENT.md#2-常用命令)；验证要求和证据格式见 [docs/VERIFY.md](docs/VERIFY.md)。性能、桌面壳和 8h soak 门禁由维护者的夜间/发版前任务运行，不在 PR 上触发。
 
 ### 使用其他 agent
 
-自动检查只在 Claude Code 里生效：`.claude/settings.json` 只挂了 Stop（回合结束检查未验证的代码改动），不做 Git 命令静态拦截。其他 agent 不会自动触发，**改动完成后要按 [docs/VERIFY.md](docs/VERIFY.md) 自己跑受影响检查**；PR 的 CI 会跑完整验证。提交信息格式、线性历史和密钥文件由合并门禁与 review 检查。
+自动检查只在 Claude Code 里生效：`.claude/settings.json` 挂了 Stop（回合结束检查未验证的代码改动），不做 Git 命令静态拦截。其他 agent 不会自动触发，**改动完成后要按 [docs/VERIFY.md](docs/VERIFY.md) 自己跑受影响检查**。提交信息格式、线性历史和密钥文件由合并门禁与 review 检查。
 
 需要接入自动化时，调用门禁的中立事件协议。回合结束传本轮改动和命令结果（`ok` 必须显式为 `true` 才算验证成功）：
 
