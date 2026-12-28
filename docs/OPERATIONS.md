@@ -82,6 +82,7 @@
 | `server.json` | 当前实例的 pid、端口、归属、构建标识与进程启动标识（`processStart` 为 `ps -o lstart=` 记录值，`ps` 不可用或失败时省略；旧文件可能没有） |
 | `instance.lock` | 服务端对状态目录的独占所有权锁（0600，原子创建）：`{pid,bootId,startedAt,processStart?}`（`processStart` 为取得锁时 `ps -o lstart=` 记录的进程启动标识，`ps` 不可用或失败时省略）；提交启动前取得到退出，正常/异常退出释放；陈旧判据是进程身份而非仅 pid 存活：pid 已退出，或存活进程的启动标识不匹配（pid 被复用）／旧格式锁的命令行不是 Hermit server 时由下次启动回收 |
 | `processes.json` | server 启动的 run 与终端进程面包屑 |
+| `runtime/` | 打包版从 App 内 `stage` 复制出的 server/web 运行时：`runtime/deps/<depsKey>/node_modules` 按依赖内容共享，`runtime/<buildId>-<platform>-<arch>-<buildKey>/` 是某次构建的代码与 web 副本（`.hermit-runtime.json` 标记就绪）；server 进程从副本启动，替换 App 不会删除旧目录。`HERMIT_DESKTOP_STAGE_DIR` 覆盖时原地运行 stage，不复制 |
 | `update-state.json` | 上次展示过更新内容的版本基线 |
 | `telemetry.json` | 费用/耗时/用量汇总 |
 | `turn-durations.json` | Hermit 驱动的 Claude 回合最终 workedMs（按会话与回合；每会话最近 200 回合、全局 500 会话、180 天过期；可丢弃，丢失后退化到 transcript 原生时长或跨度） |

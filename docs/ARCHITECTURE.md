@@ -17,9 +17,9 @@ mobile shell (iOS / Android)
   ├─ 原生连接页：扫码 / 地址 / 健康检查
   └─ WKWebView / WebView 加载远程 server 的 web 构建产物
 desktop shell (Electron)
-  ├─ 窗口加载 web 构建产物（打包版内置 web/dist）
+  ├─ 窗口加载本地 server 提供的 web 页面
   ├─ 托盘 / 原生通知 / Dock 角标
-  └─ 管理本地 server：adopt 已运行实例，或 spawn 一个
+  └─ 管理本地 server：adopt 已运行实例，或从状态目录的 runtime 副本 spawn 一个
 server (Node)
   ├─ Express REST /api
   ├─ WebSocket /ws（事件）与 /ws/term（PTY）
@@ -32,7 +32,7 @@ server (Node)
 - **多窗口是同一 Web 应用的多个视口**，服务端仍是单点：会话、运行、权限与提问经 `/ws` 广播到所有窗口；主进程只负责窗口生命周期、菜单命令投递和通知裁决，窗口之间不直接通信。
 - **状态归属**：当前会话、面板开关、右栏与终端标签、滚动位置是窗口本地（`sessionStorage`）；草稿是应用级（`localStorage`），新窗口与重启都不继承面板布局。Dock 角标由服务端未读、待处理与外部等待集合派生。**未读/已读是服务端 `app-state`**，多窗口、手机与桌面共用一份：会话结束时若没有可见页面正在读它，服务端写 `unreadAt`；任一页面打开即清除。外部等待的提醒层同样由服务端记住：可见且聚焦的页面打开会话时按当前 episode 写 `waitingAck`，只压掉侧栏点、角标、标题计数与后续的等待通知，会话内的等待状态保留；CLI 状态变化后再次阻塞是新 episode，会重新提醒。外部 CLI / Claude Desktop 的一轮由 `external-turn-tracker` 根据 `~/.claude/sessions/<pid>.json` 与 transcript 的 `turn_duration` 判定：只有 registry 行仍存活、离开 busy、轮次有内容、未被中止，且轮次结束行的 entrypoint 可识别为交互 writer 时才写未读。真实终端 CLI 的结束行写 `sdk-ts`，完成提醒目前不覆盖它（已知缺口）。死 pid 留下的行按进程消失处理，不报完成。没有 `turn_duration` 的 writer（Claude Desktop）以 transcript 静默 1.5 秒后的 idle 行确认完成。registry 阻塞在输入或权限类提示（`input needed`、`permission prompt`、`sandbox request`、`worker request`、`goal proposal`）3 秒后广播需要用户，`dialog open` 只更新状态。真实 CLI 也写 `sdk-ts`，靠控制终端（tty）识别为交互式：异步 `ps -A -o pid=,tty=` 按 `pid:startedAt` 缓存，有 tty 的 SDK / 未知来源行按 `terminal` 处理；无终端的 SDK 行（含 Hermit 自身）不参与。死 pid 留下的行不套用 tty 结论，仍按进程消失处理。服务端无法知道用户是否已在终端里读过。`config.json` / `state.json` 的跨进程读改写走 `<file>.lock`，死进程的锁可回收，活进程的锁即使超过时限也不会被抢占；多个实例显式共用同一数据目录时不会互相覆盖。草稿按会话拆成单键，避免多窗口整表读-合并-写互相覆盖。
 - `pnpm dev` 使用独立状态目录 `~/.hermit-ai-dev` 和端口 8788，避免与正式实例互相干扰。
-- 打包后的桌面壳内置 `web/dist`；iOS/Android 壳不打包 Web UI，配对后从远程 server 加载，所以 Web 更新随 server 生效，原生壳只在原生能力变化时重装。
+- 打包后的桌面壳启动 server 前把 App 内的 `stage` 复制到 `~/.hermit-ai/runtime/`，从副本拉起（不直接执行 `.app` 内文件），这样替换 App 不会删掉运行中 server 仍可能加载的文件；当前退出应用时仍会停止这个 server。iOS/Android 壳不打包 Web UI，配对后从远程 server 加载，所以 Web 更新随 server 生效，原生壳只在原生能力变化时重装。
 
 ## 3. 仓库结构
 

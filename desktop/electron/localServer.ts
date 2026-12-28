@@ -24,6 +24,7 @@ import {
 } from './paths.js';
 import { MAX_RESTART_ATTEMPTS, STABLE_AFTER_MS, restartDelay } from './restartPolicy.js';
 import { tr } from './locale.js';
+import { directStageLayout, ensureRuntime, type RuntimeLayout } from './runtime.js';
 import {
   clearStaleInstanceLock,
   isHermitServerCommand,
@@ -435,10 +436,31 @@ export class LocalServer {
     rotateLog();
 
     const stage = stageServerDir();
-    const entry = path.join(stage, 'src', 'index.ts');
-    if (!existsSync(entry)) {
+    const sourceEntry = path.join(stage, 'src', 'index.ts');
+    if (!existsSync(sourceEntry)) {
       throw new Error(tr('start.serverMissing', { stage }));
     }
+
+    // Packaged builds run the server from a copy under the state directory so
+    // replacing the app bundle never removes files the running server may
+    // still load. An explicit stage override stays in place for dev/acceptance.
+    let layout: RuntimeLayout;
+    try {
+      layout = process.env.HERMIT_DESKTOP_STAGE_DIR
+        ? directStageLayout(stage, this.options.buildId)
+        : ensureRuntime({
+            stageRoot: path.dirname(stage),
+            home: HERMIT_HOME,
+            buildId: this.options.buildId,
+          });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.note(`server runtime unavailable: ${detail}`);
+      throw new Error(tr('start.runtimeUnavailable', { detail }));
+    }
+    this.note(`server runtime ready build=${layout.buildKey} path=${layout.buildDir}`);
+    const entry = layout.entry;
+    const cwd = layout.serverDir;
 
     const env: NodeJS.ProcessEnv = { ...process.env };
     // The shell that launched the app may carry experiments; the formal
@@ -489,7 +511,7 @@ export class LocalServer {
       // `--import tsx` runs src/index.ts in place: one process writes
       // server.json, so the spawned pid is the pid that owns the instance.
       child = spawn(process.execPath, ['--import', 'tsx', entry], {
-        cwd: stage,
+        cwd,
         env,
         detached: true,
         stdio: ['ignore', fd, fd],
