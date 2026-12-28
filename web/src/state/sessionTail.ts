@@ -287,6 +287,12 @@ export class SessionTailRuntime {
   private readonly gateSeen = new Map<string, { key: string; since: number }>();
   private readonly observations = new Map<string, DynamicObservation>();
   private fallbackAttempts = new Set<string>();
+  /**
+   * Sessions whose tail lane is unavailable on this connection (an explicit
+   * skip or a failed confirmation). HTTP page/delta responses are authoritative
+   * for them until the connection/epoch changes or a tail confirmation lands.
+   */
+  private fallbackSessions = new Set<string>();
   /** Highest content version observed from any current-epoch response/HTTP body. */
   private readonly versionFloors = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
 
@@ -302,6 +308,7 @@ export class SessionTailRuntime {
       this.confirmations.clear();
       this.releases.clear();
       this.fallbackAttempts.clear();
+      this.fallbackSessions.clear();
       this.observations.clear();
     }
     if (epochChanged) {
@@ -310,6 +317,7 @@ export class SessionTailRuntime {
       this.confirmations.clear();
       this.releases.clear();
       this.fallbackAttempts.clear();
+      this.fallbackSessions.clear();
       this.gateSeen.clear();
       this.versionFloors.clear();
       this.observations.clear();
@@ -332,6 +340,7 @@ export class SessionTailRuntime {
     this.releases.clear();
     this.gateSeen.clear();
     this.fallbackAttempts.clear();
+    this.fallbackSessions.clear();
     this.versionFloors.clear();
     this.observations.clear();
     this.epoch = null;
@@ -348,6 +357,7 @@ export class SessionTailRuntime {
     this.gateSeen.delete(id);
     this.versionFloors.delete(id);
     this.observations.delete(id);
+    this.fallbackSessions.delete(id);
     this.clearFallback(id);
   }
 
@@ -397,14 +407,21 @@ export class SessionTailRuntime {
 
   /**
    * Whether an HTTP/delta body may confirm content for auto-read and reveal.
-   * A tail-capable connection requires the matching tail confirmation; once
-   * hello rules out tail support, a server response itself is authoritative.
-   * Before hello the capability is still unknown, so cached content stays
-   * unconfirmed.
+   * A tail-capable connection requires the matching tail confirmation, except
+   * for a session that already fell back to the legacy HTTP path in this
+   * connection; once hello rules out tail support, a server response itself is
+   * authoritative. Before hello the capability is still unknown, so cached
+   * content stays unconfirmed.
    */
   confirmsHttpContent(id: string): boolean {
-    if (this.active) return this.isConfirmed(id);
+    if (this.active) return this.fallbackSessions.has(id) || this.isConfirmed(id);
     return this.helloSeen && !this.supported;
+  }
+
+  /** Record that tail is unavailable for one session on this connection. */
+  noteTailUnavailable(id: string): void {
+    if (!this.active) return;
+    this.fallbackSessions.add(id);
   }
 
   knownEntries(ids: readonly string[]): Array<{ id: string; metaVersion?: string; contentOrder?: ContentOrder }> {
@@ -443,6 +460,7 @@ export class SessionTailRuntime {
           });
           this.noteRelease(entry.id, entry.releaseOrder);
           this.fallbackAttempts.delete(entry.id);
+          this.fallbackSessions.delete(entry.id);
           result.confirmed.push(entry.id);
         }
       }
@@ -522,6 +540,7 @@ export class SessionTailRuntime {
           });
           this.noteRelease(message.sessionId, record.contentOrder);
           this.fallbackAttempts.delete(message.sessionId);
+          this.fallbackSessions.delete(message.sessionId);
           return { accepted: true, record };
         }
         completeUpgrade = !existing.metadataComplete && candidate.metadataComplete;
@@ -541,6 +560,7 @@ export class SessionTailRuntime {
     });
     this.noteRelease(message.sessionId, candidate.contentOrder);
     this.fallbackAttempts.delete(message.sessionId);
+    this.fallbackSessions.delete(message.sessionId);
     return { accepted: true, record: candidate, ...(completeUpgrade ? { completeUpgrade: true } : {}) };
   }
 

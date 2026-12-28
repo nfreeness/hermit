@@ -427,6 +427,34 @@ test('HTTP content confirms cached windows only after hello rules out tail or ta
   assert.equal(runtime.confirmsHttpContent('s1'), false);
 });
 
+test('HTTP content confirms a session that fell back from tail in this connection', () => {
+  const runtime = connected();
+  runtime.noteTailUnavailable('s1');
+  assert.equal(runtime.confirmsHttpContent('s1'), true);
+  assert.equal(runtime.confirmsHttpContent('s2'), false);
+
+  // Reconnecting needs a fresh fallback signal.
+  runtime.setConnection({ supported: true, online: false });
+  runtime.setConnection({ supported: true, online: true });
+  assert.equal(runtime.confirmsHttpContent('s1'), false);
+
+  // A tail confirmation supersedes the fallback until a skip arrives again.
+  runtime.noteTailUnavailable('s1');
+  runtime.acceptFrame(frame('s1', order(10), 'm1'));
+  assert.equal(runtime.confirmsHttpContent('s1'), true);
+  runtime.acceptSkip({ sessionId: 's1', epoch: 'E1', reason: 'oversized', releaseOrder: order(11) });
+  assert.equal(runtime.confirmsHttpContent('s1'), false);
+  runtime.noteTailUnavailable('s1');
+  assert.equal(runtime.confirmsHttpContent('s1'), true);
+
+  // Forgetting a deleted session and switching epoch both clear the fallback.
+  runtime.forget('s1');
+  assert.equal(runtime.confirmsHttpContent('s1'), false);
+  runtime.noteTailUnavailable('s2');
+  runtime.setConnection({ epoch: 'E2', supported: true, online: true });
+  assert.equal(runtime.confirmsHttpContent('s2'), false);
+});
+
 test('HTTP tail detail is accepted only with the current epoch version', () => {
   const runtime = connected();
   const detail: SessionDetail = {

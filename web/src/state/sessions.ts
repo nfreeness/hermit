@@ -3418,6 +3418,7 @@ export function useSessionsData(
       const runtime = tailRuntimeRef.current;
       if (!runtime?.active) return;
       if (runtime.isConfirmed(id)) return;
+      runtime.noteTailUnavailable(id);
       if (!runtime.claimFallback(id, reason)) return;
       clearTailWait(id);
       // With an existing server-backed window, refresh incrementally from its
@@ -3445,19 +3446,24 @@ export function useSessionsData(
   const handleTailUnavailable = useCallback(
     (id: string, reason: string) => {
       if (id !== activeRef.current) return;
+      tailRuntimeRef.current?.noteTailUnavailable(id);
       const meta = transcript.getMeta();
       const structure = meta?.summary.id === id ? transcript.getStructure() : null;
       const current = detailRef.current;
       const hasWindow = current?.summary.id === id && !!structure && structure.rows.length > 0;
       if (hasWindow) {
-        // Capability/mode signal only: record legacy mode and clear wait, but
-        // never request, clear, or scroll the loaded window.
+        // Capability/mode signal: this session uses the legacy HTTP path in
+        // this connection. Keep a confirmed window and the reader's position
+        // untouched; a cached/unconfirmed window needs one HTTP refresh so its
+        // content can confirm instead of waiting for a tail lane that is gone.
         clearTailWait(id);
+        const open = openStateRef.current;
+        if (open.sessionId === id && open.unconfirmed === true) void refreshDetail(id);
         return;
       }
       triggerTailFallback(id, reason);
     },
-    [clearTailWait, triggerTailFallback],
+    [clearTailWait, refreshDetail, triggerTailFallback],
   );
 
   /**
