@@ -26,6 +26,10 @@ extraResources:
   # 架构隔离；直接跑 electron-builder 时必须自己设置这个变量。
   - from: ${env.HERMIT_STAGE_DIR}
     to: stage
+  # 客户端自带 UI：与 stage/web/dist（server 给浏览器/手机用的那份）分开，
+  # Electron 窗口只从 Resources/ui 读取页面与静态资源。
+  - from: ${env.HERMIT_STAGE_DIR}/web/dist
+    to: ui
 asar: true
 # Electron fuses (electron-builder flips them before signing):
 # - runAsNode stays ON: the desktop shell starts the local server with

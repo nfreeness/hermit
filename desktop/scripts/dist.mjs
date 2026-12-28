@@ -383,6 +383,20 @@ if (reusing) {
 const resources = path.join(appPath, 'Contents', 'Resources');
 if (!existsSync(appPath)) fail(`未找到 ${appPath}`);
 
+// The desktop window's own UI is packaged separately from the server's
+// stage/web/dist. Both must be present: the window reads Resources/ui, the
+// server serves its own copy to browsers and phones.
+const uiDir = path.join(resources, 'ui');
+if (!existsSync(path.join(uiDir, 'index.html'))) fail(`包内缺少 Resources/ui/index.html`);
+try {
+  if (!statSync(path.join(uiDir, 'assets')).isDirectory()) fail(`包内缺少 Resources/ui/assets 目录`);
+} catch {
+  fail(`包内缺少 Resources/ui/assets 目录`);
+}
+if (!existsSync(path.join(resources, 'stage', 'web', 'dist', 'index.html'))) {
+  fail('包内缺少 stage/web/dist/index.html（server 自带 UI）');
+}
+
 // node-pty cannot spawn without the executable bit. stage-server already fixed
 // the target arch's copy; this keeps a hand-copied stage working too.
 const helpers = capture('find', [path.join(resources, 'stage'), '-path', `*prebuilds/${targetPlatform}/spawn-helper`])

@@ -38,6 +38,7 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 - Origin/Host 走允许列表；公网域名 Origin 一律拒绝，防 DNS rebinding。
 - Tailscale / serve 入口变化时允许列表自动刷新；被拒的浏览器 Origin 会触发一次即时刷新，已打开页面可以自愈。
 - 反向代理必须保留 `Origin` 和 `Host`，并允许 WebSocket upgrade；额外域名用 `HERMIT_ALLOWED_ORIGINS` 显式加入。
+- 桌面窗口由壳在 `APP_ORIGIN` 同源虚拟托管 App 自带 UI，`/api` 与 WS 透传到本地 server；不新增 server 的来源白名单，也不把 UI 文件暴露成可经网络访问的静态目录。
 - 公网入口以 `tailscale serve status --json` 的 `AllowFunnel` 为准，`HERMIT_PUBLIC_ORIGINS` 可直接声明。状态是 fail-closed：模块初始为「公网开启」，只有一次成功的探测，或明确证明本机 daemon 未运行且 tailnet 接口已消失，才能关闭；探测超时、输出不可解析、无法确认 daemon 状态都保持开启。
 - 公网入口不参与本机 HTTPS 自探针：本机探测无法证明公网可达，owner token 也不在公网 Host 上使用。
 
@@ -67,7 +68,8 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 
 ## 8. 客户端
 
-- 页面响应带 CSP：`script-src 'self'` 加 shell 内联主题脚本的 sha256，`object-src 'none'`、`frame-ancestors 'none'`；样式允许内联（主题变量与组件尺寸是 style 属性）。
+- 页面响应带 CSP：`script-src 'self'` 加 shell 内联主题脚本的 sha256，`object-src 'none'`、`frame-ancestors 'none'`；样式允许内联（主题变量与组件尺寸是 style 属性）。浏览器页面与桌面窗口共用同一套哈希/策略计算（`@hermit/web-shell`）；桌面窗口加载本地 UI 时同样带 CSP、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `X-Frame-Options: DENY`。
+- 桌面窗口的本地 UI 只处理同源 GET/HEAD 的静态资源；路径解码一次后拒绝 `..`、`.`、反斜杠、NUL 与非法编码，解析后校验 realpath 仍在 UI 目录内（越界 symlink 拒绝），`/assets/*` 缺失不回退 index。打包版固定读 `Resources/ui`，忽略 `HERMIT_DESKTOP_UI_DIR` 与 `HERMIT_DESKTOP_URL`；preload 接口与令牌传递不变。
 - 桌面窗口的令牌由 preload 从主进程读取，不写 localStorage、不进窗口 URL；令牌轮换后主进程重读令牌文件，页面自动恢复。普通浏览器仍用 localStorage，配对链接 `/?token=` 是一次性交接，页面加载后立即从地址栏移除。
 - 发行包打 asar，并开启 Electron fuses：关闭 `--inspect`、`NODE_OPTIONS`、`file://` 额外权限，开启 cookie 加密、asar 完整性校验、只从 asar 加载。`RunAsNode` 必须保留：本地 server 由桌面壳以 `ELECTRON_RUN_AS_NODE=1` + `process.execPath` 启动。
 - 移动壳的桥校验 origin、token 与 trusted page；凭据存 iOS Keychain / Android Keystore。Android 导出的启动 Activity 不接受外部传入的 URL，只认本应用连接页的布尔重载信号，避免 `javascript:` 等地址进入可信页面。启动时先归一旧 profile 并把令牌键搬到规范 origin；无法归一的 profile 保留原样，由冷启动转回连接页。

@@ -4,6 +4,7 @@ import {
   dialog,
   ipcMain,
   Menu,
+  net,
   Notification,
   powerMonitor,
   screen,
@@ -63,6 +64,7 @@ import {
   type Rect,
 } from './windowGeometry.js';
 import { createMockUpdaterAdapter, updateMockMode } from './updateMock.js';
+import { createUiRequestHandler, inspectUiBundle, resolveUiDirectory, servingModeFor } from './uiHost.js';
 import type { UpdatePresentation } from './updatePolicy.js';
 import {
   changelogFile,
@@ -97,8 +99,14 @@ import {
 const shellStartedAt = Date.now();
 let serverReadyAt: number | null = null;
 
-const DEV_URL = process.env.HERMIT_DESKTOP_URL ?? '';
-const isDev = DEV_URL !== '';
+/**
+ * Vite dev and the bundled-UI mode are separate: an unpackaged shell with
+ * `HERMIT_DESKTOP_URL` loads Vite (no `http` interception); every other run,
+ * including the packaged app, serves its own `Resources/ui` from `APP_ORIGIN`.
+ */
+const servingMode = servingModeFor({ packaged: app.isPackaged, env: process.env });
+const isDev = servingMode.mode === 'vite';
+const DEV_URL = servingMode.viteUrl;
 /**
  * The shipped app has no developer tools: the View menu drops the entry and
  * the webContents refuses to open them. The unpackaged dev shell keeps both,
@@ -579,7 +587,9 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
     // -3 is ERR_ABORTED: a superseded navigation, not a failure.
     if (!isMainFrame || code === -3) return;
     pageLoadFailed.add(win);
-    console.warn(`[hermit] 页面加载失败 ${code} ${description} ${url}`);
+    const safeUrl = loggedUrl(url);
+    logShell('ui_load_failed', win, { code, description, url: safeUrl });
+    console.warn(`[hermit] 页面加载失败 ${code} ${description} ${safeUrl}`);
   });
 
   const rememberTarget = (_event: Electron.Event, url: string): void => {
@@ -2384,6 +2394,45 @@ if (!gotLock) {
       // denying it made copy buttons fall back to execCommand or fail outright.
       callback(permission === 'notifications' || permission === 'clipboard-sanitized-write');
     });
+
+    // The bundled UI is the window's document source. Check it before any
+    // window exists; a missing or damaged bundle is an installation problem,
+    // not something to paper over with the server's own UI.
+    if (!isDev) {
+      const uiDir = resolveUiDirectory({
+        packaged: app.isPackaged,
+        appPath: app.getAppPath(),
+        resourcesPath: process.resourcesPath,
+        env: process.env,
+      });
+      const inspection = inspectUiBundle(uiDir);
+      if (!inspection.ok) {
+        const missing = inspection.problem === 'missing';
+        logDesktopEvent(missing ? 'ui_bundle_missing' : 'ui_bundle_invalid', undefined, {
+          uiDir,
+          reason: inspection.reason,
+        });
+        const title = tr(missing ? 'dialog.uiBundleMissing' : 'dialog.uiBundleInvalid');
+        const detail = app.isPackaged
+          ? missing
+            ? tr('dialog.uiBundleMissingDetail', { uiDir, log: DESKTOP_LOG_FILE })
+            : tr('dialog.uiBundleInvalidDetail', { uiDir, reason: inspection.reason, log: DESKTOP_LOG_FILE })
+          : missing
+            ? tr('dialog.uiBundleMissingDevDetail', { uiDir, log: DESKTOP_LOG_FILE })
+            : tr('dialog.uiBundleInvalidDevDetail', { uiDir, reason: inspection.reason, log: DESKTOP_LOG_FILE });
+        dialog.showErrorBox(title, detail);
+        abortDesktopSession();
+        app.exit(1);
+        return;
+      }
+      const handleUiRequest = createUiRequestHandler({
+        bundle: inspection.bundle,
+        appOrigin: APP_ORIGIN,
+        fetch: (request, init) => net.fetch(request, init),
+        log: (event, data) => logDesktopEvent(event, undefined, data),
+      });
+      session.defaultSession.protocol.handle('http', (request) => handleUiRequest(request));
+    }
 
     // Read the theme-only cache before the first window paints. Window geometry
     // keeps its own `window.json` file; neither cache stores a token.

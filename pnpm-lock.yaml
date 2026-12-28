@@ -38,6 +38,9 @@ importers:
 
   desktop:
     devDependencies:
+      '@hermit/web-shell':
+        specifier: workspace:*
+        version: link:../packages/web-shell
       '@types/node':
         specifier: ^24.19.5
         version: 24.19.5
@@ -120,6 +123,8 @@ importers:
 
   packages/protocol: {}
 
+  packages/web-shell: {}
+
   server:
     dependencies:
       '@anthropic-ai/claude-agent-sdk':
@@ -131,6 +136,9 @@ importers:
       '@hermit/protocol':
         specifier: workspace:*
         version: link:../packages/protocol
+      '@hermit/web-shell':
+        specifier: workspace:*
+        version: link:../packages/web-shell
       compression:
         specifier: ^1.8.2
         version: 1.8.2

@@ -311,6 +311,7 @@ const checks = [
   ['scripts/fix-node-pty.mjs', path.join(stageServer, 'scripts', 'fix-node-pty.mjs')],
   ['tsx package', path.join(stageServer, 'node_modules', 'tsx', 'package.json')],
   ['@hermit/protocol 源码', path.join(stageServer, 'node_modules', '@hermit', 'protocol', 'src', 'index.ts')],
+  ['@hermit/web-shell 源码', path.join(stageServer, 'node_modules', '@hermit', 'web-shell', 'src', 'index.ts')],
   ['web/dist/index.html', path.join(stage, 'web', 'dist', 'index.html')],
   ['claude 二进制', claudeBinary],
 ];
@@ -350,6 +351,7 @@ if (existsSync(tsxPackage) && targetArch === process.arch) {
 for (const [name, dir] of [
   ['@hermit/protocol', path.join(stageServer, 'node_modules', '@hermit', 'protocol')],
   ['@hermit/export', exportPackage],
+  ['@hermit/web-shell', path.join(stageServer, 'node_modules', '@hermit', 'web-shell')],
 ]) {
   if (existsSync(dir)) {
     const real = realpathSync(dir);

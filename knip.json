@@ -27,6 +27,9 @@
       "entry": ["src/copy.ts"],
       "project": ["src/**/*.{ts,tsx}", "scripts/*.mjs"],
       "ignoreDependencies": ["style-dictionary"]
+    },
+    "packages/web-shell": {
+      "project": ["src/**/*.ts"]
     }
   },
   "vite": false,

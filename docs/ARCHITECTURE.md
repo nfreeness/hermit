@@ -17,7 +17,7 @@ mobile shell (iOS / Android)
   ├─ 原生连接页：扫码 / 地址 / 健康检查
   └─ WKWebView / WebView 加载远程 server 的 web 构建产物
 desktop shell (Electron)
-  ├─ 窗口加载本地 server 提供的 web 页面
+  ├─ 窗口加载 App 自带的 UI（Resources/ui），同源虚拟托管到 APP_ORIGIN
   ├─ 托盘 / 原生通知 / Dock 角标
   └─ 管理本地 server：adopt 已运行实例，或从状态目录的 runtime 副本 spawn 一个
 server (Node)
@@ -32,13 +32,14 @@ server (Node)
 - **多窗口是同一 Web 应用的多个视口**，服务端仍是单点：会话、运行、权限与提问经 `/ws` 广播到所有窗口；主进程只负责窗口生命周期、菜单命令投递和通知裁决，窗口之间不直接通信。
 - **状态归属**：当前会话、面板开关、右栏与终端标签、滚动位置是窗口本地（`sessionStorage`）；草稿是应用级（`localStorage`），新窗口与重启都不继承面板布局。Dock 角标由服务端未读、待处理与外部等待集合派生。**未读/已读是服务端 `app-state`**，多窗口、手机与桌面共用一份：会话结束时若没有可见页面正在读它，服务端写 `unreadAt`；任一页面打开即清除。外部等待的提醒层同样由服务端记住：可见且聚焦的页面打开会话时按当前 episode 写 `waitingAck`，只压掉侧栏点、角标、标题计数与后续的等待通知，会话内的等待状态保留；CLI 状态变化后再次阻塞是新 episode，会重新提醒。外部 CLI / Claude Desktop 的一轮由 `external-turn-tracker` 根据 `~/.claude/sessions/<pid>.json` 与 transcript 的 `turn_duration` 判定：只有 registry 行仍存活、离开 busy、轮次有内容、未被中止，且轮次结束行的 entrypoint 可识别为交互 writer 时才写未读。真实终端 CLI 的结束行写 `sdk-ts`，完成提醒目前不覆盖它（已知缺口）。死 pid 留下的行按进程消失处理，不报完成。没有 `turn_duration` 的 writer（Claude Desktop）以 transcript 静默 1.5 秒后的 idle 行确认完成。registry 阻塞在输入或权限类提示（`input needed`、`permission prompt`、`sandbox request`、`worker request`、`goal proposal`）3 秒后广播需要用户，`dialog open` 只更新状态。真实 CLI 也写 `sdk-ts`，靠控制终端（tty）识别为交互式：异步 `ps -A -o pid=,tty=` 按 `pid:startedAt` 缓存，有 tty 的 SDK / 未知来源行按 `terminal` 处理；无终端的 SDK 行（含 Hermit 自身）不参与。死 pid 留下的行不套用 tty 结论，仍按进程消失处理。服务端无法知道用户是否已在终端里读过。`config.json` / `state.json` 的跨进程读改写走 `<file>.lock`，死进程的锁可回收，活进程的锁即使超过时限也不会被抢占；多个实例显式共用同一数据目录时不会互相覆盖。草稿按会话拆成单键，避免多窗口整表读-合并-写互相覆盖。
 - `pnpm dev` 使用独立状态目录 `~/.hermit-ai-dev` 和端口 8788，避免与正式实例互相干扰。
-- 打包后的桌面壳启动 server 前把 App 内的 `stage` 复制到 `~/.hermit-ai/runtime/`，从副本拉起（不直接执行 `.app` 内文件），这样替换 App 不会删掉运行中 server 仍可能加载的文件；当前退出应用时仍会停止这个 server。iOS/Android 壳不打包 Web UI，配对后从远程 server 加载，所以 Web 更新随 server 生效，原生壳只在原生能力变化时重装。
+- 打包后的桌面壳启动 server 前把 App 内的 `stage` 复制到 `~/.hermit-ai/runtime/`，从副本拉起（不直接执行 `.app` 内文件），这样替换 App 不会删掉运行中 server 仍可能加载的文件；当前退出应用时仍会停止这个 server。桌面窗口的页面来自 App 自带 UI（`Resources/ui`），由壳用 `session.protocol.handle('http')` 在同源 `APP_ORIGIN` 上虚拟托管，`/api` 与 WS 透传给本地 server；server 自带的 `web/dist` 只给浏览器与手机用，不再决定桌面窗口显示的页面。iOS/Android 壳不打包 Web UI，配对后从远程 server 加载，所以 Web 更新随 server 生效，原生壳只在原生能力变化时重装。
 
 ## 3. 仓库结构
 
 ```
 packages/protocol   前后端共享的消息类型与协议
 packages/export     纯导出渲染（Markdown / HTML、三语编译 catalog、构建期 token/组件 CSS 模块），server 与 web 共用
+packages/web-shell  UI 静态壳规则（CSP 哈希与策略、dev 注入、路径分类、MIME/缓存/安全头），server 与 desktop 共用
 server
   agent/     RunManager、Claude runner、事件映射、上下文、后台任务
   claude/    jsonl 解析与缓存、会话操作、能力、扩展、Claude 设置、计划文件
@@ -238,7 +239,7 @@ app
 | 共用执行与协议 | `server/`、`packages/protocol` | 会话执行、权限、广播、REST/WS | 所有客户端 |
 | 共用 Web UI | `web/src/` | 业务界面、状态、样式；桌面 `AppShell`、手机 `MobileShell` | 浏览器、macOS App、iOS/Android App |
 | 手机 Web 布局 | `MobileShell`、`styles/mobile-shell.css`、`isMobile` 分支 | 手机根页、推入页、底栏、滑轨、触控目标 | 手机浏览器与两端原生 App |
-| macOS 壳 | `desktop/` | 窗口、托盘、原生通知、Dock 角标、启动骨架/外观缓存、隐藏窗口延迟加载；打包版内置 `web/dist` | 只影响 macOS App |
+| macOS 壳 | `desktop/` | 窗口、托盘、原生通知、Dock 角标、启动骨架/外观缓存、隐藏窗口延迟加载；同源托管 App 自带 UI（打包版 `Resources/ui`） | 只影响 macOS App |
 | iOS/Android 壳 | `app/ios/`、`app/android/` | 扫码、令牌、返回、回前台、文件选择、系统栏、主题、启动图 | 只影响对应原生 App |
 
 判断一次改动：
@@ -251,7 +252,7 @@ app
 
 发布与验证：
 
-- Web 由 server 下发，手机 App 重新加载即可；macOS App 内置 `web/dist`，要重新打包；原生壳改动才重装 App。
+- Web 由 server 下发，手机 App 重新加载即可；macOS App 的窗口自带 `Resources/ui`，要重新打包才更新桌面 UI（浏览器打开仍是 server 自带的 `web/dist`）；原生壳改动才重装 App。
 - Web 改动至少验证桌面、窄窗、手机浏览器、iOS/Android；原生能力改动要真机或模拟器。
 - 安全区只消费 `--safe-*` / `--hermit-inset-*`；`position: fixed` 在 `.mobile-swipe-track` 内必须 portal 到 `body`。
 - 偏好：账号级（项目顺序、置顶顺序、项目会话排序方式与手动顺序、分区分组与顶层块顺序、按运行时记住的上次选择、权限模式回退值、快捷键）存服务端并广播；已有会话的权限模式由 `app-state` 按会话保存，见 [CLI-PARITY.md](CLI-PARITY.md#2-执行权限与提示词)；设备级（语言、外观、详细程度、通知、数字键目标）存各端 `localStorage`，服务端只作新设备首次 seed。侧栏布局只经 `POST /api/preferences/sidebar` 的单容器命令写入，PATCH 拒绝 `pinnedOrder`、排序方式、项目会话顺序与分区字段；跨容器拖拽由客户端先提交 move、再提交目标容器的 reorder（置顶先走 pin），每条命令仍只改一个容器；顶层块拖动写 `reorder-blocks`，同一条命令原子更新块顺序与分区的相对顺序；快照带 `preferencesRevision` 和进程级 `preferencesEpoch`，客户端丢弃旧 revision，并在命令在途时推迟外部快照。完整作用域见 [CSS-ARCHITECTURE.md §4](CSS-ARCHITECTURE.md#4-偏好存储)。

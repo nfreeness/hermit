@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from './csp.js';
+import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from '@hermit/web-shell';
 
 test('hashes only inline scripts', () => {
   const html = [

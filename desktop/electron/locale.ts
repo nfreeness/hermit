@@ -59,6 +59,16 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.unresponsiveDetail': '页面已经停止响应。可以继续等待，或重新加载这个窗口。',
     'dialog.wait': '继续等待',
     'dialog.cannotStart': 'Hermit 无法启动',
+    'dialog.uiBundleMissing': 'Hermit 的界面资源缺失',
+    'dialog.uiBundleInvalid': 'Hermit 的界面资源不完整',
+    'dialog.uiBundleMissingDetail':
+      '找不到随应用安装的界面资源（{{uiDir}}）。应用安装可能已损坏，请重新安装 Hermit。\n\n日志：{{log}}',
+    'dialog.uiBundleInvalidDetail':
+      '界面资源（{{uiDir}}）损坏或无法读取（{{reason}}）。请重新安装 Hermit。\n\n日志：{{log}}',
+    'dialog.uiBundleMissingDevDetail':
+      '找不到开发界面（{{uiDir}}）。请先运行 pnpm build 生成 web/dist。\n\n日志：{{log}}',
+    'dialog.uiBundleInvalidDevDetail':
+      '开发界面（{{uiDir}}）不完整或无法读取（{{reason}}）。请重新运行 pnpm build。\n\n日志：{{log}}',
     'start.portInfoFailed': '无法读取端口 {{port}} 的占用信息',
     'start.tokenMismatch':
       '运行中的 Hermit（pid={{pid}}）不认 ~/.hermit-ai/token。请先停止它再启动 Hermit，或检查 token 文件是否被替换。',
@@ -127,6 +137,16 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.unresponsiveDetail': 'The page has stopped responding. You can keep waiting, or reload this window.',
     'dialog.wait': 'Keep Waiting',
     'dialog.cannotStart': "Hermit can't start",
+    'dialog.uiBundleMissing': 'Hermit’s interface files are missing',
+    'dialog.uiBundleInvalid': 'Hermit’s interface files are incomplete',
+    'dialog.uiBundleMissingDetail':
+      'Could not find the interface files bundled with the app ({{uiDir}}). The installation may be damaged; reinstall Hermit.\n\nLog: {{log}}',
+    'dialog.uiBundleInvalidDetail':
+      'The interface files ({{uiDir}}) are damaged or unreadable ({{reason}}). Reinstall Hermit.\n\nLog: {{log}}',
+    'dialog.uiBundleMissingDevDetail':
+      'Could not find the development UI ({{uiDir}}). Run pnpm build to generate web/dist first.\n\nLog: {{log}}',
+    'dialog.uiBundleInvalidDevDetail':
+      'The development UI ({{uiDir}}) is incomplete or unreadable ({{reason}}). Run pnpm build again.\n\nLog: {{log}}',
     'start.portInfoFailed': 'Could not read what is using port {{port}}',
     'start.tokenMismatch':
       'The running Hermit (pid={{pid}}) does not recognize ~/.hermit-ai/token. Stop it before starting Hermit, or check whether the token file was replaced.',
@@ -194,6 +214,16 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.unresponsiveDetail': '頁面已停止回應。可以繼續等待，或重新載入這個視窗。',
     'dialog.wait': '繼續等待',
     'dialog.cannotStart': 'Hermit 無法啟動',
+    'dialog.uiBundleMissing': 'Hermit 的介面資源缺失',
+    'dialog.uiBundleInvalid': 'Hermit 的介面資源不完整',
+    'dialog.uiBundleMissingDetail':
+      '找不到隨應用安裝的介面資源（{{uiDir}}）。應用安裝可能已損壞，請重新安裝 Hermit。\n\n日誌：{{log}}',
+    'dialog.uiBundleInvalidDetail':
+      '介面資源（{{uiDir}}）損壞或無法讀取（{{reason}}）。請重新安裝 Hermit。\n\n日誌：{{log}}',
+    'dialog.uiBundleMissingDevDetail':
+      '找不到開發介面（{{uiDir}}）。請先執行 pnpm build 產生 web/dist。\n\n日誌：{{log}}',
+    'dialog.uiBundleInvalidDevDetail':
+      '開發介面（{{uiDir}}）不完整或無法讀取（{{reason}}）。請重新執行 pnpm build。\n\n日誌：{{log}}',
     'start.portInfoFailed': '無法讀取連接埠 {{port}} 的佔用資訊',
     'start.tokenMismatch':
       '執行中的 Hermit（pid={{pid}}）不認得 ~/.hermit-ai/token。請先結束它再啟動 Hermit，或檢查 token 檔案是否被替換。',

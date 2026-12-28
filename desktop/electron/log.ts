@@ -52,8 +52,10 @@ export interface DesktopRunMarker {
 
 /** Event level mapping; a periodic soak sample is info, a trouble sample warn. */
 export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLogLevel {
-  if (msg === 'renderer_gone') return 'error';
-  if (msg === 'renderer_unresponsive') return 'warn';
+  if (msg === 'renderer_gone' || msg === 'ui_bundle_missing' || msg === 'ui_bundle_invalid') return 'error';
+  if (msg === 'renderer_unresponsive' || msg === 'ui_load_failed' || msg === 'server_proxy_failed') {
+    return 'warn';
+  }
   if (msg === 'renderer_memory') return data?.periodic === true ? 'info' : 'warn';
   return 'info';
 }

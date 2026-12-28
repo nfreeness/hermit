@@ -133,7 +133,7 @@ import {
 } from './logging/lifecycle.js';
 import { BOOT_ID, createLogger, flushLogs } from './logging/index.js';
 import { clearSessionOriginWithLog, recordSessionOriginWithLog } from './state/session-origin-log.js';
-import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from './http/csp.js';
+import { contentSecurityPolicy, inlineScriptHashes, securityHeaders, shellDelivery } from '@hermit/web-shell';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
 import { killGroupNow, collectGroups, snapshot, type ProcessSnapshot } from './process/tree.js';
@@ -166,7 +166,6 @@ const SHELL_INDEX = path.join(WEB_DIST, 'index.html');
 const SHELL_HASHES = existsSync(SHELL_INDEX) ? inlineScriptHashes(readFileSync(SHELL_INDEX, 'utf8')) : [];
 const SHELL_CSP = contentSecurityPolicy(SHELL_HASHES);
 const PLAIN_CSP = contentSecurityPolicy();
-const DEV_CSP = contentSecurityPolicy([...SHELL_HASHES, scriptHash('window.__HERMIT_DEV__=true')]);
 
 ensureStateDir();
 // Make sure the token exists (first run), but never print its value.
@@ -582,12 +581,11 @@ app.disable('x-powered-by');
 // compresses itself in sendJson, so this only adds static assets.
 app.use(compression());
 app.use((_req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'no-referrer');
-  res.setHeader('X-Frame-Options', 'DENY');
   // HTML responses replace this with the variant that hashes the shell's
   // inline script; a non-document response ignores CSP anyway.
-  res.setHeader('Content-Security-Policy', PLAIN_CSP);
+  for (const [name, value] of Object.entries(securityHeaders(PLAIN_CSP))) {
+    res.setHeader(name, value);
+  }
   next();
 });
 
@@ -723,9 +721,9 @@ if (existsSync(WEB_DIST)) {
       res.setHeader('Content-Security-Policy', SHELL_CSP);
       return res.sendFile(file);
     }
-    res.setHeader('Content-Security-Policy', DEV_CSP);
-    const html = readFileSync(file, 'utf8').replace('</head>', '<script>window.__HERMIT_DEV__=true</script></head>');
-    res.type('html').send(html);
+    const shell = shellDelivery(readFileSync(file, 'utf8'), { dev: true });
+    res.setHeader('Content-Security-Policy', shell.csp);
+    res.type('html').send(shell.html);
   });
 }
 

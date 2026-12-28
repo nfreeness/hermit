@@ -82,9 +82,11 @@
 ### desktop / 窗口 / 托盘 / 更新
 
 1. `pnpm -C desktop typecheck`。
-2. 复用已在跑的 dev（没有就 `HERMIT_NO_DESKTOP=1 pnpm dev` 起 server + Vite），再 `pnpm desktop:dev` 打开开发壳；实际操作窗口/托盘/通知/角标。关窗口应隐藏，Cmd+Q 应退出。
-3. 更新流程：`pnpm desktop:dist:arm64:fast` 后运行打包产物；至少验证检查更新、下载进度、重启入口。
-4. 记录：平台、构建方式、实际看到的窗口/托盘状态。
+2. 本地 UI 模式（窗口从 App/仓库 `web/dist` 加载）：开发壳用隔离状态跑 `pnpm perf:desktop-run --mode nightly --duration-ms 6000 --home <临时目录> --out <报告路径>`，确认 `desktop.log` 有 `window_loaded` 且无 `ui_bundle_missing`/`ui_bundle_invalid`/`ui_load_failed`；打包版用 `pnpm desktop:dist:arm64:fast` 后以隔离的 `HERMIT_DESKTOP_HOME`/`HERMIT_DESKTOP_PORT`/`HERMIT_DESKTOP_USER_DATA` 启动 `Hermit.app/Contents/MacOS/Hermit`，并可将 `HERMIT_DESKTOP_STAGE_DIR` 指向一份不含 `web/` 的 stage 副本，确认窗口仍能加载 `Resources/ui` 且 server 的 `web/dist` 缺失不影响桌面 UI。
+3. Vite dev 模式：隔离端口/状态跑 `HERMIT_NO_DESKTOP=1 pnpm dev`（自定义 `PORT`/`HERMIT_WEB_PORT`/`HERMIT_STATE_DIR`），再用 `HERMIT_DESKTOP_URL=http://localhost:<webPort>` 起未打包开发壳，确认不注册本地 UI handler、窗口加载 Vite 页面且无 `ui_bundle_*` 日志。
+4. 实际操作窗口/托盘/通知/角标。关窗口应隐藏，Cmd+Q 应退出。
+5. 更新流程：`pnpm desktop:dist:arm64:fast` 后运行打包产物；至少验证检查更新、下载进度、重启入口。
+6. 记录：平台、构建方式、实际看到的窗口/托盘状态；不写正式 `~/.hermit-ai`。
 
 ### iOS / Android 原生壳 / 桥
 
