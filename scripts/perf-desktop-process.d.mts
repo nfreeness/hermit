@@ -12,6 +12,7 @@ export function stopChild(
   timeoutMs?: number,
 ): Promise<void>;
 export function readServerPid(home: string | null | undefined): number | null;
+export function isIsolatedHome(home: string | null | undefined): boolean;
 export function stopServerForHome(home: string | null | undefined, timeoutMs?: number): Promise<number | null>;
 export function stopDesktopTree(options: {
   electronPid?: number | null;

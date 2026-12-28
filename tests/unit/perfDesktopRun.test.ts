@@ -600,14 +600,18 @@ test('soak SIGTERM stops gracefully, writes a partial report and cleans Electron
     });
     const fake = writeProgrammableElectron(
       dir,
-      `const server = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+      `const serverScript = path.join(home, 'server', 'src', 'index.ts');
+fs.mkdirSync(path.dirname(serverScript), { recursive: true });
+fs.writeFileSync(serverScript, "import fs from 'node:fs';\\nprocess.on('SIGTERM', () => { fs.writeFileSync(process.env.FAKE_SERVER_SIGNAL, 'SIGTERM'); process.exit(0); });\\nsetInterval(() => {}, 1000);\\n");
+const server = spawn(process.execPath, [serverScript], { detached: true, stdio: 'ignore' });
 server.unref();
-fs.writeFileSync(path.join(home, 'server.json'), JSON.stringify({ pid: server.pid }));
+fs.writeFileSync(path.join(home, 'server.json'), JSON.stringify({ app: 'hermit', pid: server.pid, startedAt: new Date().toISOString() }));
 fs.writeFileSync(path.join(process.env.FAKE_PID_DIR, 'server.pid'), String(server.pid));`,
     );
     const home = path.join(dir, 'home');
     const out = path.join(dir, 'run.json');
     const stateFile = path.join(dir, 'desktop.state.json');
+    const serverSignalFile = path.join(dir, 'server.signal');
     const spawned = runAsync(
       [
         '--mode',
@@ -625,7 +629,7 @@ fs.writeFileSync(path.join(process.env.FAKE_PID_DIR, 'server.pid'), String(serve
         '--out',
         out,
       ],
-      { FAKE_PID_DIR: dir },
+      { FAKE_PID_DIR: dir, FAKE_SERVER_SIGNAL: serverSignalFile },
     );
     await waitFor(
       () => fs.existsSync(path.join(home, 'logs', 'desktop.log')) && fs.existsSync(path.join(dir, 'server.pid')),
@@ -651,6 +655,7 @@ fs.writeFileSync(path.join(process.env.FAKE_PID_DIR, 'server.pid'), String(serve
     assert.equal(fs.existsSync(stateFile), false);
     assert.equal(pidAlive(electronPid), false, `electron ${electronPid} should be dead`);
     assert.equal(pidAlive(serverPid), false, `server ${serverPid} should be dead`);
+    assert.equal(fs.readFileSync(serverSignalFile, 'utf8'), 'SIGTERM');
   } finally {
     forceKill(serverPid);
     forceKill(electronPid);

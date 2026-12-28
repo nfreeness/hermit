@@ -516,14 +516,21 @@ test('grace timeout cleans desktop state electron and server children after SIGK
       dir,
       'desktop-hung.cjs',
       `const { spawn } = require('node:child_process');
+const path = require('node:path');
 const home = ${JSON.stringify(home)};
 fs.mkdirSync(home, { recursive: true });
 const childCode = 'setInterval(() => {}, 1000)';
 const electron = spawn(process.execPath, ['-e', childCode], { detached: true, stdio: 'ignore' });
-const server = spawn(process.execPath, ['-e', childCode], { detached: true, stdio: 'ignore' });
+const serverScript = path.join(home, 'server', 'src', 'index.ts');
+fs.mkdirSync(path.dirname(serverScript), { recursive: true });
+fs.writeFileSync(serverScript, childCode);
+const server = spawn(process.execPath, [serverScript], { detached: true, stdio: 'ignore' });
 electron.unref();
 server.unref();
-fs.writeFileSync(${JSON.stringify(path.join(home, 'server.json'))}, JSON.stringify({ pid: server.pid }));
+fs.writeFileSync(
+  ${JSON.stringify(path.join(home, 'server.json'))},
+  JSON.stringify({ app: 'hermit', pid: server.pid, startedAt: new Date().toISOString() }),
+);
 fs.writeFileSync(
   stateFile,
   JSON.stringify({
