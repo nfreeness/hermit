@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -229,6 +240,96 @@ test('local owner API stops a real server, writes the marker and clears ownershi
   } finally {
     if (server.child.exitCode === null && server.child.signalCode === null) server.child.kill('SIGKILL');
     await server.exited.catch(() => {});
+  }
+});
+
+test('switch intent writes reason switch in the marker and logs without duplicating the request line', {
+  timeout: 60_000,
+}, async () => {
+  const dir = tempDir('api-switch');
+  const port = await freePort();
+  const server = await startServer(dir, port);
+  try {
+    const stopped = await fetch(`http://127.0.0.1:${port}/api/server/stop`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${OWNER_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ intent: 'switch' }),
+    });
+    assert.equal(stopped.status, 200);
+    const result = await server.exited;
+    assert.equal(result.code, 0, result.stderr);
+
+    const marker = JSON.parse(readFileSync(path.join(dir, 'server.stop.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(marker.reason, 'switch');
+    assert.equal(marker.pid, server.child.pid);
+
+    const lines = readLines(path.join(dir, 'logs', 'server.jsonl'));
+    const requested = lines.filter((line) => line.msg === 'server_stop_requested');
+    assert.equal(requested.length, 1, 'shutdown switch reuses the request log emitted by the route');
+    assert.equal(requested[0]?.data?.reason, 'switch');
+    assert.equal(requested[0]?.data?.intent, 'switch');
+    const stoppedLine = lines.find((line) => line.msg === 'server_stopped');
+    assert.equal(stoppedLine?.data?.reason, 'switch');
+    const auditLines = readLines(path.join(dir, 'audit.log'));
+    assert.ok(auditLines.some((line) => line.event === 'server.stop_requested' && line.intent === 'switch'));
+    assertNoTokenInLogs(dir);
+  } finally {
+    if (server.child.exitCode === null && server.child.signalCode === null) server.child.kill('SIGKILL');
+    await server.exited.catch(() => {});
+  }
+});
+
+test('health and server.json report runtime identity from the runtime marker', {
+  timeout: 60_000,
+}, async () => {
+  // Start a copy whose marker lives above server/src; the marker must win over
+  // a conflicting inherited environment value.
+  const dir = tempDir('runtime-identity');
+  const port = await freePort();
+  const buildDir = path.join(dir, 'runtime-build');
+  mkdirSync(path.join(buildDir, 'server'), { recursive: true });
+  // Copy server sources and dependencies into the synthetic layout so the
+  // entry path has no symlink back to the repository.
+  cpSync(path.join(serverRoot, 'src'), path.join(buildDir, 'server', 'src'), { recursive: true });
+  cpSync(path.join(serverRoot, 'package.json'), path.join(buildDir, 'server', 'package.json'));
+  symlinkSync(path.join(serverRoot, 'node_modules'), path.join(buildDir, 'server', 'node_modules'));
+  mkdirSync(path.join(buildDir, 'web', 'dist'), { recursive: true });
+  writeFileSync(path.join(buildDir, 'web', 'dist', 'index.html'), '<!doctype html><html></html>');
+  writeFileSync(
+    path.join(buildDir, '.hermit-runtime.json'),
+    JSON.stringify({ format: 1, buildKey: 'markerruntime01', builtAt: '2026-12-20T03:04:05.000Z' }),
+  );
+  const stateDir = path.join(dir, 'state');
+  const env = childEnv(stateDir, port);
+  env.HERMIT_RUNTIME_BUILD_KEY = 'envbuildkey123';
+  env.HERMIT_RUNTIME_BUILT_AT = '2026-01-01T00:00:00.000Z';
+  const child = spawn(process.execPath, ['--import', 'tsx', path.join(buildDir, 'server', 'src', 'index.ts')], {
+    cwd: path.join(buildDir, 'server'),
+    env,
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  const exited = waitExit(child, 60_000);
+  try {
+    assert.equal(await waitHealthy(port), true, 'copied server should become healthy');
+    const health = (await (
+      await fetch(`http://127.0.0.1:${port}/api/health`, {
+        headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+      })
+    ).json()) as Record<string, unknown>;
+    assert.equal(health.runtimeBuildKey, 'markerruntime01');
+    assert.equal(health.runtimeBuiltAt, '2026-12-20T03:04:05.000Z');
+    const instance = JSON.parse(readFileSync(path.join(stateDir, 'server.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(instance.runtimeBuildKey, 'markerruntime01');
+    assert.equal(instance.runtimeBuiltAt, '2026-12-20T03:04:05.000Z');
+    const lines = readLines(path.join(stateDir, 'logs', 'server.jsonl'));
+    const started = lines.find((line) => line.msg === 'server_started');
+    assert.equal(started?.data?.runtimeBuildKey, 'markerruntime01');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited.catch(() => {});
   }
 });
 

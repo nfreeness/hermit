@@ -134,6 +134,36 @@ function setOldMtime(file: string): number {
   return statSync(file).mtimeMs;
 }
 
+test('server_started records runtimeBuildKey and switch exits log server_stopped with reason switch', async () => {
+  const dir = tempDir('runtime-key');
+  const logger = makeLogger(path.join(dir, 'server.jsonl'));
+  const markerFile = path.join(dir, 'last-run.json');
+  const lifecycle = createBootLifecycle({
+    logger,
+    markerFile,
+    logFile: path.join(dir, 'server.jsonl'),
+    bootId: 'boot-runtime',
+    pid: 4321,
+    port: 8987,
+    owner: 'desktop',
+    buildId: 'desktop@0.2.3',
+    runtimeBuildKey: 'runtime-key-1',
+    stateDir: dir,
+    node: 'v-test',
+    startedAt: '2026-12-20T01:00:00.000Z',
+    logConfigWarnings: [],
+    logConfigSource: 'env',
+    now: () => Date.parse('2026-12-20T01:00:00.000Z'),
+  });
+  lifecycle.commitBoot(null);
+  lifecycle.markCleanExit('switch', 500);
+  await logger.flush();
+  const lines = readLines(path.join(dir, 'server.jsonl'));
+  assert.equal(lines[0]?.msg, 'server_started');
+  assert.equal(lines[0]?.data?.runtimeBuildKey, 'runtime-key-1');
+  assert.deepEqual(lines.at(-1)?.data, { reason: 'switch', uptimeMs: 500 });
+});
+
 test('first boot writes the marker without boot_unclean and a clean exit removes it', async () => {
   const dir = tempDir('first');
   const logger = makeLogger(path.join(dir, 'server.jsonl'));

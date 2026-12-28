@@ -331,6 +331,8 @@ interface ApiDeps {
 
 export interface ServerStopInfo {
   confirmed: boolean;
+  /** Present only for a deferred server upgrade (`'switch'`); ordinary stops omit it. */
+  intent?: 'switch';
   activeRuns: number;
   activeTasks: number;
   activeTerminals: number;
@@ -860,6 +862,8 @@ export function apiRouter(deps: ApiDeps): Router {
       app: 'hermit',
       version: deps.runtime.version,
       buildId: deps.runtime.buildId,
+      ...(deps.runtime.runtimeBuildKey ? { runtimeBuildKey: deps.runtime.runtimeBuildKey } : {}),
+      ...(deps.runtime.runtimeBuiltAt ? { runtimeBuiltAt: deps.runtime.runtimeBuiltAt } : {}),
       pid: deps.runtime.pid,
       pgid: deps.runtime.pgid,
       port: deps.runtime.port,
@@ -905,7 +909,11 @@ export function apiRouter(deps: ApiDeps): Router {
     }
     const counts = stopCounts();
     const busy = counts.activeRuns > 0 || counts.activeTasks > 0 || counts.activeTerminals > 0;
-    const confirm = (req.body as { confirm?: unknown } | undefined)?.confirm === true;
+    const body = req.body as { confirm?: unknown; intent?: unknown } | undefined;
+    const confirm = body?.confirm === true;
+    // Only the whitelisted `switch` intent is meaningful; anything else is an
+    // ordinary stop so an old or odd client can never invent a new reason.
+    const intent = body?.intent === 'switch' ? ('switch' as const) : undefined;
     if (busy && !confirm) {
       audit('server.stop_rejected', { reason: 'busy', actor: 'local_owner', address, ...counts });
       stopLog.logAlways('warn', 'server_stop_rejected', { reason: 'busy', ...counts });
@@ -916,11 +924,18 @@ export function apiRouter(deps: ApiDeps): Router {
       sendError(res, 503, 'internal_error', '当前服务不支持显式停止');
       return;
     }
-    audit('server.stop_requested', { actor: 'local_owner', address, confirmed: confirm, ...counts });
+    audit('server.stop_requested', {
+      actor: 'local_owner',
+      address,
+      confirmed: confirm,
+      ...(intent ? { intent } : {}),
+      ...counts,
+    });
     stopLog.logAlways('info', 'server_stop_requested', {
-      reason: 'api',
+      reason: intent ?? 'api',
       ...counts,
       confirmed: confirm,
+      ...(intent ? { intent } : {}),
     });
     const bootId = deps.runtime.bootId ?? BOOT_ID;
     res.json({ ok: true, stopping: true, pid: deps.runtime.pid, bootId });
@@ -928,7 +943,7 @@ export function apiRouter(deps: ApiDeps): Router {
     const fire = (): void => {
       if (fired) return;
       fired = true;
-      deps.requestStop?.({ confirmed: confirm, ...counts });
+      deps.requestStop?.({ confirmed: confirm, ...(intent ? { intent } : {}), ...counts });
     };
     res.once('finish', fire);
     res.once('close', fire);

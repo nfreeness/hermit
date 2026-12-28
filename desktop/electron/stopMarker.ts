@@ -14,8 +14,8 @@ import path from 'node:path';
  */
 export const STOP_MARKER_VERSION = 1;
 
-export type StopMarkerReason = 'api' | 'SIGTERM' | 'SIGINT';
-const REASONS: readonly StopMarkerReason[] = ['api', 'SIGTERM', 'SIGINT'];
+export type StopMarkerReason = 'api' | 'switch' | 'SIGTERM' | 'SIGINT';
+const REASONS: readonly StopMarkerReason[] = ['api', 'switch', 'SIGTERM', 'SIGINT'];
 
 export interface ServerStopMarker {
   version: 1;

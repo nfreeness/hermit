@@ -21,6 +21,10 @@ interface InstanceInfo {
   host: string;
   version: string;
   buildId: string;
+  /** Content key of the runtime layout this server runs from, when known. */
+  runtimeBuildKey?: string;
+  /** Build time of the runtime layout (ISO), when known. */
+  runtimeBuiltAt?: string;
   /** Per-boot id shared with `instance.lock`, `/api/health` and the stop marker. */
   bootId?: string;
   startedAt: string;
@@ -48,6 +52,8 @@ export const SHUTDOWN_HEADER = 'X-Hermit-Shutting-Down';
 export interface ServerRuntime {
   version: string;
   buildId: string;
+  runtimeBuildKey?: string;
+  runtimeBuiltAt?: string;
   pid: number;
   pgid: number;
   port: number;
@@ -387,6 +393,8 @@ export function claimInstance(runtime: ServerRuntime): InstanceInfo {
     host: runtime.host,
     version: runtime.version,
     buildId: runtime.buildId,
+    ...(runtime.runtimeBuildKey ? { runtimeBuildKey: runtime.runtimeBuildKey } : {}),
+    ...(runtime.runtimeBuiltAt ? { runtimeBuiltAt: runtime.runtimeBuiltAt } : {}),
     ...(runtime.bootId ? { bootId: runtime.bootId } : {}),
     startedAt: runtime.startedAt,
     ...(processStart ? { processStart } : {}),

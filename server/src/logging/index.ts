@@ -14,10 +14,13 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Logger } from './logger.js';
 import { logLevelController, logLevelInitialWarnings, type LogLevelChangeEvent } from './config.js';
 import { configureBootLifecycle } from './lifecycle.js';
 import { LAST_RUN_FILE, PORT, SERVER_LOG_FILE, STATE_DIR } from '../config.js';
+import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 
 const RUNNING_TESTS = process.env.NODE_TEST_CONTEXT !== undefined;
 
@@ -34,6 +37,11 @@ const rootLogger = new Logger(
   { bootId: BOOT_ID },
 );
 
+const RUNTIME_IDENTITY = resolveServerRuntimeIdentity({
+  entryPath: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../index.ts'),
+  env: process.env,
+});
+
 const OWNER =
   process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli';
 
@@ -46,6 +54,7 @@ configureBootLifecycle({
   port: PORT,
   owner: OWNER,
   buildId: process.env.HERMIT_BUILD_ID || '',
+  ...(RUNTIME_IDENTITY.runtimeBuildKey ? { runtimeBuildKey: RUNTIME_IDENTITY.runtimeBuildKey } : {}),
   stateDir: STATE_DIR,
   node: process.version,
   startedAt: new Date().toISOString(),

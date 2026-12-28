@@ -38,23 +38,26 @@ function readJsonLines(file: string): Array<Record<string, any>> {
     .map((line) => JSON.parse(line) as Record<string, any>);
 }
 
+type StopInfo = { confirmed: boolean; intent?: 'switch' } & Counts;
+
 interface AppOptions {
   counts?: Partial<Counts>;
   draining?: boolean;
-  onStop?: (info: { confirmed: boolean } & Counts) => void;
+  runtime?: Record<string, unknown>;
+  onStop?: (info: StopInfo) => void;
 }
 
 async function makeApp(options: AppOptions = {}): Promise<{
   port: number;
   close: () => Promise<void>;
-  stops: Array<{ confirmed: boolean } & Counts>;
+  stops: StopInfo[];
 }> {
   const counts: Counts = {
     activeRuns: options.counts?.activeRuns ?? 0,
     activeTasks: options.counts?.activeTasks ?? 0,
     activeTerminals: options.counts?.activeTerminals ?? 0,
   };
-  const stops: Array<{ confirmed: boolean } & Counts> = [];
+  const stops: StopInfo[] = [];
   const deps = {
     runManager: {
       openRunCount: () => counts.activeRuns,
@@ -76,12 +79,13 @@ async function makeApp(options: AppOptions = {}): Promise<{
       startedAt: '2026-12-20T00:00:00.000Z',
       owner: 'cli',
       logFile: '',
+      ...options.runtime,
     },
     rotateAccessToken: async () => ({ token: '' }),
     revokeDevice: async () => null,
     refreshPublicMode: async () => {},
     activeTerminals: () => counts.activeTerminals,
-    requestStop: (info: { confirmed: boolean } & Counts) => {
+    requestStop: (info: StopInfo) => {
       stops.push(info);
       options.onStop?.(info);
     },
@@ -369,6 +373,65 @@ test('draining returns 503 server_draining for stop while health keeps the shutd
   }
 });
 
+test('switch intent is forwarded only when whitelisted; unknown intents fall back to a plain stop', async () => {
+  const app = await makeApp();
+  try {
+    const plain = await rawRequest(app.port, {
+      method: 'POST',
+      path: '/api/server/stop',
+      headers: { authorization: `Bearer ${OWNER_TOKEN}` },
+      body: { intent: 'reboot' },
+    });
+    assert.equal(plain.status, 200);
+    assert.equal('intent' in plain.body, false);
+    assert.deepEqual(app.stops[0], { confirmed: false, activeRuns: 0, activeTasks: 0, activeTerminals: 0 });
+
+    const switching = await rawRequest(app.port, {
+      method: 'POST',
+      path: '/api/server/stop',
+      headers: { authorization: `Bearer ${OWNER_TOKEN}` },
+      body: { intent: 'switch' },
+    });
+    assert.equal(switching.status, 200);
+    assert.deepEqual(app.stops[1], {
+      confirmed: false,
+      intent: 'switch',
+      activeRuns: 0,
+      activeTasks: 0,
+      activeTerminals: 0,
+    });
+  } finally {
+    await app.close();
+  }
+});
+
+test('health reports runtime identity only when the runtime provides it', async () => {
+  const plain = await makeApp();
+  try {
+    const health = await rawRequest(plain.port, {
+      path: '/api/health',
+      headers: { authorization: `Bearer ${OWNER_TOKEN}` },
+    });
+    assert.equal('runtimeBuildKey' in health.body, false);
+    assert.equal('runtimeBuiltAt' in health.body, false);
+  } finally {
+    await plain.close();
+  }
+  const withIdentity = await makeApp({
+    runtime: { runtimeBuildKey: 'runtimekey1234', runtimeBuiltAt: '2026-12-20T00:00:00.000Z' },
+  });
+  try {
+    const health = await rawRequest(withIdentity.port, {
+      path: '/api/health',
+      headers: { authorization: `Bearer ${OWNER_TOKEN}` },
+    });
+    assert.equal(health.body.runtimeBuildKey, 'runtimekey1234');
+    assert.equal(health.body.runtimeBuiltAt, '2026-12-20T00:00:00.000Z');
+  } finally {
+    await withIdentity.close();
+  }
+});
+
 test('health and meta carry bootId, activeTerminals and the server_stop capability', async () => {
   const healthy = await makeApp({ counts: { activeTerminals: 4 } });
   try {
@@ -420,6 +483,16 @@ test('audit and structured logs record decisions without any token', async () =>
 
   const logs = readJsonLines(logFile);
   assert.ok(logs.some((line) => line.msg === 'server_stop_requested' && line.data?.reason === 'api'));
+  assert.ok(
+    logs.some(
+      (line) =>
+        line.msg === 'server_stop_requested' && line.data?.reason === 'switch' && line.data?.intent === 'switch',
+    ),
+  );
+  assert.ok(
+    requested.some((line) => line.intent === 'switch' && line.confirmed === false),
+    'switch intent is recorded in the audit event',
+  );
   assert.ok(logs.some((line) => line.msg === 'server_stop_rejected' && line.data?.reason === 'not_local_owner'));
   assert.ok(logs.some((line) => line.msg === 'server_stop_rejected' && line.data?.reason === 'busy'));
 

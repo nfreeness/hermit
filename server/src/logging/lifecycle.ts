@@ -53,6 +53,7 @@ export interface BootLifecycleOptions {
   port: number;
   owner: string;
   buildId: string;
+  runtimeBuildKey?: string;
   stateDir: string;
   node?: string;
   startedAt?: string;
@@ -250,6 +251,7 @@ export function createBootLifecycle(options: BootLifecycleOptions): BootLifecycl
         port: options.port,
         owner: options.owner,
         buildId: options.buildId,
+        ...(options.runtimeBuildKey ? { runtimeBuildKey: options.runtimeBuildKey } : {}),
         stateDir: options.stateDir,
         node: options.node ?? process.version,
       });

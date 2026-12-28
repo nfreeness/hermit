@@ -116,3 +116,12 @@ test('remove clears only a matching marker', () => {
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), marker({ reason: 'SIGTERM' }));
   assert.equal(STOP_MARKER_VERSION, 1);
 });
+
+test('switch is a valid stop reason and round-trips in the marker', () => {
+  const file = path.join(root, 'switch.json');
+  const value = marker({ reason: 'switch' });
+  writeServerStopMarker(file, value);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(readServerStopMarker(file), value);
+  assert.equal(parseServerStopMarker({ ...marker(), reason: 'switch' })?.reason, 'switch');
+});

@@ -186,6 +186,18 @@ test('server.json carries bootId when the runtime provides one and stays compati
   claimInstance(legacy);
   const legacyClaimed = JSON.parse(readFileSync(serverFile, 'utf8')) as Record<string, unknown>;
   assert.equal('bootId' in legacyClaimed, false);
+  assert.equal('runtimeBuildKey' in legacyClaimed, false);
+  assert.equal('runtimeBuiltAt' in legacyClaimed, false);
+  releaseInstance();
+
+  claimInstance({
+    ...runtime,
+    runtimeBuildKey: 'runtimekey1234',
+    runtimeBuiltAt: '2026-12-20T01:02:03.000Z',
+  });
+  const runtimeClaimed = JSON.parse(readFileSync(serverFile, 'utf8')) as Record<string, unknown>;
+  assert.equal(runtimeClaimed.runtimeBuildKey, 'runtimekey1234');
+  assert.equal(runtimeClaimed.runtimeBuiltAt, '2026-12-20T01:02:03.000Z');
   releaseInstance();
 });
 

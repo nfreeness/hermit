@@ -294,6 +294,7 @@ test('desktop and server stop marker implementations share one schema', () => {
     marker(),
     legacy,
     marker({ reason: 'api' }),
+    marker({ reason: 'switch' }),
     marker({ reason: 'SIGINT' }),
     { ...marker(), version: 2 },
     { ...marker(), reason: 'stdio' },

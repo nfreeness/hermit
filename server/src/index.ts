@@ -150,6 +150,7 @@ import {
   type ServerRuntime,
 } from './state/instance.js';
 import { removeServerStopMarker, writeStopMarkerSafely, type StopMarkerReason } from './state/stop-marker.js';
+import { resolveServerRuntimeIdentity } from './state/runtime-marker.js';
 import { TerminalGateway } from './terminal/gateway.js';
 import type { TrackedTerminal } from './terminal/manager.js';
 import { Hub } from './ws/hub.js';
@@ -171,9 +172,14 @@ ensureStateDir();
 // Make sure the token exists (first run), but never print its value.
 getToken();
 
+const runtimeIdentity = resolveServerRuntimeIdentity({
+  entryPath: path.join(__dirname, 'index.ts'),
+  env: process.env,
+});
 const runtime: ServerRuntime = {
   version: packageVersion(),
   buildId: process.env.HERMIT_BUILD_ID || '',
+  ...runtimeIdentity,
   pid: process.pid,
   pgid: process.pid,
   port: PORT,
@@ -613,8 +619,8 @@ app.use(
     controls,
     interactivePool: getInteractivePool(),
     activeTerminals: () => terminal.processes().length,
-    requestStop: () => {
-      void shutdown('api');
+    requestStop: (info) => {
+      void shutdown(info.intent === 'switch' ? 'switch' : 'api');
     },
     ...(perfObserver ? { perfSnapshot: () => perfObserver.snapshot() } : {}),
   }),
@@ -1451,8 +1457,8 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   console.log(`\n[${signal}] 正在关闭…`);
   // Explicit stops (API, SIGTERM, SIGINT) leave an intent marker for sibling
   // shells; crashes, stdio EOF and uncaught errors never write one.
-  if (signal === 'api' || signal === 'SIGTERM' || signal === 'SIGINT') {
-    if (signal !== 'api') {
+  if (signal === 'api' || signal === 'switch' || signal === 'SIGTERM' || signal === 'SIGINT') {
+    if (signal !== 'api' && signal !== 'switch') {
       serverLog.logAlways('info', 'server_stop_requested', { reason: signal, ...stopCounts() });
     }
     writeStopMarker(signal);
