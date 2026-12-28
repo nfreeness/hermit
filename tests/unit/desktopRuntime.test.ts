@@ -9,9 +9,11 @@ import {
   STAGE_MANIFEST_FILE,
   directStageLayout,
   ensureRuntime,
+  mapSymlinkTarget,
   readStageManifest,
   resolveStageManifest,
 } from '../../desktop/electron/runtime.ts';
+import { stageManifest } from '../../desktop/scripts/stage-manifest.mjs';
 
 function writeFile(file: string, content: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -176,5 +178,80 @@ test('directStageLayout keeps an explicit stage override in place', () => {
     assert.equal(layout.entry, path.join(stageRoot, 'server', 'src', 'index.ts'));
     assert.equal(layout.webDir, path.join(stageRoot, 'web', 'dist'));
     assert.equal(layout.depsKey, '');
+  });
+});
+
+test('absolute symlinks inside the stage point into the runtime copy, not the source', () => {
+  withTemp((dir) => {
+    const stageRoot = path.join(dir, 'stage');
+    const home = path.join(dir, 'home');
+    makeStage(stageRoot);
+    const absoluteLink = path.join(stageRoot, 'server', 'node_modules', 'abs-link.js');
+    fs.symlinkSync(path.join(stageRoot, 'server', 'node_modules', 'dep', 'index.js'), absoluteLink);
+
+    const layout = ensureRuntime({ stageRoot, home, buildId: 'desktop@1.0.0', platform: 'darwin', arch: 'arm64' });
+    const copiedLink = path.join(layout.serverDir, 'node_modules', 'abs-link.js');
+    const linkValue = fs.readlinkSync(copiedLink);
+    assert.equal(path.isAbsolute(linkValue), false);
+    assert.ok(!linkValue.includes(stageRoot));
+    assert.equal(
+      fs.realpathSync(copiedLink),
+      fs.realpathSync(path.join(layout.serverDir, 'node_modules', 'dep', 'index.js')),
+    );
+  });
+});
+
+test('mapSymlinkTarget remaps Windows junction targets into the target root', () => {
+  const mapped = mapSymlinkTarget(
+    'C:\\stage\\server\\node_modules\\pkg',
+    'C:\\stage\\server\\node_modules\\.pnpm\\pkg@1.0.0\\node_modules\\pkg',
+    'C:\\stage',
+    'C:\\Users\\me\\.hermit-ai\\runtime\\deps\\abc',
+    path.win32,
+  );
+  assert.deepEqual(mapped, {
+    target: 'C:\\Users\\me\\.hermit-ai\\runtime\\deps\\abc\\server\\node_modules\\.pnpm\\pkg@1.0.0\\node_modules\\pkg',
+    inside: true,
+  });
+  const external = mapSymlinkTarget(
+    'C:\\stage\\server\\node_modules\\pkg',
+    'D:\\other\\pkg',
+    'C:\\stage',
+    'C:\\Users\\me\\.hermit-ai\\runtime\\deps\\abc',
+    path.win32,
+  );
+  assert.deepEqual(external, { target: 'D:\\other\\pkg', inside: false });
+});
+
+test('a changed staged dependency payload creates a new deps copy', () => {
+  withTemp((dir) => {
+    const stageRoot = path.join(dir, 'stage');
+    const home = path.join(dir, 'home');
+    makeStage(stageRoot, { manifest: null });
+    const writeManifest = (): void => {
+      writeFile(
+        path.join(stageRoot, STAGE_MANIFEST_FILE),
+        `${JSON.stringify(stageManifest({ stageRoot, targetPlatform: 'darwin', targetArch: 'arm64' }))}\n`,
+      );
+    };
+    writeManifest();
+    const first = ensureRuntime({ stageRoot, home, buildId: 'desktop@1.0.0', platform: 'darwin', arch: 'arm64' });
+
+    const depFile = path.join(stageRoot, 'server', 'node_modules', 'dep', 'index.js');
+    writeFile(depFile, 'export const dep = 2;\n');
+    writeManifest();
+    const second = ensureRuntime({ stageRoot, home, buildId: 'desktop@1.0.0', platform: 'darwin', arch: 'arm64' });
+    assert.notEqual(second.depsKey, first.depsKey);
+    assert.notEqual(second.buildDir, first.buildDir);
+    assert.equal(
+      fs.readFileSync(path.join(second.serverDir, 'node_modules', 'dep', 'index.js'), 'utf8'),
+      'export const dep = 2;\n',
+    );
+
+    fs.chmodSync(depFile, 0o755);
+    writeManifest();
+    const third = ensureRuntime({ stageRoot, home, buildId: 'desktop@1.0.0', platform: 'darwin', arch: 'arm64' });
+    assert.notEqual(third.depsKey, second.depsKey);
+    assert.equal(fs.readdirSync(path.join(home, 'runtime', 'deps')).length, 3);
   });
 });

@@ -16,7 +16,6 @@
  *   server/src/read-model/*.ts ./store-worker.mjs
  */
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import os from 'node:os';
 import {
   accessSync,
@@ -24,11 +23,8 @@ import {
   constants,
   cpSync,
   existsSync,
-  lstatSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
-  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -38,6 +34,7 @@ import {
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { argValue, machOFor, platformFor, resolveTargetArch } from './arch.mjs';
+import { stageManifest } from './stage-manifest.mjs';
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -422,75 +419,15 @@ if (problems.length > 0) {
 
 /**
  * `.hermit-stage.json` lets the desktop shell copy the runtime out of the app
- * bundle without re-hashing the whole dependency tree at launch:
- *   depsKey  changes when the production dependency payload changes
- *            (lockfile, workspace packages, target platform/arch);
- *   buildKey changes when the staged server code or web build changes.
- * A fast rebuild with the same lockfile therefore reuses the copied deps and
- * only copies the small code/web tree (format shared with desktop runtime.ts).
+ * bundle without re-hashing the whole dependency tree at launch. The digest
+ * covers the actual staged node_modules (including stage transforms), not just
+ * the lockfile, so a changed deploy/cleanup/helper script invalidates deps too.
  */
-function hashTreeContent(hash, root, { exclude = new Set(), prefix = '' } = {}) {
-  const visit = (relativeDir) => {
-    const dir = relativeDir ? path.join(root, relativeDir) : root;
-    let entries = [];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const rel = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
-      if (exclude.has(rel)) continue;
-      const full = path.join(dir, entry.name);
-      const stats = lstatSync(full);
-      if (stats.isSymbolicLink()) {
-        hash.update(`${prefix}l:${rel}:${readlinkSync(full)}\n`);
-      } else if (stats.isDirectory()) {
-        hash.update(`${prefix}d:${rel}\n`);
-        visit(rel);
-      } else if (stats.isFile()) {
-        hash.update(`${prefix}f:${rel}:${stats.size}\n`);
-        hash.update(readFileSync(full));
-        hash.update('\n');
-      }
-    }
-  };
-  visit('');
-  return hash;
-}
-
-function stageManifest() {
-  const depsHash = createHash('sha256');
-  depsHash.update(`${targetPlatform}-${targetArch}\0`);
-  for (const file of ['pnpm-lock.yaml', 'pnpm-workspace.yaml', 'server/package.json']) {
-    const full = path.join(repoRoot, file);
-    if (existsSync(full)) {
-      depsHash.update(`${file}\n`);
-      depsHash.update(readFileSync(full));
-      depsHash.update('\n');
-    }
-  }
-  for (const dir of ['packages/protocol', 'packages/export']) {
-    const full = path.join(repoRoot, dir);
-    if (existsSync(full)) {
-      depsHash.update(`${dir}\n`);
-      hashTreeContent(depsHash, full, {
-        exclude: new Set(['node_modules', 'dist', 'build']),
-      });
-    }
-  }
-  const depsKey = depsHash.digest('hex').slice(0, 24);
-  const buildHash = createHash('sha256');
-  buildHash.update(`${targetPlatform}-${targetArch}\0${depsKey}\0`);
-  hashTreeContent(buildHash, stage, {
-    exclude: new Set(['server/node_modules', '.hermit-stage.json']),
-  });
-  const buildKey = buildHash.digest('hex').slice(0, 24);
-  return { format: 1, depsKey, buildKey };
-}
-
-writeFileSync(path.join(stage, '.hermit-stage.json'), `${JSON.stringify(stageManifest())}\n`, { mode: 0o644 });
+writeFileSync(
+  path.join(stage, '.hermit-stage.json'),
+  `${JSON.stringify(stageManifest({ stageRoot: stage, targetPlatform, targetArch }))}\n`,
+  { mode: 0o644 },
+);
 
 console.log(`\n[stage:${targetArch}] 完成：`);
 console.log(`  stage   ${stage}`);

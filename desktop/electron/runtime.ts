@@ -95,11 +95,11 @@ function hashFileTree(hash: Hash, root: string, options: { exclude: ReadonlySet<
         visit(relative);
       } else if (stats.isFile()) {
         if (options.content) {
-          hash.update(`f:${relative}:${stats.size}\n`);
+          hash.update(`f:${relative}:${stats.size}:${stats.mode & 0o777}\n`);
           hash.update(readFileSync(absolute));
           hash.update('\n');
         } else {
-          hash.update(`f:${relative}:${stats.size}:${stats.mtimeMs}\n`);
+          hash.update(`f:${relative}:${stats.size}:${stats.mtimeMs}:${stats.mode & 0o777}\n`);
         }
       }
     }
@@ -150,6 +150,7 @@ export function resolveStageManifest(
 
 function copyTree(sourceRoot: string, targetRoot: string, options: { exclude?: ReadonlySet<string> } = {}): void {
   const exclude = options.exclude ?? new Set<string>();
+  const symlinks: Array<{ source: string; target: string }> = [];
   const visit = (relativeDir: string): void => {
     const sourceDir = relativeDir ? path.join(sourceRoot, relativeDir) : sourceRoot;
     const targetDir = relativeDir ? path.join(targetRoot, relativeDir) : targetRoot;
@@ -163,7 +164,7 @@ function copyTree(sourceRoot: string, targetRoot: string, options: { exclude?: R
       const target = path.join(targetDir, entry.name);
       const stats = lstatSync(source);
       if (stats.isSymbolicLink()) {
-        copySymlink(source, target);
+        symlinks.push({ source, target });
       } else if (stats.isDirectory()) {
         visit(relative);
       } else if (stats.isFile()) {
@@ -172,6 +173,9 @@ function copyTree(sourceRoot: string, targetRoot: string, options: { exclude?: R
     }
   };
   visit('');
+  // Create links only after the regular tree exists: Windows junctions cannot
+  // target a directory that has not been copied yet.
+  for (const link of symlinks) copySymlink(link.source, link.target, sourceRoot, targetRoot);
 }
 
 function copyRegularFile(source: string, target: string, mode: number): void {
@@ -190,15 +194,40 @@ function copyRegularFile(source: string, target: string, mode: number): void {
   }
 }
 
-function copySymlink(source: string, target: string): void {
+type PathApi = Pick<typeof path, 'resolve' | 'relative' | 'dirname' | 'isAbsolute' | 'sep'>;
+
+/**
+ * Maps a link target from the source tree into the copied tree. Links whose
+ * resolved target stays inside the source tree must point at the copy, never
+ * back at the source (Windows junctions store absolute targets in pnpm trees).
+ */
+export function mapSymlinkTarget(
+  sourceLink: string,
+  linkTarget: string,
+  sourceRoot: string,
+  targetRoot: string,
+  pathApi: PathApi = path,
+): { target: string; inside: boolean } {
+  const resolved = pathApi.resolve(pathApi.dirname(sourceLink), linkTarget);
+  const relative = pathApi.relative(sourceRoot, resolved);
+  const inside =
+    relative === '' || (relative !== '..' && !relative.startsWith(`..${pathApi.sep}`) && !pathApi.isAbsolute(relative));
+  return {
+    target: inside ? pathApi.resolve(targetRoot, relative) : resolved,
+    inside,
+  };
+}
+
+function copySymlink(source: string, target: string, sourceRoot: string, targetRoot: string): void {
   let linkTarget = '';
   try {
     linkTarget = readlinkSync(source);
   } catch {
     return;
   }
+  const mapped = mapSymlinkTarget(source, linkTarget, sourceRoot, targetRoot);
   if (process.platform !== 'win32') {
-    symlinkSync(linkTarget, target);
+    symlinkSync(mapped.inside ? path.relative(path.dirname(target), mapped.target) : mapped.target, target);
     return;
   }
   let directoryLink = false;
@@ -209,12 +238,11 @@ function copySymlink(source: string, target: string): void {
   }
   if (directoryLink) {
     // Junctions need an absolute target and work without elevation on Windows.
-    const resolved = path.resolve(path.dirname(target), linkTarget);
-    symlinkSync(resolved, target, 'junction');
+    symlinkSync(mapped.target, target, 'junction');
     return;
   }
   try {
-    symlinkSync(linkTarget, target, 'file');
+    symlinkSync(mapped.target, target, 'file');
   } catch {
     // Creating file symlinks can require Developer Mode; dereference instead.
     const stats = statSync(source);
