@@ -27,7 +27,7 @@
  *      process left alone.
  *   D3 foreign port refusal without killing the occupant.
  *   D4 token mismatch refusal without overwriting the token or killing server.
- *   D5 real old-server probe process (no server_stop/bootId/activeTerminals)
+ *   D5 synthetic legacy-field server probe process (no server_stop/bootId/activeTerminals; not a historical build)
  *      adopted by the new shell.
  *   D6 half-dead (SIGSTOP) server recovered after the startup grace.
  *   D7 install --force kills a stopped old shell; desktop_previous_exit is a
