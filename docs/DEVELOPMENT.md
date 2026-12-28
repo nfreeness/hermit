@@ -16,7 +16,7 @@ pnpm typecheck          # 全仓类型检查（server / web / desktop / tests）
 pnpm build              # web 生产构建
 pnpm test:unit          # tests/unit 单测
 pnpm test:server        # server 单测
-pnpm -C <pkg> typecheck # 单包类型检查
+pnpm -C <pkg> typecheck # 单包类型检查（web 用 pnpm -C web exec tsc --noEmit）
 pnpm check              # Biome 格式与 lint
 pnpm check:docs         # Markdown 相对链接与标题锚点
 pnpm check:css          # CSS 未引用选择器/变量（严格，失败退出）

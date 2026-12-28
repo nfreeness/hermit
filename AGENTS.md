@@ -7,7 +7,7 @@
 ## 命令
 
 - 全量：`pnpm verify`（格式 + 文档链接 + CSS 未引用 + 死代码 + 类型 + 单测 + server 测试 + web 构建）
-- 常用：`pnpm check`、`pnpm check:docs`、`pnpm test:unit`、`pnpm test:server`；单包检查用 `pnpm -C <pkg> typecheck`。
+- 常用：`pnpm check`、`pnpm check:docs`、`pnpm test:unit`、`pnpm test:server`；单包检查用 `pnpm -C <pkg> typecheck`（web 用 `pnpm -C web exec tsc --noEmit`）。
 - 单文件单测与 e2e 见 `docs/DEVELOPMENT.md` §3；i18n 命令见「文案与多语言」。
 - 合并：按 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#合并与验证分档) 选档，用对应的 `pnpm merge:local` / `merge:ci` / `merge:main`。
 - 改了 CSS 必须 `pnpm build`。
