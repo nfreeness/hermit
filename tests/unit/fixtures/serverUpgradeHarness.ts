@@ -20,7 +20,7 @@ import {
   writeUpgradeState,
   upgradeLockPath,
 } from '../../../desktop/electron/upgradeState.js';
-import { DESKTOP_LOG_FILE, HERMIT_HOME, PORT, TOKEN_FILE } from '../../../desktop/electron/paths.js';
+import { DESKTOP_LOG_FILE, HERMIT_HOME, PORT, STOP_MARKER_FILE, TOKEN_FILE } from '../../../desktop/electron/paths.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../../..');
@@ -124,6 +124,45 @@ async function makeLayout(input: {
 
 function patchEntry(layout: RuntimeLayout, patch: (entry: string) => void): void {
   patch(layout.entry);
+}
+
+function replaceSource(file: string, search: string, replacement: string): void {
+  const source = readFileSync(file, 'utf8');
+  if (!source.includes(search)) throw new Error(`patch target missing in ${file}: ${search.slice(0, 60)}`);
+  writeFileSync(file, source.replace(search, replacement));
+}
+
+/**
+ * Turn a runtime layout into a pre-slice4 server: health/server.json omit
+ * runtimeBuildKey/runtimeBuiltAt and the stop handler ignores `intent:'switch'`
+ * (writing an `api` marker). Used to test the backwards-compatible switch path.
+ */
+function makePreSlice4(layout: RuntimeLayout): void {
+  const src = path.join(layout.serverDir, 'src');
+  replaceSource(
+    path.join(src, 'index.ts'),
+    "void shutdown(info.intent === 'switch' ? 'switch' : 'api');",
+    "void shutdown('api');",
+  );
+  replaceSource(
+    path.join(src, 'http', 'api.ts'),
+    '      ...(deps.runtime.runtimeBuildKey ? { runtimeBuildKey: deps.runtime.runtimeBuildKey } : {}),\n      ...(deps.runtime.runtimeBuiltAt ? { runtimeBuiltAt: deps.runtime.runtimeBuiltAt } : {}),\n',
+    '',
+  );
+  replaceSource(
+    path.join(src, 'state', 'instance.ts'),
+    '    ...(runtime.runtimeBuildKey ? { runtimeBuildKey: runtime.runtimeBuildKey } : {}),\n    ...(runtime.runtimeBuiltAt ? { runtimeBuiltAt: runtime.runtimeBuiltAt } : {}),\n',
+    '',
+  );
+}
+
+/** Delay actual exit after an explicit stop so another caller sees draining. */
+function makeSlowShutdown(layout: RuntimeLayout, delayMs: number): void {
+  replaceSource(
+    path.join(layout.serverDir, 'src', 'index.ts'),
+    '    writeStopMarker(signal);\n',
+    `    writeStopMarker(signal);\n    await new Promise((resolve) => setTimeout(resolve, ${delayMs}));\n`,
+  );
 }
 
 function makeBroken(layout: RuntimeLayout): void {
@@ -589,6 +628,232 @@ async function scenarioB1BuildIdConsistency(): Promise<unknown> {
   return { mode, pid, health, instance, marker, attach, snapshot };
 }
 
+async function scenarioLegacySwitchCompat(): Promise<unknown> {
+  const layoutA = await makeLayout({ name: 'a', buildId: 'desktop@0.2.2', buildKey: 'keyA000000000001' });
+  const layoutB = await makeLayout({ name: 'b', buildId: 'desktop@0.2.3', buildKey: 'keyB000000000002' });
+  makePreSlice4(layoutA);
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  const oldHealth = await healthBody();
+  const oldInstance = readJson(path.join(HERMIT_HOME, 'server.json'));
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  const afterObserve = readUpgradeState(HERMIT_HOME).state;
+  const notifiedBefore = afterObserve?.pending?.notified;
+  coordinator.markPendingNotified();
+  const notifiedAfter = readUpgradeState(HERMIT_HOME).state?.pending?.notified;
+  coordinator.start();
+  await waitFor(
+    () => {
+      const state = readUpgradeState(HERMIT_HOME).state;
+      return state && state.active?.buildKey === layoutB.buildKey && state.pending === null;
+    },
+    25_000,
+    'legacy compat switch state',
+  );
+  coordinator.dispose();
+  const newPid = (await serverPidOf())!;
+  track(newPid);
+  const newHealth = await healthBody();
+  const instance = readJson(path.join(HERMIT_HOME, 'server.json'));
+  const marker = readJson(STOP_MARKER_FILE);
+  const log = readDesktopLog();
+  await stopEverything([newServer, oldServer]);
+  return {
+    oldHealth,
+    oldInstance,
+    afterObserve,
+    notifiedBefore,
+    notifiedAfter,
+    oldDead: !isAlive(oldPid),
+    oldPid,
+    newPid,
+    newHealth,
+    instance,
+    marker,
+    state: readUpgradeState(HERMIT_HOME).state,
+    completed: log.some((line) => line.msg === 'server_upgrade_completed'),
+    started: log.some((line) => line.msg === 'server_upgrade_started'),
+    failed: log.filter((line) => line.msg === 'server_upgrade_failed').map((line) => line.data),
+  };
+}
+
+async function scenarioUserStopDrainingRace(): Promise<unknown> {
+  const layoutA = await makeLayout({ name: 'a', buildId: 'desktop@0.2.2', buildKey: 'keyA000000000001' });
+  const layoutB = await makeLayout({ name: 'b', buildId: 'desktop@0.2.3', buildKey: 'keyB000000000002' });
+  makeSlowShutdown(layoutA, 1_200);
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  // Drop the spawning shell's supervision so only the coordinator can start a
+  // replacement after the race.
+  oldServer.detach('quit');
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const userShell = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await userShell.start();
+  const originalStop = newServer.stop.bind(newServer);
+  let raceResult: Awaited<ReturnType<LocalServer['stop']>> | null = null;
+  let raced = false;
+  newServer.stop = async (options = {}) => {
+    if (options.intent === 'switch' && !raced) {
+      raced = true;
+      // A user (or another shell) stops explicitly without switch intent;
+      // its server writes an `api` marker and drains before exiting.
+      const userStop = userShell.stop({ confirm: true });
+      await waitFor(
+        () => {
+          const marker = readJson(STOP_MARKER_FILE);
+          return marker !== null && marker.reason === 'api';
+        },
+        4_000,
+        'external user stop marker',
+      );
+      const result = await originalStop(options);
+      raceResult = result;
+      await userStop.catch(() => undefined);
+      return result;
+    }
+    return originalStop(options);
+  };
+  const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  coordinator.start();
+  await waitFor(
+    () =>
+      readDesktopLog().some((line) => line.msg === 'server_upgrade_deferred' && line.data?.reason === 'user_stopped'),
+    25_000,
+    'user stop deferred log',
+  );
+  await sleep(500);
+  coordinator.dispose();
+  const state = readUpgradeState(HERMIT_HOME).state;
+  const health = await healthBody();
+  const snapshot = newServer.identitySnapshot();
+  const marker = readJson(STOP_MARKER_FILE);
+  const log = readDesktopLog();
+  await stopEverything([newServer, userShell, oldServer]);
+  return {
+    oldPid,
+    oldDead: !isAlive(oldPid),
+    raceResult,
+    state,
+    health,
+    snapshot,
+    marker,
+    deferred: log.filter((line) => line.msg === 'server_upgrade_deferred').map((line) => line.data),
+    completed: log.some((line) => line.msg === 'server_upgrade_completed'),
+  };
+}
+
+async function scenarioNewServerApiMarkerRace(): Promise<unknown> {
+  const layoutA = await makeLayout({ name: 'a', buildId: 'desktop@0.2.2', buildKey: 'keyA000000000001' });
+  const layoutB = await makeLayout({ name: 'b', buildId: 'desktop@0.2.3', buildKey: 'keyB000000000002' });
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  oldServer.detach('quit');
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const userShell = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await userShell.start();
+  const originalStop = newServer.stop.bind(newServer);
+  let raced = false;
+  newServer.stop = async (options = {}) => {
+    if (options.intent === 'switch' && !raced) {
+      raced = true;
+      // The explicit user stop finishes first: the marker is `api`, but this
+      // switch never got (or waited for) an accepted stop of its own.
+      await userShell.stop({ confirm: true });
+    }
+    return originalStop(options);
+  };
+  const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  coordinator.start();
+  await waitFor(
+    () =>
+      readDesktopLog().some((line) => line.msg === 'server_upgrade_deferred' && line.data?.reason === 'user_stopped'),
+    25_000,
+    'new server api marker deferred log',
+  );
+  await sleep(500);
+  coordinator.dispose();
+  const state = readUpgradeState(HERMIT_HOME).state;
+  const health = await healthBody();
+  const snapshot = newServer.identitySnapshot();
+  const marker = readJson(STOP_MARKER_FILE);
+  const log = readDesktopLog();
+  await stopEverything([newServer, userShell, oldServer]);
+  return {
+    oldPid,
+    oldDead: !isAlive(oldPid),
+    state,
+    health,
+    snapshot,
+    marker,
+    deferred: log.filter((line) => line.msg === 'server_upgrade_deferred').map((line) => line.data),
+    completed: log.some((line) => line.msg === 'server_upgrade_completed'),
+  };
+}
+
+async function scenarioManualDowngrade(): Promise<unknown> {
+  const layoutA = await makeLayout({ name: 'a', buildId: 'desktop@0.2.2', buildKey: 'keyA000000000001' });
+  const layoutB = await makeLayout({ name: 'b', buildId: 'desktop@0.2.3', buildKey: 'keyB000000000002' });
+  const bServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await bServer.start();
+  const bPid = (await serverPidOf())!;
+  track(bPid);
+  bServer.detach('quit');
+  const aServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await aServer.start();
+  let upgraded: unknown = null;
+  const coordinator = makeCoordinator(aServer, layoutA, 'desktop@0.2.2', '0.2.2', {
+    onUpgraded: (info) => {
+      upgraded = info;
+    },
+  });
+  await coordinator.observeAttached();
+  const statusBefore = coordinator.status();
+  const immediate = await coordinator.prepareManualSwitch();
+  const plan = await coordinator.prepareManualSwitch({ downgrade: true });
+  const switched = await coordinator.requestSwitch({
+    manual: true,
+    kind: 'downgrade',
+    ...(plan ? { target: plan.target } : {}),
+  });
+  const state = readUpgradeState(HERMIT_HOME).state;
+  const health = await healthBody();
+  const snapshot = aServer.identitySnapshot();
+  const statusAfter = coordinator.status();
+  const log = readDesktopLog();
+  coordinator.dispose();
+  await stopEverything([aServer, bServer]);
+  return {
+    bPid,
+    statusBefore,
+    immediate,
+    planKind: plan?.kind ?? null,
+    planTarget: plan?.target.buildKey ?? null,
+    needsConfirm: plan?.confirm.needsConfirm ?? null,
+    switched,
+    state,
+    health,
+    snapshot,
+    bDead: !isAlive(bPid),
+    statusAfter,
+    upgraded,
+    completed: log.some((line) => line.msg === 'server_upgrade_completed' && line.data?.manual === true),
+    startedManual: log.some((line) => line.msg === 'server_upgrade_started' && line.data?.manual === true),
+  };
+}
+
 const scenarios: Record<string, () => Promise<unknown>> = {
   'auto-switch': scenarioAutoSwitch,
   rollback: scenarioRollback,
@@ -597,6 +862,10 @@ const scenarios: Record<string, () => Promise<unknown>> = {
   'backoff-wake': scenarioBackoffWake,
   'discover-and-retry': scenarioDiscoverPendingAndWriteRetry,
   'b1-buildid': scenarioB1BuildIdConsistency,
+  'legacy-switch-compat': scenarioLegacySwitchCompat,
+  'user-stop-race': scenarioUserStopDrainingRace,
+  'new-server-api-marker-race': scenarioNewServerApiMarkerRace,
+  'manual-downgrade': scenarioManualDowngrade,
 };
 
 async function main(): Promise<void> {

@@ -23,15 +23,18 @@ import {
 import {
   classifyStartFailure,
   classifyStopResult,
+  compareRuntime,
   decideRegistration,
   decideStaleLockRecovery,
   evaluateAutoEligibility,
   isLockHeld,
   isPendingAutoEligible,
+  planManualSwitchConfirm,
   recordAttemptFailure,
   rollbackFailureReason,
   upgradeErrorCode,
   type LockLookup,
+  type ManualConfirmPlan,
   type RegistrationDecision,
   type RuntimeDescriptor,
   type UpgradePendingRecord,
@@ -88,13 +91,21 @@ export interface ServerUpgradeCoordinatorOptions {
   healthRetryMaxMs?: number;
   onStateChanged?: (status: ServerUpgradeStatus) => void;
   onUpgraded?: (info: {
+    manual: boolean;
     oldPid: number | null;
     newPid: number | null;
     targetBuildKey: string;
     targetBuildId?: string;
   }) => void;
-  onRolledBack?: (info: { reason: string; oldPid: number | null; newPid: number | null }) => void;
-  onRollbackFailed?: (info: { reason: string }) => void;
+  onRolledBack?: (info: {
+    manual: boolean;
+    attempts: number;
+    reason: string;
+    targetBuildKey?: string;
+    oldPid: number | null;
+    newPid: number | null;
+  }) => void;
+  onRollbackFailed?: (info: { manual: boolean; reason: string; startReason?: string }) => void;
 }
 
 export interface ServerUpgradeStatus {
@@ -102,6 +113,16 @@ export interface ServerUpgradeStatus {
   active: UpgradeStateV1['active'];
   switching: boolean;
   targetMatchesOwn: boolean;
+  /** The persisted active runtime is newer than this shell's own runtime. */
+  activeNewer: boolean;
+}
+
+/** Read-only plan for the tray's manual switch / downgrade confirmation. */
+export interface ManualSwitchPlan {
+  kind: 'upgrade' | 'downgrade';
+  target: RuntimeDescriptor;
+  confirm: ManualConfirmPlan;
+  activePid: number | null;
 }
 
 interface InstanceLike {
@@ -170,6 +191,7 @@ export class ServerUpgradeCoordinator {
   private nextHealthAt = 0;
   private deferredLockLoggedFor: string | null = null;
   private pendingTargetKey: string | null = null;
+  private ownDescriptor: RuntimeDescriptor | null = null;
 
   constructor(options: ServerUpgradeCoordinatorOptions) {
     this.options = options;
@@ -242,13 +264,87 @@ export class ServerUpgradeCoordinator {
     await this.tryRegister(true);
   }
 
-  /** Manual entry reserved for the tray/UI slice; bypasses backoff and paused. */
-  async requestSwitch(input: { manual: boolean; target?: RuntimeDescriptor } = { manual: true }): Promise<boolean> {
-    if (!this.enabled || this.disposed) return false;
+  private rememberOwn(own: RuntimeDescriptor): void {
+    this.ownDescriptor = own;
+    this.pendingTargetKey = own.buildKey ?? null;
+  }
+
+  /** Snapshot for the tray and notification layer; never logs or mutates state. */
+  status(): ServerUpgradeStatus {
+    const state = readUpgradeState(this.options.home).state;
+    const pending = state?.pending ?? null;
+    const active = state?.active ?? null;
+    const own = this.ownDescriptor;
+    const activeNewer = !!own && !!active && compareRuntime(active, own) === 'newer';
+    return {
+      pending,
+      active,
+      switching: this.switching,
+      targetMatchesOwn: !!pending?.target.buildKey && pending.target.buildKey === (own?.buildKey ?? null),
+      activeNewer,
+    };
+  }
+
+  /** Persist `notified:true` only after the native notification was shown. */
+  markPendingNotified(): void {
+    if (this.disposed) return;
+    const state = readUpgradeState(this.options.home).state;
+    if (!state?.pending || state.pending.notified) return;
+    this.persistState({
+      ...state,
+      pending: { ...state.pending, notified: true },
+    });
+  }
+
+  /**
+   * Read-only precheck for a tray manual switch or downgrade. The caller
+   * shows the confirmation (if any) and only then calls `requestSwitch`, so
+   * cancelling does not take the lock, write state or stop the server.
+   */
+  async prepareManualSwitch(options: { downgrade?: boolean } = {}): Promise<ManualSwitchPlan | null> {
+    if (!this.enabled || this.disposed) return null;
+    let ownLayout: RuntimeLayout;
+    try {
+      ownLayout = await this.options.getOwnRuntime();
+    } catch {
+      return null;
+    }
+    const own = descriptorFromLayout(ownLayout, this.options.home);
+    this.rememberOwn(own);
+    const state = readUpgradeState(this.options.home).state;
+    const health = await this.options.localServer.health();
+    const summary = await this.collectServerSummary(health);
+    const capabilities = await this.options.localServer.capabilities();
+    const supportsServerStop = capabilities?.has('server_stop') === true;
+    const oldDescriptor = summary?.descriptor;
+    const oldLayout =
+      oldDescriptor?.runtimeDir && oldDescriptor.buildKey
+        ? layoutFromDescriptor(this.options.home, oldDescriptor)
+        : null;
+    const rollbackAvailable = !!oldLayout && layoutIsComplete(oldLayout);
+    const confirm = planManualSwitchConfirm({ health, supportsServerStop, rollbackAvailable });
+    if (state?.pending) {
+      if (!own.buildKey || state.pending.target.buildKey !== own.buildKey) return null;
+      return { kind: 'upgrade', target: state.pending.target, confirm, activePid: summary?.pid ?? null };
+    }
+    if (!options.downgrade) return null;
+    if (!this.localAttached() || !summary) return null;
+    const activeDescriptor = oldDescriptor?.buildKey ? oldDescriptor : state?.active?.buildKey ? state.active : null;
+    if (!activeDescriptor || compareRuntime(activeDescriptor, own) !== 'newer') return null;
+    return { kind: 'downgrade', target: own, confirm, activePid: summary.pid };
+  }
+
+  /**
+   * Manual entry for the tray; bypasses backoff/paused. Upgrade switches to
+   * the pending target, downgrade back to this shell's own runtime.
+   */
+  async requestSwitch(
+    input: { manual: boolean; kind?: 'upgrade' | 'downgrade'; target?: RuntimeDescriptor } = { manual: true },
+  ): Promise<boolean> {
+    if (!this.enabled || this.disposed || this.switching) return false;
     const read = readUpgradeState(this.options.home);
     const state = read.state;
-    if (!state?.pending) return false;
-    const target = input.target ?? state.pending.target;
+    const kind = input.kind ?? 'upgrade';
     let own: RuntimeDescriptor;
     try {
       const layout = await this.options.getOwnRuntime();
@@ -256,14 +352,23 @@ export class ServerUpgradeCoordinator {
     } catch {
       return false;
     }
-    if (!input.manual && own.buildKey !== target.buildKey) return false;
+    this.rememberOwn(own);
+    let target: RuntimeDescriptor;
+    if (kind === 'downgrade') {
+      if (!input.manual || state?.pending) return false;
+      target = own;
+    } else {
+      if (!state?.pending) return false;
+      target = state.pending.target;
+    }
+    if (!own.buildKey || target.buildKey !== own.buildKey) return false;
     await this.recoverStaleLock();
     const summary = await this.collectServerSummary();
     if (!summary || !this.localAttached()) return false;
     const health = await this.options.localServer.health();
     await this.executeSwitch({
       manual: input.manual,
-      state,
+      state: state ?? createEmptyState(),
       target,
       own,
       summary,
@@ -393,16 +498,8 @@ export class ServerUpgradeCoordinator {
 
   private emitStateChanged(): void {
     if (!this.options.onStateChanged) return;
-    const state = readUpgradeState(this.options.home).state;
-    const pending = state?.pending ?? null;
-    const ownKey = this.pendingTargetKey ?? null;
     try {
-      this.options.onStateChanged({
-        pending,
-        active: state?.active ?? null,
-        switching: this.switching,
-        targetMatchesOwn: !!pending?.target.buildKey && pending.target.buildKey === ownKey,
-      });
+      this.options.onStateChanged(this.status());
     } catch {
       /* UI hook must never break supervision */
     }
@@ -425,7 +522,7 @@ export class ServerUpgradeCoordinator {
     const summary = await this.collectServerSummary(health);
     if (!summary) return;
     const own = descriptorFromLayout(ownLayout, this.options.home);
-    this.pendingTargetKey = own.buildKey ?? null;
+    this.rememberOwn(own);
     const state = this.readStateForCoordinator() ?? createEmptyState();
     const nowIso = new Date(this.now()).toISOString();
     const decision = decideRegistration({
@@ -542,7 +639,7 @@ export class ServerUpgradeCoordinator {
       return;
     }
     const own = descriptorFromLayout(ownLayout, this.options.home);
-    this.pendingTargetKey = own.buildKey ?? null;
+    this.rememberOwn(own);
     if (!pending.target.buildKey || own.buildKey !== pending.target.buildKey) return;
     if (!isPendingAutoEligible(pending, this.now())) return;
     const lockRead = readUpgradeLock(this.options.home, this.lookup);
@@ -616,6 +713,7 @@ export class ServerUpgradeCoordinator {
   }): Promise<void> {
     if (this.switching) return;
     this.switching = true;
+    this.emitStateChanged();
     const startedAt = this.now();
     const { manual, state, target, summary } = input;
     const pendingBefore = state.pending;
@@ -817,6 +915,12 @@ export class ServerUpgradeCoordinator {
 
       // Step 4: stop old server with switch intent.
       const stopResult = await this.options.localServer.stop({ confirm: false, intent: 'switch' });
+      // 503 draining means someone else already started shutting the server
+      // down (an explicit user/sibling stop); never adopt that as our switch.
+      if (stopResult.draining) {
+        this.log('server_upgrade_deferred', { reason: 'user_stopped', activePid: freshSummary.pid });
+        return;
+      }
       const classification = classifyStopResult(stopResult);
       if (classification.outcome === 'ignored') {
         this.log('server_upgrade_deferred', { reason: 'external', activePid: freshSummary.pid });
@@ -843,7 +947,7 @@ export class ServerUpgradeCoordinator {
       }
 
       // Step 5: confirm stop intent marker.
-      const exitMethod = stopResult.method === 'api' ? 'api' : 'signal';
+      const method = stopResult.method ?? 'none';
       const markerPath = path.join(this.options.home, STOP_MARKER_NAME);
       const marker = readServerStopMarker(markerPath);
       const markerMatches =
@@ -851,7 +955,21 @@ export class ServerUpgradeCoordinator {
         marker.pid === freshSummary.pid &&
         (!freshSummary.bootId || !marker.bootId || marker.bootId === freshSummary.bootId) &&
         (!freshSummary.processStart || !marker.processStart || marker.processStart === freshSummary.processStart);
-      const expectedReasons = exitMethod === 'api' ? ['switch'] : ['switch', 'SIGTERM'];
+      // Pre-slice4 servers have `server_stop` but ignore `intent:'switch'` and
+      // write `api` (or overwrite a signal-fallback `switch` with `SIGTERM`);
+      // accept that only when this coordinator holds the lock, matched the
+      // exact pid and got an API/confirmed stop. A slice4+ server's `api`
+      // marker (or any other reason) still means an explicit external stop.
+      const preSlice4 = freshHealth
+        ? freshHealth.runtimeBuildKey === undefined
+        : (() => {
+            const instance = readInstanceFile(this.options.home);
+            return !!instance && instance.pid === freshSummary.pid && instance.runtimeBuildKey === undefined;
+          })();
+      let expectedReasons: string[];
+      if (method === 'api') expectedReasons = preSlice4 ? ['switch', 'api'] : ['switch'];
+      else if (method === 'signal' || method === 'sigkill') expectedReasons = ['switch', 'SIGTERM'];
+      else expectedReasons = [];
       if (marker && markerMatches && !expectedReasons.includes(marker.reason)) {
         this.log('server_upgrade_deferred', { reason: 'user_stopped', activePid: freshSummary.pid });
         return;
@@ -917,6 +1035,7 @@ export class ServerUpgradeCoordinator {
         });
         try {
           this.options.onUpgraded?.({
+            manual,
             oldPid: freshSummary.pid,
             newPid,
             targetBuildKey,
@@ -966,7 +1085,7 @@ export class ServerUpgradeCoordinator {
             });
           });
           try {
-            this.options.onRollbackFailed?.({ reason: rbReason });
+            this.options.onRollbackFailed?.({ manual, reason: rbReason, startReason });
           } catch {
             /* ignore */
           }
@@ -1029,7 +1148,10 @@ export class ServerUpgradeCoordinator {
           });
           try {
             this.options.onRolledBack?.({
+              manual,
+              attempts: nextPending?.attempts ?? 0,
               reason: startReason,
+              targetBuildKey,
               oldPid: freshSummary.pid,
               newPid: rbPid,
             });
@@ -1061,7 +1183,7 @@ export class ServerUpgradeCoordinator {
             });
           });
           try {
-            this.options.onRollbackFailed?.({ reason: rbReason });
+            this.options.onRollbackFailed?.({ manual, reason: rbReason, startReason });
           } catch {
             /* ignore */
           }

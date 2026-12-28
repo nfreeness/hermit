@@ -1,7 +1,14 @@
 import { app, Menu, nativeImage, Tray } from 'electron';
 import path from 'node:path';
 import { tr } from './locale';
-import { trayServerItems, type TrayServerItem } from './shellPolicy';
+import { trayServerItems, type TrayServerItemKind } from './shellPolicy';
+
+export interface TrayUpgradeState {
+  switching: boolean;
+  pendingState: 'pending' | 'backoff' | 'paused' | null;
+  activeNewer: boolean;
+  switchable?: boolean;
+}
 
 export interface TrayActions {
   showWindow: () => void;
@@ -11,6 +18,9 @@ export interface TrayActions {
   openInBrowser: () => void;
   openConnectionSettings: () => void;
   restartServer: () => void;
+  switchServerNow?: () => void;
+  downgradeServer?: () => void;
+  serverUpgrade?: () => TrayUpgradeState;
   stopService?: () => void;
   serverStopped?: () => boolean;
   stoppingService?: () => boolean;
@@ -18,11 +28,15 @@ export interface TrayActions {
   port: number;
 }
 
-const SERVER_ITEM_LABELS: Record<TrayServerItem, string> = {
+const SERVER_ITEM_LABELS: Record<TrayServerItemKind, string> = {
   restart: 'tray.restartServer',
   stop: 'tray.stopService',
   start: 'tray.startService',
   stopping: 'tray.stoppingService',
+  switch_now: 'tray.switchServerNow',
+  retry_switch: 'tray.retrySwitchServer',
+  switching: 'tray.switchingServer',
+  downgrade: 'tray.downgradeToThisApp',
 };
 
 function trayIcon(isDev: boolean): Electron.NativeImage {
@@ -36,17 +50,24 @@ function trayIcon(isDev: boolean): Electron.NativeImage {
 }
 
 function serverMenuItems(actions: TrayActions, isDev: boolean): Electron.MenuItemConstructorOptions[] {
+  const upgrade = actions.serverUpgrade?.();
   const items = trayServerItems({
     dev: isDev,
     stopped: Boolean(actions.serverStopped?.()),
     stopping: Boolean(actions.stoppingService?.()),
+    switching: upgrade?.switching === true,
+    pendingState: upgrade?.pendingState ?? null,
+    activeNewer: upgrade?.activeNewer === true,
+    switchable: upgrade?.switchable,
   });
   return items.map((item) => ({
-    label: tr(SERVER_ITEM_LABELS[item]),
-    enabled: item !== 'stopping',
+    label: tr(SERVER_ITEM_LABELS[item.kind]),
+    enabled: item.enabled,
     click: () => {
-      if (item === 'stop') actions.stopService?.();
-      else actions.restartServer();
+      if (item.kind === 'stop') actions.stopService?.();
+      else if (item.kind === 'switch_now' || item.kind === 'retry_switch') actions.switchServerNow?.();
+      else if (item.kind === 'downgrade') actions.downgradeServer?.();
+      else if (item.kind === 'restart' || item.kind === 'start') actions.restartServer();
     },
   }));
 }

@@ -37,14 +37,18 @@ import {
 import { setDesktopLocale, tr } from '../../desktop/electron/localeCore.ts';
 import {
   devQuitConfirmDetail,
+  downgradeConfirmDetail,
   hasActiveWork,
+  manualSwitchDialogSpec,
   normalizeCounts,
   packagedQuitReason,
   restartConfirmDetail,
   stopConfirmDetail,
   stopFailureText,
   stoppedDialogChoice,
+  switchConfirmDetail,
   trayServerItems,
+  upgradeFailureText,
 } from '../../desktop/electron/shellPolicy.ts';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-lifecycle-'));
@@ -381,11 +385,65 @@ test('new lifecycle copy exists in all three desktop locales', () => {
       'dialog.busyTitle',
       'dialog.busyBody',
       'dialog.stopReasonBusy',
+      'tray.switchServerNow',
+      'tray.retrySwitchServer',
+      'tray.switchingServer',
+      'tray.downgradeToThisApp',
+      'dialog.upgradePendingTitle',
+      'dialog.upgradePendingBody',
+      'dialog.switchNowTitle',
+      'dialog.switchNowBody',
+      'dialog.switchNowUnknownBody',
+      'dialog.switchNowDetail',
+      'dialog.switchNowLegacyDetail',
+      'dialog.switchNowTerminalsUnknown',
+      'dialog.switchNowNoRollback',
+      'dialog.switchNowButton',
+      'dialog.upgradeRolledBackTitle',
+      'dialog.upgradeRolledBackBody',
+      'dialog.upgradeRollbackFailedTitle',
+      'dialog.upgradeRollbackFailedBody',
+      'dialog.upgradeRollbackFailedDetail',
+      'dialog.downgradeTitle',
+      'dialog.downgradeBody',
+      'dialog.downgradeDetail',
+      'dialog.downgradeButton',
+      'dialog.upgradeReasonRuntimeCopyFailed',
+      'dialog.upgradeReasonRuntimeIncomplete',
+      'dialog.upgradeReasonBusyRace',
+      'dialog.upgradeReasonUserStopped',
+      'dialog.upgradeReasonIdentityChanged',
+      'dialog.upgradeReasonLockBusy',
+      'dialog.upgradeReasonTokenMismatch',
+      'dialog.upgradeReasonLocalOwnerRequired',
+      'dialog.upgradeReasonIdentityMismatch',
+      'dialog.upgradeReasonUnverifiable',
+      'dialog.upgradeReasonStopTimeout',
+      'dialog.upgradeReasonDrainTimeout',
+      'dialog.upgradeReasonSignalFailed',
+      'dialog.upgradeReasonStopUnsupported',
+      'dialog.upgradeReasonSpawnFailed',
+      'dialog.upgradeReasonExited',
+      'dialog.upgradeReasonNotReady',
+      'dialog.upgradeReasonWrongInstance',
+      'dialog.upgradeReasonRuntimeMismatch',
+      'dialog.upgradeReasonInstanceBusy',
+      'dialog.upgradeReasonPortForeign',
+      'dialog.upgradeReasonPortHermit',
+      'dialog.upgradeReasonHealthInvalid',
+      'dialog.upgradeReasonRollbackUnavailable',
+      'dialog.upgradeReasonRollbackSpawnFailed',
+      'dialog.upgradeReasonRollbackNotReady',
+      'dialog.upgradeReasonRollbackExited',
+      'dialog.upgradeReasonRollbackWrongInstance',
+      'dialog.upgradeReasonRollbackRuntimeMismatch',
+      'dialog.upgradeReasonUnknown',
       'count.terminals.one',
       'count.terminals.other',
     ]) {
       assert.notEqual(tr(key, { pid: 42, port: 8787 }), key, `${locale}:${key}`);
     }
+    assert.equal(tr('dialog.olderService'), 'dialog.olderService', `${locale}: old notice copy removed`);
     assert.match(tr('start.unverifiable', { pid: 42 }), /42/);
     assert.match(tr('start.drainTimeout', { port: 8787 }), /8787/);
   }
@@ -410,11 +468,141 @@ test('busy counts cover runs, tasks and terminals', () => {
 });
 
 test('tray server items never offer stop in dev and offer start only when stopped', () => {
-  assert.deepEqual(trayServerItems({ dev: true, stopped: false, stopping: false }), ['restart']);
-  assert.deepEqual(trayServerItems({ dev: true, stopped: true, stopping: false }), ['restart']);
-  assert.deepEqual(trayServerItems({ dev: false, stopped: false, stopping: false }), ['restart', 'stop']);
-  assert.deepEqual(trayServerItems({ dev: false, stopped: false, stopping: true }), ['restart', 'stopping']);
-  assert.deepEqual(trayServerItems({ dev: false, stopped: true, stopping: false }), ['start']);
+  const kinds = (input: Parameters<typeof trayServerItems>[0]) => trayServerItems(input).map((item) => item.kind);
+  assert.deepEqual(kinds({ dev: true, stopped: false, stopping: false }), ['restart']);
+  assert.deepEqual(kinds({ dev: true, stopped: true, stopping: false }), ['restart']);
+  assert.deepEqual(kinds({ dev: false, stopped: false, stopping: false }), ['restart', 'stop']);
+  assert.deepEqual(kinds({ dev: false, stopped: false, stopping: true }), ['restart', 'stopping']);
+  assert.deepEqual(kinds({ dev: false, stopped: true, stopping: false }), ['start']);
+});
+
+test('tray upgrade items switch/retry, disable during switching and offer explicit downgrade', () => {
+  const items = (input: Parameters<typeof trayServerItems>[0]) => trayServerItems(input);
+  assert.deepEqual(items({ dev: false, stopped: false, stopping: false, pendingState: 'pending' }), [
+    { kind: 'switch_now', enabled: true },
+    { kind: 'stop', enabled: true },
+  ]);
+  assert.deepEqual(items({ dev: false, stopped: false, stopping: false, pendingState: 'backoff' }), [
+    { kind: 'retry_switch', enabled: true },
+    { kind: 'stop', enabled: true },
+  ]);
+  assert.deepEqual(items({ dev: false, stopped: false, stopping: false, pendingState: 'paused' }), [
+    { kind: 'retry_switch', enabled: true },
+    { kind: 'stop', enabled: true },
+  ]);
+  // Another shell's pending target is not ours to switch; fall through.
+  assert.deepEqual(items({ dev: false, stopped: false, stopping: false, pendingState: 'pending', switchable: false }), [
+    { kind: 'restart', enabled: true },
+    { kind: 'stop', enabled: true },
+  ]);
+  assert.deepEqual(items({ dev: false, stopped: false, stopping: false, pendingState: 'pending', switching: true }), [
+    { kind: 'switching', enabled: false },
+    { kind: 'stop', enabled: false },
+  ]);
+  assert.deepEqual(items({ dev: false, stopped: false, stopping: false, activeNewer: true }), [
+    { kind: 'downgrade', enabled: true },
+    { kind: 'stop', enabled: true },
+  ]);
+  assert.deepEqual(items({ dev: false, stopped: true, stopping: false, pendingState: 'pending', activeNewer: true }), [
+    { kind: 'start', enabled: true },
+  ]);
+});
+
+test('manual switch and downgrade confirms default to cancel and include risk details', () => {
+  for (const locale of ['zh-CN', 'en', 'zh-TW'] as const) {
+    setDesktopLocale(locale);
+    const counts = { activeRuns: 2, activeTasks: 1, activeTerminals: 3 };
+    const baseline = switchConfirmDetail({ counts: { activeRuns: 0, activeTasks: 0, activeTerminals: 0 } });
+    const risky = switchConfirmDetail({
+      counts,
+      terminalsUnknown: true,
+      legacyServer: true,
+      rollbackUnavailable: true,
+    });
+    assert.notEqual(risky, baseline);
+    assert.ok(risky.length > baseline.length, `${locale}: risk lines append even with counts`);
+    assert.match(risky, /2/);
+    assert.match(risky, /1/);
+    assert.match(risky, /3/);
+    assert.notEqual(switchConfirmDetail({ counts: null }), '');
+    const unknownTerminals = switchConfirmDetail({
+      counts: { activeRuns: 0, activeTasks: 0, activeTerminals: null },
+      terminalsUnknown: true,
+    });
+    assert.notEqual(unknownTerminals, baseline);
+    assert.equal(/undefined|NaN/.test(unknownTerminals), false);
+
+    const upgrade = manualSwitchDialogSpec({ kind: 'upgrade', counts });
+    assert.equal(upgrade.defaultId, 0);
+    assert.equal(upgrade.cancelId, 0);
+    assert.equal(upgrade.confirmIndex, 1);
+    assert.equal(upgrade.buttons.length, 2);
+    assert.notEqual(upgrade.message, 'dialog.switchNowTitle');
+    assert.notEqual(upgrade.buttons[1], 'dialog.switchNowButton');
+    assert.equal(upgrade.detail, switchConfirmDetail({ counts }));
+
+    const downgrade = manualSwitchDialogSpec({ kind: 'downgrade', counts });
+    assert.equal(downgrade.defaultId, 0);
+    assert.equal(downgrade.cancelId, 0);
+    assert.equal(downgrade.confirmIndex, 1);
+    assert.equal(downgrade.detail, downgradeConfirmDetail(counts));
+    assert.notEqual(downgradeConfirmDetail(null), '');
+  }
+  setDesktopLocale('zh-CN');
+  assert.match(downgradeConfirmDetail({ activeRuns: 1, activeTasks: 0, activeTerminals: 2 }), /1/);
+});
+
+test('upgradeFailureText maps every stable reason in all locales and never echoes raw text', () => {
+  const reasons = [
+    'runtime_copy_failed',
+    'runtime_incomplete',
+    'busy_race',
+    'user_stopped',
+    'identity_changed',
+    'lock_busy',
+    'token_mismatch',
+    'local_owner_required',
+    'identity_mismatch',
+    'unverifiable',
+    'stop_timeout',
+    'drain_timeout',
+    'signal_failed',
+    'stop_unsupported',
+    'spawn_failed',
+    'exited',
+    'not_ready',
+    'wrong_instance',
+    'runtime_mismatch',
+    'instance_busy',
+    'port_foreign',
+    'port_hermit',
+    'health_invalid',
+    'rollback_unavailable',
+    'rollback_spawn_failed',
+    'rollback_not_ready',
+    'rollback_exited',
+    'rollback_wrong_instance',
+    'rollback_runtime_mismatch',
+  ];
+  for (const locale of ['zh-CN', 'en', 'zh-TW'] as const) {
+    setDesktopLocale(locale);
+    const unknown = upgradeFailureText('not_a_real_reason');
+    assert.notEqual(unknown, 'not_a_real_reason');
+    assert.notEqual(unknown, 'dialog.upgradeReasonUnknown');
+    for (const reason of reasons) {
+      const text = upgradeFailureText(reason);
+      assert.notEqual(text, reason, `${locale}:${reason}`);
+      assert.notEqual(text, unknown, `${locale}:${reason}`);
+      assert.equal(/undefined|NaN/.test(text), false);
+    }
+    assert.equal(upgradeFailureText(undefined), unknown);
+    assert.equal(upgradeFailureText('Error: raw message 500'), unknown);
+  }
+  setDesktopLocale('zh-CN');
+  assert.match(upgradeFailureText('token_mismatch'), /令牌/);
+  setDesktopLocale('en');
+  assert.match(upgradeFailureText('token_mismatch'), /token/i);
+  setDesktopLocale('zh-CN');
 });
 
 test('packaged quit reason separates updates from ordinary quits and stopped dialog defaults to start', () => {

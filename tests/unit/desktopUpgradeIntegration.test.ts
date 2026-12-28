@@ -186,3 +186,72 @@ test('B1: old shell spawning a newer layout reports the layout buildId everywher
   assert.equal(result.attach.serverBuildId, 'desktop@0.2.3');
   assert.equal(result.snapshot.buildId, 'desktop@0.2.3');
 });
+
+test('pre-slice4 old server accepting switch via API api-marker is adopted and switched', async () => {
+  const result = await runScenario('legacy-switch-compat');
+  assert.equal(result.oldHealth.runtimeBuildKey, undefined);
+  assert.equal(result.oldInstance.runtimeBuildKey, undefined);
+  assert.equal(result.afterObserve.pending.target.buildKey, 'keyB000000000002');
+  assert.equal(result.afterObserve.pending.status, 'pending');
+  assert.equal(result.notifiedBefore, false);
+  assert.equal(result.notifiedAfter, true);
+  assert.equal(result.oldDead, true);
+  assert.notEqual(result.newPid, result.oldPid);
+  assert.equal(result.newHealth.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.newHealth.buildId, 'desktop@0.2.3');
+  assert.equal(result.instance.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyB000000000002');
+  assert.equal(result.started, true);
+  assert.equal(result.completed, true);
+  assert.deepEqual(result.failed, []);
+});
+
+test('user stop racing an auto switch (503 draining) keeps pending and starts no new runtime', async () => {
+  const result = await runScenario('user-stop-race');
+  assert.equal(result.oldDead, true);
+  assert.equal(result.raceResult?.draining, true);
+  assert.equal(result.raceResult?.method, 'api');
+  assert.equal(result.marker?.reason, 'api');
+  assert.equal(result.state.pending?.target?.buildKey, 'keyB000000000002');
+  assert.equal(result.state.pending?.status, 'pending');
+  assert.equal(result.state.pending?.attempts, 0);
+  assert.equal(result.health, null, 'no new server was started after the external stop');
+  assert.equal(result.snapshot.pid, null);
+  assert.equal(result.completed, false);
+  assert.ok(result.deferred.some((entry: any) => entry?.reason === 'user_stopped'));
+});
+
+test('new server api marker from an explicit user stop is not adopted as a switch', async () => {
+  const result = await runScenario('new-server-api-marker-race');
+  assert.equal(result.oldDead, true);
+  assert.equal(result.marker?.reason, 'api');
+  assert.equal(result.state.pending?.target?.buildKey, 'keyB000000000002');
+  assert.equal(result.state.pending?.attempts, 0);
+  assert.equal(result.health, null, 'pending must not trigger a new runtime after user stop');
+  assert.equal(result.snapshot.pid, null);
+  assert.equal(result.completed, false);
+  assert.ok(result.deferred.some((entry: any) => entry?.reason === 'user_stopped'));
+});
+
+test('explicit manual downgrade switches a newer active runtime back to this shell', async () => {
+  const result = await runScenario('manual-downgrade');
+  assert.equal(result.statusBefore.pending, null);
+  assert.equal(result.statusBefore.activeNewer, true);
+  assert.equal(result.immediate, null, 'downgrade requires the explicit downgrade flag');
+  assert.equal(result.planKind, 'downgrade');
+  assert.equal(result.planTarget, 'keyA000000000001');
+  assert.equal(result.needsConfirm, false);
+  assert.equal(result.switched, true);
+  assert.equal(result.bDead, true);
+  assert.equal(result.health.runtimeBuildKey, 'keyA000000000001');
+  assert.equal(result.health.buildId, 'desktop@0.2.2');
+  assert.equal(result.snapshot.pid !== result.bPid, true);
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyA000000000001');
+  assert.equal(result.statusAfter.activeNewer, false);
+  assert.equal(result.startedManual, true);
+  assert.equal(result.completed, true);
+  assert.equal(result.upgraded.manual, true);
+  assert.equal(result.upgraded.targetBuildKey, 'keyA000000000001');
+});

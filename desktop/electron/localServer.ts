@@ -151,6 +151,8 @@ export interface StopResult {
   method?: StopMethod;
   pid?: number;
   reason?: StopFailureReason;
+  /** The server answered 503 because another caller was already draining it. */
+  draining?: boolean;
   activeRuns?: number;
   activeTasks?: number;
   activeTerminals?: number;
@@ -1758,21 +1760,33 @@ export class LocalServer {
     );
   }
 
-  private async readCapabilities(port: number): Promise<Set<string> | null> {
+  private async readCapabilitiesDetailed(
+    port: number,
+  ): Promise<{ capabilities: Set<string> | null; draining: boolean }> {
     const token = this.tryReadToken();
-    if (!token) return null;
+    if (!token) return { capabilities: null, draining: false };
     try {
       const response = await fetch(`http://127.0.0.1:${port}/api/meta`, {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout(CAPABILITIES_TIMEOUT_MS),
       });
-      if (!response.ok) return null;
+      // The drain gate answers 503 to every non-health API request while the
+      // server shuts down; that is not "no server_stop capability".
+      if (response.status === 503) return { capabilities: null, draining: true };
+      if (!response.ok) return { capabilities: null, draining: false };
       const body = (await response.json()) as { capabilities?: unknown };
-      if (!Array.isArray(body.capabilities)) return null;
-      return new Set(body.capabilities.filter((value): value is string => typeof value === 'string'));
+      if (!Array.isArray(body.capabilities)) return { capabilities: null, draining: false };
+      return {
+        capabilities: new Set(body.capabilities.filter((value): value is string => typeof value === 'string')),
+        draining: false,
+      };
     } catch {
-      return null;
+      return { capabilities: null, draining: false };
     }
+  }
+
+  private async readCapabilities(port: number): Promise<Set<string> | null> {
+    return (await this.readCapabilitiesDetailed(port)).capabilities;
   }
 
   private async postStopApi(
@@ -2035,10 +2049,44 @@ export class LocalServer {
         this.logStopResult(targetPid, result);
         return result;
       };
-      const capabilities = await this.readCapabilities(targetPort);
+      // Another caller already started draining the server. Wait for it to
+      // exit (never signal it again) and report the external drain so an
+      // upgrade switch treats this as a user stop instead of a switch.
+      const finishDraining = async (): Promise<StopResult> => {
+        const dead = await waitDead(targetPid, STOP_WAIT_MS);
+        if (dead) {
+          await this.reapRegistered();
+          this.completeStopped(targetPid);
+          const result: StopResult = {
+            ok: true,
+            stopped: true,
+            method: 'api',
+            draining: true,
+            pid: targetPid,
+            waitedMs: Date.now() - startedAt,
+          };
+          this.logStopResult(targetPid, result);
+          return result;
+        }
+        const result: StopResult = {
+          ok: false,
+          stopped: false,
+          method: 'api',
+          draining: true,
+          pid: targetPid,
+          reason: 'drain_timeout',
+          waitedMs: Date.now() - startedAt,
+        };
+        return this.restoreAfterFailedStop(prev, result);
+      };
+      if ((await this.probeInfo(targetPort)).result === 'shuttingDown') return finishDraining();
+      const readable = await this.readCapabilitiesDetailed(targetPort);
+      if (readable.draining) return finishDraining();
+      const capabilities = readable.capabilities;
       if (capabilities?.has(SERVER_STOP_CAPABILITY)) {
         const outcome = await this.postStopApi(targetPort, confirm, intent);
         if (outcome.kind === 'accepted' || outcome.kind === 'draining') {
+          const wasDraining = outcome.kind === 'draining';
           const dead = await waitDead(targetPid, STOP_WAIT_MS);
           if (dead) {
             await this.reapRegistered();
@@ -2047,6 +2095,7 @@ export class LocalServer {
               ok: true,
               stopped: true,
               method: 'api',
+              ...(wasDraining ? { draining: true } : {}),
               pid: targetPid,
               waitedMs: Date.now() - startedAt,
             };
@@ -2057,8 +2106,9 @@ export class LocalServer {
             ok: false,
             stopped: false,
             method: 'api',
+            ...(wasDraining ? { draining: true } : {}),
             pid: targetPid,
-            reason: outcome.kind === 'draining' ? 'drain_timeout' : 'timeout',
+            reason: wasDraining ? 'drain_timeout' : 'timeout',
             waitedMs: Date.now() - startedAt,
           };
           return this.restoreAfterFailedStop(prev, result);

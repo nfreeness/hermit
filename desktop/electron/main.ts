@@ -51,12 +51,14 @@ import { createTray, refreshTray } from './tray.js';
 import {
   devQuitConfirmDetail,
   hasActiveWork,
+  manualSwitchDialogSpec,
   normalizeCounts,
   packagedQuitReason,
   restartConfirmDetail,
   stopConfirmDetail,
   stopFailureText,
   stoppedDialogChoice,
+  upgradeFailureText,
 } from './shellPolicy.js';
 import {
   STARTUP_CACHE_VERSION,
@@ -189,6 +191,8 @@ let updateQuitting = false;
 let stoppingService = false;
 /** A start/restart action is in flight so double clicks do not race. */
 let startingService = false;
+/** A manual tray switch/downgrade is confirming or in flight. */
+let manualSwitchInFlight = false;
 /** The service-stopped dialog is showing; later loss events wait for its answer. */
 let serviceDialogOpen = false;
 let tray: Electron.Tray | null = null;
@@ -320,17 +324,116 @@ const upgradeCoordinator = new ServerUpgradeCoordinator({
     refreshTray();
     void reloadAfterRecovery();
   },
-  onRolledBack: () => {
+  onRolledBack: (info) => {
     refreshTray();
     void reloadAfterRecovery();
+    showSwitchRolledBack(info);
   },
-  onRollbackFailed: () => {
+  onRollbackFailed: (info) => {
     refreshTray();
+    showSwitchRollbackFailed(info);
   },
   onStateChanged: () => {
     refreshTray();
+    maybeNotifyPendingUpgrade();
   },
 });
+
+function primaryLoadedNow(): boolean {
+  const win = primaryWindow;
+  return !!win && alive(win) && !deferredLoads.has(win.id) && !pageLoadFailed.has(win);
+}
+
+function focusPrimaryWindow(): void {
+  const win = primaryWindow;
+  if (!win || !alive(win)) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+}
+
+/** Native toast that never blocks startup or the protocol bridge. */
+function showUpgradeNotification(title: string, body: string, onClick?: () => void): boolean {
+  if (!Notification.isSupported()) return false;
+  try {
+    // A native modal alert blocks the main process (and the protocol bridge
+    // behind the loaded window) on macOS; use a dismissable toast instead.
+    const notice = new Notification({ title, body, silent: true });
+    liveNotifications.add(notice);
+    notice.once('close', () => liveNotifications.delete(notice));
+    notice.once('click', () => {
+      liveNotifications.delete(notice);
+      onClick?.();
+    });
+    notice.show();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Show the pending-switch notice once the primary window has actually loaded
+ * a page, and persist `notified` only after the toast was shown. A login-item
+ * window that loads much later still gets its one notice; without native
+ * notifications the tray item remains the only surface.
+ */
+function maybeNotifyPendingUpgrade(): void {
+  if (quitting || !primaryLoadedNow()) return;
+  const status = upgradeCoordinator.status();
+  const pending = status.pending;
+  if (!pending || pending.notified || !status.targetMatchesOwn || pending.status === 'paused') return;
+  const shown = showUpgradeNotification(
+    tr('dialog.upgradePendingTitle'),
+    tr('dialog.upgradePendingBody'),
+    focusPrimaryWindow,
+  );
+  if (!shown) return;
+  upgradeCoordinator.markPendingNotified();
+}
+
+function showSwitchRolledBack(info: { manual: boolean; reason: string; startReason?: string }): void {
+  const body = tr('dialog.upgradeRolledBackBody', {
+    reason: upgradeFailureText(info.startReason ?? info.reason),
+    log: DESKTOP_LOG_FILE,
+  });
+  if (info.manual) {
+    void dialog
+      .showMessageBox({
+        type: 'warning',
+        message: tr('dialog.upgradeRolledBackTitle'),
+        detail: body,
+        buttons: [tr('dialog.ok')],
+      })
+      .catch(() => undefined);
+    return;
+  }
+  showUpgradeNotification(tr('dialog.upgradeRolledBackTitle'), body, focusPrimaryWindow);
+}
+
+function showSwitchRollbackFailed(info: { manual: boolean; reason: string; startReason?: string }): void {
+  const detail = `${tr('dialog.upgradeRollbackFailedBody', {
+    reason: upgradeFailureText(info.startReason ?? info.reason),
+    rollbackReason: upgradeFailureText(info.reason),
+  })}\n\n${tr('dialog.upgradeRollbackFailedDetail', { log: DESKTOP_LOG_FILE })}`;
+  void dialog
+    .showMessageBox({
+      type: 'error',
+      message: tr('dialog.upgradeRollbackFailedTitle'),
+      detail,
+      buttons: [tr('dialog.startService'), tr('dialog.ok')],
+      defaultId: 0,
+      cancelId: 1,
+    })
+    .then(({ response }) => {
+      if (response === 0) void startLocalService();
+    })
+    .catch(() => undefined);
+}
+
+function switchingInProgress(): boolean {
+  return manualSwitchInFlight || upgradeCoordinator.status().switching;
+}
 
 /* -------------------------------- window --------------------------------- */
 
@@ -588,6 +691,7 @@ async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserW
       deferred: false,
       ...(serverReadyAt === null ? {} : { serverReadyMs: serverReadyAt - shellStartedAt }),
     });
+    if (primary) maybeNotifyPendingUpgrade();
   } catch (error) {
     // Keep the tray alive: the supervisor can still bring the page back.
     pageLoadFailed.add(win);
@@ -827,6 +931,7 @@ async function loadDeferredWindow(
     pendingConnectionSettings = false;
     await openConnectionSettingsFor(win);
   }
+  if (win === primaryWindow) maybeNotifyPendingUpgrade();
   return true;
 }
 
@@ -1300,7 +1405,7 @@ async function startLocalService(): Promise<boolean> {
     });
     return false;
   }
-  if (startingService || stoppingService) return false;
+  if (startingService || stoppingService || switchingInProgress()) return false;
   startingService = true;
   try {
     await server.start();
@@ -1367,7 +1472,7 @@ async function stopLocalService(): Promise<void> {
     });
     return;
   }
-  if (stoppingService || startingService) return;
+  if (stoppingService || startingService || switchingInProgress()) return;
   if (server.stopped) {
     handleServerStopped();
     return;
@@ -2416,6 +2521,54 @@ async function devUrl(query = '', forBrowser = false): Promise<string> {
   return url.toString();
 }
 
+async function switchServerNow(kind: 'upgrade' | 'downgrade' = 'upgrade'): Promise<void> {
+  if (server.external) {
+    await dialog.showMessageBox({
+      type: 'info',
+      message: tr('dialog.devManaged'),
+      detail: tr('dialog.devManagedDetail'),
+    });
+    return;
+  }
+  if (startingService || stoppingService || manualSwitchInFlight || upgradeCoordinator.status().switching) return;
+  if (server.stopped || server.mode === 'detached') return;
+  manualSwitchInFlight = true;
+  try {
+    const plan = await upgradeCoordinator.prepareManualSwitch({ downgrade: kind === 'downgrade' });
+    if (!plan || plan.kind !== kind) return;
+    if (plan.confirm.needsConfirm) {
+      const spec = manualSwitchDialogSpec({
+        kind: plan.kind,
+        counts: plan.confirm.counts,
+        terminalsUnknown: plan.confirm.terminalsUnknown,
+        legacyServer: plan.confirm.legacyServer,
+        rollbackUnavailable: plan.confirm.rollbackUnavailable,
+      });
+      const { response } = await dialog.showMessageBox({
+        type: 'warning',
+        message: spec.message,
+        detail: spec.detail,
+        buttons: spec.buttons,
+        defaultId: spec.defaultId,
+        cancelId: spec.cancelId,
+      });
+      if (response !== spec.confirmIndex) {
+        logDesktopEvent('server_upgrade_deferred', undefined, {
+          reason: 'cancelled',
+          manual: true,
+          kind: plan.kind,
+          ...(plan.activePid !== null ? { activePid: plan.activePid } : {}),
+        });
+        return;
+      }
+    }
+    await upgradeCoordinator.requestSwitch({ manual: true, kind: plan.kind, target: plan.target });
+  } finally {
+    manualSwitchInFlight = false;
+    refreshTray();
+  }
+}
+
 async function restartServer(): Promise<void> {
   if (server.external) {
     await dialog.showMessageBox({
@@ -2425,7 +2578,7 @@ async function restartServer(): Promise<void> {
     });
     return;
   }
-  if (startingService || stoppingService) return;
+  if (startingService || stoppingService || switchingInProgress()) return;
   // A stopped service has no tasks to interrupt; the explicit tray action is
   // just the start the user asked for.
   if (server.stopped || server.mode === 'detached') {
@@ -2650,23 +2803,13 @@ if (!gotLock) {
     const primaryPromise = createWindow({ primary: true, show: showOnStart, deferLoad: true });
     if (upgradeEnabled) void ensureOwnRuntimeForShell().catch(() => undefined);
 
-    let olderServiceBuild: string | null = null;
     try {
-      const mode = await server.start();
+      await server.start();
       if (isDev) {
         // Keep the quit confirmation's answer warm; the dev server is not ours
         // to ask synchronously.
         void refreshDevBusy();
         setInterval(() => void refreshDevBusy(), 2_000);
-      }
-      if (mode === 'adopted' && server.serverBuildId) {
-        const current = `desktop@${app.getVersion()}`;
-        if (server.serverBuildId !== current) {
-          // Not blocking: the upgrade coordinator registers a pending switch
-          // when this shell's runtime is newer; the non-modal notice is
-          // attached to the loaded window below.
-          olderServiceBuild = server.serverBuildId;
-        }
       }
       upgradeCoordinator.start();
       await upgradeCoordinator.observeAttached();
@@ -2712,25 +2855,7 @@ if (!gotLock) {
         });
       }
     }
-    if (olderServiceBuild && primaryLoaded && Notification.isSupported()) {
-      // A native modal alert blocks the main process (and the protocol bridge
-      // behind the loaded window) on macOS; use a dismissable toast instead.
-      const notice = new Notification({
-        title: tr('dialog.olderService'),
-        body: tr('dialog.olderServiceDetail'),
-        silent: true,
-      });
-      liveNotifications.add(notice);
-      notice.once('close', () => liveNotifications.delete(notice));
-      notice.once('click', () => {
-        liveNotifications.delete(notice);
-        if (alive(primary)) {
-          primary.show();
-          primary.focus();
-        }
-      });
-      notice.show();
-    }
+    maybeNotifyPendingUpgrade();
     // Menu clicks that landed while the server was starting must not vanish.
     const queuedCommands = pendingCommands.splice(0);
     if (queuedCommands.length > 0) {
@@ -2757,6 +2882,17 @@ if (!gotLock) {
         openInBrowser: () => void openInBrowser(),
         openConnectionSettings: () => void openConnectionSettings(),
         restartServer: () => void restartServer(),
+        switchServerNow: () => void switchServerNow('upgrade'),
+        downgradeServer: () => void switchServerNow('downgrade'),
+        serverUpgrade: () => {
+          const status = upgradeCoordinator.status();
+          return {
+            switching: status.switching,
+            pendingState: status.pending?.status ?? null,
+            activeNewer: status.activeNewer,
+            switchable: status.targetMatchesOwn && !status.switching,
+          };
+        },
         stopService: () => void stopLocalService(),
         serverStopped: () => server.stopped,
         stoppingService: () => stoppingService,
