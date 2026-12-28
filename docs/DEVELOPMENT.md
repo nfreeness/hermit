@@ -12,6 +12,11 @@
 ```bash
 pnpm install
 pnpm verify             # 提交前全量检查（CI 跑同一组命令）
+pnpm typecheck          # 全仓类型检查（server / web / desktop / tests）
+pnpm build              # web 生产构建
+pnpm test:unit          # tests/unit 单测
+pnpm test:server        # server 单测
+pnpm -C <pkg> typecheck # 单包类型检查
 pnpm check              # Biome 格式与 lint
 pnpm check:docs         # Markdown 相对链接与标题锚点
 pnpm check:css          # CSS 未引用选择器/变量（严格，失败退出）
@@ -70,9 +75,9 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 改动按风险分三档，不再为每个改动串行走方案审查、实现、独立验证、代码审查：
 
-- **快车道（默认）**：单包内局部修复、文案、样式或小范围行为修正；生产文件 ≤ 2 个、改动 ≤ 100 行（测试与文档不计），不新增依赖，不改协议、schema、配置格式、权限或状态语义。单会话完成：先确认症状属于哪一层、同类问题还有没有别的入口，再修根因并补最低层回归测试；跑受影响检查并实际操作受影响界面，提交后用 `pnpm merge:local` 合并本地 main。不另开方案审查、独立验证或代码审查。
+- **快车道（默认）**：单包内局部修复、文案、样式或小范围行为修正；生产文件 ≤ 2 个、改动 ≤ 100 行（测试与文档不计），不新增依赖，不改协议、schema、配置格式、权限或状态语义。单会话完成：按 [AGENTS.md](../AGENTS.md#工作流) 的问题定性修根因，再补最低层回归测试；跑受影响检查并实际操作受影响界面，提交后用 `pnpm merge:local` 合并本地 main。不另开方案审查、独立验证或代码审查。
 - **标准档**：新功能、跨文件或跨包改动、需要新增接口/状态但语义明确的改动。实现前在同一会话写 5–15 行方案（范围、不做、验收），实现后补受影响测试和真实运行证据；把任务分支推到远端，用 `pnpm merge:ci` 等托管 CI（verify + e2e）全绿后合并本地 main。默认不另开独立审查；范围或风险判断不清时升级。
-- **高风险档**：触及 `packages/protocol/**`、服务端运行/会话/权限/鉴权、transcript/jsonl 解析、读模型与持久化写路径、原生桥、跨模块不变量，或验证基础设施（清单以 `scripts/verification-infra.mjs` 为准，另加 CI 触发与合并脚本）。写方案与实现后按 [REVIEW.md](REVIEW.md) 做独立方案审查与代码审查；CI 仍需通过，重型验证按下文分配。
+- **高风险档**：触及 `packages/protocol/**`、服务端运行/会话/权限/鉴权、transcript/jsonl 解析、读模型与持久化写路径、原生桥、跨模块不变量，或验证基础设施（门禁、CI、hooks、合并脚本、构建与测试配置，以及会跳过 / 放宽已有断言、降低门槛的测试改动）。普通测试的新增或修改跟随被测代码分档，不因 `tests/**` 或 `*.test.*` 路径本身升级。写方案与实现后按 [REVIEW.md](REVIEW.md) 做独立方案审查与代码审查；CI 仍需通过，重型验证按下文分配。
 - 快车道中一旦改动超出上述范围，或排查发现同类问题涉及共享层，立即升级到标准/高风险档；不要为了快把跨层问题塞进单文件修复。
 - 同一次修复要补能抓住这一类问题的最低层回归测试；修不好测就写明原因。同类问题第二次出现时，把规则落成脚本、CI 检查或测试，不只补文档。
 
@@ -145,7 +150,7 @@ pnpm merge:main      # 同上并推送 main；仅在明确要求同步远端/发
 
 两者都把分支推上去，对分支 `workflow_dispatch` 跑 CI（verify 矩阵 + 托管 macOS e2e，不含性能门禁），绿了才 ff 合并本地 main；`merge:main` 额外推送 main。`--skip-ci` 只用于同一 commit 已在远端跑过全量 CI 的情况。main 不在每次 push 时重复跑 CI：合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量（`main-full` 与 `flake-watch`），自托管 `perf-gate` 每日跑夜间性能门禁；兜住分层漏检、绕过门禁的直接推送和长期性能回退。
 
-不直接推 main：直接 push main 会被 verify-gate 拦截，三个合并入口都会先检查线性历史与提交信息格式。
+不直接推 main：本地 main 只由三个合并入口 ff 推进，合并前都会检查线性历史与提交信息格式；需要同步远端时用 `pnpm merge:main`。
 
 布局相关的失败先按环境时序判断：本地通过不代表修好。可先用 CDP `Emulation.setCPUThrottlingRate` 节流 4–6 倍并 `--repeat-each` 在本机尝试复现；复现不了就以 CI 慢机为准。断言阅读位置时比较视口顶部那一行，不要比较 `scrollTop`——上方占位行晚测量会改变滚动偏移，而阅读位置不变。
 

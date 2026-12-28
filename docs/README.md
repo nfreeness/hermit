@@ -25,7 +25,7 @@ README 只放介绍、功能、快速开始和架构摘要；实现细节与规�
 | 看桌面自动更新、发布资产与清单 | [DESKTOP-UPDATE.md](DESKTOP-UPDATE.md) |
 | 看设备令牌与配对码设计 | [DEVICE-TOKENS.md](DEVICE-TOKENS.md) |
 | 看会话视图解析与计划折叠 | [CONVERSATION-INTEGRITY.md](CONVERSATION-INTEGRITY.md) |
-| 改核心路径前确认各模块必须成立的核心体验不变量与守卫 | [EXPERIENCE.md](EXPERIENCE.md) |
+| 改核心路径前确认各模块必须成立的核心体验不变量 | [EXPERIENCE.md](EXPERIENCE.md) |
 | 改费用统计、接入新的用量来源 | [COSTS.md](COSTS.md) |
 | 做高风险改动前的审查 | [REVIEW.md](REVIEW.md) |
 | 确认某能力与 CLI 的对应关系或差异 | [CLI-PARITY.md](CLI-PARITY.md) |
@@ -58,7 +58,7 @@ README 只放介绍、功能、快速开始和架构摘要；实现细节与规�
 - 不从代码、类型或检查里抄一遍逻辑；只留读不出来的约束、原因和取舍。
 - 先结论后边界：首段直接说清主题和适用范围，不用「概述」「背景」。
 - 新内容整合进已有文档的对应章节，不在文末追加补丁段；能用一个小节说清就不开新文件。
-- 教训先留在 `tmp/` 的复盘或审查记录，不整段搬进常驻文档；升格规则或检查的条件见 [`AGENTS.md`](../AGENTS.md#文档)。
+- 教训与结论先留在 `tmp/` 的复盘或审查记录；何时升格为常驻规则或检查见 [`AGENTS.md`](../AGENTS.md#文档)。
 
 ## 维护规则
 

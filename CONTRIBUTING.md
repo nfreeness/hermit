@@ -43,11 +43,11 @@ HERMIT_NO_DESKTOP=1 pnpm dev   # 无窗口环境
 pnpm verify
 ```
 
-`pnpm verify` 包含的检查与按改动范围选择检查的规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)，常用与单包命令见 [§2](docs/DEVELOPMENT.md#2-常用命令)；验证要求和证据格式见 [docs/VERIFY.md](docs/VERIFY.md)。性能、桌面壳和 8h soak 门禁由维护者的夜间/发版前任务运行，不在 PR 上触发。
+`pnpm verify` 包含的检查与按改动范围选择检查的规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)；常用与单包命令见 [§2](docs/DEVELOPMENT.md#2-常用命令)，单文件测试与 e2e 见 §3。验证要求和证据格式见 [docs/VERIFY.md](docs/VERIFY.md)。性能、桌面壳和 8h soak 门禁由维护者的夜间/发版前任务运行，不在 PR 上触发。
 
 ### 使用其他 agent
 
-自动检查只在 Claude Code 里生效：`.claude/settings.json` 挂了 Stop（回合结束检查未验证的代码改动），不做 Git 命令静态拦截。其他 agent 不会自动触发，**改动完成后要按 [docs/VERIFY.md](docs/VERIFY.md) 自己跑受影响检查**。提交信息格式、线性历史和密钥文件由合并门禁与 review 检查。
+自动检查只在 Claude Code 里生效：`.claude/settings.json` 挂了 Stop（回合结束检查未验证的代码改动），不做 Git 命令静态拦截。其他 agent 不会自动触发，**改动完成后要按 [docs/VERIFY.md](docs/VERIFY.md) 自己跑受影响检查**。提交信息格式与线性历史由合并门禁检查；密钥文件不能提交，由 review 检查。
 
 需要接入自动化时，调用门禁的中立事件协议。回合结束传本轮改动和命令结果（`ok` 必须显式为 `true` 才算验证成功）：
 
