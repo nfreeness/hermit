@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
-import type { AgentBackend, Item, ServerMsg, SessionSummary } from '@hermit/protocol';
+import type { AgentBackend, AttachmentUpload, Item, ServerMsg, SessionSummary } from '@hermit/protocol';
 import { SESSION_IDS } from './corpus';
 import { readToken } from './token';
 
@@ -879,6 +879,136 @@ test('a new conversation send enters the optimistic detail at once and promotes 
   await page.waitForTimeout(1_200);
   expect(waitForLog.all('draft_promoted')).toHaveLength(1);
   expect(waitForLog.all('draft_rollback')).toHaveLength(0);
+  expect(runCount(mock)).toBe(1);
+});
+
+test('promoting a draft with an image keeps the optimistic message list and image mounted', async ({
+  page,
+  request,
+}) => {
+  const mock = await installSocket(page);
+  const routes = await installSessionRoutes(page);
+  const waitForLog = watchClientLog(page);
+  await openNewChat(page);
+
+  const uploadResponse = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === '/api/attachments' && response.request().method() === 'POST',
+  );
+  await uploadImage(page);
+  const { image } = (await (await uploadResponse).json()) as AttachmentUpload;
+  const text = '新会话图片不闪动';
+  await sendFromComposer(page, text);
+  const run = await waitForRun(mock);
+  await expect(page.locator('.message-list .message-user')).toContainText(text);
+  await expect(page.locator('.message-list .user-images img')).toHaveCount(1);
+
+  const baseSessions = await apiSessions(request);
+  const base = baseSessions[0];
+  test.skip(!base, 'the corpus needs a session to clone');
+  const detailId = 'draft-image-mounted-e2e';
+  const summary = fakeSummary(base!, run, { id: detailId });
+  routes.list = () => ({ sessions: [...baseSessions, summary], building: false });
+  let releaseDetail!: () => void;
+  const detailHold = new Promise<void>((resolve) => {
+    releaseDetail = resolve;
+  });
+  let detailRequested = false;
+  await page.route(
+    (url) => url.pathname === `/api/sessions/${detailId}`,
+    async (route) => {
+      if (route.request().method() !== 'GET') {
+        await route.continue();
+        return;
+      }
+      detailRequested = true;
+      await detailHold;
+      await route.fulfill({
+        json: {
+          summary,
+          items: [
+            {
+              kind: 'user',
+              id: run.uuid,
+              turnId: run.uuid,
+              text,
+              timestamp: new Date().toISOString(),
+              images: [image],
+            },
+            {
+              kind: 'assistant',
+              id: 'promotion-detail-assistant',
+              turnId: run.uuid,
+              timestamp: new Date().toISOString(),
+              blocks: [{ kind: 'text', text: '详情已落地' }],
+            },
+          ],
+        },
+      });
+    },
+  );
+
+  await page.evaluate(() => {
+    const list = document.querySelector('.message-list');
+    const img = document.querySelector('.message-list .user-images img');
+    if (!list || !img) throw new Error('optimistic message is not mounted');
+    const removed: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.removedNodes) {
+          if (node instanceof Element && (node === img || node.contains(img))) {
+            removed.push(node.className || node.nodeName);
+          }
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    (window as unknown as Record<string, unknown>).__promotionProbe = { list, img, removed, observer };
+  });
+
+  mock.send({ type: 'session_started', runId: run.runId, sessionId: detailId });
+  await expect.poll(() => new URL(page.url()).pathname).toBe(`/session/${detailId}`);
+  await expect.poll(() => detailRequested).toBe(true);
+  await waitForLog('draft_promoted');
+
+  const probeState = () =>
+    page.evaluate(() => {
+      const probe = (
+        window as unknown as {
+          __promotionProbe: { list: Element; img: Element; removed: string[]; observer: MutationObserver };
+        }
+      ).__promotionProbe;
+      return {
+        removed: [...probe.removed],
+        sameList: document.querySelector('.message-list') === probe.list,
+        sameImg: document.querySelector('.message-list .user-images img') === probe.img,
+        imgConnected: probe.img.isConnected,
+        users: document.querySelectorAll('.message-list .message-user').length,
+        images: document.querySelectorAll('.message-list .user-images img').length,
+      };
+    });
+
+  expect(await probeState()).toEqual({
+    removed: [],
+    sameList: true,
+    sameImg: true,
+    imgConnected: true,
+    users: 1,
+    images: 1,
+  });
+
+  releaseDetail();
+  await expect(page.locator('.message-list')).toContainText('详情已落地');
+  expect(await probeState()).toEqual({
+    removed: [],
+    sameList: true,
+    sameImg: true,
+    imgConnected: true,
+    users: 1,
+    images: 1,
+  });
+  await page.evaluate(() => {
+    (window as unknown as { __promotionProbe: { observer: MutationObserver } }).__promotionProbe.observer.disconnect();
+  });
   expect(runCount(mock)).toBe(1);
 });
 

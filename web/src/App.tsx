@@ -12339,7 +12339,7 @@ export default function App() {
               evaluateForwardRef.current();
             }}
           >
-            {loading ? null : openState.phase === 'reading-cache' && !hasVisibleContent ? (
+            {loading ? null : openState.phase === 'reading-cache' && !hasVisibleContent && rows.length === 0 ? (
               <div className="center-hint" aria-hidden="true" />
             ) : openState.phase === 'waiting' && rows.length === 0 && !hasVisibleContent && !optimisticDraft ? (
               <Notice tone="neutral" loading className="center-hint">
