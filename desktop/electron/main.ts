@@ -138,6 +138,9 @@ app.setName(APP_NAME);
 // The override exists for isolated acceptance runs: a second dev shell with
 // its own userData gets its own single-instance lock instead of exiting(2).
 app.setPath('userData', process.env.HERMIT_DESKTOP_USER_DATA || path.join(app.getPath('appData'), APP_NAME));
+// An isolated desktop home never reads or writes the user's login keychain:
+// Chromium keeps its temporary-profile cookie key in memory instead.
+if (process.env.HERMIT_DESKTOP_HOME) app.commandLine.appendSwitch('use-mock-keychain');
 
 type DesktopCommand = 'new-chat' | 'open-settings' | 'shortcut-help';
 type PendingChannel = 'hermit:command' | 'hermit:open-session';
@@ -2553,6 +2556,7 @@ if (!gotLock) {
     // and unloaded until the user first shows it.
     const primaryPromise = createWindow({ primary: true, show: showOnStart, deferLoad: true });
 
+    let olderServiceBuild: string | null = null;
     try {
       const mode = await server.start();
       if (isDev) {
@@ -2564,12 +2568,12 @@ if (!gotLock) {
       if (mode === 'adopted' && server.serverBuildId) {
         const current = `desktop@${app.getVersion()}`;
         if (server.serverBuildId !== current) {
-          // Not blocking: an idle restart picks up the new build.
-          void dialog.showMessageBox({
-            type: 'info',
-            message: tr('dialog.olderService'),
-            detail: tr('dialog.olderServiceDetail'),
-            buttons: [tr('dialog.ok')],
+          // Not blocking: an idle restart picks up the new build. Log now; the
+          // non-modal notice is attached to the loaded window below.
+          olderServiceBuild = server.serverBuildId;
+          logDesktopEvent('server_build_mismatch', undefined, {
+            serverBuildId: olderServiceBuild,
+            appBuildId: current,
           });
         }
       }
@@ -2614,6 +2618,25 @@ if (!gotLock) {
           reason: 'server-ready',
         });
       }
+    }
+    if (olderServiceBuild && primaryLoaded && Notification.isSupported()) {
+      // A native modal alert blocks the main process (and the protocol bridge
+      // behind the loaded window) on macOS; use a dismissable toast instead.
+      const notice = new Notification({
+        title: tr('dialog.olderService'),
+        body: tr('dialog.olderServiceDetail'),
+        silent: true,
+      });
+      liveNotifications.add(notice);
+      notice.once('close', () => liveNotifications.delete(notice));
+      notice.once('click', () => {
+        liveNotifications.delete(notice);
+        if (alive(primary)) {
+          primary.show();
+          primary.focus();
+        }
+      });
+      notice.show();
     }
     // Menu clicks that landed while the server was starting must not vanish.
     const queuedCommands = pendingCommands.splice(0);
