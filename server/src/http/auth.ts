@@ -408,6 +408,22 @@ export function isOwnerRequest(req: IncomingMessage | Request): boolean {
 }
 
 /**
+ * The local owner key presented strictly as an `Authorization: Bearer` header.
+ *
+ * Stopping the service is the one action that must never arrive as a `?token=`
+ * URL (proxy logs and history keep query strings) or with a paired device key.
+ * This is a separate predicate on purpose: it does not call `tokenFromRequest`
+ * and therefore cannot inherit the query-token fallback.
+ */
+export function isLocalOwnerHeaderRequest(req: IncomingMessage | Request): boolean {
+  if (!isLocalRequest(req)) return false;
+  const header = req.headers.authorization;
+  if (typeof header !== 'string' || !header.startsWith('Bearer ')) return false;
+  const candidate = header.slice(7).trim();
+  return candidate.length > 0 && tokensEqual(candidate, activeToken);
+}
+
+/**
  * A paired key may revoke itself. It is the only device its token can name, so
  * dropping it cannot lock out another phone or the computer; managing someone
  * else's device still requires the owner.

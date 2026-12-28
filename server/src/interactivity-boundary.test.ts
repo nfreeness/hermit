@@ -424,6 +424,11 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     reason: '启动、配置写锁/恢复、进程锁、watcher 或一次性清理路径；请求/广播主路径已读内存快照或异步结果',
     owner: '启动/写路径维护者（后续只单独评估异步锁与 watcher 读取）',
   },
+  'state/stop-marker.ts': {
+    sinks: { closeSync: 1, mkdirSync: 1, openSync: 1, readFileSync: 1, renameSync: 1, unlinkSync: 2, writeSync: 1 },
+    reason: '显式停止与启动清理路径的一次性标记文件原子读写，不在请求/广播热路径',
+    owner: '停机生命周期维护者',
+  },
   'state/task-inventory.ts': {
     sinks: { rmSync: 1 },
     reason: '清理任务清单目录（写/清理路径）；请求读取已改为内存缓存、启动异步预加载',

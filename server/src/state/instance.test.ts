@@ -10,9 +10,15 @@ import { processIdentityOf } from '../process/tree.js';
 process.env.HERMIT_STATE_DIR = mkdtempSync(path.join(tmpdir(), 'hermit-instance-'));
 process.env.HERMIT_TOKEN = 'instance-test-token';
 
-const { SHUTDOWN_HEADER, acquireInstanceLock, probeInstance, readInstanceLock, releaseInstanceLock } = await import(
-  './instance.js'
-);
+const {
+  SHUTDOWN_HEADER,
+  acquireInstanceLock,
+  claimInstance,
+  probeInstance,
+  readInstanceLock,
+  releaseInstance,
+  releaseInstanceLock,
+} = await import('./instance.js');
 const lockFile = path.join(process.env.HERMIT_STATE_DIR, 'instance.lock');
 
 async function serve(
@@ -150,6 +156,37 @@ test('a stale lock (dead pid, recycled pid, legacy non-Hermit or malformed) is r
   assert.equal(acquireInstanceLock(mine), true);
   releaseInstanceLock();
   assert.equal(existsSync(lockFile), false);
+});
+
+test('server.json carries bootId when the runtime provides one and stays compatible without it', () => {
+  const serverFile = path.join(process.env.HERMIT_STATE_DIR!, 'server.json');
+  const runtime = {
+    version: '0.2.2',
+    buildId: 'build-1',
+    pid: process.pid,
+    pgid: process.pid,
+    port: 8787,
+    host: '127.0.0.1',
+    bootId: 'boot-abc',
+    startedAt: '2026-12-20T00:00:00.000Z',
+    owner: 'cli',
+    logFile: '',
+  };
+  claimInstance(runtime);
+  const claimed = JSON.parse(readFileSync(serverFile, 'utf8')) as Record<string, unknown>;
+  assert.equal(claimed.bootId, 'boot-abc');
+  assert.equal(claimed.pid, process.pid);
+  const own = processIdentityOf(process.pid);
+  if (own) assert.equal(claimed.processStart, own.lstart);
+  releaseInstance();
+  assert.equal(existsSync(serverFile), false);
+
+  const legacy = { ...runtime };
+  delete (legacy as Partial<typeof legacy>).bootId;
+  claimInstance(legacy);
+  const legacyClaimed = JSON.parse(readFileSync(serverFile, 'utf8')) as Record<string, unknown>;
+  assert.equal('bootId' in legacyClaimed, false);
+  releaseInstance();
 });
 
 test.after(() => {

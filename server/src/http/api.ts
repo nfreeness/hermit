@@ -192,6 +192,7 @@ import {
   verifyPairingCode,
 } from '../state/pairing.js';
 import { markProbeFailed, publicMode } from '../state/public-access.js';
+import { audit } from '../state/audit.js';
 import { costsRouter } from '../costs/router.js';
 import { usageRouter } from '../usage/router.js';
 import { searchSessions } from '../search/session-index.js';
@@ -227,6 +228,7 @@ import {
   clientAddress,
   identityOf,
   isLocalRequest,
+  isLocalOwnerHeaderRequest,
   isOwnerRequest,
   isRetiredOwnerRequest,
   mayRevokeDevice,
@@ -319,6 +321,19 @@ interface ApiDeps {
   clientLogFile?: string | null;
   /** Test seam: logger that receives `client_log_rejected` audit lines. */
   clientLogAudit?: Logger;
+  /** In-memory terminal count including windows still inside their grace window. */
+  activeTerminals?: () => number;
+  /** Trigger the graceful shutdown after the stop response was sent. */
+  requestStop?: (info: ServerStopInfo) => void;
+  /** Test seam: logger that receives stop route events. */
+  stopLog?: Logger;
+}
+
+export interface ServerStopInfo {
+  confirmed: boolean;
+  activeRuns: number;
+  activeTasks: number;
+  activeTerminals: number;
 }
 
 function peerOf(address: string | null, peers: TailscalePeer[]): TailscalePeer | null {
@@ -680,6 +695,12 @@ export function apiRouter(deps: ApiDeps): Router {
   const clientLogLimiter = new ClientLogRateLimiter();
   const clientLogAudit = deps.clientLogAudit ?? createLogger({}, 'http');
   const diagnosticsLog = createLogger({}, 'http');
+  const stopLog = deps.stopLog ?? diagnosticsLog;
+  const stopCounts = () => ({
+    activeRuns: deps.runManager.openRunCount(),
+    activeTasks: deps.runManager.activeTaskCount(),
+    activeTerminals: deps.activeTerminals?.() ?? 0,
+  });
   const outlineCache = new OutlineProjectionCache();
   const auditClientLog = (
     deviceId: string,
@@ -843,6 +864,7 @@ export function apiRouter(deps: ApiDeps): Router {
       pgid: deps.runtime.pgid,
       port: deps.runtime.port,
       host: deps.runtime.host,
+      bootId: deps.runtime.bootId ?? BOOT_ID,
       startedAt: deps.runtime.startedAt,
       owner: deps.runtime.owner,
       logFile: deps.runtime.logFile,
@@ -856,10 +878,60 @@ export function apiRouter(deps: ApiDeps): Router {
       activeRuns: deps.runManager.openRunCount(),
       drainableRuns: deps.runManager.drainableRunCount(),
       activeTasks: deps.runManager.activeTaskCount(),
+      // Implicit in-memory terminals, including views still inside their
+      // reconnect grace window: closing the window is what stops them.
+      activeTerminals: deps.activeTerminals?.() ?? 0,
       terminalDisabled: process.env.HERMIT_TERMINAL_DISABLED === '1',
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
     });
+  });
+
+  /**
+   * Explicit service stop, local owner only.
+   *
+   * Header-only on purpose: the global gate already admitted the request, but
+   * a `?token=` URL or a paired device key must still be refused here, and the
+   * refusal is audited. The busy check requires `{ confirm: true }`; an idle
+   * server stops without it. The response is sent before shutdown starts.
+   */
+  router.post('/server/stop', (req, res) => {
+    const address = clientAddress(req) ?? null;
+    if (!isLocalOwnerHeaderRequest(req)) {
+      audit('server.stop_rejected', { reason: 'not_local_owner', address });
+      stopLog.logAlways('warn', 'server_stop_rejected', { reason: 'not_local_owner' });
+      sendError(res, 403, 'local_owner_required', '只有运行 Hermit 的本机主人可以停止服务');
+      return;
+    }
+    const counts = stopCounts();
+    const busy = counts.activeRuns > 0 || counts.activeTasks > 0 || counts.activeTerminals > 0;
+    const confirm = (req.body as { confirm?: unknown } | undefined)?.confirm === true;
+    if (busy && !confirm) {
+      audit('server.stop_rejected', { reason: 'busy', actor: 'local_owner', address, ...counts });
+      stopLog.logAlways('warn', 'server_stop_rejected', { reason: 'busy', ...counts });
+      sendError(res, 409, 'server_busy', '还有正在运行的任务，确认后才能停止服务', counts);
+      return;
+    }
+    if (!deps.requestStop) {
+      sendError(res, 503, 'internal_error', '当前服务不支持显式停止');
+      return;
+    }
+    audit('server.stop_requested', { actor: 'local_owner', address, confirmed: confirm, ...counts });
+    stopLog.logAlways('info', 'server_stop_requested', {
+      reason: 'api',
+      ...counts,
+      confirmed: confirm,
+    });
+    const bootId = deps.runtime.bootId ?? BOOT_ID;
+    res.json({ ok: true, stopping: true, pid: deps.runtime.pid, bootId });
+    let fired = false;
+    const fire = (): void => {
+      if (fired) return;
+      fired = true;
+      deps.requestStop?.({ confirmed: confirm, ...counts });
+    };
+    res.once('finish', fire);
+    res.once('close', fire);
   });
 
   /**

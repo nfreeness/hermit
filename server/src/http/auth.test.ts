@@ -25,6 +25,7 @@ const {
   checkPairAccess,
   checkUpgrade,
   clientAddress,
+  isLocalOwnerHeaderRequest,
   isLocalRequest,
   isLoopback,
   isOwnerRequest,
@@ -468,6 +469,23 @@ test('only the owner key on this machine is the owner', async () => {
   const added = await addDevice('auth test device');
   assert.ok(added);
   assert.equal(isOwnerRequest(request({ authorization: `Bearer ${added.token}` })), false);
+});
+
+test('stopping the service accepts only the local owner token as a Bearer header', async () => {
+  const token = process.env.HERMIT_TOKEN;
+  assert.ok(token);
+  assert.equal(isLocalOwnerHeaderRequest(request({ authorization: `Bearer ${token}` })), true);
+  assert.equal(isLocalOwnerHeaderRequest(request({})), false);
+  assert.equal(isLocalOwnerHeaderRequest(request({ authorization: 'Bearer wrong' })), false);
+  assert.equal(isLocalOwnerHeaderRequest(request({ authorization: `Basic ${token}` })), false);
+  // A query token passes isOwnerRequest / the HTTP gate but must not stop.
+  const query = { ...request({}), url: `/api/server/stop?token=${token}` } as Request;
+  assert.equal(isOwnerRequest(query), true);
+  assert.equal(isLocalOwnerHeaderRequest(query), false);
+  assert.equal(isLocalOwnerHeaderRequest(request({ remote: '100.64.0.9', authorization: `Bearer ${token}` })), false);
+  const added = await addDevice('stop auth device');
+  assert.ok(added);
+  assert.equal(isLocalOwnerHeaderRequest(request({ authorization: `Bearer ${added.token}` })), false);
 });
 
 test('a paired key may revoke only itself', async () => {

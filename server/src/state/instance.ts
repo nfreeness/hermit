@@ -21,6 +21,8 @@ interface InstanceInfo {
   host: string;
   version: string;
   buildId: string;
+  /** Per-boot id shared with `instance.lock`, `/api/health` and the stop marker. */
+  bootId?: string;
   startedAt: string;
   /** `ps -o lstart=` of the server process: detects a recycled pid. */
   processStart?: string;
@@ -50,6 +52,7 @@ export interface ServerRuntime {
   pgid: number;
   port: number;
   host: string;
+  bootId?: string;
   startedAt: string;
   owner: string;
   logFile: string;
@@ -384,6 +387,7 @@ export function claimInstance(runtime: ServerRuntime): InstanceInfo {
     host: runtime.host,
     version: runtime.version,
     buildId: runtime.buildId,
+    ...(runtime.bootId ? { bootId: runtime.bootId } : {}),
     startedAt: runtime.startedAt,
     ...(processStart ? { processStart } : {}),
     owner: runtime.owner,

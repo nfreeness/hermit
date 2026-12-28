@@ -42,6 +42,7 @@ import {
   LOG_FILE,
   PORT,
   STATE_DIR,
+  STOP_MARKER_FILE,
   TERMINAL_DISABLED,
   ensureStateDir,
   getPreferences,
@@ -114,13 +115,12 @@ import { shutdownScanPool, trimIdleScanPool } from './costs/worker-pool.js';
 import { apiRouter } from './http/api.js';
 import {
   attachIdentity,
-  checkHttpAccess,
-  checkPairAccess,
   checkUpgrade,
   rotateTokenUnlessDuplicate,
   setDynamicOrigins,
   setOriginRejectedHandler,
 } from './http/auth.js';
+import { createApiGate } from './http/gate.js';
 import { staticSourceGuard } from './http/static-guard.js';
 import { requestLogMiddleware } from './http/request-log.js';
 import {
@@ -136,12 +136,11 @@ import { clearSessionOriginWithLog, recordSessionOriginWithLog } from './state/s
 import { contentSecurityPolicy, inlineScriptHashes, securityHeaders, shellDelivery } from '@hermit/web-shell';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
-import { killGroupNow, collectGroups, snapshot, type ProcessSnapshot } from './process/tree.js';
+import { killGroupNow, collectGroups, snapshot, processIdentityOf, type ProcessSnapshot } from './process/tree.js';
 import { audit, flushAudit } from './state/audit.js';
 import { LEGACY_DEVICE_ID, onDevicesChanged, removeDevice } from './state/devices.js';
 import { discardLegacyWsTickets } from './state/ws-tickets.js';
 import {
-  SHUTDOWN_HEADER,
   assertNoLiveInstance,
   claimInstance,
   ownsInstanceLock,
@@ -150,6 +149,7 @@ import {
   releaseInstanceLock,
   type ServerRuntime,
 } from './state/instance.js';
+import { removeServerStopMarker, writeStopMarkerSafely, type StopMarkerReason } from './state/stop-marker.js';
 import { TerminalGateway } from './terminal/gateway.js';
 import type { TrackedTerminal } from './terminal/manager.js';
 import { Hub } from './ws/hub.js';
@@ -178,6 +178,7 @@ const runtime: ServerRuntime = {
   pgid: process.pid,
   port: PORT,
   host: HOST,
+  bootId: BOOT_ID,
   startedAt: new Date().toISOString(),
   owner:
     process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli',
@@ -594,60 +595,7 @@ app.use((_req, res, next) => {
 // middleware leaves successful responses untouched.
 app.use('/api', requestLogMiddleware);
 
-app.use('/api', (req, res, next) => {
-  const draining = shuttingDown;
-  // Health stays readable so a peer can tell "draining Hermit" from "a stranger
-  // took the port": the desktop shell waits for us instead of adopting or
-  // sweeping, and a second server refuses to start. Everything that could
-  // create work is refused. The token is still required.
-  if (draining && req.path !== '/health') {
-    res.status(503).json({ error: 'server shutting down' });
-    return;
-  }
-  // The one route that must work before a key exists. It still passes the
-  // source allow-list and the Origin check, and it is the only path exempted:
-  // an exact method + path match, not a prefix.
-  if (req.method === 'POST' && req.path === '/pair') {
-    const pairAccess = checkPairAccess(req);
-    if (!pairAccess.ok) {
-      res.status(pairAccess.status).json({ error: pairAccess.error ?? 'forbidden' });
-      return;
-    }
-    next();
-    return;
-  }
-  // The token gate asks this before it holds a key, to tell "a browser on the
-  // owner's machine" from "another device". It exposes only that boolean and
-  // passes the same source/origin checks as pairing.
-  if (req.method === 'GET' && req.path === '/local') {
-    const localAccess = checkPairAccess(req);
-    if (!localAccess.ok) {
-      res.status(localAccess.status).json({ error: localAccess.error ?? 'forbidden' });
-      return;
-    }
-    next();
-    return;
-  }
-  // Express 4 does not catch rejected async middleware: own the failure and
-  // fail closed with 503 rather than leaving the request hanging.
-  void checkHttpAccess(req).then(
-    (access) => {
-      if (!access.ok) {
-        res.status(access.status).json({ error: access.error ?? 'unauthorized' });
-        return;
-      }
-      // Carry the key's identity to the route (the ticket mint needs to know
-      // which device the short-lived credential will speak for).
-      attachIdentity(req, access.identity);
-      if (draining) res.setHeader(SHUTDOWN_HEADER, '1');
-      next();
-    },
-    (error: unknown) => {
-      console.error('[server] access check failed', error);
-      if (!res.headersSent) res.status(503).json({ error: 'access check unavailable' });
-    },
-  );
-});
+app.use('/api', createApiGate({ isDraining: () => shuttingDown }));
 
 app.use(
   '/api',
@@ -664,6 +612,10 @@ app.use(
     refreshPublicMode: () => refreshPublicMode(PORT),
     controls,
     interactivePool: getInteractivePool(),
+    activeTerminals: () => terminal.processes().length,
+    requestStop: () => {
+      void shutdown('api');
+    },
     ...(perfObserver ? { perfSnapshot: () => perfObserver.snapshot() } : {}),
   }),
 );
@@ -1460,11 +1412,51 @@ async function hardExit(
   process.exit(exitCode);
 }
 
+const serverLog = createLogger();
+
+/**
+ * Current in-memory counts at stop time. `activeTerminals` includes terminals
+ * whose window is inside its reconnect grace window: the shell's stop
+ * confirmation and the busy 409 read the same numbers.
+ */
+function stopCounts(): { activeRuns: number; activeTasks: number; activeTerminals: number } {
+  return {
+    activeRuns: runManager.openRunCount(),
+    activeTasks: runManager.activeTaskCount(),
+    activeTerminals: terminal.processes().length,
+  };
+}
+
+function writeStopMarker(reason: StopMarkerReason): void {
+  const processStart = processIdentityOf(process.pid)?.lstart;
+  writeStopMarkerSafely(
+    STOP_MARKER_FILE,
+    {
+      version: 1,
+      pid: process.pid,
+      bootId: BOOT_ID,
+      ...(processStart ? { processStart } : {}),
+      startedAt: runtime.startedAt,
+      requestedAt: new Date().toISOString(),
+      reason,
+    },
+    serverLog,
+  );
+}
+
 async function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   stopSignal = signal;
   console.log(`\n[${signal}] 正在关闭…`);
+  // Explicit stops (API, SIGTERM, SIGINT) leave an intent marker for sibling
+  // shells; crashes, stdio EOF and uncaught errors never write one.
+  if (signal === 'api' || signal === 'SIGTERM' || signal === 'SIGINT') {
+    if (signal !== 'api') {
+      serverLog.logAlways('info', 'server_stop_requested', { reason: signal, ...stopCounts() });
+    }
+    writeStopMarker(signal);
+  }
 
   // In-memory copies for the deadline path: the registry may be cleared while
   // the graceful waits are still running.
@@ -1641,6 +1633,9 @@ if (!ownsInstanceLock(bootIdentity)) {
 // -> bootCommitted -> server_started. Only after commit may exit handlers run.
 const previousBoot = inspectPreviousBoot();
 commitBoot(previousBoot);
+// This boot owns the state directory now: an old explicit-stop marker is
+// stale, and a crash or unclean exit must not leave it for shell recovery.
+removeServerStopMarker(STOP_MARKER_FILE);
 registerProcessHandlers();
 try {
   // The persistent HLC clock and version registry must be usable before any

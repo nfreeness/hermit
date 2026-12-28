@@ -123,6 +123,8 @@ export const LAST_RUN_FILE = path.join(LOGS_DIR, 'last-run.json');
 export const INSTANCE_FILE = path.join(STATE_DIR, 'server.json');
 /** Exclusive ownership of `STATE_DIR` held from before boot commit until exit. */
 export const INSTANCE_LOCK_FILE = path.join(STATE_DIR, 'instance.lock');
+/** Explicit-stop intent marker; written on API/SIGTERM/SIGINT, cleared by the next clean boot. */
+export const STOP_MARKER_FILE = path.join(STATE_DIR, 'server.stop.json');
 export const PROCESSES_FILE = path.join(STATE_DIR, 'processes.json');
 
 export const PORT = Number(process.env.PORT || 8787);
