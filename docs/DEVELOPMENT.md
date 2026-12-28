@@ -67,7 +67,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 同一状态目录与端口只能有一套 dev 环境。不带 `--takeover` 时，`pnpm dev` 发现同一状态目录的 supervisor（状态目录下的 `supervisor.json`）或端口被占用就直接退出并给出提示；`--takeover`（`HERMIT_DEV_TAKEOVER=1` 同义）会先停掉旧的 dev 环境再启动：锁文件给出 supervisor 和它拉起的进程组（记录 pid + 启动时间，按 pid 复用时不会被误杀），发 `SIGTERM` 后最多等约 9 秒（server 自身的关闭上限），端口释放后仍存活的残留（桌面壳不响应 SIGTERM）直接 `SIGKILL`；supervisor 已死、子进程还在的残留按「命令行 + cwd 在本仓库 + 同一 `HERMIT_STATE_DIR`」识别后清理。worktree 或另一个状态目录的 dev 环境不会被碰；端口上认不出的进程会让接管放弃。旧环境里未结束的运行会被中断——另一终端有长任务时用普通 `pnpm dev` 让它拒绝启动。接管依赖 `ps`/`lsof`，Windows 上会直接报错而不是假装成功。
 
-桌面窗口由 dev 脚本在 Vite 就绪后拉起，和打包版是同一个壳。关窗口只是隐藏（macOS/Windows 都收进托盘），server 和 web 继续跑；**退出应用**（Cmd+Q 或托盘「退出」）才会停掉 server、web 和窗口本身。`pnpm desktop:dev` 只开开发壳窗口，不归 supervisor 管。Vite dev 下壳不注册本地 UI handler、preload 不注入 `serverOrigin`，Web 走 Vite proxy；未打包且未设 `HERMIT_DESKTOP_URL` 时走本地 UI 模式（`HERMIT_DESKTOP_UI_DIR` 或 `web/dist`），此时才注入 `APP_ORIGIN`，详见 [DESKTOP-REMOTE.md](DESKTOP-REMOTE.md)。
+桌面窗口由 dev 脚本在 Vite 就绪后拉起，和打包版是同一个壳。关窗口只是隐藏（macOS/Windows 都收进托盘），server 和 web 继续跑；dev 壳里**退出应用**（Cmd+Q 或托盘「退出」）由 supervisor 停掉 server、web 和窗口本身，打包版退出则只退壳、不动 server。`pnpm desktop:dev` 只开开发壳窗口，不归 supervisor 管，dev 壳托盘不提供「停止本地服务…」。Vite dev 下壳不注册本地 UI handler、preload 不注入 `serverOrigin`，Web 走 Vite proxy；未打包且未设 `HERMIT_DESKTOP_URL` 时走本地 UI 模式（`HERMIT_DESKTOP_UI_DIR` 或 `web/dist`），此时才注入 `APP_ORIGIN`，详见 [DESKTOP-REMOTE.md](DESKTOP-REMOTE.md)。
 
 ## 3. 测试
 

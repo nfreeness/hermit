@@ -87,7 +87,13 @@
 4. 版本组合：新 App + 旧 server 时把 `HERMIT_DESKTOP_STAGE_DIR` 指向旧版 stage 的 `server/` 目录，确认窗口仍显示 `Resources/ui` 的新界面（与旧 server 自带 `web/dist` 的界面可区分）、`/api/meta.capabilities` 缺省按基线、会话/审批/WS/终端/上传/导出可用、无 `server_meta_invalid`；旧 App/旧 preload + 新 server 时窗口由新 server 自带 `web/dist` 提供（新界面），旧 preload 无 `serverOrigin` 走 `location.origin` 回退；浏览器直连新 server 显示 server 自带 UI，手机现有方式不变；旧 UI 资源 + 新 server 的契约由 `tests/unit/webShell.test.ts` 与 `server/src/http/meta.test.ts` 的旧 UI fixture/旧字段断言覆盖（也可把旧 `web/dist` 反向代理到新 server 手工复核）。
 5. 实际操作窗口/托盘/通知/角标。关窗口应隐藏，Cmd+Q 应退出。
 6. 更新流程：`pnpm desktop:dist:arm64:fast` 后运行打包产物；至少验证检查更新、下载进度、重启入口。
-7. 记录：平台、构建方式、实际看到的窗口/托盘状态；不写正式 `~/.hermit-ai`。
+7. 分离的服务生命周期（隔离 `HERMIT_DESKTOP_HOME`/`HERMIT_DESKTOP_PORT`/`HERMIT_DESKTOP_USER_DATA` 与临时 `--app-path <dir>/Hermit.app`，不碰正式 `~/.hermit-ai` 与 `/Applications`）：
+   - 打包壳启动并附着/拉起 server 后，关闭窗口、Cmd+Q 退出壳、再启动新壳：`/api/health` 的 `pid` 不变，`desktop.log` 记录 `server_attach(mode:'adopted'|'spawned', serverPid, serverPort, appVersion)` 与 `desktop_stopped(reason:'quit')`，运行中的会话/任务/终端继续；`git status` 或 `ps` 核对旧壳已退出且没有第二个 server。
+   - 有活跃任务/终端（至少一个长运行 run 或终端；可用夹具或真实任务）时运行 `desktop:install --app-path <dir>/Hermit.app`：旧壳退出、App 替换、新壳附着同一 `serverPid`/`serverPort`/`buildId`（`mode:'adopted'`），安装不因活跃工作拒绝；无 server 时新壳拉起（`mode:'spawned'`）。
+   - `desktop:install --dry-run` 只报告计划且不含停止 server；用坏包（签名有效但启动失败或无法附着）验证自动回滚：退出码 1、旧 App 恢复并重启、server pid 全程不变；回滚失败场景退出码 2 并打印手工步骤。token 不匹配时直接失败且 `--force` 不能绕过。
+   - 托盘「停止本地服务…」：有活跃工作时先弹确认并列出会话/任务/终端数量；确认后 server 排空退出、壳退出或展示停止态；发现 `server.stop.json` 或重启后再次打开时出现「启动服务」入口，点击后才再次拉起（单实例唤起不自动拉起）；取消/失败不改变运行中的 server。
+   - 隔离模式安装并替换 App 时 `desktop/scripts/install.mjs` 直接 spawn 带隔离环境，不产生指向错误路径或环境的壳；结束后用本机 API 显式停止清理，确认无残留壳/server。
+8. 记录：平台、构建方式、实际看到的窗口/托盘状态；不写正式 `~/.hermit-ai`。
 
 ### iOS / Android 原生壳 / 桥
 

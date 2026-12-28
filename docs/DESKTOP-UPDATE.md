@@ -31,9 +31,9 @@
 
 下载与校验结束进入 `ready` 后，主窗口自动弹出确认窗，不需要用户再去找 rail 入口：
 
-- 确认窗只有「稍后」和「重启并更新」。文案声明重启会终止正在运行的会话和任务，重启按钮
-  就是强制重启；安装时不再额外弹「有任务在运行」的确认框。普通退出（Cmd+Q、菜单退出）仍
-  按未保存任务确认。
+- 确认窗只有「稍后」和「重启并更新」。文案声明只重启应用，运行中的会话和任务会继续；
+  安装时不再额外弹「有任务在运行」的确认框。打包版普通退出（Cmd+Q、菜单退出）同样只退壳，
+  不停 server；dev 壳的退出确认仍由 `pnpm dev` 的 server 归属规则处理。
 - 「稍后」只关闭窗口；rail 与关于页的「重启并更新」重新打开同一窗。弹窗不会自动消失，
   窗口被隐藏到托盘再回来仍在。
 - 只有主窗口弹；副窗口的 rail 仍可点击，点击后同样打开该窗口自己的确认窗，不打断它当前
@@ -46,13 +46,11 @@
 
 安装由主进程负责，renderer 只能请求，不能指定 URL 或版本：
 
-1. 设置 `quitting = true`，`server.stop()` 排空本地 server。
-2. `autoUpdater.quitAndInstall(true, true)` 交给 Squirrel.Mac；成功后应用重启。
-3. 如果 server 停止或安装抛错，恢复 `quitting` 并重新 `server.start()`，回到 `error`。
-   Squirrel 在 `quitAndInstall()` 返回后才报告的异步错误经 `updater.reportError()` 落到
-   `installing → error`。
+1. 置 `quitting` / `updateQuitting` 守卫，不调用 `server.stop()`；退出交接在 `before-quit` 中只 `server.detach('update')` 并写 `desktop_stopped(reason:'update')`，server 与运行中的会话/任务保持运行。
+2. `autoUpdater.quitAndInstall(true, true)` 交给 Squirrel.Mac；成功后新 App 启动并附着到同一 server。
+3. 安装同步抛错时恢复守卫并返回 `error`，server 未被触碰；Squirrel 在 `quitAndInstall()` 返回后才报告的异步失败经 `updater.reportError()` 落到 `installing → error`，同时释放守卫，用户可直接重试安装。取消/稍后不改 server 状态。
 
-打包版要求应用位于 `/Applications`；从其他位置启动时先提示移动，不尝试原地替换。
+打包版要求应用位于 `/Applications`；从其他位置启动时先提示移动，不尝试原地替换。旧版本首次自动更新时仍可能走旧逻辑先停 server；升级到带 detach 的版本后，后续自动更新才只重启应用。
 
 ## 更新内容
 
@@ -161,6 +159,10 @@ HERMIT_UPDATE_URL=http://127.0.0.1:8799/ /Applications/Hermit.app/Contents/MacOS
 `~/.hermit-ai/logs/updater.log`。安装要求 App 位于「应用程序」，且 N 与 N+1 由同一个
 Developer ID 证书签名；没有证书时只能验证到下载与校验完成，安装会在 Squirrel 校验签名时失败。
 验收完记得把版本号改回去。
+
+隔离验收（不碰正式 `~/.hermit-ai` 与 `/Applications/Hermit.app`）用临时 `--app-path` 安装 App，并传
+`HERMIT_DESKTOP_HOME` / `HERMIT_DESKTOP_PORT` / `HERMIT_DESKTOP_USER_DATA` 等隔离变量启动旧壳；
+更新安装前后核对 `server.json` 的 `serverPid` 不变、`desktop.log` 的 `server_attach(mode:'adopted', serverPort, appVersion)` 与 `desktop_stopped(reason:'update'|'quit')`。真实 Squirrel 替换需要可用的 feed 与签名一致的 N/N+1，无法在隔离目录复现时在报告写明未验证项。
 
 ## 安全边界
 
