@@ -4,6 +4,8 @@ export interface StageManifest {
   format: 1;
   depsKey: string;
   buildKey: string;
+  /** ISO build time; not part of the content hash. */
+  builtAt?: string;
 }
 
 export interface PathApi {
@@ -22,4 +24,9 @@ export function hashTreeContent(
 
 export function normalizedLinkTarget(root: string, file: string, linkTarget: string, pathApi?: PathApi): string;
 
-export function stageManifest(input: { stageRoot: string; targetPlatform: string; targetArch: string }): StageManifest;
+export function stageManifest(input: {
+  stageRoot: string;
+  targetPlatform: string;
+  targetArch: string;
+  builtAt?: string;
+}): StageManifest;

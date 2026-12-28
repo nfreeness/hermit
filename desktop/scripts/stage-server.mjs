@@ -427,7 +427,9 @@ if (problems.length > 0) {
  */
 writeFileSync(
   path.join(stage, '.hermit-stage.json'),
-  `${JSON.stringify(stageManifest({ stageRoot: stage, targetPlatform, targetArch }))}\n`,
+  `${JSON.stringify(
+    stageManifest({ stageRoot: stage, targetPlatform, targetArch, builtAt: new Date().toISOString() }),
+  )}\n`,
   { mode: 0o644 },
 );
 

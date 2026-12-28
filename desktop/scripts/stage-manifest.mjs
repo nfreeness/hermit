@@ -99,7 +99,7 @@ export function hashTreeContent(hash, root, { exclude = new Set(), prefix = '' }
   return hash;
 }
 
-export function stageManifest({ stageRoot, targetPlatform, targetArch }) {
+export function stageManifest({ stageRoot, targetPlatform, targetArch, builtAt }) {
   const depsHash = createHash('sha256');
   depsHash.update(`${targetPlatform}-${targetArch}\0`);
   hashTreeContent(depsHash, path.join(stageRoot, 'server', 'node_modules'));
@@ -110,5 +110,7 @@ export function stageManifest({ stageRoot, targetPlatform, targetArch }) {
     exclude: new Set(['server/node_modules', '.hermit-stage.json', '.hermit-runtime.json']),
   });
   const buildKey = buildHash.digest('hex').slice(0, 24);
-  return { format: 1, depsKey, buildKey };
+  const timestamp =
+    typeof builtAt === 'string' && builtAt.length > 0 && !Number.isNaN(Date.parse(builtAt)) ? builtAt : undefined;
+  return timestamp ? { format: 1, depsKey, buildKey, builtAt: timestamp } : { format: 1, depsKey, buildKey };
 }

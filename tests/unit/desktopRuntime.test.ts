@@ -187,6 +187,40 @@ test('an incomplete runtime marker triggers a clean rebuild of that build direct
   });
 });
 
+test('stage manifest records optional builtAt without changing the build key', () => {
+  withTemp((dir) => {
+    const stageRoot = path.join(dir, 'stage');
+    makeStage(stageRoot, { manifest: null });
+    const base = stageManifest({ stageRoot, targetPlatform: 'darwin', targetArch: 'arm64' });
+    const withTime = stageManifest({
+      stageRoot,
+      targetPlatform: 'darwin',
+      targetArch: 'arm64',
+      builtAt: '2026-12-20T02:00:00.000Z',
+    });
+    assert.equal(withTime.buildKey, base.buildKey);
+    assert.equal(withTime.depsKey, base.depsKey);
+    assert.equal('builtAt' in base, false);
+    assert.equal(withTime.builtAt, '2026-12-20T02:00:00.000Z');
+    writeFile(path.join(stageRoot, STAGE_MANIFEST_FILE), `${JSON.stringify(withTime)}\n`);
+    assert.deepEqual(readStageManifest(stageRoot), {
+      format: 1,
+      depsKey: base.depsKey,
+      buildKey: base.buildKey,
+      builtAt: '2026-12-20T02:00:00.000Z',
+    });
+    const layout = ensureRuntime({
+      stageRoot,
+      home: path.join(dir, 'home'),
+      buildId: 'desktop@1.0.0',
+      platform: 'darwin',
+      arch: 'arm64',
+    });
+    assert.equal(layout.builtAt, '2026-12-20T02:00:00.000Z');
+    assert.equal(layout.runtimeDir?.startsWith('runtime/'), true);
+  });
+});
+
 test('directStageLayout keeps an explicit stage override in place', () => {
   withTemp((dir) => {
     const stageRoot = path.join(dir, 'stage');
