@@ -3257,6 +3257,12 @@ export type ServerErrorCode =
   | 'image_too_large'
   | 'image_type_unsupported'
   | 'local_only'
+  /** Stopping the local service requires a loopback request with the owner token in the header. */
+  | 'local_owner_required'
+  /** Stopping the local service while work is active requires `{ confirm: true }`. */
+  | 'server_busy'
+  /** The server is already draining and refuses new work; retry by waiting for it to exit. */
+  | 'server_draining'
   | 'devices_unavailable'
   | 'devices_load_failed'
   | 'device_info_load_failed'

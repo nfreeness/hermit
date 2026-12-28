@@ -78,6 +78,7 @@ test('T27: single tail variant and negotiated capabilities stay explicit', () =>
       SESSION_TAIL_CAPABILITY,
       VIEW_SUBSCRIPTION_CAPABILITY,
       SESSION_ORIGIN_RUN_CAPABILITY,
+      'server_stop',
     ],
   );
 

@@ -3372,6 +3372,10 @@ msgid "只支持 jpeg/png/gif/webp 图片"
 msgstr "只支持 jpeg/png/gif/webp 图片"
 
 #: src/i18n/server-errors.ts
+msgid "只有运行 Hermit 的本机主人可以停止服务"
+msgstr "只有运行 Hermit 的本机主人可以停止服务"
+
+#: src/i18n/server-errors.ts
 msgid "只能在运行 Hermit 的这台机器上操作"
 msgstr "只能在运行 Hermit 的这台机器上操作"
 
@@ -6514,6 +6518,10 @@ msgid "服务器地址"
 msgstr "服务器地址"
 
 #: src/i18n/server-errors.ts
+msgid "服务正在停止，请稍候"
+msgstr "服务正在停止，请稍候"
+
+#: src/i18n/server-errors.ts
 msgid "服务正在关闭，无法新建终端"
 msgstr "服务正在关闭，无法新建终端"
 
@@ -9339,6 +9347,10 @@ msgstr "还有"
 #: src/components/costs/charts.tsx
 msgid "还有 {more} 个"
 msgstr "还有 {more} 个"
+
+#: src/i18n/server-errors.ts
+msgid "还有正在运行的会话或任务，确认后才能停止服务"
+msgstr "还有正在运行的会话或任务，确认后才能停止服务"
 
 #: src/components/settings/DiagnosticsSection.tsx
 msgid "还没有匹配的日志"

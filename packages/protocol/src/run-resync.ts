@@ -316,6 +316,12 @@ export const SESSION_TAIL_CAPABILITY = 'session_tail';
 export const VIEW_SUBSCRIPTION_CAPABILITY = 'view_subscription';
 /** The server persists the run id that created a session as `originRunId` on summaries. */
 export const SESSION_ORIGIN_RUN_CAPABILITY = 'session_origin_run';
+/**
+ * The server exposes the local-owner-only stop contract (`POST /api/server/stop`
+ * plus `bootId`/`activeTerminals` on `/api/health`). Older servers lack it and
+ * the shell falls back to a verified signal stop.
+ */
+export const SERVER_STOP_CAPABILITY = 'server_stop';
 
 export type ClientCapability =
   | 'resync'
@@ -327,7 +333,8 @@ export type ServerCapability =
   | typeof FRAME_CHUNKS_CAPABILITY
   | typeof SESSION_TAIL_CAPABILITY
   | typeof VIEW_SUBSCRIPTION_CAPABILITY
-  | typeof SESSION_ORIGIN_RUN_CAPABILITY;
+  | typeof SESSION_ORIGIN_RUN_CAPABILITY
+  | typeof SERVER_STOP_CAPABILITY;
 export const CLIENT_CAPABILITIES: readonly ClientCapability[] = [
   'resync',
   FRAME_CHUNKS_CAPABILITY,
@@ -340,6 +347,7 @@ export const SERVER_CAPABILITIES: readonly ServerCapability[] = [
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
   SESSION_ORIGIN_RUN_CAPABILITY,
+  SERVER_STOP_CAPABILITY,
 ];
 
 export type RunResyncErrorCode =
