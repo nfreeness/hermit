@@ -64,6 +64,7 @@ import {
   type Rect,
 } from './windowGeometry.js';
 import { createMockUpdaterAdapter, updateMockMode } from './updateMock.js';
+import { preloadArgumentsFor } from './preloadArgs.js';
 import { createUiRequestHandler, inspectUiBundle, resolveUiDirectory, servingModeFor } from './uiHost.js';
 import type { UpdatePresentation } from './updatePolicy.js';
 import {
@@ -419,8 +420,9 @@ async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserW
       // commands and window entry points. Everything else stays in the server.
       preload: path.join(__dirname, 'preload.js'),
       // Main marks the primary window so the renderer can keep automatic
-      // dialogs (update install, release notes) out of secondary views.
-      additionalArguments: primary ? ['--hermit-primary'] : [],
+      // dialogs (update install, release notes) out of secondary views, and
+      // hands local-UI windows their server origin (never in Vite dev).
+      additionalArguments: preloadArgumentsFor({ primary, serving: servingMode, appOrigin: APP_ORIGIN }),
       // `devTools: false` also blocks the DevTools API, not just the menu.
       devTools: allowDevTools,
     },

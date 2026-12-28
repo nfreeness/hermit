@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { FileContent } from '@hermit/protocol';
 import { api, ApiError } from '../../api';
+import { serverAssetUrl } from '../../serverBase';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { languageFromPath } from '../../utils/highlight';
 import type { CodeLine } from '../../utils/tool-code';
@@ -187,10 +188,13 @@ export function FilePreviewOverlay({ target, onClose, onOpenImage, onOpenInRight
           {file?.kind === 'image' &&
             (file.url ? (
               <div className="file-preview-image">
-                <button onClick={() => onOpenImage?.(file.url!, file.name)} aria-label={t`放大图片`}>
-                  <img src={file.url} alt={file.name} />
+                <button onClick={() => onOpenImage?.(serverAssetUrl(file.url!), file.name)} aria-label={t`放大图片`}>
+                  <img src={serverAssetUrl(file.url!)} alt={file.name} />
                 </button>
-                <button className="btn-primary small" onClick={() => onOpenImage?.(file.url!, file.name)}>
+                <button
+                  className="btn-primary small"
+                  onClick={() => onOpenImage?.(serverAssetUrl(file.url!), file.name)}
+                >
                   {t`查看大图`}
                 </button>
               </div>

@@ -2,6 +2,7 @@ import type { FileContent } from '@hermit/protocol';
 import { t } from '@lingui/core/macro';
 import { ApiError, UnauthorizedError } from '../api';
 import { errorText } from '../i18n/server-errors';
+import { serverAssetUrl } from '../serverBase';
 import { parseFileLink } from './file-links';
 import { WeightedCache } from './weightedCache';
 
@@ -85,6 +86,11 @@ export function classifyReadError(error: unknown): ImageFailure {
     return { kind: 'api', ...(code ? { code } : {}), fallback, status: error.status };
   }
   return { kind: 'request_failed' };
+}
+
+/** Ready image URLs come from the server and resolve against the server base. */
+export function resolveImageDisplayState(state: ImageDisplayState): ImageDisplayState {
+  return state.status === 'ready' ? { status: 'ready', url: serverAssetUrl(state.url), name: state.name } : state;
 }
 
 /** A ready image is click-to-enlarge only outside links and with a handler. */

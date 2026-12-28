@@ -3459,6 +3459,9 @@ export const CLIENT_LOG_EVENT_LEVELS = {
   session_restore_degraded: 'warn',
   outline_fetch_failed: 'warn',
   outline_jump_stopped: 'info',
+  server_base_invalid: 'warn',
+  server_meta_invalid: 'warn',
+  server_capability_missing: 'warn',
 } as const satisfies Record<string, ServerLogLevel>;
 
 export type ClientLogMsg = keyof typeof CLIENT_LOG_EVENT_LEVELS;
@@ -3528,6 +3531,7 @@ export const CLIENT_LOG_DATA_KEYS = [
   'budgetPages',
   'budgetRows',
   'usedAround',
+  'capability',
 ] as const;
 
 export type ClientLogDataKey = (typeof CLIENT_LOG_DATA_KEYS)[number];

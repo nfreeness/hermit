@@ -4,6 +4,7 @@ import { setToken } from '../api';
 import { isDesktopShell } from '../desktop';
 import { isDevBuild } from '../env';
 import { isMobileApp, openMobileConnect } from '../mobile';
+import { serverUrl } from '../serverBase';
 import { Brand } from './Brand';
 
 /**
@@ -42,7 +43,7 @@ export function TokenGate({ onSubmit }: { onSubmit: () => void }) {
     let cancelled = false;
     let attempts = 0;
     const probe = () => {
-      fetch('/api/local')
+      fetch(serverUrl('/api/local'))
         .then((response) => (response.ok ? response.json() : null))
         .then((data: { local?: unknown; publicMode?: unknown; port?: unknown } | null) => {
           if (cancelled) return;

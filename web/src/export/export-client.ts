@@ -1,11 +1,9 @@
 import type { SessionDetail } from '@hermit/protocol';
-import {
-  collectImageUrls,
-  renderSessionExport,
-  type ExportFormat,
-  type ExportImageMap,
-  type ExportRenderOptions,
-} from '@hermit/export';
+import type { ExportFormat, ExportImageMap, ExportRenderOptions } from '@hermit/export';
+import { collectImageUrls } from '@hermit/export/meta';
+import { serverAssetUrl } from '../serverBase';
+
+export { resolveExportImageUrls } from './export-image-urls';
 
 /**
  * Browser-side export primitives without app-store/API imports, so the
@@ -17,9 +15,11 @@ export const MAX_MEMORY_EXPORT_BYTES = 256 * 1024 * 1024;
 
 export class ExportMemoryLimitError extends Error {
   readonly code = 'export_memory_limit';
-  constructor(readonly limitBytes: number) {
+  readonly limitBytes: number;
+  constructor(limitBytes: number) {
     super(`export exceeds in-memory limit of ${limitBytes} bytes`);
     this.name = 'ExportMemoryLimitError';
+    this.limitBytes = limitBytes;
   }
 }
 
@@ -32,11 +32,14 @@ export interface ExportSink {
 
 /** Fallback sink: keeps the whole export in memory, bounded by `limitBytes`. */
 export class MemoryExportSink implements ExportSink {
+  readonly limitBytes: number;
   private chunks: Uint8Array[] = [];
   private bytes = 0;
   private aborted = false;
 
-  constructor(readonly limitBytes = MAX_MEMORY_EXPORT_BYTES) {}
+  constructor(limitBytes = MAX_MEMORY_EXPORT_BYTES) {
+    this.limitBytes = limitBytes;
+  }
 
   get size(): number {
     return this.bytes;
@@ -87,7 +90,10 @@ export interface SaveFileHandle {
 export type ShowSaveFilePicker = (options?: { suggestedName?: string }) => Promise<SaveFileHandle>;
 
 class FileExportSink implements ExportSink {
-  constructor(private readonly writer: WritableFileWriter) {}
+  private readonly writer: WritableFileWriter;
+  constructor(writer: WritableFileWriter) {
+    this.writer = writer;
+  }
 
   async write(chunk: Uint8Array): Promise<void> {
     await this.writer.write(chunk);
@@ -160,7 +166,7 @@ export async function inlineImagesLocal(
     collectImageUrls(detail).map(async (url) => {
       if (!url) return;
       try {
-        const response = await fetchImpl(url, headers ? { headers } : undefined);
+        const response = await fetchImpl(serverAssetUrl(url), headers ? { headers } : undefined);
         if (!response.ok) return;
         images.set(url, await blobToDataUrl(await response.blob()));
       } catch {
@@ -183,6 +189,7 @@ export async function renderLocalExportWithToken(
     format === 'html' && !options.images
       ? { ...options, images: await inlineImagesLocal(detail, token, fetchImpl) }
       : options;
+  const { renderSessionExport } = await import('@hermit/export');
   return renderSessionExport(detail, format, withImages);
 }
 
@@ -236,7 +243,7 @@ export async function fetchExportStream(
   const { fetchImpl = fetch, signal } = options;
   const headers = new Headers();
   if (token) headers.set('Authorization', `Bearer ${token}`);
-  const response = await fetchImpl(streamUrl, { headers, ...(signal ? { signal } : {}) });
+  const response = await fetchImpl(serverAssetUrl(streamUrl), { headers, ...(signal ? { signal } : {}) });
   if (!response.ok) {
     let message = `HTTP ${response.status}`;
     try {

@@ -11,6 +11,7 @@ import {
   imageAriaLabel,
   isAutoRetryFailure,
   nextRetryDelay,
+  resolveImageDisplayState,
   shouldShowRetryButton,
   shouldWrapImageButton,
   visibleRefreshAction,
@@ -327,7 +328,7 @@ function LocalMarkdownImage({
       : !validCwd
         ? { status: 'no_cwd' }
         : state.status === 'ready'
-          ? { status: 'ready', url: state.url, name: state.name }
+          ? resolveImageDisplayState(state)
           : state.status === 'failed'
             ? { status: 'failed', failure: state.failure }
             : { status: 'loading' };

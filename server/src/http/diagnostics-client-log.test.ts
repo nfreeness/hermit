@@ -489,6 +489,36 @@ test('draft reconciliation events use fixed levels, accept result, and drop cont
   assert.equal(raw.includes('draft.png'), false);
 });
 
+test('server base and capability diagnostics stay at warn and keep only protocol fields', async () => {
+  const secret = 'server base diagnostics body';
+  const response = await post(
+    {
+      client: { clientId: 'tab-meta', app: 'desktop' },
+      events: [
+        { msg: 'server_base_invalid', data: { source: 'desktop', reason: 'invalid_origin' } },
+        { msg: 'server_base_invalid', data: { source: 'desktop', reason: 'invalid_origin', url: secret } },
+        { msg: 'server_meta_invalid', data: { reason: 'invalid_capabilities' } },
+        { msg: 'server_capability_missing', data: { capability: 'frame_chunks' } },
+        { msg: 'server_capability_missing', level: 'error', data: { capability: 'frame_chunks' } },
+      ],
+    },
+    tokens.a,
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(response.body, { accepted: 3, dropped: 2 });
+
+  const lines = clientLines().filter((entry) => entry.bindings.clientId === 'tab-meta');
+  assert.deepEqual(
+    lines.map((entry) => ({ msg: entry.msg, level: entry.level, data: entry.data })),
+    [
+      { msg: 'server_base_invalid', level: 'warn', data: { source: 'desktop', reason: 'invalid_origin' } },
+      { msg: 'server_meta_invalid', level: 'warn', data: { reason: 'invalid_capabilities' } },
+      { msg: 'server_capability_missing', level: 'warn', data: { capability: 'frame_chunks' } },
+    ],
+  );
+  assert.equal(readFileSync(clientLogFile, 'utf8').includes(secret), false);
+});
+
 test('tests never write to the real state directory by default', () => {
   assert.equal(defaultClientLogFile(), null);
 });

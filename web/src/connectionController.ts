@@ -6,6 +6,7 @@ import {
   type FrameChunkAssembly,
 } from '@hermit/protocol';
 import { TicketGate, WS_TICKET_TIMEOUT_MS } from './wsTicket';
+import { serverWsUrl } from './serverBase';
 
 /** Application close code: the server rotated its token and revoked us. */
 export const CLOSE_TOKEN_ROTATED = 4001;
@@ -86,7 +87,6 @@ export interface ConnectionControllerDeps {
   setTimer?(callback: () => void, ms: number): number;
   clearTimer?(timer: number): void;
   defer?(callback: () => void): void;
-  location?: { protocol: string; host: string };
   capabilities?: string;
 }
 
@@ -770,10 +770,8 @@ export class ConnectionController {
   }
 
   private socketUrl(ticket: string): string {
-    const location = this.deps.location ?? { protocol: 'http:', host: 'localhost' };
-    const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
     const capabilities = this.deps.capabilities ? `&capabilities=${encodeURIComponent(this.deps.capabilities)}` : '';
-    return `${protocol}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}${capabilities}`;
+    return serverWsUrl(`/ws?ticket=${encodeURIComponent(ticket)}${capabilities}`);
   }
 
   private detachSocket(attempt: Attempt): void {

@@ -3744,7 +3744,7 @@ msgstr "Image cannot be displayed"
 msgid "图片无法解码，请另存为"
 msgstr "Could not decode the image. Save it instead."
 
-#: src/components/preview/ImageLightbox.tsx
+#: src/utils/image-fetch.ts
 msgid "图片读取失败，请另存为"
 msgstr "Could not read the image. Save it instead."
 
@@ -4922,6 +4922,10 @@ msgstr "This platform has no system notifications; only the sound can be tested.
 #: src/components/settings/NotificationsSection.tsx
 msgid "当前平台没有系统通知。"
 msgstr "This platform has no system notifications."
+
+#: src/serverCapabilities.ts
+msgid "当前服务端版本过旧，请更新 Hermit 服务端"
+msgstr "The server version is too old. Update the Hermit server."
 
 #: src/i18n/desktop-update.ts
 msgid "当前构建不参与自动更新。"

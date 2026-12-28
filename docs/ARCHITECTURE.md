@@ -74,6 +74,7 @@ app
 ### REST
 
 - 所有 `/api` 请求都要 token，本机也不例外。
+- **能力声明**：`GET /api/meta` 返回可选 `capabilities: ServerCapability[]`，与 WS `hello.capabilities` 共用 `packages/protocol` 的 `SERVER_CAPABILITIES` 单一清单，顺序稳定。旧 server 无此字段（客户端按基线 `[]`）；客户端忽略未知能力，按具名能力判断，不用 `/api/meta.version` 做兼容比较。现有字段类型、错误 `{ error, code }`、静态资源路径与 CSP 保持不变，供旧 UI 与旧客户端继续使用。
 - **请求热路径异步**：设备表、附件、文件/目录路径策略与预览图片、导出/fork 校验、父会话恢复时间扫描、详情 ETag 与回合用时都走异步读取或内存快照（回合用时快照在启动加载，详情/tail/metadata 入口异步校验文件签名后再读快照，不丢同步记录），不在请求/广播主线程做同步 fs/SQLite 操作；设备表按 mtime/size 缓存异步读，瞬态不可读时鉴权与 WS 握手 fail closed（HTTP 503、握手关闭），owner 令牌不依赖设备表。日志与审计写入走有界有序异步队列（退出时 flush）；启动、写路径、诊断、worker 内与已有缓存的按需页保留同步调用，范围与原因由 `server/src/interactivity-boundary.test.ts` 守卫的 reviewed allowlist 维护（直接同步 sink 精确比对 + 热点请求/广播入口静态调用图，缓存 helper 的 `BOUNDARY` 截断项也带原因与归属；费用主线程不得导入 SQLite 读取或 parseFile 回退）。交互延迟与回填门禁见 [PERF.md](PERF.md)。 会话文件索引与布局构建也不再在请求路径同步扫描：`hasSession`/`transcriptFile`/`snapshotSessionFile`/`knownProjectPaths` 等同步查询只读已发布内存索引/布局快照，未命中走按会话去重的异步定向探测（未命中/失败按 `(sessionId, backend)` 独立短时节流，命中不节流，在途探测遇到新事件或另一 backend 请求时补探测一次）；外部路径授权只接受布局分类 `visible`，`hidden`/`pending`/`not_ready` 一律不授权。
 - 主要资源：项目、会话、会话分页、附件、文件、Git、能力、偏好、设备、配对、Claude 设置、扩展、费用、订阅用量、远程入口。
 - **会话占用控制**：统一 `SessionControlService` 把 Claude 后台 job、Claude 外部进程/活任务和 Codex writer-lock/own thread 汇总为会话 live `control`（不写读模型/SQLite，合并进列表、详情与广播）；异步写入口经 `assertWritable` 守卫，占用返回 409 `session_controlled`、状态未知返回 503 `session_state_unknown` + `Retry-After: 1`。`POST /sessions/:id/control` 只刷新占用并按 `expectedRevision` 执行后台 job 的 stop/release（`working`/`blocked` 的停止用 `claude stop`，`done`+活跃任务与 `finished` 用 `claude rm`，执行后重扫目录/状态校验）；有 control 时的 `POST /sessions/:id/fork` 只接受 `{ mode:'safe', title?, expected:{ controlRevision, forkToken } }`（worker 计算显式切点与内容摘要，执行前后校验源/新文件；漂移重算源计划并返回 409 `session_fork_changed`）。行为与模型见 [STATE-MACHINES.md §8](STATE-MACHINES.md#8-外部与会话占用)。web 侧栏的运行信号统一从同一占用模型派生（`sessionRunningInList`：本地 Hermit run 优先，否则读 `control` 的运行相位；等待、已结束未释放（job 已 `done` 且无活跃后台任务）与空闲占用不算运行中，`done` 但仍有活跃后台任务时仍归 `background/running`），侧栏行、项目头呼吸、最近活动分组与注意力只消费这一个集合；列表结构判定只比较该运行信号，不把带 revision/fork token 的原始 `control` 纳入结构字段。每次 stop/release 的结果（成功、拒绝或失败，目标 shortId、实际命令 `rm`/`stop`、退出码与耗时，不记 CLI 输出正文）写 `session_control_action` 结构化日志，字段见 [OPERATIONS.md §4](OPERATIONS.md#日志)。 后台 job 快照由单一所有者增量维护（watcher + 2s 增量轮询，只读 `state.json` 的 mtime/size 变化项）；Codex 2s 控制 tick 只读已发布 jobs 快照、会话索引与 writer-lock 集合（目录 watcher + 异步枚举/对账），锁文件出现/移除驱动占用刷新；`pollCodex` 只对已跟踪、已加载或出现在锁集合中的 thread 异步刷新，rollout 状态按 `path + fileKey`（`mtimeMs:size`）缓存、未命中或解析中保持 fail-closed。写守卫与显式控制动作对目标会话做定点新鲜读取（Claude job `state.json`、registry 行、pulse/tail 异步校验、Codex 原生锁探测 + 缓存 rollout 状态），不复用展示用的共享快照、400ms 缓存或进行中的单飞结果，决策前后各做一次，期间变化则重跑或返回既有 409/503 语义；展示读取仍可合批/单飞。定向新鲜读对读取错误 fail-closed：Claude jobs 根不存在视为无任务，其余根/任务目录读取错误（`EACCES`/`EIO`/`ENOTDIR` 等）返回不可判定而不是空；registry 定向读不依赖 mtime/size 缓存、直接重读全部同名文件，同一 `<pid>.json` 被改写为另一会话的行也能发现。
@@ -231,6 +232,20 @@ app
 - **应用更新由主进程独占**：main 检查 feed、下载、校验并调用 Squirrel.Mac；renderer 只通过 `hermitDesktop.update` 取状态和发起动作，不能指定 URL 或版本。提前停止 server 的退出交接复用桌面壳的 `before-quit` 流程；状态机、feed 与发版见 [DESKTOP-UPDATE.md](DESKTOP-UPDATE.md)。
 - iOS/Android 壳通过 `window.hermitMobile` 暴露扫码、令牌、打开连接页、主题、回前台等能力；Web 用 `web/src/mobile.ts` 做能力检测，没有桥时全部 no-op。平台差异只放在桥方法或原生实现里，不在 Web 里按 UA / iOS / Android 分叉。
 - 布局分支只有 `MOBILE_QUERY`（≤860px 且 `pointer: coarse`）；手机浏览器与两端原生 App 共用 `MobileShell`。iPad 横屏 1194px 仍走桌面布局，改响应式时要单独看这个场景。
+- **Server base 与能力判定**：Web 访问 server 的 URL 统一经 `web/src/serverBase.ts`：优先级为 `window.hermitMobile.serverOrigin`（可选未来字段，当前手机壳不提供，存在且合法才用）→ `window.hermitDesktop.serverOrigin`（可选；仅本地 UI 桌面壳注入规范化 `APP_ORIGIN`，Vite dev 与旧壳不注入）→ `document.location.origin`（浏览器、手机与旧壳回退）；显式值存在但非法时上报一次 `server_base_invalid` 并回退文档源。`serverUrl`/`serverAssetUrl`/`serverWsUrl` 只给 root-relative 路径拼 base（绝对/协议相对/`blob:`/`data:`/空串透传），`serverWsUrl` 按 http→ws、https→wss；REST、上传、诊断、客户端日志、聊天/终端 WS、附件/图片/文件/扩展图标、导出流与导出 worker（传入绝对 URL）、导出外链 origin、图片灯箱与移动桥 token 键全部走该入口；页面内路由（`/pair`、`history.*`）仍相对文档。`serverSupports(name)` 只读 `/api/meta.capabilities`（token 变化时重取）；WS 连接级协商仍以 `hello.capabilities` 与升级 query 为准。缺少能力时只记 `server_capability_missing` 并用现有三语文案提示；本片基线流程不依赖新能力。
+- **UI 与 server 版本组合**：
+
+  | 组合 | UI 来源 | 连接/鉴权 | 预期 |
+  | --- | --- | --- | --- |
+  | 新 App + 新 server | App `Resources/ui` | 同源 `APP_ORIGIN`；新能力可用 | 新界面、全功能 |
+  | 新 App + 旧 server | App `Resources/ui` | 同源 `APP_ORIGIN`；`meta.capabilities` 缺省 `[]` | 新界面；基线功能正常，新能力入口降级 |
+  | 旧 App + 新 server | 新 server 自带 `web/dist`（新界面） | 旧 preload 无 `serverOrigin`，走 `location.origin`/存在性回退；旧请求与 WS 字段仍被接受 | 新界面在旧桥下可用基线功能 |
+  | 旧 App + 旧 server | server 自带旧 UI | 不变 | 不变 |
+  | 旧 UI 资源 + 新 server（契约 fixture） | 旧 `web/dist` | 旧客户端收到旧字段/错误码/静态路径与兼容 CSP | 新 server 保留旧契约 |
+  | 浏览器 + 新或旧 server | server 自带 UI，与 server 版本一致 | 现有配对/令牌/localStorage | 不变；不加载 App UI |
+  | 手机 App + 新或旧 server | 仍从 server 加载 UI | 现有移动桥/Origin | 不变（本片不改手机壳） |
+
+  发布规则：桌面窗口 UI 随 App 打包，server 升级不改变已安装 App 的桌面界面；浏览器与手机仍随 server 的 `web/dist` 更新。
 
 ## 9. 平台分层
 

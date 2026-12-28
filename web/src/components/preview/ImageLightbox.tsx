@@ -7,6 +7,8 @@ import { ChevronDown, CopyIcon, DownloadIcon, RotateCcwIcon, XIcon, ZoomInIcon, 
 import { Tip } from '../ui/Tooltip';
 import type { ToastNotify } from '../ui/Toast';
 import { t } from '@lingui/core/macro';
+import { serverAssetUrl } from '../../serverBase';
+import { ImageCopyError, fetchImageBlob } from '../../utils/image-fetch';
 
 export interface LightboxState {
   sources: string[];
@@ -32,16 +34,8 @@ const MAX_ZOOM = 8;
 const MAX_COPY_PIXELS = 32 * 1024 * 1024;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-class ImageCopyError extends Error {}
-
 function hasPngSignature(head: Uint8Array): boolean {
   return PNG_SIGNATURE.every((byte, index) => head[index] === byte);
-}
-
-async function fetchImageBlob(source: string): Promise<Blob> {
-  const response = await fetch(source);
-  if (!response.ok) throw new ImageCopyError(t`图片读取失败，请另存为`);
-  return response.blob();
 }
 
 /**
@@ -111,7 +105,8 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
   const closeRef = useRef<HTMLButtonElement | null>(null);
   const openerRef = useRef<HTMLElement | null>(null);
 
-  const source = state ? state.sources[state.index] : null;
+  const rawSource = state ? (state.sources[state.index] ?? '') : '';
+  const source = rawSource ? serverAssetUrl(rawSource) : rawSource;
   const many = (state?.sources.length ?? 0) > 1;
   const open = Boolean(state);
 

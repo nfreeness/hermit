@@ -6,6 +6,7 @@ import { ConnectionController, type ConnectionStatus } from './connectionControl
 import { desktopBridge } from './desktop';
 import { clientErrorData, logClientEvent, setClientConnectionId } from './diagnostics/clientLog';
 import { isMobileApp, openMobileConnect } from './mobile';
+import { serverUrl } from './serverBase';
 
 export { CLOSE_DEVICE_REVOKED, CLOSE_TOKEN_ROTATED, type ConnectionStatus } from './connectionController';
 
@@ -29,7 +30,7 @@ export async function tokenAccepted(): Promise<boolean> {
   const token = getToken();
   if (!token) return false;
   try {
-    const response = await fetch('/api/health', {
+    const response = await fetch(serverUrl('/api/health'), {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(2000),
     });
@@ -108,7 +109,6 @@ export function useSocket(
       isUnauthorizedError: (error) => error instanceof UnauthorizedError,
       tokenAccepted,
       refreshDesktopToken,
-      location: { protocol: location.protocol, host: location.host },
       capabilities: `${FRAME_CHUNKS_CAPABILITY},${SESSION_TAIL_CAPABILITY}`,
     });
     controllerRef.current = controller;

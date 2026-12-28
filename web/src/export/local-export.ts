@@ -6,14 +6,7 @@ import {
   type ExportRenderOptions,
 } from '@hermit/export';
 import { inlineImagesLocal, type ExportSink } from './export-client';
-
-interface ExportWorkerRequest {
-  id: number;
-  detail: SessionDetail;
-  format: ExportFormat;
-  options: ExportRenderOptions;
-  token?: string;
-}
+import { buildExportWorkerRequest, type ExportWorkerRequest } from './export-image-urls';
 
 type ExportWorkerResponse =
   | { id: number; type: 'chunk'; data: ArrayBuffer }
@@ -164,7 +157,7 @@ export function renderLocalExportToSink(
         settleReject(error);
       };
     }
-    const request: ExportWorkerRequest = { id, detail, format, options, token };
+    const request: ExportWorkerRequest = buildExportWorkerRequest({ id, detail, format, options, token });
     target.postMessage(request);
   });
 }

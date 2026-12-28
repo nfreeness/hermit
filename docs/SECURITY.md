@@ -69,7 +69,7 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 ## 8. 客户端
 
 - 页面响应带 CSP：`script-src 'self'` 加 shell 内联主题脚本的 sha256，`object-src 'none'`、`frame-ancestors 'none'`；样式允许内联（主题变量与组件尺寸是 style 属性）。浏览器页面与桌面窗口共用同一套哈希/策略计算（`@hermit/web-shell`）；桌面窗口加载本地 UI 时同样带 CSP、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `X-Frame-Options: DENY`。
-- 桌面窗口的本地 UI 只处理同源 GET/HEAD 的静态资源；路径解码一次后拒绝 `..`、`.`、反斜杠、NUL 与非法编码，解析后校验 realpath 仍在 UI 目录内（越界 symlink 拒绝），`/assets/*` 缺失不回退 index。打包版固定读 `Resources/ui`，忽略 `HERMIT_DESKTOP_UI_DIR` 与 `HERMIT_DESKTOP_URL`；preload 接口与令牌传递不变。
+- 桌面窗口的本地 UI 只处理同源 GET/HEAD 的静态资源；路径解码一次后拒绝 `..`、`.`、反斜杠、NUL 与非法编码，解析后校验 realpath 仍在 UI 目录内（越界 symlink 拒绝），`/assets/*` 缺失不回退 index。打包版固定读 `Resources/ui`，忽略 `HERMIT_DESKTOP_UI_DIR` 与 `HERMIT_DESKTOP_URL`；preload 接口与令牌传递不变。新 preload 仅在窗口由本地 UI 托管时通过启动参数注入可选 `serverOrigin`（规范化 `APP_ORIGIN`，不落盘）；Vite dev 与旧壳不注入，页面回退 `location.origin` 并继续走 Vite 代理。Web 的相对 URL、图片/导出/worker 与 WS 只经 `serverBase` 解析，不新增 server 来源白名单或 CORS 放行。
 - 桌面窗口的令牌由 preload 从主进程读取，不写 localStorage、不进窗口 URL；令牌轮换后主进程重读令牌文件，页面自动恢复。普通浏览器仍用 localStorage，配对链接 `/?token=` 是一次性交接，页面加载后立即从地址栏移除。
 - 发行包打 asar，并开启 Electron fuses：关闭 `--inspect`、`NODE_OPTIONS`、`file://` 额外权限，开启 cookie 加密、asar 完整性校验、只从 asar 加载。`RunAsNode` 必须保留：本地 server 由桌面壳以 `ELECTRON_RUN_AS_NODE=1` + `process.execPath` 启动。
 - 移动壳的桥校验 origin、token 与 trusted page；凭据存 iOS Keychain / Android Keystore。Android 导出的启动 Activity 不接受外部传入的 URL，只认本应用连接页的布尔重载信号，避免 `javascript:` 等地址进入可信页面。启动时先归一旧 profile 并把令牌键搬到规范 origin；无法归一的 profile 保留原样，由冷启动转回连接页。

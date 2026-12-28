@@ -29,6 +29,7 @@ import { Input } from '../ui/Input';
 import { PuzzleIcon, SearchIcon, XIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
 import { i18n } from '../../i18n/core';
+import { serverAssetUrl } from '../../serverBase';
 
 export { ExtPageScaffold } from './ext-page';
 
@@ -73,8 +74,9 @@ export function PluginIcon({
     setDarkFailed(false);
   }, [iconUrl, iconUrlDark]);
 
-  const lightSrc = !lightFailed ? (iconUrl ?? iconUrlDark ?? null) : null;
-  const darkSrc = !darkFailed ? (iconUrlDark ?? null) : null;
+  const lightRaw = iconUrl ?? iconUrlDark ?? null;
+  const lightSrc = !lightFailed && lightRaw ? serverAssetUrl(lightRaw) : null;
+  const darkSrc = !darkFailed && iconUrlDark ? serverAssetUrl(iconUrlDark) : null;
   const classes = [
     'ext-plugin-glyph',
     lightSrc || darkSrc ? 'has-icon' : '',

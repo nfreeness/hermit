@@ -29,6 +29,7 @@ import {
   type WsClientDescriptor,
 } from '@hermit/protocol';
 import { clientDescriptor, clientId, getToken } from '../api';
+import { serverUrl } from '../serverBase';
 
 export const CLIENT_LOG_MAX_BUFFER_ENTRIES = 100;
 export const CLIENT_LOG_MAX_BUFFER_BYTES = 50 * 1024;
@@ -330,7 +331,7 @@ export class ClientLogger {
       for (let index = 0; index < pending.length; index += MAX_BATCH) {
         const events = pending.slice(index, index + MAX_BATCH).map((entry) => entry.event);
         try {
-          void this.fetchImpl('/api/diagnostics/client-log', {
+          void this.fetchImpl(serverUrl('/api/diagnostics/client-log'), {
             method: 'POST',
             headers: this.headers(token, client),
             body: JSON.stringify({ client, events }),
@@ -357,7 +358,7 @@ export class ClientLogger {
     this.flushing = true;
     try {
       const client = this.descriptor();
-      const response = await this.fetchImpl('/api/diagnostics/client-log', {
+      const response = await this.fetchImpl(serverUrl('/api/diagnostics/client-log'), {
         method: 'POST',
         headers: this.headers(token, client),
         body: JSON.stringify({ client, events: batch.map((entry) => entry.event) }),

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api, getToken, setToken } from './api';
 import { Brand } from './components/Brand';
 import { isMobileApp, openMobileConnect, saveTokenToNative } from './mobile';
+import { serverOrigin } from './serverBase';
 import { parsePairSearch, shouldAutoSubmit } from './pair-link';
 import { t } from '@lingui/core/macro';
 
@@ -76,7 +77,7 @@ export function PairPage() {
       const stored = setToken(result.token);
       // `setToken` mirrors to native when it succeeds; a browser storage
       // refusal must not also lose the token for the app.
-      if (!stored) saveTokenToNative(location.origin, result.token);
+      if (!stored) saveTokenToNative(serverOrigin(), result.token);
       if (!stored) setUnsavedToken(result.token);
       setLabel(result.device.label);
       setPhase('done');

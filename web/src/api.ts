@@ -62,12 +62,14 @@ import type {
   TurnFileDiff,
   ServerLogLevel,
   ServerLogsResponse,
+  ServerCapability,
   ServerLogSource,
   WsClientDescriptor,
 } from '@hermit/protocol';
 import { clearTokenFromNative, getMobileBridge, saveTokenToNative } from './mobile';
 import { t } from '@lingui/core/macro';
 import { errorText } from './i18n/server-errors';
+import { serverAssetUrl, serverOrigin, serverUrl } from './serverBase';
 
 const TOKEN_KEY = 'hermit.token';
 const CLIENT_KEY = 'hermit.client-id';
@@ -194,10 +196,12 @@ export function setToken(token: string): boolean {
   }
   if (previous !== token) {
     // In a native shell the server profile owns the canonical copy; keep it in
-    // step with pairing, pasted-token and revocation paths.
-    if (typeof location !== 'undefined') {
-      if (token) saveTokenToNative(location.origin, token);
-      else clearTokenFromNative(location.origin);
+    // step with pairing, pasted-token and revocation paths. Tokens are keyed
+    // by the server origin, not the page's document origin.
+    const origin = serverOrigin();
+    if (origin) {
+      if (token) saveTokenToNative(origin, token);
+      else clearTokenFromNative(origin);
     }
     notifyTokenChange();
   }
@@ -354,7 +358,7 @@ async function requestCached<T>(
   if (token) headers.set('Authorization', `Bearer ${token}`);
   if (etag) headers.set('If-None-Match', etag);
   const execute = async (requestSignal: AbortSignal | undefined): Promise<CachedResult<T>> => {
-    const response = await fetch(path, { headers, signal: requestSignal });
+    const response = await fetch(serverUrl(path), { headers, signal: requestSignal });
     const index = parseIndexHeader(response.headers.get('x-hermit-index'));
     const revision = parseRevisionHeader(response.headers.get('x-hermit-sessions-revision'));
     if (response.status === 304) return { data: null, etag, index, revision };
@@ -384,7 +388,7 @@ async function requestWithIndexInit<T>(
   if (token) headers.set('Authorization', `Bearer ${token}`);
   if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   headers.set('X-Hermit-Client', clientId);
-  const response = await fetch(path, { ...init, headers });
+  const response = await fetch(serverUrl(path), { ...init, headers });
   if (!response.ok) await parseError(response);
   return {
     data: (await response.json()) as T,
@@ -409,7 +413,7 @@ async function request<T>(path: string, init?: RequestInit, timeoutMs?: number):
     }
     headers.set('X-Hermit-Client', clientId);
 
-    const response = await fetch(path, { ...init, headers, signal });
+    const response = await fetch(serverUrl(path), { ...init, headers, signal });
     if (!response.ok) await parseError(response);
     if (response.status === 204) return undefined as T;
     return (await response.json()) as T;
@@ -437,6 +441,8 @@ interface MetaInfo {
   version: number | string;
   port: number;
   agentSdkVersion?: string;
+  /** Optional capability list; older servers omit it (baseline []). */
+  capabilities?: ServerCapability[];
 }
 
 /** Mirrors `server/src/http/remote.ts`; the server probes, the UI only shows. */
@@ -598,7 +604,7 @@ export const api = {
     if (query.codeFontSize !== undefined) params.set('codeFontSize', String(query.codeFontSize));
     return request<ExportPrepareResponse>(
       `/api/sessions/${encodeURIComponent(id)}/export/prepare?${params.toString()}`,
-    );
+    ).then((prepared) => ({ ...prepared, streamUrl: serverAssetUrl(prepared.streamUrl) }));
   },
   /**
    * A window of the transcript: the tail when `before` is null, otherwise the
@@ -963,7 +969,7 @@ export const api = {
     if (token) headers.set('Authorization', `Bearer ${token}`);
     headers.set('Content-Type', file.type || 'application/octet-stream');
     const query = name ? `?name=${encodeURIComponent(name)}` : '';
-    const response = await fetch(`/api/attachments${query}`, {
+    const response = await fetch(serverUrl(`/api/attachments${query}`), {
       method: 'POST',
       headers,
       body: file,
@@ -1188,7 +1194,10 @@ export async function exportDiagnostics(params: DiagnosticsExportParams = {}): P
   if (token) headers.set('Authorization', `Bearer ${token}`);
   headers.set('X-Hermit-Client', clientId);
   const suffix = query.toString() ? `?${query.toString()}` : '';
-  const response = await fetch(`/api/diagnostics/export${suffix}`, { headers, signal: params.signal });
+  const response = await fetch(serverUrl(`/api/diagnostics/export${suffix}`), {
+    headers,
+    signal: params.signal,
+  });
   if (!response.ok) await parseError(response);
   return {
     blob: await response.blob(),
@@ -1197,7 +1206,7 @@ export async function exportDiagnostics(params: DiagnosticsExportParams = {}): P
 }
 
 export function imageUrl(image: ImageRef): string {
-  return image.url;
+  return serverAssetUrl(image.url);
 }
 
 /**

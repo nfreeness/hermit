@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { api, setToken, type DeviceInfo } from '../../api';
 import { clearTokenFromNative, isMobileApp, openMobileConnect } from '../../mobile';
+import { serverOrigin } from '../../serverBase';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { CopyAction, selectContents } from './CopyAction';
 import { Tip } from '../ui/Tooltip';
@@ -46,7 +47,7 @@ export function PhonePanel({ self, origin }: Props) {
       // works; the explicit call also covers a stale native copy with no
       // localStorage token (site data cleared, or an earlier 4002 path).
       setToken('');
-      await clearTokenFromNative(location.origin);
+      await clearTokenFromNative(serverOrigin());
       // The app re-pairs natively; a browser uses the scan-instructions page.
       if (isMobileApp()) openMobileConnect();
       else location.replace('/pair');

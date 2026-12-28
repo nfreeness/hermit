@@ -13,6 +13,7 @@ import {
   WS_CONNECT_TIMEOUT_MS,
   reconnectDelay,
 } from '../../web/src/connectionController.ts';
+import { resetServerBaseForTests, setServerBaseForTests } from '../../web/src/serverBase.ts';
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -148,7 +149,6 @@ function createHarness(options: HarnessOptions = {}) {
     setTimer: clock.setTimer,
     clearTimer: clock.clearTimer,
     defer: (callback) => deferred.push(callback),
-    location: { protocol: 'http:', host: 'localhost' },
     capabilities: 'frame_chunks',
   };
   const controller = new ConnectionController(deps);
@@ -657,4 +657,27 @@ test('dispose clears the recovery grace timer', async () => {
   assert.equal(harness.clock.pendingTimerCount, 0);
   harness.clock.advance(RECOVERY_GRACE_MS * 2);
   assert.equal(harness.controller.currentStatus, 'recovering');
+});
+
+test('the connection socket URL resolves through the configured server base', async () => {
+  setServerBaseForTests('https://server.example:8443/');
+  try {
+    const secure = createHarness();
+    secure.controller.start();
+    await flush();
+    assert.equal(secure.sockets[0]?.url, 'wss://server.example:8443/ws?ticket=ticket-1&capabilities=frame_chunks');
+    secure.controller.dispose();
+  } finally {
+    resetServerBaseForTests();
+  }
+  setServerBaseForTests('http://127.0.0.1:8787');
+  try {
+    const local = createHarness();
+    local.controller.start();
+    await flush();
+    assert.equal(local.sockets[0]?.url, 'ws://127.0.0.1:8787/ws?ticket=ticket-1&capabilities=frame_chunks');
+    local.controller.dispose();
+  } finally {
+    resetServerBaseForTests();
+  }
 });

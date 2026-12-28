@@ -3744,7 +3744,7 @@ msgstr "图片无法显示"
 msgid "图片无法解码，请另存为"
 msgstr "图片无法解码，请另存为"
 
-#: src/components/preview/ImageLightbox.tsx
+#: src/utils/image-fetch.ts
 msgid "图片读取失败，请另存为"
 msgstr "图片读取失败，请另存为"
 
@@ -4922,6 +4922,10 @@ msgstr "当前平台没有系统通知，只能测试提示音。"
 #: src/components/settings/NotificationsSection.tsx
 msgid "当前平台没有系统通知。"
 msgstr "当前平台没有系统通知。"
+
+#: src/serverCapabilities.ts
+msgid "当前服务端版本过旧，请更新 Hermit 服务端"
+msgstr "当前服务端版本过旧，请更新 Hermit 服务端"
 
 #: src/i18n/desktop-update.ts
 msgid "当前构建不参与自动更新。"

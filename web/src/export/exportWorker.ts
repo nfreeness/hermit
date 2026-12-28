@@ -1,20 +1,9 @@
 /// <reference lib="webworker" />
 import type { SessionDetail } from '@hermit/protocol';
-import {
-  collectImageUrls,
-  renderExportHtmlChunks,
-  renderExportMarkdownChunks,
-  type ExportFormat,
-  type ExportRenderOptions,
-} from '@hermit/export';
+import { collectImageUrls, renderExportHtmlChunks, renderExportMarkdownChunks } from '@hermit/export';
+import { exportImageFetchUrl, type ExportWorkerRequest } from './export-image-urls';
 
-interface ExportRequest {
-  id: number;
-  detail: SessionDetail;
-  format: ExportFormat;
-  options: ExportRenderOptions;
-  token?: string;
-}
+type ExportRequest = ExportWorkerRequest;
 
 type ExportWorkerMessage = ExportRequest | { type: 'ack'; id: number } | { type: 'cancel'; id: number };
 
@@ -34,14 +23,19 @@ async function toDataUrl(blob: Blob): Promise<string> {
   return `data:${type};base64,${btoa(binary)}`;
 }
 
-async function inlineImages(detail: SessionDetail, token?: string): Promise<Map<string, string>> {
+async function inlineImages(
+  detail: SessionDetail,
+  imageUrls: Record<string, string> | undefined,
+  token?: string,
+): Promise<Map<string, string>> {
   const images = new Map<string, string>();
   const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
   await Promise.all(
     collectImageUrls(detail).map(async (url) => {
       if (!url) return;
       try {
-        const response = await fetch(url, headers ? { headers } : undefined);
+        const resolved = exportImageFetchUrl(url, imageUrls);
+        const response = await fetch(resolved, headers ? { headers } : undefined);
         if (!response.ok) return;
         images.set(url, await toDataUrl(await response.blob()));
       } catch {
@@ -75,10 +69,12 @@ function throwIfCanceled(id: number): void {
 }
 
 async function runExport(request: ExportRequest): Promise<void> {
-  const { id, detail, format, options, token } = request;
+  const { id, detail, format, options, token, imageUrls } = request;
   try {
     const withImages =
-      format === 'html' && !options.images ? { ...options, images: await inlineImages(detail, token) } : options;
+      format === 'html' && !options.images
+        ? { ...options, images: await inlineImages(detail, imageUrls, token) }
+        : options;
     throwIfCanceled(id);
     const chunks =
       format === 'markdown'

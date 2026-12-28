@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { FileContent, FileListing } from '@hermit/protocol';
 import { api } from '../../api';
+import { serverAssetUrl } from '../../serverBase';
 import { languageFromPath } from '../../utils/highlight';
 import type { CodeLine } from '../../utils/tool-code';
 import { CodeBlock } from '../ui/CodeBlock';
@@ -139,7 +140,7 @@ export function FilesTab({
             </div>
           ) : file.kind === 'image' ? (
             file.url ? (
-              <img className="file-image" src={file.url} alt={file.name} />
+              <img className="file-image" src={serverAssetUrl(file.url)} alt={file.name} />
             ) : (
               <div className="rsb-placeholder">
                 <FileIcon size={22} />

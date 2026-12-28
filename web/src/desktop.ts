@@ -147,6 +147,11 @@ interface HermitDesktopBridge {
   platform: string;
   /** Optional: the app version, used only to describe the socket in server logs. */
   appVersion?: string;
+  /**
+   * Optional: origin serving this window's API/WS when it is not the document
+   * origin. Local-UI shells pass APP_ORIGIN; Vite dev and older shells omit it.
+   */
+  serverOrigin?: string;
   /** False for secondary windows: automatic dialogs stay in the main one. */
   isPrimaryWindow: boolean;
   notify(payload: DesktopNotification): Promise<DesktopNotifyResult>;

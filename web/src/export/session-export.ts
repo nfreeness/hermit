@@ -1,9 +1,11 @@
 import type { SessionDetail } from '@hermit/protocol';
-import { sessionExportFilename, type ExportFormat, type ExportRenderOptions } from '@hermit/export';
+import { sessionExportFilename } from '@hermit/export/meta';
+import type { ExportFormat, ExportRenderOptions } from '@hermit/export';
 import { t } from '@lingui/core/macro';
 import { getLocale } from '../i18n/core';
 import { getDevicePrefsSnapshot } from '../prefs/store';
 import { api, getToken } from '../api';
+import { serverAssetUrl, serverOrigin } from '../serverBase';
 import {
   ExportMemoryLimitError,
   MemoryExportSink,
@@ -24,7 +26,7 @@ export function currentExportOptions(): ExportRenderOptions {
   const themeFamily = root?.dataset.themeFamily === 'clay' ? 'clay' : (appearance?.themeFamily ?? 'graphite');
   return {
     locale: getLocale(),
-    origin: typeof window !== 'undefined' ? window.location.origin : '',
+    origin: serverOrigin(),
     themeFamily,
     theme,
     uiFontSize: appearance?.uiFontSize ?? 14,
@@ -98,7 +100,7 @@ export async function downloadExportStream(
   const memorySink = diskSink ? null : new MemoryExportSink();
   const sink: ExportSink = diskSink ?? memorySink!;
   try {
-    await fetchExportStream(streamUrl, getToken(), sink, { signal });
+    await fetchExportStream(serverAssetUrl(streamUrl), getToken(), sink, { signal });
     await sink.close();
     if (memorySink) {
       downloadBlob(filename, memorySink.toBlob(filename.endsWith('.md') ? mimeFor('markdown') : mimeFor('html')));

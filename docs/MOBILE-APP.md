@@ -1,6 +1,6 @@
 # 手机 App
 
-手机 App 是 server 提供的那份 web 的原生薄壳，不打包第二套 UI。壳只补浏览器做不了的部分：扫码配对、按 origin 的令牌存储、返回、回前台探活、文件选择、外链和系统栏安全区。远程 UI 仍随 server 更新。
+手机 App 是 server 提供的那份 web 的原生薄壳，不打包第二套 UI。壳只补浏览器做不了的部分：扫码配对、按 origin 的令牌存储、返回、回前台探活、文件选择、外链和系统栏安全区。远程 UI 仍随 server 更新。本片手机仍从 server 加载 UI，不改 `HermitMobileBridge` 契约或两端原生壳；`web/src/serverBase.ts` 只读取可选的 `hermitMobile.serverOrigin`（存在且合法才用），当前壳没有该字段，回退 `location.origin`。
 
 Android 与 iOS 都已有可用构建，两端共用 `web/src/mobile.ts` 的桥契约。
 
@@ -114,7 +114,7 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 2. 扫码读取 `${origin}/pair?code=NNNNNN`；公网入口开启时链接还带 `k=<secret>`。两端 `parsePairTarget` 都要求严格的 6 位 ASCII 数字和 base64url secret。相册选择是扫码的兜底（Android ZXing 解码图片，iOS CoreImage `CIDetector`），识别失败留在扫码页提示。
 3. 原生直接 `POST /api/pair` 换令牌，不再加载 web 的 `/pair` 页面：正式版 Release 只接受 HTTPS 且只连 443 入口；dev 版（含 Release）接受 HTTPS 和局域网 HTTP，不限端口；Debug 构建始终允许 HTTP。新 MagicDNS 首次 403 会重试一次。超时、网络错误和 5xx 显示「重试」；`pair_code_invalid`、`pair_secret_required`、`device_limit` 提示重新扫码；其余错误码由客户端按稳定 code 本地化，不显示服务端原文。
 4. 配对成功：原生把令牌写 Keystore / Keychain，profile 标为 paired 并设为 active，然后加载 `${origin}/`。原生存储失败时，令牌暂存在进程内存里，WebView 首次 `loadToken` 会拿到它，下一次 `saveToken` 再重试写入；新壳不再把令牌放进 URL。`?token=` 仍供浏览器和旧壳使用，且优先级最高。冷启动不再经过 `/pair`。即使配对进行中用户取消，返回的成功结果也会先写入原生存储（服务端已创建设备并作废配对码），只跳过导航。
-5. 冷启动：document-start 注入桥（WebView 不支持时退回 page-start）→ `main.tsx` 在原生壳中先等桥最多 2 秒 → 本次加载没有 `?token=` 时 `loadToken(location.origin)` → `setToken` 覆盖 localStorage → 正常渲染 App。URL 上的 `?token=` 在任何 await 之前被摘掉，并优先于原生副本：旧壳在 Keystore 失败时只有 URL 里带着新令牌。原生存储是权威，重配同一台服务器后旧令牌不会继续生效。不使用 `?token=` 时不清除原生令牌。
+5. 冷启动：document-start 注入桥（WebView 不支持时退回 page-start）→ `main.tsx` 在原生壳中先等桥最多 2 秒 → 本次加载没有 `?token=` 时 `loadToken(serverOrigin())`（无覆盖字段时即 `location.origin`）→ `setToken` 覆盖 localStorage → 正常渲染 App。URL 上的 `?token=` 在任何 await 之前被摘掉，并优先于原生副本：旧壳在 Keystore 失败时只有 URL 里带着新令牌。原生存储是权威，重配同一台服务器后旧令牌不会继续生效。不使用 `?token=` 时不清除原生令牌。
 6. Web 的 `/pair` 只服务浏览器：打开带 code 的链接时自动提交并写 localStorage；裸 `/pair` 提供 6 位码输入框；带裸 code 且浏览器已有令牌时先确认再替换。4002（设备撤销）时主 socket 在 App 里打开原生连接页、浏览器回到 `/pair`；终端 socket 两条路径都回 `/pair`；`setToken('')` 会同步清掉原生令牌。
 7. 退出这台设备后手机没有令牌，下一次冷启动回到原生连接页，必须重新扫码。当前 UI 只保留一台服务器，换服务器即替换，成功配对后旧 profile 和令牌会被删除。
 

@@ -30,12 +30,18 @@ import {
 import { installVisualViewportMetrics } from './utils/viewport';
 import './focus-modality';
 import { installPerfObserver } from './perf/observe';
-import { installClientLog } from './diagnostics/clientLog';
+import { installClientLog, logClientEvent } from './diagnostics/clientLog';
+import { installServerCapabilities } from './serverCapabilities';
+import { serverOrigin, setServerBaseInvalidReporter } from './serverBase';
 import './styles/index.css';
 
 // Keep the shell sized to the visible area while a phone keyboard is open.
 installVisualViewportMetrics();
 installClientLog();
+setServerBaseInvalidReporter((source) => {
+  logClientEvent('warn', 'server_base_invalid', { source, reason: 'invalid_origin' });
+});
+installServerCapabilities();
 installDesktopResumeBridge();
 
 if (__HERMIT_PERF_OBSERVE__) installPerfObserver();
@@ -78,7 +84,7 @@ async function start() {
     // The bridge may be injected a moment after the document starts; wait for
     // it once, then reuse it for the token call instead of waiting twice.
     const bridge = await waitForMobileBridge();
-    nativeToken = bridge ? await loadNativeToken(location.origin, bridge) : null;
+    nativeToken = bridge ? await loadNativeToken(serverOrigin(), bridge) : null;
   }
   const token = chooseToken(urlToken, nativeToken);
   if (token) setToken(token);

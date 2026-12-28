@@ -3,6 +3,7 @@ import type { TermClientMsg, TermServerMsg } from '@hermit/protocol';
 import { clientDescriptor, createWsTicket, getToken, setToken, UnauthorizedError } from '../../api';
 import { clientErrorData, logClientEvent, setClientConnectionId } from '../../diagnostics/clientLog';
 import { getViewId } from '../../state/viewId';
+import { serverWsUrl } from '../../serverBase';
 import { CLOSE_DEVICE_REVOKED, CLOSE_TOKEN_ROTATED, reportPageVisibility, tokenAccepted } from '../../ws';
 
 const PING_MS = 25_000;
@@ -127,9 +128,8 @@ async function connect(): Promise<void> {
     return;
   }
   if (socket || halted) return;
-  const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
   const query = new URLSearchParams({ view: getViewId(), ticket });
-  const url = `${protocol}://${location.host}/ws/term?${query.toString()}`;
+  const url = serverWsUrl(`/ws/term?${query.toString()}`);
   let ws: WebSocket;
   try {
     ws = new WebSocket(url);

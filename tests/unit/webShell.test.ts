@@ -68,6 +68,11 @@ test('source web/index.html hashes its single inline bootstrap script', () => {
   const scriptSrc = /script-src ([^;]+)/.exec(plain.csp)?.[1] ?? '';
   assert.equal(scriptSrc.split(' ').length, 2);
   assert.doesNotMatch(scriptSrc, /unsafe-inline/);
+  const distIndex = path.join(repoRoot, 'web', 'dist', 'index.html');
+  if (fs.existsSync(distIndex)) {
+    const built = fs.readFileSync(distIndex, 'utf8');
+    assert.deepEqual(inlineScriptHashes(built), hashes, 'built index keeps the source inline script hash');
+  }
 });
 
 test('dev delivery injects the flag script and hashes it too', () => {
@@ -248,4 +253,31 @@ test('isPathInside rejects prefix lookalikes and parents', () => {
   assert.equal(isPathInside('/tmp/ui', '/tmp/ui-evil/secret.txt'), false);
   assert.equal(isPathInside('/tmp/ui', '/tmp/ui/../ui-evil/secret.txt'), false);
   assert.equal(isPathInside('/tmp/ui', '/tmp/other'), false);
+});
+
+test('a legacy UI bundle is delivered unchanged by the new server contract', () => {
+  // Stand-in for an older web/dist: different inline script, old asset names.
+  const legacyHtml = [
+    '<!doctype html><html><head>',
+    '<script>window.__LEGACY_THEME__="dark"</script>',
+    '</head><body><div id="root"></div>',
+    '<script type="module" src="/assets/legacy-index-0000.js"></script>',
+    '</body></html>',
+  ].join('');
+  const hashes = inlineScriptHashes(legacyHtml);
+  const delivery = shellDelivery(legacyHtml, { dev: false });
+  assert.equal(delivery.html, legacyHtml);
+  assert.equal(delivery.csp, contentSecurityPolicy(hashes));
+  assert.notEqual(delivery.csp, shellDelivery(sourceIndex, { dev: false }).csp);
+
+  // Routes and API paths an old client uses are still classified the same.
+  assert.deepEqual(planAppRequest('GET', '/'), { action: 'index' });
+  assert.deepEqual(planAppRequest('GET', '/pair'), { action: 'index' });
+  assert.deepEqual(planAppRequest('GET', '/session/legacy'), { action: 'index' });
+  for (const pathname of ['/api/meta', '/api/sessions', '/api/diagnostics/client-log', '/ws', '/ws/term']) {
+    assert.deepEqual(planAppRequest('GET', pathname), { action: 'proxy' }, pathname);
+  }
+  const asset = planAppRequest('GET', '/assets/legacy-index-0000.js');
+  assert.equal(asset.action, 'file');
+  assert.equal(contentTypeFor('assets/legacy-index-0000.js'), 'text/javascript; charset=utf-8');
 });

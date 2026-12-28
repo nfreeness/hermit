@@ -26,7 +26,14 @@ import type {
   SidebarCommand,
   TaskInventory,
 } from '@hermit/protocol';
-import { AGENT_BACKENDS, isEffortLevel, isKnownEffortLevel, LOG_SCOPES, SERVER_LOG_SOURCES } from '@hermit/protocol';
+import {
+  AGENT_BACKENDS,
+  isEffortLevel,
+  isKnownEffortLevel,
+  LOG_SCOPES,
+  SERVER_CAPABILITIES,
+  SERVER_LOG_SOURCES,
+} from '@hermit/protocol';
 import { MAX_SEARCH_PAGE_SIZE } from '@hermit/protocol/search';
 import { SIDEBAR_LIMITS } from '@hermit/protocol';
 import { markPendingToolsRunning } from './pending-tools.js';
@@ -1208,6 +1215,7 @@ export function apiRouter(deps: ApiDeps): Router {
         buildId: deps.runtime.buildId,
         port: deps.runtime.port,
         ...(agentSdkVersion ? { agentSdkVersion } : {}),
+        capabilities: [...SERVER_CAPABILITIES],
         serverTime: serverNow(),
         timeZone: SERVER_TIME_ZONE,
       });
