@@ -28,6 +28,7 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 - `token` 文件里的是「本机令牌」，只在运行 Hermit 的这台机器上有效；其他设备通过一次性配对码换取**自己的**令牌，存在 `<STATE_DIR>/devices.json`（0600，只存 sha256）。
 - 每把钥匙的权限一样（持有即主人），但可以单独撤销，审计和连接记录也能说出是哪台设备。撤销会立即关闭它的 WebSocket（4002）、中止它发起的运行、终止它打开的终端；撤销是 best-effort，其他设备接手同一个 run 时会一起停下。
 - 生成配对码、列出设备、轮换本机令牌要求「本机 + 本机令牌」，防止已泄漏的设备钥匙给自己铸造继任者；解除设备配对允许主人解除任意设备，已配对设备只能解除自己。
+- **停止本地服务**（`POST /api/server/stop`）只接受本机来源 + 本机 `Authorization: Bearer` header 的主人令牌，不接受 `?token=`、设备令牌、公网/非回环 `Host`、远端 `X-Forwarded-For` 或不允许的来源/`Origin`。未过 `/api` 全局门时按既有中间件返回 401/403/503，不写路由审计；过门但不是本机 owner header 时由路由返回 403 `local_owner_required` 并写审计 `server.stop_rejected`。忙碌且未带 `confirm:true` 返回 409 `server_busy` 与活跃计数；排空期间经全局门返回 503 `server_draining`。通过后才能触发优雅停止，响应带 `pid` 与 `bootId`。
 - 公网入口开启时，配对码附带 128 位一次性 secret（二维码的 `k`）；缺 secret 返回 `pair_secret_required`，secret 错误不消耗 6 位码的尝试次数。这样公网上的人无法靠猜十次把主人的码作废。
 - 设备列表分「在线 / 后台 / 最近在线」，来源按可信度分三级：Tailscale 对端名与系统 > 来源地址 > User-Agent 声称的平台与浏览器。
 
@@ -61,7 +62,7 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 
 ## 7. 审计与日志
 
-- 安全事件追加写入 `<STATE_DIR>/audit.log`（0600）：令牌轮换、设备配对/改名/撤销、配对失败、被拒绝的来源、远程连接建立与断开。
+- 安全事件追加写入 `<STATE_DIR>/audit.log`（0600）：令牌轮换、设备配对/改名/撤销、配对失败、被拒绝的来源、远程连接建立与断开、显式停止服务（`server.stop_requested` / `server.stop_rejected`，记 actor、活跃计数、来源地址与原因，不含 token 或正文）。
 - 写满 2MB 后转存为 `audit.log.1`，只保留一代。
 - 未鉴权的配对失败按来源每分钟最多记一条，避免刷爆日志。
 - 日志不打印 token。

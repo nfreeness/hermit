@@ -7,7 +7,8 @@ macOS 桌面壳、远程入口、手机 Web 适配和后台任务面板的实现
 一个 `STATE_DIR` 只属于一个 server；启动顺序、单实例拒绝与崩溃清扫见 [ARCHITECTURE.md](ARCHITECTURE.md#2-进程模型)。
 
 - **进程登记**：server 启动的每个 Claude run 和终端都写入 `~/.hermit-ai/processes.json`（pid、pgid、启动时间、命令行）。进程组回收前会用启动时间核对身份，避免 pid 复用后误杀无关进程；关机时还会对启动瞬间的进程树快照做一次兜底。
-- **排空**：收到 SIGTERM/SIGINT 后立即停止接受新工作（`/api` 除 `/health` 外返回 503，WebSocket upgrade 返回 503），给 run 最多 5s 收尾、终端关闭，再回收进程组；6.5s 是最后期限，保证不会带着子进程退出。`/api/health` 在排空期间仍可读，并带 `X-Hermit-Shutting-Down: 1`，桌面壳据此等待而不是当成陌生进程。
+- **排空**：收到 SIGTERM/SIGINT（或 `POST /api/server/stop` 经本机 owner header 触发）后立即停止接受新工作（`/api` 除 `/health` 外返回 503，WebSocket upgrade 返回 503），给 run 最多 5s 收尾、终端关闭，再回收进程组；6.5s 是最后期限，保证不会带着子进程退出。`/api/health` 在排空期间仍可读，并带 `X-Hermit-Shutting-Down: 1`，桌面壳据此等待而不是当成陌生进程。
+- **桌面壳附着与停止**：`LocalServer` 启动时先核对 `instance.lock`/`server.json` 的进程身份并探测端口：健康的 Hermit 直接附着（不复制 runtime），陈旧文件清理，foreign/unauthorized 不碰，启动宽限内只等待、超宽限才按身份核对 SIGTERM→复核→SIGKILL；附着后每 10s 核对身份并先读 `server.stop.json`，见匹配标记进入 `stopped` 而不重启，身份不匹配/不可核对时保守告警不杀。显式 `stop({confirm})` 优先调用 `server_stop` API（409 busy 交回调用方确认、503 draining 等待 pid 退出），无该能力的旧 server 走信号回退前写 `server.stop.json`（`reason:'SIGTERM'`），失败清理；`detach()` 只解除壳侧监听/等待，不杀 server、不写标记，供退出/更新流程使用。
 - **防休眠**：桌面壳以 `HERMIT_KEEP_AWAKE=1` 启动 server，macOS 下用 `caffeinate -i -s -w <pid>` 阻止空闲/系统睡眠，随 server 退出自动释放。
 
 ## 远程入口
