@@ -489,6 +489,29 @@ export function tailReplacementInvalidatesHistory(current: SessionDetail | null,
   return !incoming.turns.some((turn) => turn.id === baseLastTurn);
 }
 
+/**
+ * Classify a same-branch tail update whose `before` anchor no longer connects
+ * to the loaded window. Such a window can be repaired by fetching the rows
+ * after the local cursor (a delta bridge) and re-merging; it must not be
+ * reported as a manual gap or immediately replace loaded history. Proven
+ * resets, truncations and branch switches return null and replace normally.
+ */
+export function tailGapReason(
+  current: SessionDetail | null,
+  incoming: SessionDetail,
+  merge: TailWindowMerge,
+): string | null {
+  if (!current || current.summary.id !== incoming.summary.id) return null;
+  if (merge.kind !== 'replaced') return null;
+  if (incoming.reset === true || incoming.historyTruncated === true) return null;
+  if (tailReplacementInvalidatesHistory(current, incoming)) return null;
+  return incoming.metadataPartial === true
+    ? 'metadata-partial'
+    : incoming.turns === undefined
+      ? 'turns-missing'
+      : 'anchor-missing';
+}
+
 /** Convenience wrapper for callers that only need the merged detail. */
 export function mergeTailWindow(current: SessionDetail | null, incoming: SessionDetail): SessionDetail {
   return mergeTailWindowResult(current, incoming).detail;

@@ -61,7 +61,7 @@ import type { ShortcutModifierKey } from '../shortcuts/hints';
 import { ScrollingText } from './sidebar/ScrollingText';
 import { SessionHoverCard } from './sidebar/SessionHoverCard';
 import { ProjectHoverCard } from './sidebar/ProjectHoverCard';
-import { sessionCardStatus } from './sidebar/sessionCard';
+import { sessionCardStatus, sessionRowActivity } from './sidebar/sessionCard';
 import { HoverCard } from './ui/HoverCard';
 import { HoverCardGroupProvider, useHoverCardGroupHost } from './ui/HoverCardGroup';
 import { useServerHome } from '../state/serverHome';
@@ -88,7 +88,6 @@ import { MobileRootHeader } from './mobile/MobileShell';
 import { useOverlayBack } from '../utils/overlayBack';
 import { writeSessionDrag } from '../utils/sessionDrag';
 import { formatSessionListTime } from '../utils/time';
-import { activityLabel as sessionActivityText } from '../utils/tools';
 import {
   useSessionEntity,
   useSessionRunActivity,
@@ -1941,16 +1940,17 @@ export function Sidebar({
     // A transcript preview can contain line breaks from multi-block replies;
     // the phone row is one line, so collapse them rather than clip mid-gap.
     const preview = (session.preview ?? '').replace(/\s+/g, ' ').trim();
-    // A Hermit run's live step wins over the transcript preview (which the
-    // server deliberately does not refresh on every token). Paused runs carry
-    // their own label even though they have no spinner.
-    const runActivity = rowActivity ?? undefined;
-    const externalLive =
-      !runActivity &&
-      !session.turnEnded &&
-      (session.running === true || (session.held === true && session.heldBy === 'hermit'));
-    const externalActivity = externalLive && session.activity ? sessionActivityText(session.activity) : null;
-    const subText = runActivity ?? externalActivity ?? preview;
+    // The server's activity summary is the one list step every window shares;
+    // a local run derivation only covers the local send and older servers.
+    const activityLive =
+      !session.turnEnded && (session.running === true || (session.held === true && session.heldBy === 'hermit'));
+    const rowText = sessionRowActivity({
+      activity: session.activity,
+      live: activityLive,
+      localActivity: rowActivity,
+      sending: rowSignal?.sending === true,
+    });
+    const subText = rowText ?? preview;
     const engineMark = showRuntimeIcons ? <SessionEngineMark backend={session.backend} running={running} /> : null;
     const draftMark = hasDraft ? (
       <PencilLineIcon size={12} className="session-draft-icon" role="img" aria-label={t`有未发送草稿`} />

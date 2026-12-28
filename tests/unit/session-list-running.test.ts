@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { SessionActivity, SessionControl, SessionSummary } from '@hermit/protocol';
 
-import { sessionCardBody, sessionCardStatus } from '../../web/src/components/sidebar/sessionCard.ts';
+import {
+  sessionCardBody,
+  sessionCardStatus,
+  sessionRowActivity,
+} from '../../web/src/components/sidebar/sessionCard.ts';
 import { runRunningInList, sessionRunningInList } from '../../web/src/state/runs.ts';
 
 test('a turn in flight or live background tasks keep the list row running', () => {
@@ -155,4 +159,44 @@ test('the hover card body prefers live activity and falls back to the transcript
   assert.deepEqual(sessionCardBody({ preview: '最后\n回复' }), { text: '最后 回复', live: false });
   assert.equal(sessionCardBody({ preview: '   ', activity: { kind: 'reply', text: '  ' } }), null);
   assert.equal(sessionCardBody({}), null);
+});
+
+test('the session list prefers the server activity summary over a stale local step', () => {
+  // A hidden or phone window receives no run items; its local run keeps the
+  // old "handed over" stage, while the server already reports the real step.
+  const server: SessionActivity = { kind: 'tool', name: 'Read', input: { file_path: '/tmp/a/Sidebar.tsx' } };
+  assert.equal(
+    sessionRowActivity({
+      activity: server,
+      live: true,
+      localActivity: '已交给运行时，等待输出',
+      sending: false,
+    }),
+    '读取 Sidebar.tsx',
+  );
+  // The local send state is the only local label that outranks the server.
+  assert.equal(
+    sessionRowActivity({
+      activity: { kind: 'reply', text: '旧回复' },
+      live: true,
+      localActivity: '发送中',
+      sending: true,
+    }),
+    '发送中',
+  );
+  // Without a server activity (older server or before the first frame) the
+  // local derivation still drives the row.
+  assert.equal(sessionRowActivity({ live: true, localActivity: '思考：先看调用方' }), '思考：先看调用方');
+  // A server activity with no row label falls through to the preview, not a
+  // stale local label.
+  assert.equal(
+    sessionRowActivity({
+      activity: { kind: 'tool', name: 'TodoWrite', input: {} },
+      live: true,
+      localActivity: '已交给运行时，等待输出',
+    }),
+    null,
+  );
+  // A closed session ignores a lingering server activity.
+  assert.equal(sessionRowActivity({ activity: server, live: false, localActivity: null }), null);
 });

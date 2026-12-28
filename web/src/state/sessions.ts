@@ -64,6 +64,7 @@ import {
   sameLoadedWindow,
   selectTailMergeBase,
   slideOlderWindow,
+  tailGapReason,
   tailReplacementInvalidatesHistory,
   trimOldestWindow,
   trimTailWindow,
@@ -366,13 +367,6 @@ interface SessionsData {
   windowEpoch: number;
   unauthorized: boolean;
   missingSessionId: string | null;
-  /**
-   * The active window could not merge an incoming same-branch tail update
-   * without dropping loaded history. The old window stays on screen; the
-   * reader can retry an incremental refresh instead of losing their place.
-   */
-  contentGap: { sessionId: string; reason: string } | null;
-  retryContentGap: () => void;
   refreshList: (options?: ListRefreshOptions) => Promise<ListResult>;
   /**
    * Apply a `sessions_changed` broadcast. Named ids are fetched incrementally
@@ -596,7 +590,6 @@ export function useSessionsData(
   const tailConnectionRef = useRef(tailConnection);
   tailConnectionRef.current = tailConnection;
   const [unreadGateVersion, setUnreadGateVersion] = useState(0);
-  const [contentGap, setContentGap] = useState<{ sessionId: string; reason: string } | null>(null);
   const [openState, setOpenState] = useState<SessionOpenState>(INITIAL_SESSION_OPEN);
   const openStateRef = useRef(openState);
   openStateRef.current = openState;
@@ -2285,7 +2278,6 @@ export function useSessionsData(
                 invalidateRestoreOnReplace(target, page);
                 resetOlder();
                 setMissingSessionId(null);
-                setContentGap((gap) => (gap?.sessionId === target ? null : gap));
                 const applied = apply(page);
                 if (goalStamp) {
                   goalDetail?.current?.commit(target, page.summary.goal ?? null, goalStamp, page.summary.backend);
@@ -2306,7 +2298,6 @@ export function useSessionsData(
               invalidateRestoreOnReplace(target, page);
               resetOlder();
               setMissingSessionId(null);
-              setContentGap((gap) => (gap?.sessionId === target ? null : gap));
               scheduleCachedTranscript(target, page, null);
               const applied = apply(page);
               if (goalStamp) {
@@ -2318,7 +2309,6 @@ export function useSessionsData(
             invalidateRestoreOnReplace(target, page);
             resetOlder();
             setMissingSessionId(null);
-            setContentGap((gap) => (gap?.sessionId === target ? null : gap));
             scheduleCachedTranscript(target, page, null);
             const applied = apply(page);
             if (goalStamp) {
@@ -2510,7 +2500,6 @@ export function useSessionsData(
             });
             const next = transcript.getMeta() ?? base;
             detailRef.current = next;
-            setContentGap((gap) => (gap?.sessionId === target ? null : gap));
             if (delta.items.some((item) => item.kind === 'compact')) {
               invalidateOutline(target);
             }
@@ -2594,13 +2583,6 @@ export function useSessionsData(
       transcript,
     ],
   );
-
-  const retryContentGap = useCallback(() => {
-    if (!contentGap) return;
-    const target = contentGap.sessionId;
-    setContentGap(null);
-    void refreshDetail(target, true);
-  }, [contentGap, refreshDetail]);
 
   const keepRunNotices = useCallback(
     (sessionId: string, runItems: Item[]) => {
@@ -3121,6 +3103,12 @@ export function useSessionsData(
   const tailRequestMetadataRef = useRef<((record: CachedTailRecord) => void) | null>(null);
   const metadataGateRef = useRef(new TailMetadataGate());
   const appliedTailKeyRef = useRef(new Map<string, string>());
+  /** Same-branch tail gaps are bridged automatically; at most one repair per active session. */
+  const tailGapRepairRef = useRef<{ id: string; token: number } | null>(null);
+  const tailGapRepairSeqRef = useRef(0);
+  const tailGapRepairSessionRef = useRef<string | null>(null);
+  const pendingTailGapRepairRef = useRef(new Map<string, string>());
+  const triggerTailGapRepairRef = useRef<((id: string, reason: string) => void) | null>(null);
 
   const clearTailWait = useCallback((id?: string) => {
     const wait = tailWaitRef.current;
@@ -3131,7 +3119,7 @@ export function useSessionsData(
   }, []);
 
   const applyTailRecordToActive = useCallback(
-    (record: CachedTailRecord) => {
+    (record: CachedTailRecord, allowReplace = false) => {
       const id = record.sessionId;
       if (id !== activeRef.current) return;
       const key = `${record.metaVersion}|${record.contentOrder.epoch}:${record.contentOrder.ms}:${record.contentOrder.seq}|${record.metadataComplete ? 'c' : 'p'}`;
@@ -3175,26 +3163,15 @@ export function useSessionsData(
       const merge = mergeTailWindowResult(base, detail);
       const historyInvalidated =
         base !== null && merge.kind === 'replaced' && tailReplacementInvalidatesHistory(base, detail);
-      // A same-branch merge that lost its anchor (or cannot prove the prefix)
-      // keeps the loaded window and leaves a retryable gap instead of dropping
-      // the reader's history. Only a proven reset, branch switch, or deleted
-      // history may replace the window here.
-      if (
-        base !== null &&
-        merge.kind === 'replaced' &&
-        detail.reset !== true &&
-        detail.historyTruncated !== true &&
-        !historyInvalidated
-      ) {
-        const gapReason =
-          detail.metadataPartial === true
-            ? 'metadata-partial'
-            : detail.turns === undefined
-              ? 'turns-missing'
-              : 'anchor-missing';
-        logClientEvent('warn', 'session_content_gap', { reason: gapReason, result: 'kept-window' });
-        setContentGap({ sessionId: id, reason: gapReason });
+      const gapReason = tailGapReason(base, detail, merge);
+      // A same-branch tail whose `before` anchor is outside the loaded window
+      // is a routine catch-up gap: keep the window visible while a delta from
+      // its last server row bridges the missing rows, then re-merge the same
+      // tail record. Only an unbridgeable gap falls back to replacement; a
+      // proven reset, branch switch, or deleted history replaces immediately.
+      if (gapReason !== null && !allowReplace) {
         setLoadingDetail(false);
+        triggerTailGapRepairRef.current?.(id, gapReason);
         return;
       }
       if (historyInvalidated) {
@@ -3214,7 +3191,6 @@ export function useSessionsData(
         supersedeDetailFlights();
       }
       if (tailRuntimeRef.current?.isConfirmed(id)) clearTailWait(id);
-      setContentGap((gap) => (gap?.sessionId === id ? null : gap));
       if (merge.kind !== 'merged' || followTail.current) clearForwardBoundary(id);
       const applied = apply(merge.detail);
       detailRef.current = applied;
@@ -3251,6 +3227,145 @@ export function useSessionsData(
       transcript,
     ],
   );
+
+  const repairTailGap = useCallback(
+    async (id: string, token: number, initialReason: string) => {
+      const runtime = tailRuntimeRef.current;
+      if (!runtime) return;
+      const pending = pendingTailGapRepairRef.current;
+      const MAX_ATTEMPTS = 3;
+      const current = () =>
+        tailGapRepairRef.current?.token === token && activeRef.current === id ? tailGapRepairRef.current : null;
+      const signature = () => {
+        const rows = transcript.getStructure()?.rows;
+        const last = rows ? lastServerDesc(rows) : undefined;
+        return `${rows?.length ?? 0}:${last?.id ?? ''}`;
+      };
+      const evaluate = () => {
+        const storedMeta = transcript.getMeta();
+        const currentStored = storedMeta?.summary.id === id ? transcript.getDetail() : null;
+        const record = tailRuntimeRef.current?.getRecord(id) ?? null;
+        if (!record) return null;
+        const base = selectTailMergeBase(id, currentStored, memoryRef.current.get(id) ?? null);
+        const detail = tailRecordToDetail(record);
+        const merge = mergeTailWindowResult(base, detail);
+        return { record, merge, gap: tailGapReason(base, detail, merge) };
+      };
+      const logOutcome = (reason: string, result: 'bridged' | 'replaced' | 'failed') => {
+        logClientEvent('warn', 'session_content_gap', { reason, result });
+      };
+      try {
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+          if (!current()) return;
+          if (isPageHidden()) {
+            pending.set(id, initialReason);
+            return;
+          }
+          const state = evaluate();
+          if (!state) {
+            pending.delete(id);
+            return;
+          }
+          if (state.gap === null) {
+            pending.delete(id);
+            logOutcome(initialReason, state.merge.kind === 'replaced' ? 'replaced' : 'bridged');
+            applyTailRecordToActive(state.record);
+            return;
+          }
+          const before = signature();
+          const refreshed = await refreshDetail(id, true);
+          if (!current()) return;
+          if (isPageHidden()) {
+            pending.set(id, state.gap);
+            return;
+          }
+          if (!tailRuntimeRef.current?.getRecord(id)) {
+            pending.delete(id);
+            return;
+          }
+          if (refreshed === null) {
+            const after = evaluate();
+            if (after && after.gap === null) {
+              pending.delete(id);
+              logOutcome(initialReason, after.merge.kind === 'replaced' ? 'replaced' : 'bridged');
+              applyTailRecordToActive(after.record);
+              return;
+            }
+            // A real request failure keeps the old window and leaves the
+            // standard degraded retry; the pending flag routes that retry
+            // back through the bridge instead of a full reload.
+            pending.set(id, state.gap);
+            logOutcome(state.gap, 'failed');
+            return;
+          }
+          if (signature() === before) break;
+        }
+        if (!current()) return;
+        if (isPageHidden()) {
+          pending.set(id, initialReason);
+          return;
+        }
+        const state = evaluate();
+        if (!state) {
+          pending.delete(id);
+          return;
+        }
+        pending.delete(id);
+        if (state.gap === null) {
+          logOutcome(initialReason, state.merge.kind === 'replaced' ? 'replaced' : 'bridged');
+          applyTailRecordToActive(state.record);
+          return;
+        }
+        // The delta could not reconnect the window (for example its cursor
+        // was superseded without progress). The incoming tail is the newest
+        // authoritative window; replace instead of stranding the reader.
+        logOutcome(state.gap, 'replaced');
+        applyTailRecordToActive(state.record, true);
+      } finally {
+        if (tailGapRepairRef.current?.token === token) tailGapRepairRef.current = null;
+      }
+    },
+    [applyTailRecordToActive, refreshDetail, transcript],
+  );
+
+  const startTailGapRepair = useCallback(
+    (id: string, reason: string) => {
+      if (id !== activeRef.current) return;
+      const pending = pendingTailGapRepairRef.current;
+      if (isPageHidden()) {
+        pending.set(id, reason);
+        return;
+      }
+      pending.delete(id);
+      if (tailGapRepairRef.current?.id === id) return;
+      const token = ++tailGapRepairSeqRef.current;
+      tailGapRepairRef.current = { id, token };
+      void repairTailGap(id, token, reason);
+    },
+    [repairTailGap],
+  );
+  triggerTailGapRepairRef.current = startTailGapRepair;
+
+  useEffect(() => {
+    const retryPending = () => {
+      if (isPageHidden()) return;
+      const id = activeRef.current;
+      if (!id) return;
+      const reason = pendingTailGapRepairRef.current.get(id);
+      if (reason === undefined) return;
+      triggerTailGapRepairRef.current?.(id, reason);
+    };
+    document.addEventListener('visibilitychange', retryPending);
+    window.addEventListener('online', retryPending);
+    window.addEventListener('focus', retryPending);
+    window.addEventListener('hermit:resume', retryPending);
+    return () => {
+      document.removeEventListener('visibilitychange', retryPending);
+      window.removeEventListener('online', retryPending);
+      window.removeEventListener('focus', retryPending);
+      window.removeEventListener('hermit:resume', retryPending);
+    };
+  }, []);
 
   const requestTailMetadata = useCallback(
     (record: CachedTailRecord) => {
@@ -3579,7 +3694,14 @@ export function useSessionsData(
 
   useEffect(() => {
     activeRef.current = activeSessionId;
-    setContentGap(null);
+    if (tailGapRepairSessionRef.current !== activeSessionId) {
+      tailGapRepairSessionRef.current = activeSessionId;
+      // Invalidate any bridge loop for the session we are leaving; switching
+      // back re-detects a gap from its current window.
+      tailGapRepairSeqRef.current += 1;
+      tailGapRepairRef.current = null;
+      pendingTailGapRepairRef.current.clear();
+    }
     // A page request for the previous session must not land in this one, and
     // its bytes must stop competing for the link.
     cancelLoadToTarget('session');
@@ -3816,6 +3938,11 @@ export function useSessionsData(
     openRetryAttemptsRef.current = 0;
     dispatchOpen({ type: 'retry', sessionId: target });
     setMissingSessionId(null);
+    const gapReason = pendingTailGapRepairRef.current.get(target);
+    if (gapReason !== undefined) {
+      triggerTailGapRepairRef.current?.(target, gapReason);
+      return;
+    }
     void reloadDetail(target, true);
   }, [clearOpenRetry, dispatchOpen, reloadDetail]);
 
@@ -4006,8 +4133,6 @@ export function useSessionsData(
     windowEpoch,
     unauthorized,
     missingSessionId,
-    contentGap,
-    retryContentGap,
     refreshList,
     sessionsChanged,
     observeServerHello,

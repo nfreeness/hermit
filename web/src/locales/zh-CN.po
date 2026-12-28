@@ -6491,10 +6491,6 @@ msgstr "有 {0} 个插件市场未能加载："
 msgid "有多个同名文件，请用完整路径"
 msgstr "有多个同名文件，请用完整路径"
 
-#: src/App.tsx
-msgid "有新内容尚未合并"
-msgstr "有新内容尚未合并"
-
 #: src/components/settings/AboutSection.tsx
 #: src/components/settings/SettingsView.tsx
 msgid "有新版本"

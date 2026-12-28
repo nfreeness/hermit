@@ -1923,8 +1923,6 @@ export default function App() {
     windowEpoch,
     unauthorized,
     missingSessionId,
-    contentGap,
-    retryContentGap,
     refreshList,
     sessionsChanged,
     observeServerHello,
@@ -12488,15 +12486,6 @@ export default function App() {
               <span>{restorePrompt.reason === 'budget' ? t`更早的消息尚未加载完` : t`更早的消息加载失败`}</span>
               <button type="button" className="btn-ghost small" onClick={retryRestore}>
                 {t`继续加载`}
-              </button>
-            </div>
-          )}
-
-          {contentGap && contentGap.sessionId === activeSessionId && (
-            <div className="transcript-status" role="status" aria-live="polite" data-content-gap={contentGap.reason}>
-              <span>{t`有新内容尚未合并`}</span>
-              <button type="button" className="btn-ghost small" onClick={retryContentGap}>
-                {t`刷新`}
               </button>
             </div>
           )}

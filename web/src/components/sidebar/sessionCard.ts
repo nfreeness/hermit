@@ -55,6 +55,28 @@ export function sessionCardStatus(input: SessionCardStatusInput): SessionCardSta
   return { tone: 'idle', label: t`空闲` };
 }
 
+/**
+ * The session list's one-line activity text. A live server activity summary is
+ * authoritative across windows: a window that is not reading the transcript
+ * (hidden page, phone list) cannot derive a current step from run items it is
+ * not receiving, so a local derivation must never shadow it. Local text is
+ * used only for the window-local send state before the server knows the run,
+ * or as the fallback when the server publishes no activity (older server).
+ * A server activity without a row label (todo updates and the like) falls
+ * through to the preview instead of reviving a stale local step.
+ */
+export function sessionRowActivity(input: {
+  activity?: SessionActivity;
+  /** Whether the session is in an open/live turn, as the row sees it. */
+  live: boolean;
+  localActivity?: string | null;
+  sending?: boolean;
+}): string | null {
+  if (input.sending && input.localActivity) return input.localActivity;
+  if (input.live && input.activity) return activityLabel(input.activity);
+  return input.localActivity ?? null;
+}
+
 export interface SessionCardBody {
   text: string;
   /** The card is showing an open turn's reply text rather than a settled preview. */

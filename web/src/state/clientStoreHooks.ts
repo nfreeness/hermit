@@ -121,9 +121,11 @@ export interface SessionRunSignal {
    * ended run may keep them when its runtime leaves background work open.
    */
   backgroundTasks: number;
+  /** A local send is in flight before the server knows the run. */
+  sending: boolean;
 }
 
-const NO_RUN_SIGNAL: SessionRunSignal = Object.freeze({ activeTurn: false, backgroundTasks: 0 });
+const NO_RUN_SIGNAL: SessionRunSignal = Object.freeze({ activeTurn: false, backgroundTasks: 0, sending: false });
 
 /**
  * Per-row run signal for the list's hover card: whether a turn is active and
@@ -136,8 +138,9 @@ export function useSessionRunSignal(sessionId: string | null): SessionRunSignal 
   if (!meta) return NO_RUN_SIGNAL;
   const backgroundTasks = meta.backgroundTasks ?? 0;
   const activeTurn = !meta.ended && !meta.paused;
-  if (!activeTurn && backgroundTasks === 0) return NO_RUN_SIGNAL;
-  return { activeTurn, backgroundTasks };
+  const sending = meta.delivery === 'sending';
+  if (!activeTurn && backgroundTasks === 0 && !sending) return NO_RUN_SIGNAL;
+  return { activeTurn, backgroundTasks, sending };
 }
 
 /** One merged view row resolved to its current Item (per-row subscription). */

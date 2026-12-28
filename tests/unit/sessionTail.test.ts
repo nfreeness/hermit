@@ -20,6 +20,7 @@ import {
   mergeTailWindow,
   mergeTailWindowResult,
   selectTailMergeBase,
+  tailGapReason,
   tailReplacementInvalidatesHistory,
 } from '../../web/src/state/transcriptPage.ts';
 
@@ -992,4 +993,48 @@ test('acceptDetail rejects with no side effects and distinguishes every reason',
   assert.equal(orderReject.accepted, false);
   assert.equal(orderReject.reason, 'order');
   assert.equal(runtime.getRecord('s1'), completeRecord);
+});
+
+test('a same-branch tail gap is classified for automatic delta repair', () => {
+  const current: SessionDetail = {
+    summary: { ...summary('s1'), lastTurnId: 'u1' },
+    items: [{ id: 'u1', kind: 'user', text: 'one', timestamp: null }],
+  };
+  const incoming: SessionDetail = {
+    summary: summary('s1'),
+    items: [{ id: 'u9', kind: 'user', text: 'nine', timestamp: null }],
+    before: 'u9',
+    turns: [{ id: 'u1' } as NonNullable<SessionDetail['turns']>[number]],
+  };
+  const merge = mergeTailWindowResult(current, incoming);
+  assert.equal(merge.kind, 'replaced');
+  assert.equal(tailGapReason(current, incoming, merge), 'anchor-missing');
+  assert.equal(tailGapReason(null, incoming, merge), null);
+  assert.equal(tailGapReason(current, { ...incoming, metadataPartial: true }, merge), 'metadata-partial');
+  assert.equal(tailGapReason(current, { ...incoming, turns: undefined }, merge), 'turns-missing');
+  // Proven resets, branch switches and history truncations replace directly.
+  assert.equal(tailGapReason(current, { ...incoming, reset: true }, merge), null);
+  assert.equal(tailGapReason(current, { ...incoming, historyTruncated: true }, merge), null);
+  assert.equal(
+    tailGapReason(
+      current,
+      { ...incoming, turns: [{ id: 'other' } as NonNullable<SessionDetail['turns']>[number]] },
+      merge,
+    ),
+    null,
+  );
+  assert.equal(tailGapReason({ ...current, historyTruncated: true }, incoming, merge), null);
+  // Once the delta bridge brings the anchor into the loaded window, the same
+  // tail merges instead of remaining a gap.
+  const bridged: SessionDetail = {
+    ...current,
+    items: [
+      ...current.items,
+      { id: 'u9', kind: 'user', text: 'nine', timestamp: null },
+      { id: 'a9', kind: 'assistant', timestamp: null, blocks: [{ kind: 'text', text: 'reply' }] },
+    ],
+  };
+  const merged = mergeTailWindowResult(bridged, incoming);
+  assert.equal(merged.kind, 'merged');
+  assert.equal(tailGapReason(bridged, incoming, merged), null);
 });

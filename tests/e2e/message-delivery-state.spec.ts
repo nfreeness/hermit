@@ -1948,4 +1948,59 @@ test.describe('mobile draft', () => {
     expect(await page.evaluate(() => Boolean(document.activeElement?.closest('.composer')))).toBe(false);
     expect(runCount(mock)).toBe(1);
   });
+
+  test('the list prefers live server activity over a stale local waiting step', async ({ page }) => {
+    const mock = await installSocket(page);
+    await page.route(
+      (url) => url.pathname === '/api/sessions',
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const requestHeaders = { ...route.request().headers() };
+        delete requestHeaders['if-none-match'];
+        delete requestHeaders['if-modified-since'];
+        const response = await route.fetch({ headers: requestHeaders });
+        if (!response.ok()) return route.fulfill({ response });
+        const sessions = (await response.json()) as SessionSummary[];
+        const patched = sessions.map((session) =>
+          session.id === SESSION_ID ? { ...session, running: true, turnEnded: false } : session,
+        );
+        const headers: Record<string, string> = { ...response.headers(), 'content-type': 'application/json' };
+        delete headers['content-length'];
+        delete headers.etag;
+        delete headers['content-encoding'];
+        await route.fulfill({ status: response.status(), headers, body: JSON.stringify(patched) });
+      },
+    );
+
+    await page.goto(`/session/${SESSION_ID}${TOKEN_QUERY}`);
+    await expect(page.locator('.mobile-chat-page')).toBeVisible({ timeout: 15_000 });
+    await sendFromComposer(page, '手机列表活动摘要');
+    const run = await waitForRun(mock);
+    await page.getByRole('button', { name: '返回会话' }).click();
+    await expect(page.locator('.mobile-chat-page')).toHaveCount(0);
+    await expect(page.locator('.mobile-sessions-page')).toBeVisible();
+
+    const group = page.locator('.project-group:has(.project-count)').first();
+    const toggle = group.locator('.project-toggle');
+    if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const row = page.locator(`.mobile-sessions-page .session-row[data-session-id="${SESSION_ID}"]`).first();
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    const preview = row.locator('.session-sub .session-preview');
+
+    mock.send({
+      type: 'run_status',
+      runId: run.runId,
+      sessionId: SESSION_ID,
+      state: 'running',
+      stage: 'running',
+    });
+    await expect(preview).toHaveText('已交给运行时，等待输出');
+    mock.send({
+      type: 'session_activity',
+      sessionId: SESSION_ID,
+      activity: { kind: 'reply', text: '最终结果' },
+    });
+    await expect(preview).toHaveText('回复：最终结果');
+  });
 });
