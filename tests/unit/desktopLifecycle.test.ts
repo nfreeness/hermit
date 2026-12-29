@@ -367,6 +367,7 @@ test('new lifecycle copy exists in all three desktop locales', () => {
     for (const key of [
       'start.unverifiable',
       'start.drainTimeout',
+      'start.noUsableRuntime',
       'tray.stopService',
       'tray.startService',
       'tray.stoppingService',

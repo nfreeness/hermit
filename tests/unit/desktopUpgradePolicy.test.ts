@@ -561,7 +561,8 @@ test('selectStartupLayout honors explicit, fallback and valid-layout rules witho
   assert.equal(fallback.source, 'fallback');
   assert.equal(fallback.descriptor.buildKey, active22.buildKey);
 
-  // When active is invalid and own is the only valid one, own is chosen; failed target never.
+  // When active is invalid and only the failed target (own) is complete, it is
+  // still excluded: no valid candidate is reported instead of retrying it.
   const ownOnly = selectStartupLayout({
     pending: pending({ status: 'paused', fallback: { ...active22, runtimeDir: 'runtime/gone' } }),
     active: { ...active22, runtimeDir: 'runtime/gone' },
@@ -570,6 +571,7 @@ test('selectStartupLayout honors explicit, fallback and valid-layout rules witho
   });
   assert.equal(ownOnly.source, 'own');
   assert.equal(ownOnly.descriptor.buildKey, own23.buildKey);
+  assert.equal(ownOnly.valid, false);
 
   // No valid candidate returns own with valid:false.
   const noneValid = selectStartupLayout({
@@ -580,6 +582,111 @@ test('selectStartupLayout honors explicit, fallback and valid-layout rules witho
   });
   assert.equal(noneValid.source, 'own');
   assert.equal(noneValid.valid, false);
+});
+
+test('selectStartupLayout never treats a failed pending target as an ordinary startup layout', () => {
+  const valid = new Set<string>([active22.runtimeDir!, own23.runtimeDir!]);
+  const isValid = (descriptor: RuntimeDescriptor): boolean =>
+    !!descriptor.runtimeDir && valid.has(descriptor.runtimeDir);
+  const rolledBack = {
+    at: '2026-12-20T03:00:00.000Z',
+    result: 'rolled_back' as const,
+    reason: 'exited',
+    manual: false,
+    rolledBack: true,
+  };
+  const rollbackFailed = {
+    at: '2026-12-20T03:00:00.000Z',
+    result: 'failed' as const,
+    reason: 'rollback_exited',
+    manual: true,
+    rolledBack: false,
+  };
+  const cases: Array<{ name: string; pending: Partial<UpgradePendingRecord> }> = [
+    { name: 'backoff rolled back', pending: { status: 'backoff', attempts: 1, lastAttempt: rolledBack } },
+    { name: 'paused rolled back', pending: { status: 'paused', attempts: 3, lastAttempt: rolledBack } },
+    { name: 'paused rollback failed', pending: { status: 'paused', attempts: 1, lastAttempt: rollbackFailed } },
+    {
+      name: 'backoff stop failed',
+      pending: { status: 'backoff', attempts: 1, lastAttempt: { ...rollbackFailed, reason: 'stop_timeout' } },
+    },
+    { name: 'pending status with rolled_back attempt', pending: { status: 'pending', lastAttempt: rolledBack } },
+  ];
+  for (const entry of cases) {
+    // own is the failed target K2; active K1 is healthy → ordinary start picks K1.
+    const ownIsTarget = selectStartupLayout({
+      pending: pending(entry.pending),
+      active: active22,
+      own: own23,
+      isValid,
+    });
+    assert.equal(ownIsTarget.source, 'active', entry.name);
+    assert.equal(ownIsTarget.descriptor.buildKey, active22.buildKey, entry.name);
+    assert.equal(ownIsTarget.valid, true, entry.name);
+
+    // Same failed state with own=K1 (old shell) still picks active K1.
+    const ownIsOld = selectStartupLayout({
+      pending: pending(entry.pending),
+      active: active22,
+      own: active22,
+      isValid,
+    });
+    assert.equal(ownIsOld.source, 'active', entry.name);
+    assert.equal(ownIsOld.descriptor.buildKey, active22.buildKey, entry.name);
+
+    // A valid fallback always wins over active/own.
+    const withFallback = selectStartupLayout({
+      pending: pending({ ...entry.pending, fallback: active22 }),
+      active: null,
+      own: own23,
+      isValid,
+    });
+    assert.equal(withFallback.source, 'fallback', entry.name);
+    assert.equal(withFallback.descriptor.buildKey, active22.buildKey, entry.name);
+
+    // active is also the failed target → excluded; own=K1 remains usable.
+    const activeIsTarget = selectStartupLayout({
+      pending: pending(entry.pending),
+      active: own23,
+      own: active22,
+      isValid,
+    });
+    assert.equal(activeIsTarget.source, 'own', entry.name);
+    assert.equal(activeIsTarget.descriptor.buildKey, active22.buildKey, entry.name);
+    assert.equal(activeIsTarget.valid, true, entry.name);
+
+    // No other valid layout → own is the failed target, so no valid selection.
+    const noFallback = selectStartupLayout({
+      pending: pending(entry.pending),
+      active: { ...active22, runtimeDir: 'runtime/gone' },
+      own: own23,
+      isValid,
+    });
+    assert.equal(noFallback.source, 'own', entry.name);
+    assert.equal(noFallback.valid, false, entry.name);
+  }
+
+  // An untried pending target is still a legitimate startup candidate.
+  const untried = selectStartupLayout({
+    pending: pending({ status: 'pending', attempts: 0 }),
+    active: active22,
+    own: own23,
+    isValid,
+  });
+  assert.equal(untried.source, 'target');
+  assert.equal(untried.descriptor.buildKey, own23.buildKey);
+  assert.equal(untried.valid, true);
+
+  // Explicit layout (manual switch / downgrade / rollback) bypasses exclusion.
+  const explicit = selectStartupLayout({
+    explicit: own23,
+    pending: pending({ status: 'paused', lastAttempt: rollbackFailed }),
+    active: active22,
+    own: own23,
+    isValid,
+  });
+  assert.equal(explicit.source, 'explicit');
+  assert.equal(explicit.descriptor.buildKey, own23.buildKey);
 });
 
 test('selectStartupLayout explicit descriptor is returned even if invalid', () => {

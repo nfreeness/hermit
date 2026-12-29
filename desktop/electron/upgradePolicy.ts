@@ -710,6 +710,34 @@ export function detectSwitchInProgress(input: {
   return { switching: false };
 }
 
+/**
+ * Whether `pending.target` already failed an attempt and must not be picked
+ * by an ordinary start / crash recovery. An untried target (`status:
+ * 'pending'` with no failed attempt) is still a normal startup candidate;
+ * retries of a failed target are driven only by the coordinator's backoff
+ * timer or an explicit manual switch / downgrade / rollback path.
+ */
+export function isPendingTargetFailed(pending: UpgradePendingRecord | null | undefined): boolean {
+  if (!pending) return false;
+  if (pending.status === 'backoff' || pending.status === 'paused') return true;
+  const last = pending.lastAttempt;
+  if (!last) return false;
+  return (
+    last.rolledBack || last.result === 'rolled_back' || last.result === 'failed' || isRollbackFailureReason(last.reason)
+  );
+}
+
+/** Whether `descriptor` is the known-failed pending target. */
+export function isFailedPendingTarget(
+  pending: UpgradePendingRecord | null | undefined,
+  descriptor: RuntimeDescriptor,
+): boolean {
+  if (!pending || !isPendingTargetFailed(pending)) return false;
+  const target = pending.target;
+  if (target.buildKey && descriptor.buildKey) return target.buildKey === descriptor.buildKey;
+  return !!target.runtimeDir && target.runtimeDir === descriptor.runtimeDir;
+}
+
 export interface LayoutSelection {
   source: 'explicit' | 'fallback' | 'target' | 'active' | 'own';
   descriptor: RuntimeDescriptor;
@@ -720,9 +748,11 @@ export interface LayoutSelection {
  * Choose the layout for a normal start / crash recovery / "start service".
  *
  * A pending target is only a startup candidate while it is still untried
- * (`status === 'pending'`). After a failed attempt (backoff / paused /
- * rolled_back), the failed target is never picked by an ordinary start:
- * fallback → active → own, and every candidate must pass `isValid`.
+ * (`status === 'pending'`, no failed attempt). After a failed attempt
+ * (backoff / paused / rolled_back / rollback failure), every candidate with
+ * the failed target's buildKey is excluded—including `own` when this shell
+ * is the new app—so fallback → active → other valid layouts are used instead,
+ * and every candidate must pass `isValid`.
  */
 export function selectStartupLayout(input: {
   explicit?: RuntimeDescriptor | null;
@@ -738,10 +768,13 @@ export function selectStartupLayout(input: {
   if (pending?.fallback && input.isValid(pending.fallback)) {
     return { source: 'fallback', descriptor: pending.fallback, valid: true };
   }
+  const failedTargetExcluded = isPendingTargetFailed(pending);
   const pool: Array<{ source: LayoutSelection['source']; descriptor: RuntimeDescriptor }> = [];
-  if (pending && pending.status === 'pending') pool.push({ source: 'target', descriptor: pending.target });
-  if (input.active) pool.push({ source: 'active', descriptor: input.active });
-  pool.push({ source: 'own', descriptor: input.own });
+  if (pending && !failedTargetExcluded) pool.push({ source: 'target', descriptor: pending.target });
+  if (input.active && !isFailedPendingTarget(pending, input.active)) {
+    pool.push({ source: 'active', descriptor: input.active });
+  }
+  if (!isFailedPendingTarget(pending, input.own)) pool.push({ source: 'own', descriptor: input.own });
   const validPool = pool.filter((candidate) => input.isValid(candidate.descriptor));
   if (validPool.length === 0) {
     return { source: 'own', descriptor: input.own, valid: false };

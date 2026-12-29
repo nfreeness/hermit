@@ -22,8 +22,9 @@ import { fileURLToPath } from 'node:url';
 import { initDesktopLog, logDesktopEvent } from '../../../desktop/electron/log.js';
 import { LocalServer } from '../../../desktop/electron/localServer.js';
 import { ServerUpgradeCoordinator } from '../../../desktop/electron/serverUpgrade.js';
-import { ensureRuntimeAsync, type RuntimeLayout } from '../../../desktop/electron/runtime.js';
+import { descriptorFromLayout, ensureRuntimeAsync, type RuntimeLayout } from '../../../desktop/electron/runtime.js';
 import { manualSwitchDialogSpec, trayServerItems } from '../../../desktop/electron/shellPolicy.js';
+import { compareRuntime } from '../../../desktop/electron/upgradePolicy.js';
 import {
   acquireUpgradeLock,
   readUpgradeLock,
@@ -1438,10 +1439,310 @@ async function scenarioManualDowngradeConfirm(): Promise<unknown> {
   };
 }
 
+async function scenarioFailedTargetStartup(): Promise<unknown> {
+  const layoutA = await makeLayout({ name: 'a', buildId: 'desktop@0.2.2', buildKey: 'keyA000000000001' });
+  const layoutB = await makeLayout({ name: 'b', buildId: 'desktop@0.2.3', buildKey: 'keyB000000000002' });
+  makeBroken(layoutB);
+  const active = descriptorFromLayout(layoutA, HERMIT_HOME);
+  const target = descriptorFromLayout(layoutB, HERMIT_HOME);
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const phases = [
+    {
+      name: 'backoff-rolled-back',
+      status: 'backoff' as const,
+      lastAttempt: {
+        at: now,
+        result: 'rolled_back' as const,
+        reason: 'exited',
+        manual: false,
+        rolledBack: true,
+      },
+    },
+    {
+      name: 'paused-rollback-failed',
+      status: 'paused' as const,
+      lastAttempt: {
+        at: now,
+        result: 'failed' as const,
+        reason: 'rollback_exited',
+        manual: true,
+        rolledBack: false,
+      },
+    },
+    {
+      name: 'paused-rolled-back',
+      status: 'paused' as const,
+      lastAttempt: {
+        at: now,
+        result: 'rolled_back' as const,
+        reason: 'exited',
+        manual: false,
+        rolledBack: true,
+      },
+    },
+  ];
+  const results = [];
+  for (const phase of phases) {
+    writeUpgradeState(HERMIT_HOME, {
+      version: 1,
+      active: { ...active, observedAt: now },
+      pending: {
+        target,
+        status: phase.status,
+        attempts: 1,
+        nextEligibleAt: future,
+        registeredAt: now,
+        registeredBy: { appVersion: '0.2.3', pid: 12345 },
+        notified: true,
+        lastAttempt: phase.lastAttempt,
+      },
+    });
+    const ownServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+    const mode = await ownServer.start();
+    const pid = (await serverPidOf())!;
+    track(pid);
+    const health = await healthBody();
+    const state = readUpgradeState(HERMIT_HOME).state;
+    results.push({ name: phase.name, mode, pid, health, state });
+    await ownServer.stop({ confirm: true });
+    ownServer.detach('quit');
+  }
+  const log = readDesktopLog();
+  return {
+    activeKey: active.buildKey,
+    targetKey: target.buildKey,
+    results,
+    attachFailed: log.filter((line) => line.msg === 'server_attach_failed').map((line) => line.data),
+  };
+}
+
+async function scenarioFailedTargetNoFallback(): Promise<unknown> {
+  const layoutA = await makeLayout({ name: 'a', buildId: 'desktop@0.2.2', buildKey: 'keyA000000000001' });
+  const layoutB = await makeLayout({ name: 'b', buildId: 'desktop@0.2.3', buildKey: 'keyB000000000002' });
+  makeBroken(layoutB);
+  const active = descriptorFromLayout(layoutA, HERMIT_HOME);
+  const target = descriptorFromLayout(layoutB, HERMIT_HOME);
+  const now = new Date().toISOString();
+  writeUpgradeState(HERMIT_HOME, {
+    version: 1,
+    active: { ...active, observedAt: now },
+    pending: {
+      target,
+      status: 'paused',
+      attempts: 1,
+      nextEligibleAt: new Date(Date.now() + 3_600_000).toISOString(),
+      registeredAt: now,
+      registeredBy: { appVersion: '0.2.3', pid: 12345 },
+      notified: true,
+      lastAttempt: {
+        at: now,
+        result: 'failed',
+        reason: 'rollback_exited',
+        manual: true,
+        rolledBack: false,
+      },
+    },
+  });
+  // The active (old) runtime is incomplete; the failed target must not be
+  // retried by an ordinary start even though own is that target.
+  unlinkSync(layoutA.entry);
+  const ownServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  let errorCode: string | null = null;
+  let errorMessage = '';
+  try {
+    await ownServer.start();
+  } catch (error) {
+    errorCode = (error as { code?: string }).code ?? null;
+    errorMessage = error instanceof Error ? error.message : String(error);
+  }
+  const pid = await serverPidOf();
+  const log = readDesktopLog();
+  ownServer.detach('quit');
+  return {
+    errorCode,
+    errorMessage,
+    pid,
+    attachFailed: log.filter((line) => line.msg === 'server_attach_failed').map((line) => line.data),
+  };
+}
+
+function traySnapshotFor(ownLayout: RuntimeLayout): unknown {
+  const own = descriptorFromLayout(ownLayout, HERMIT_HOME);
+  const state = readUpgradeState(HERMIT_HOME).state;
+  const pending = state?.pending ?? null;
+  const active = state?.active ?? null;
+  return trayServerItems({
+    dev: false,
+    stopped: false,
+    stopping: false,
+    switching: false,
+    pendingState: pending?.status ?? null,
+    activeNewer: !!active && compareRuntime(active, own) === 'newer',
+    switchable: !!pending?.target.buildKey && pending.target.buildKey === (own.buildKey ?? null),
+  });
+}
+
+async function scenarioSwitchReattach(): Promise<unknown> {
+  const layoutA = await makeLayout({ name: 'a', buildId: 'desktop@0.2.2', buildKey: 'keyA000000000001' });
+  const layoutB = await makeLayout({ name: 'b', buildId: 'desktop@0.2.3', buildKey: 'keyB000000000002' });
+  let restarted = 0;
+  let reloaded = 0;
+  let observed = 0;
+  let stoppedCallbacks = 0;
+  let trayAtRestarted: unknown = null;
+  let trayAfter: unknown = null;
+  let oldCoordinator: ServerUpgradeCoordinator | null = null;
+  const oldShell = new LocalServer({
+    dev: false,
+    envPath: process.env.PATH ?? '',
+    buildId: 'desktop@0.2.2',
+    appVersion: '0.2.2',
+    ensureOwnRuntime: async () => layoutA,
+    lockGuardTimeoutMs: 3_000,
+    recovery: {
+      canRestart: () => true,
+      onRestarted: () => {
+        restarted += 1;
+        reloaded += 1;
+        // main.onRestarted: refreshTray() + reloadAfterRecovery() + observeAttached()
+        trayAtRestarted = traySnapshotFor(layoutA);
+        void oldCoordinator?.observeAttached().then(() => {
+          observed += 1;
+        });
+      },
+      onStopped: () => {
+        stoppedCallbacks += 1;
+      },
+    },
+  });
+  oldCoordinator = makeCoordinator(oldShell, layoutA, 'desktop@0.2.2', '0.2.2', {
+    onStateChanged: () => {
+      trayAfter = traySnapshotFor(layoutA);
+    },
+  });
+  const modeOld = await oldShell.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  const newShell = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  const modeNew = await newShell.start();
+  const coordinator = makeCoordinator(newShell, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  const trayBefore = traySnapshotFor(layoutA);
+  const pendingBefore = readUpgradeState(HERMIT_HOME).state?.pending?.status ?? null;
+  coordinator.start();
+  await waitFor(
+    () => {
+      const state = readUpgradeState(HERMIT_HOME).state;
+      return restarted >= 1 && state?.active?.buildKey === layoutB.buildKey && state.pending === null;
+    },
+    25_000,
+    'switch reattach refresh',
+  );
+  await waitFor(() => observed >= 1, 5_000, 'old coordinator observeAttached');
+  await sleep(600);
+  const newPid = (await serverPidOf())!;
+  track(newPid);
+  const snapshot = oldShell.identitySnapshot();
+  const log = readDesktopLog();
+  coordinator.dispose();
+  oldCoordinator.dispose();
+  const result = {
+    modeOld,
+    modeNew,
+    oldPid,
+    newPid,
+    restarted,
+    reloaded,
+    observed,
+    stoppedCallbacks,
+    trayBefore,
+    trayAtRestarted,
+    trayAfter,
+    pendingBefore,
+    oldShellMode: oldShell.mode,
+    oldShellPid: snapshot.pid,
+    oldShellBuildId: oldShell.serverBuildId,
+    state: readUpgradeState(HERMIT_HOME).state,
+    switchDetected: log.filter((line) => line.msg === 'server_switch_detected').map((line) => line.data),
+    recovered: log.filter((line) => line.msg === 'server_recovered').map((line) => line.data),
+    intentional: log.filter((line) => line.msg === 'server_intentional_stop_detected').map((line) => line.data),
+  };
+  await stopEverything([newShell, oldShell]);
+  return result;
+}
+
+async function scenarioSwitchDetach(): Promise<unknown> {
+  const layoutA = await makeLayout({ name: 'a', buildId: 'desktop@0.2.2', buildKey: 'keyA000000000001' });
+  const layoutB = await makeLayout({ name: 'b', buildId: 'desktop@0.2.3', buildKey: 'keyB000000000002' });
+  let restarted = 0;
+  let stoppedCallbacks = 0;
+  const oldShell = new LocalServer({
+    dev: false,
+    envPath: process.env.PATH ?? '',
+    buildId: 'desktop@0.2.2',
+    appVersion: '0.2.2',
+    ensureOwnRuntime: async () => layoutA,
+    lockGuardTimeoutMs: 3_000,
+    recovery: {
+      canRestart: () => true,
+      onRestarted: () => {
+        restarted += 1;
+      },
+      onStopped: () => {
+        stoppedCallbacks += 1;
+      },
+    },
+  });
+  await oldShell.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  const newShell = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newShell.start();
+  const lockPath = upgradeLockPath(HERMIT_HOME);
+  const ownerStart = processStartOf(process.pid);
+  acquireUpgradeLock(lockPath, {
+    version: 1,
+    owner: {
+      pid: process.pid,
+      ...(ownerStart ? { processStart: ownerStart } : {}),
+      startedAt: new Date().toISOString(),
+    },
+    acquiredAt: new Date().toISOString(),
+    target: { buildKey: layoutB.buildKey, buildId: layoutB.buildId, runtimeDir: layoutB.runtimeDir! },
+    previous: { pid: oldPid, exitMethod: 'api' },
+    manual: false,
+  });
+  const stopResult = await newShell.stop({ confirm: true, intent: 'switch' });
+  await waitFor(
+    () => readDesktopLog().some((line) => line.msg === 'server_switch_detected'),
+    10_000,
+    'old shell detects switch',
+  );
+  oldShell.detach('quit');
+  unlinkSync(lockPath);
+  await sleep(800);
+  const log = readDesktopLog();
+  const result = {
+    stopOk: stopResult.ok && stopResult.stopped,
+    modeAfterDetach: oldShell.mode,
+    restarted,
+    stoppedCallbacks,
+    switchDetected: log.filter((line) => line.msg === 'server_switch_detected').length,
+    recovered: log.filter((line) => line.msg === 'server_recovered').length,
+  };
+  await stopEverything([newShell, oldShell]);
+  return result;
+}
+
 const scenarios: Record<string, () => Promise<unknown>> = {
   'auto-switch': scenarioAutoSwitch,
   rollback: scenarioRollback,
   'rollback-failure': scenarioRollbackFailureFallback,
+  'failed-target-startup': scenarioFailedTargetStartup,
+  'failed-target-no-fallback': scenarioFailedTargetNoFallback,
+  'switch-reattach': scenarioSwitchReattach,
+  'switch-detach': scenarioSwitchDetach,
   'stale-lock-recovery': scenarioStaleLockRecovery,
   'backoff-wake': scenarioBackoffWake,
   'discover-and-retry': scenarioDiscoverPendingAndWriteRetry,

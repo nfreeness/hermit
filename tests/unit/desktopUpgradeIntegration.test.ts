@@ -152,6 +152,69 @@ test('rollback failure pauses with fallback and normal start restores the fallba
   assert.equal(result.recoveredHealth.runtimeBuildKey, 'keyA000000000001');
 });
 
+test('failed pending target is never spawned by an ordinary start even when own is that target', async () => {
+  const result = await runScenario('failed-target-startup');
+  assert.equal(result.results.length, 3);
+  for (const phase of result.results) {
+    assert.equal(phase.mode, 'spawned', phase.name);
+    assert.equal(phase.health.runtimeBuildKey, result.activeKey, phase.name);
+    assert.equal(phase.health.buildId, 'desktop@0.2.2', phase.name);
+    assert.equal(phase.state.active.buildKey, result.activeKey, phase.name);
+    assert.equal(phase.state.pending.status === 'backoff' || phase.state.pending.status === 'paused', true, phase.name);
+  }
+  const exited = (result.attachFailed as Array<Record<string, unknown>>).filter((entry) => entry.reason === 'exited');
+  assert.equal(exited.length, 0);
+});
+
+test('failed pending target is not retried when active is invalid and no fallback exists', async () => {
+  const result = await runScenario('failed-target-no-fallback');
+  assert.equal(result.errorCode, 'spawn_failed');
+  assert.equal(result.pid, null);
+  const reasons = (result.attachFailed as Array<Record<string, unknown>>).map((entry) => entry.reason);
+  assert.ok(reasons.includes('spawn_failed'));
+  assert.equal(reasons.includes('exited'), false);
+});
+
+test('switching reattach refreshes tray, failed window and coordinator exactly once', async () => {
+  const result = await runScenario('switch-reattach');
+  assert.equal(result.modeOld, 'spawned');
+  assert.equal(result.modeNew, 'adopted');
+  assert.equal(result.pendingBefore, 'pending');
+  assert.ok(result.switchDetected.length >= 1);
+  assert.equal(result.oldShellMode, 'adopted');
+  assert.equal(result.oldShellPid, result.newPid);
+  assert.equal(result.oldShellBuildId, 'desktop@0.2.3');
+  assert.equal(result.restarted, 1);
+  assert.equal(result.reloaded, 1);
+  assert.equal(result.observed, 1);
+  assert.equal(result.stoppedCallbacks, 0);
+  assert.equal(result.intentional.length, 0);
+  assert.deepEqual(result.trayBefore, [
+    { kind: 'restart', enabled: true },
+    { kind: 'stop', enabled: true },
+  ]);
+  assert.ok(Array.isArray(result.trayAtRestarted));
+  assert.deepEqual(result.trayAfter, [
+    { kind: 'downgrade', enabled: true },
+    { kind: 'stop', enabled: true },
+  ]);
+  assert.equal(result.recovered.length, 1);
+  assert.equal(result.recovered[0].serverPid, result.newPid);
+  assert.equal(result.recovered[0].mode, 'adopted');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyB000000000002');
+});
+
+test('detaching while switching suppresses onRestarted', async () => {
+  const result = await runScenario('switch-detach');
+  assert.equal(result.stopOk, true);
+  assert.ok(result.switchDetected >= 1);
+  assert.equal(result.modeAfterDetach, 'detached');
+  assert.equal(result.restarted, 0);
+  assert.equal(result.stoppedCallbacks, 0);
+  assert.equal(result.recovered, 0);
+});
+
 test('stale upgrade lock is reclaimed without aborting the running old server', async () => {
   const result = await runScenario('stale-lock-recovery');
   assert.equal(result.lockAfter.status, 'missing');

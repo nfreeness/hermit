@@ -37,6 +37,7 @@ import {
 import { readUpgradeLock, readUpgradeState } from './upgradeState.js';
 import {
   detectSwitchInProgress,
+  isFailedPendingTarget,
   isLockHeld as isLockHeldLocal,
   selectStartupLayout,
   type UpgradeStateV1,
@@ -1179,31 +1180,28 @@ export class LocalServer {
     const state: UpgradeStateV1 | null = read.state ?? null;
     if (!state) return own;
     const ownDescriptor = descriptorFromLayout(own, HERMIT_HOME);
-    const selectable = (pending: UpgradeStateV1['pending']): RuntimeLayout | null => {
-      const selection = selectStartupLayout({
-        pending,
-        active: state.active,
-        own: ownDescriptor,
-        isValid: (descriptor) => {
-          const layout = layoutFromDescriptor(HERMIT_HOME, descriptor);
-          return layout !== null && layoutIsComplete(layout);
-        },
-      });
-      if (selection.source === 'own') return own;
-      const layout = layoutFromDescriptor(HERMIT_HOME, selection.descriptor);
-      if (!layout || !layoutIsComplete(layout)) return null;
-      if (layout.runtimeDir && own.runtimeDir && layout.runtimeDir === own.runtimeDir) return own;
-      return layout;
-    };
-    const selected = selectable(state.pending);
-    if (selected) return selected;
-    // A paused rollback-failed pending may carry a fallback; retry with a
-    // pending view that exposes it even if status is paused.
-    if (state.pending?.fallback) {
-      const fallback = selectable({ ...state.pending, status: 'pending' });
-      if (fallback) return fallback;
+    const selection = selectStartupLayout({
+      pending: state.pending,
+      active: state.active,
+      own: ownDescriptor,
+      isValid: (descriptor) => {
+        const layout = layoutFromDescriptor(HERMIT_HOME, descriptor);
+        return layout !== null && layoutIsComplete(layout);
+      },
+    });
+    if (selection.source === 'own') {
+      if (selection.valid) return own;
+      // A failed pending target must never be retried by an ordinary start,
+      // even when it is this shell's own runtime: report instead of spawning.
+      if (isFailedPendingTarget(state.pending, ownDescriptor)) {
+        throw errorWithCode(new Error(tr('start.noUsableRuntime')), 'spawn_failed');
+      }
+      return own;
     }
-    return own;
+    const layout = layoutFromDescriptor(HERMIT_HOME, selection.descriptor);
+    if (!layout || !layoutIsComplete(layout)) return own;
+    if (layout.runtimeDir && own.runtimeDir && layout.runtimeDir === own.runtimeDir) return own;
+    return layout;
   }
 
   private async spawnGuard(generation: number): Promise<'proceed' | 'retry'> {
@@ -1482,6 +1480,10 @@ export class LocalServer {
       serverPid: this.pid ?? 0,
       attempts: this.attempts,
     });
+    this.notifyRestarted();
+  }
+
+  private notifyRestarted(): void {
     try {
       this.options.recovery?.onRestarted?.();
     } catch (callbackError) {
@@ -1613,15 +1615,33 @@ export class LocalServer {
   private finishSwitching(): void {
     this.clearSwitchTimer();
     if (this.mode !== 'switching') return;
+    const generation = this.generation;
+    const oldPid = this.switchOldPid ?? 0;
     this.mode = 'stopped';
-    void this.start().catch((error) => {
-      if (this.mode === 'external' || this.detached) return;
-      const message = error instanceof Error ? error.message : String(error);
-      this.note(`server switch recovery start failed: ${message}`);
-      this.log('server_lost', { serverPid: this.switchOldPid ?? 0, mode: 'adopted', reason: 'switch_recovery_failed' });
-      this.supervised = true;
-      this.scheduleRestart();
-    });
+    void this.start().then(
+      (startedMode) => {
+        // detach/stop/external (dev) or quit during the reattach must not
+        // refresh the shell or report recovery.
+        if (this.generation !== generation || this.detached || this.stopping) return;
+        if (startedMode === 'external' || this.mode === 'external') return;
+        if (!this.canRestart()) return;
+        this.note('server reattached after switch');
+        this.log('server_recovered', {
+          mode: this.mode,
+          serverPid: this.pid ?? 0,
+          attempts: this.attempts,
+        });
+        this.notifyRestarted();
+      },
+      (error) => {
+        if (this.generation !== generation || this.mode === 'external' || this.detached) return;
+        const message = error instanceof Error ? error.message : String(error);
+        this.note(`server switch recovery start failed: ${message}`);
+        this.log('server_lost', { serverPid: oldPid, mode: 'adopted', reason: 'switch_recovery_failed' });
+        this.supervised = true;
+        this.scheduleRestart();
+      },
+    );
   }
 
   private stopAdoptedWatch(): void {
