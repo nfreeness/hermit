@@ -519,3 +519,33 @@ test('transcriptNoticeBlocks localizes the client notice rows', () => {
     [['notice:history:0', 'notice:history', 0]],
   );
 });
+
+test('turnSearchBlocks keeps only the tail process body open when an earlier group has a stale running flag', () => {
+  const items = [
+    {
+      itemId: 'a1',
+      item: assistant(
+        [
+          {
+            kind: 'tool',
+            id: 't1',
+            name: 'TodoWrite',
+            input: { todos: [{ content: 'stale NEEDLE', status: 'pending' }] },
+            running: true,
+          },
+        ],
+        'a1',
+      ),
+    },
+    {
+      itemId: 'c1',
+      item: { id: 'c1', kind: 'compact', trigger: 'auto', summary: '', timestamp: null } as Item,
+    },
+    {
+      itemId: 'a2',
+      item: assistant([{ kind: 'tool', id: 't2', name: 'Read', input: {}, running: false }], 'a2'),
+    },
+  ];
+  const blocks = turnSearchBlocks(items, { active: true, timeline: 'standard', foldedReplies: 'final' });
+  assert.equal(collectFindIndexMatches([{ rowKey: 'turn:t', blocks }], 'stale').length, 0);
+});

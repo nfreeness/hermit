@@ -32,7 +32,6 @@ import {
   defaultTurnOpen,
   foldableGroup,
   groupBodyOpen,
-  isProcessGroup,
   turnPresentation,
 } from '../state/turnFold';
 import {
@@ -49,6 +48,7 @@ import {
 import { formatWorked, sameTurnParts, turnHeaderStatus, type FrozenTurn, type TurnHeaderStatus } from '../utils/turns';
 import { liveFeedFor, stepLiveEnter, type LiveEnterGroup, type LiveEnterState } from '../utils/liveEnter';
 import {
+  liveProcessGroupIndex,
   processGroupLive,
   summarizeProcess,
   type ExternalLiveState,
@@ -1267,7 +1267,6 @@ function TurnViewImpl({
   onManualToggle,
   onViewportWrite,
   followUpText,
-  revealLatest = false,
 }: {
   parts: FocusPart[];
   durationMs?: number;
@@ -1366,11 +1365,6 @@ function TurnViewImpl({
   onViewportWrite?: (scroller: HTMLElement) => void;
   /** The next user message after this turn; locks an answered wrap-up. */
   followUpText?: string | null;
-  /**
-   * An unread entry or an explicit jump-to-latest asks this (last) turn to
-   * open so its closing answer is visible; a manual fold choice still wins.
-   */
-  revealLatest?: boolean;
 } & MessagePreviewHandlers) {
   // The locale provider activates the catalog in an effect after its context
   // update, so the first render with the new locale still reads the old
@@ -1463,6 +1457,7 @@ function TurnViewImpl({
     if (group.kind === 'node' && group.node.kind === 'activity' && staysOutsideRun(group.node)) return last;
     return index;
   }, -1);
+  const liveGroupIndex = liveProcessGroupIndex(groups, lastVisibleGroupIndex);
   // Only the live tail of a Hermit run is still receiving tokens. A blank tail
   // renders no row, so it must not lend its running state to an earlier block.
   const liveThinking = useMemo(() => {
@@ -1512,9 +1507,6 @@ function TurnViewImpl({
     () => groups.some((group) => foldableGroup(group, foldedReplies, foldedAnswerKey, active)),
     [groups, foldedReplies, foldedAnswerKey, active],
   );
-  // A turn whose only rows are process still keeps a static digest header when
-  // there is no answer to fold around; a plain reply has no process to show.
-  const hasProcess = useMemo(() => groups.some(isProcessGroup), [groups]);
   const hasActivity = nodes.some((node) => node.kind === 'activity');
   // The waiting state is session-level: it reaches every turn, but only the
   // live one can be what the CLI is blocked on. An interrupted call in an
@@ -1565,8 +1557,10 @@ function TurnViewImpl({
   // turn with nothing to fold stays a plain reply.
   const canToggle = hasFoldable && !aborted;
   const defaultOpen = defaultTurnOpen(active, policy.liveOpen, policy.finishedOpen);
-  const autoRevealOpen = revealLatest && !active && viewStore.turnChoiceFor(turnKeys) !== 'folded';
-  const open = canToggle ? (manualOpen ?? (autoRevealOpen ? true : defaultOpen)) : true;
+  // A finished turn always follows its level's default (folded in standard and
+  // concise); unread entry and jump-to-latest only position the viewport, they
+  // do not expand its process. Only the reader's own choice opens it.
+  const open = canToggle ? (manualOpen ?? defaultOpen) : true;
   // The running status and the finished digest are the same control in the
   // same place. Keeping one button across the transition preserves focus and
   // avoids remounting the row; only its class and contents change.
@@ -1722,10 +1716,9 @@ function TurnViewImpl({
   const digestText = header.kind === 'digest' ? header.text : '';
   // A shutdown turn with no process rows still needs its completion line; the
   // finish is the only visible fact it has. Every other turn earns its digest
-  // by having something to fold, process to keep visible (a no-answer turn
-  // gets a static header) or a live activity to show; a plain reply, even one
-  // whose runtime reports a duration, stays a plain reply.
-  const showControl = active || canToggle || hasProcess || hasActivity || aborted || shutdown;
+  // by having something to fold or a live activity to show; a plain reply,
+  // even one whose runtime reports a duration, stays a plain reply.
+  const showControl = active || canToggle || hasActivity || aborted || shutdown;
 
   // The running header layer and the digest layer are both mounted for the
   // life of the turn, so the handoff is a transition on existing nodes rather
@@ -1853,14 +1846,14 @@ function TurnViewImpl({
         // same row, so no later item replaces it. Only the turn the session is
         // working on shows live state.
         const hasRunning = modelWorking && group.nodes.some((node) => node.kind === 'tool' && node.block.running);
-        // The turn's tail owns the live header even between two calls; a running
-        // call elsewhere in the turn keeps its own group live. A paused turn
-        // keeps its outline and fold control but not a live process summary.
+        // Only the turn's single current process group is live: the tail group
+        // when it is a process group, otherwise the latest group with a running
+        // tool. Stale running flags in earlier groups never light a second one.
         const live = processGroupLive({
           active,
           frozen: Boolean(frozen),
-          hasRunning,
-          isTail: index === lastVisibleGroupIndex,
+          hasRunning: index === liveGroupIndex && hasRunning,
+          isTail: index === liveGroupIndex,
         });
         // Standard opens only the live group while the turn runs: a group the
         // turn has moved past folds as the next one starts, so a long turn
@@ -1944,6 +1937,7 @@ function TurnViewImpl({
       frozen,
       modelWorking,
       lastVisibleGroupIndex,
+      liveGroupIndex,
       streaming,
       externalReplying,
       externalState,

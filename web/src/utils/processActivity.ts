@@ -231,6 +231,33 @@ export function processGroupLive(args: {
   return args.hasRunning || args.isTail;
 }
 
+/** The minimal process-group shape shared by the transcript and search views. */
+export interface LiveProcessGroupFacts {
+  readonly kind: string;
+  readonly nodes?: readonly { readonly kind: string; readonly block?: { readonly running?: boolean } }[];
+}
+
+/**
+ * The one process group a running turn may show as live.
+ *
+ * When the last visible group is a process group it is the turn's current
+ * activity even between calls; every earlier group is settled, including one
+ * that still carries a stale running flag from an old stream. When the last
+ * visible group is prose or a divider, only a process group that actually has
+ * a running tool (the latest one) stays live. A turn never shows two live
+ * groups at once.
+ */
+export function liveProcessGroupIndex(groups: readonly LiveProcessGroupFacts[], lastVisibleGroupIndex: number): number {
+  if (lastVisibleGroupIndex < 0) return -1;
+  if (groups[lastVisibleGroupIndex]?.kind === 'process') return lastVisibleGroupIndex;
+  for (let index = lastVisibleGroupIndex - 1; index >= 0; index -= 1) {
+    const group = groups[index];
+    if (group?.kind !== 'process') continue;
+    if (group.nodes?.some((node) => node.kind === 'tool' && node.block?.running === true)) return index;
+  }
+  return -1;
+}
+
 /**
  * The header of one run of process rows. A live group names what is happening
  * now (and, at the levels that ask for it, the exact target); a closed group

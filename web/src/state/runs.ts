@@ -20,7 +20,13 @@ import type {
   SlashCommandInfo,
   Telemetry,
 } from '@hermit/protocol';
-import { computeRunItemEffect, type RunItemEffect, type RunItemLookup, type RunResyncPayload } from '@hermit/protocol';
+import {
+  computeRunItemEffect,
+  settleItemBlocks,
+  type RunItemEffect,
+  type RunItemLookup,
+  type RunResyncPayload,
+} from '@hermit/protocol';
 import { settleRunningTasks, runningTaskCount } from '../utils/tasks.ts';
 import {
   awaitsModelResponse,
@@ -262,23 +268,7 @@ function baseRun(input: {
   };
 }
 
-/** Settle one assistant item's unfinished blocks; an unchanged item keeps its reference. */
-export function settleItemBlocks(item: Item): Item {
-  if (item.kind !== 'assistant') return item;
-  let changed = false;
-  const blocks = item.blocks.map((block) => {
-    if (block.kind === 'tool' && block.running) {
-      changed = true;
-      return { ...block, running: false };
-    }
-    if (block.kind === 'thinking' && !block.done) {
-      changed = true;
-      return { ...block, done: true };
-    }
-    return block;
-  });
-  return changed ? { ...item, blocks } : item;
-}
+export { settleItemBlocks };
 
 /**
  * Settle one late block update of an older turn. Only items whose own turn id
@@ -394,8 +384,13 @@ function runItemLookup(run: RunView): RunItemLookup {
 /** Apply a shared item effect to the immutable item list; null when unchanged. */
 function applyItemEffect(run: RunView, effect: RunItemEffect): Item[] | null {
   switch (effect.kind) {
-    case 'append':
-      return [...run.items, effect.item];
+    case 'append': {
+      if (!effect.settled || effect.settled.length === 0) return [...run.items, effect.item];
+      const items = run.items.slice();
+      for (const settled of effect.settled) items[settled.index] = settled.item;
+      items.push(effect.item);
+      return items;
+    }
     case 'replace': {
       const items = run.items.slice();
       items[effect.index] = effect.item;
@@ -1891,11 +1886,16 @@ export function mergeAssistantItem(
         liveTool.input && typeof liveTool.input === 'object' && Object.keys(liveTool.input).length > 0
           ? liveTool.input
           : block.input;
+      const result = block.result !== undefined ? block.result : liveTool.result;
       mergedBlocks[i] = {
         ...block,
-        ...(block.result === undefined && liveTool.result !== undefined ? { result: liveTool.result } : {}),
+        ...(block.result === undefined && liveTool.result !== undefined
+          ? { result: liveTool.result, ...(liveTool.isError !== undefined ? { isError: liveTool.isError } : {}) }
+          : {}),
         input: liveInput,
-        running: liveTool.running ?? block.running,
+        // A tool that already returned cannot be running again; a stale live
+        // flag must not override the persisted result.
+        running: result !== undefined ? false : (liveTool.running ?? block.running),
         ...(liveTool.images && liveTool.images.length > 0
           ? {
               images: [
@@ -1930,7 +1930,7 @@ export function mergeAssistantItem(
   const tail: Block[] = [];
   live.blocks.forEach((block, index) => {
     if (usedLive.has(index)) return;
-    if (block.kind === 'tool' && questionTools.has(block.id)) return;
+    if (block.kind === 'tool') return;
     if (block.kind === 'text' && !block.text.trim()) return;
     if (block.kind === 'thinking' && !block.text.trim()) return;
     tail.push(block);

@@ -9,6 +9,7 @@ import {
   foldableGroup,
   turnPresentation,
 } from '../state/turnFold';
+import { liveProcessGroupIndex } from '../utils/processActivity';
 import { questionReply } from '../utils/questionReply';
 import { markdownPlainBlocks } from '../utils/markdownText';
 import { transcriptNoticeText, type TranscriptNoticeKey } from '../utils/transcriptNotice';
@@ -358,15 +359,14 @@ export function turnSearchBlocks(items: readonly TurnItem[], ctx: TurnSearchCont
   const defaultOpen = defaultTurnOpen(ctx.active, policy.liveOpen, policy.finishedOpen);
   const open = canToggle ? defaultOpen : true;
 
-  let lastVisibleGroupIndex = -1;
-  for (let index = 0; index < groups.length; index += 1) lastVisibleGroupIndex = index;
+  const lastVisibleGroupIndex = groups.length - 1;
+  const liveGroupIndex = ctx.active ? liveProcessGroupIndex(groups, lastVisibleGroupIndex) : -1;
 
   const out: FindBlock[] = [];
   groups.forEach((group, index) => {
     if (foldable[index] && !open) return;
     if (group.kind === 'process') {
-      const hasRunning = ctx.active && group.nodes.some((node) => node.kind === 'tool' && node.block.running);
-      const live = ctx.active && (hasRunning || index === lastVisibleGroupIndex);
+      const live = index === liveGroupIndex;
       const bodyOpen = defaultGroupBodyOpen(policy, ctx.active, live);
       if (!bodyOpen) return;
       for (const node of group.nodes) {

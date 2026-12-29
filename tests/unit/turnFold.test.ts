@@ -6,7 +6,6 @@ import {
   defaultTurnOpen,
   foldableGroup,
   groupBodyOpen,
-  isProcessGroup,
   turnPresentation,
 } from '../../web/src/state/turnFold.ts';
 import type { FoldableGroupFacts } from '../../web/src/state/turnFold.ts';
@@ -215,7 +214,8 @@ test('a folded turn keeps the last non-process text even when work follows', () 
     ]),
     't1',
   );
-  // Only process/commentary rows: no recognizable answer, so no fold.
+  // Only process/commentary rows: no recognizable answer to keep, so the
+  // turn folds to its digest.
   assert.equal(
     closingAnswerKey([
       { kind: 'text', key: 'c1', phase: 'commentary' },
@@ -227,27 +227,12 @@ test('a folded turn keeps the last non-process text even when work follows', () 
   assert.equal(closingAnswerKey([]), null);
 });
 
-test('a finished turn with no recognizable answer does not fold', () => {
+test('a finished turn with no recognizable answer still folds to its digest', () => {
   const process: FoldableGroupFacts = { kind: 'process', key: 'p1' };
-  assert.equal(foldableGroup(process, 'final', null, false), false);
-  assert.equal(foldableGroup(text('c1', 'commentary'), 'final', null, false), false);
-  // While the turn is still running its process still folds.
+  assert.equal(foldableGroup(process, 'final', null, false), true);
+  assert.equal(foldableGroup(text('c1', 'commentary'), 'final', null, false), true);
+  // While the turn is still running its process also folds.
   assert.equal(foldableGroup(process, 'final', null, true), true);
   // Other reply preferences keep their existing fold behavior.
   assert.equal(foldableGroup(process, 'all', null, false), true);
-});
-
-test('process-only turns keep their header while a plain reply stays plain', () => {
-  // Even when folding is suppressed for a no-answer turn, process rows still
-  // justify the static digest that follows the running header.
-  assert.equal(isProcessGroup({ kind: 'process', key: 'p1' }), true);
-  assert.equal(isProcessGroup({ kind: 'internal', key: 'i1' }), true);
-  assert.equal(isProcessGroup(text('c1', 'commentary')), true);
-  assert.equal(isProcessGroup(divider('plan')), true);
-  assert.equal(isProcessGroup(divider('compact', 'auto')), true);
-  // A plain final answer, a manual compact command or non-process nodes do not.
-  assert.equal(isProcessGroup(text('t1', 'final_answer')), false);
-  assert.equal(isProcessGroup(text('t1')), false);
-  assert.equal(isProcessGroup(divider('compact', 'manual')), false);
-  assert.equal(isProcessGroup(nodeOf('activity')), false);
 });

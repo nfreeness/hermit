@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  bindRevealLatestRow,
   createTurnViewStore,
   questionItemKey,
   questionRowKey,
-  revealLatestMatches,
-  revealLatestReady,
   thinkingRowKey,
   toolRowKey,
   turnViewKeys,
@@ -95,7 +92,7 @@ test('row keys stay distinct across rows and thinking blocks', () => {
   assert.equal(questionRowKey(questionItemKey(live)), questionRowKey(questionItemKey(disk)));
 });
 
-test('a manual turn fold choice survives row regeneration and wins over auto reveal', () => {
+test('a manual turn fold choice survives row regeneration', () => {
   const store = createTurnViewStore();
   const keys = turnViewKeys('T1', 'm-answer');
   assert.deepEqual(keys, ['turn:T1', 'turn-row:m-answer']);
@@ -104,47 +101,7 @@ test('a manual turn fold choice survives row regeneration and wins over auto rev
   // same turn id. A folded choice on any row of the turn stays folded.
   const regenerated = turnViewKeys('T1', 'm-copy');
   assert.equal(store.turnChoiceFor(regenerated), 'folded');
-  // Auto reveal opens a finished turn only when no manual fold exists.
   store.setTurnChoiceFor(regenerated, 'open');
   assert.equal(store.turnChoiceFor(keys), 'open');
   assert.equal(store.turnChoiceFor(turnViewKeys('T2', 'm-other')), null);
-});
-
-test('a reveal intent binds to the requested turn and does not follow later turns', () => {
-  const unbound = { sessionId: 's1', seq: 1, rowKey: null };
-  // Before the latest row has rendered, the newest turn entry receives it.
-  assert.equal(revealLatestMatches(unbound, 's1', 'turn:T1', 1, 1), true);
-  assert.equal(revealLatestMatches(unbound, 's1', 'turn:T2', 2, 2), true);
-  assert.equal(revealLatestMatches(unbound, 's2', 'turn:T1', 1, 1), false);
-
-  const bound = bindRevealLatestRow(unbound, 's1', 'turn:T1');
-  assert.equal(bound?.rowKey, 'turn:T1');
-  assert.equal(revealLatestMatches(bound, 's1', 'turn:T1', 1, 1), true);
-  // T2 later completes and becomes the newest turn; the old visit must not
-  // expand its process.
-  assert.equal(revealLatestMatches(bound, 's1', 'turn:T2', 2, 2), false);
-  // A bound intent keeps its row and never rebinds to a newer latest row.
-  assert.equal(bindRevealLatestRow(bound, 's1', 'turn:T2')?.rowKey, 'turn:T1');
-  assert.equal(bindRevealLatestRow(unbound, 's2', 'turn:T1'), unbound);
-  assert.equal(bindRevealLatestRow(unbound, 's1', null), unbound);
-});
-
-test('a stale remembered or cached window cannot bind the reveal intent before confirmation', () => {
-  const stale = { sessionId: 's1', phase: 'paintable', unconfirmed: true };
-  assert.equal(revealLatestReady(stale, 's1'), false);
-  // The same stale render must not match/reveal T1 either.
-  const unbound = { sessionId: 's1', seq: 1, rowKey: null };
-  const ready = revealLatestReady({ sessionId: 's1', phase: 'paintable', unconfirmed: false }, 's1');
-  assert.equal(ready, true);
-  // Once confirmed content with T2 lands, the still-unbound intent binds T2.
-  const bound = bindRevealLatestRow(unbound, 's1', 'turn:T2');
-  assert.equal(bound?.rowKey, 'turn:T2');
-  assert.equal(revealLatestMatches(bound, 's1', 'turn:T2', 2, 2), true);
-  // A later T3 completing in the same visit is not revealed.
-  assert.equal(revealLatestMatches(bound, 's1', 'turn:T3', 3, 3), false);
-  // Another session or an open that has not settled content is never ready.
-  assert.equal(revealLatestReady({ sessionId: 's1', phase: 'paintable', unconfirmed: false }, 's2'), false);
-  assert.equal(revealLatestReady({ sessionId: 's1', phase: 'reading-cache' }, 's1'), false);
-  assert.equal(revealLatestReady(null, 's1'), false);
-  assert.equal(revealLatestReady({ sessionId: 's1', phase: 'paintable', unconfirmed: false }, null), false);
 });

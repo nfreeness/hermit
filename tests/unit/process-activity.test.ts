@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { processGroupLive, summarizeProcess, type ProcessEntry } from '../../web/src/utils/processActivity.ts';
+import {
+  liveProcessGroupIndex,
+  processGroupLive,
+  summarizeProcess,
+  type ProcessEntry,
+} from '../../web/src/utils/processActivity.ts';
 import { toolCategory } from '../../web/src/utils/tools.ts';
 
 const bash = (description: string, running = false): ProcessEntry => ({
@@ -296,4 +301,29 @@ test('a paused turn keeps its process group settled, never “正在思考”', 
   assert.equal(processGroupLive({ active: true, frozen: false, hasRunning: false, isTail: true }), true);
   assert.equal(processGroupLive({ active: true, frozen: false, hasRunning: false, isTail: false }), false);
   assert.equal(summarizeProcess(thinkingOnly, true, true).title, '正在思考');
+});
+
+test('a turn has at most one live process group: the tail group wins over stale running', () => {
+  const staleTool = { kind: 'tool', block: { running: true } };
+  const tailThinking = { kind: 'thinking' };
+  // A compact divider separates the old group with a stale running flag from
+  // the current tail group: only the tail group is live.
+  const groups = [
+    { kind: 'process', nodes: [staleTool] },
+    { kind: 'node' },
+    { kind: 'process', nodes: [tailThinking] },
+  ];
+  assert.equal(liveProcessGroupIndex(groups, 2), 2);
+  // When the last visible group is prose, only the latest group with a really
+  // running tool stays live (still just one).
+  const withProse = [
+    { kind: 'process', nodes: [staleTool] },
+    { kind: 'process', nodes: [staleTool] },
+    { kind: 'node' },
+  ];
+  assert.equal(liveProcessGroupIndex(withProse, 2), 1);
+  // No running tool and no process tail: no live group.
+  const settled = [{ kind: 'process', nodes: [{ kind: 'tool', block: { running: false } }] }, { kind: 'node' }];
+  assert.equal(liveProcessGroupIndex(settled, 1), -1);
+  assert.equal(liveProcessGroupIndex(groups, -1), -1);
 });

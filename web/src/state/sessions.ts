@@ -3161,6 +3161,30 @@ export function useSessionsData(
       const remembered = memoryRef.current.get(id) ?? null;
       const base = selectTailMergeBase(id, currentStored, remembered);
       const merge = mergeTailWindowResult(base, detail);
+      if (merge.kind === 'stale') {
+        // A cached or unconfirmed tail record older than the window already
+        // held here must not rewind it (its rows stop before the final reply
+        // and its turns may lack the completed duration). Keep the newer
+        // window intact and let confirmation/fallback reconcile the record.
+        const applied = apply(merge.detail);
+        detailRef.current = applied;
+        if (!(applied.hasMoreBefore && !applied.before)) {
+          scheduleCachedTranscript(
+            id,
+            () => {
+              const stored = transcript.getMeta();
+              if (!stored || stored.summary.id !== id) return null;
+              const full = transcript.getDetail();
+              if (!full || (full.hasMoreBefore && !full.before)) return null;
+              return full;
+            },
+            null,
+          );
+        }
+        setMissingSessionId(null);
+        setLoadingDetail(false);
+        return;
+      }
       const historyInvalidated =
         base !== null && merge.kind === 'replaced' && tailReplacementInvalidatesHistory(base, detail);
       const gapReason = tailGapReason(base, detail, merge);
@@ -3485,7 +3509,7 @@ export function useSessionsData(
       let next = cached.detail;
       if (stored) {
         const merge = mergeTailWindowResult(cached.detail, stored);
-        next = merge.kind === 'merged' ? merge.detail : stored;
+        next = merge.kind === 'merged' || merge.kind === 'stale' ? merge.detail : stored;
         if (next === stored) {
           remember(stored);
           return;

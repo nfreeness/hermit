@@ -29,12 +29,36 @@ export interface RunItemLookup {
   nowIso(): string;
 }
 
+export interface SettledRunItem {
+  index: number;
+  item: Item;
+  weightDelta: number;
+}
+
 export type RunItemEffect =
   | { kind: 'none' }
-  | { kind: 'append'; item: Item; weightDelta: number }
+  | { kind: 'append'; item: Item; weightDelta: number; settled?: readonly SettledRunItem[] }
   | { kind: 'replace'; index: number; item: Item; weightDelta: number; addedBlockId?: string }
   | { kind: 'question-set'; requestId: string; pending: PendingQuestionState }
   | { kind: 'question-resolve'; requestId: string; item: Item | null; weightDelta: number };
+
+/** Settle one assistant item's unfinished blocks; an unchanged item keeps its reference. */
+export function settleItemBlocks(item: Item): Item {
+  if (item.kind !== 'assistant') return item;
+  let changed = false;
+  const blocks = item.blocks.map((block) => {
+    if (block.kind === 'tool' && block.running) {
+      changed = true;
+      return { ...block, running: false };
+    }
+    if (block.kind === 'thinking' && !block.done) {
+      changed = true;
+      return { ...block, done: true };
+    }
+    return block;
+  });
+  return changed ? { ...item, blocks } : item;
+}
 
 export function blockWeight(block: Block): number {
   if (block.kind === 'text' || block.kind === 'thinking') return block.text.length * 2;
@@ -83,7 +107,34 @@ export function computeRunItemEffect(lookup: RunItemLookup, message: ServerMsg):
         ...(message.turnId ? { turnId: message.turnId } : {}),
         ...(message.phase ? { phase: message.phase } : {}),
       };
-      return { kind: 'append', item, weightDelta: itemWeight(item) };
+      // A new assistant message means the previous message stopped emitting:
+      // any tool or thinking block it left open is residue (for example a
+      // stream cut or retry), not what the run is doing now. Only settle rows
+      // of the same (or unknown) turn; a late old-turn message must not close
+      // the current turn's live blocks.
+      const settled: SettledRunItem[] = [];
+      for (let index = 0; ; index += 1) {
+        const existing = lookup.itemAt(index);
+        if (!existing) break;
+        if (existing.kind !== 'assistant') continue;
+        if (existing.turnId !== undefined && message.turnId !== undefined && existing.turnId !== message.turnId) {
+          continue;
+        }
+        const nextItem = settleItemBlocks(existing);
+        if (nextItem !== existing) {
+          settled.push({
+            index,
+            item: nextItem,
+            weightDelta: itemWeight(nextItem) - itemWeight(existing),
+          });
+        }
+      }
+      return {
+        kind: 'append',
+        item,
+        weightDelta: itemWeight(item),
+        ...(settled.length > 0 ? { settled } : {}),
+      };
     }
     case 'block_started': {
       const parsed = parseBlockId(message.blockId);

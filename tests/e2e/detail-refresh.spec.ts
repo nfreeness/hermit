@@ -1499,7 +1499,7 @@ test.describe('detail refresh catch-up', () => {
     }
   });
 
-  test('an unread revisit reveals the confirmed new turn from stale memory and later turns stay folded', async ({
+  test('an unread revisit shows the confirmed new turn folded from stale memory and later turns stay folded', async ({
     page,
     request,
   }) => {
@@ -1549,18 +1549,18 @@ test.describe('detail refresh catch-up', () => {
       await olderRow.click();
       await expect(page).toHaveURL(new RegExp(`/session/${older.id}`));
       await expect(page.locator('.markdown', { hasText: '最新未读回复：旧内存' })).toBeVisible({ timeout: 15_000 });
-      // The confirmed new turn opens its process; the stale remembered turn
-      // stays folded and later turns in the same visit cannot inherit it.
+      // The confirmed new turn stays folded like any finished standard turn;
+      // the stale remembered turn is folded too and later turns cannot inherit
+      // an expanded state.
       const digests = page.locator('.turn-digest');
-      await expect(digests.last()).toHaveAttribute('aria-expanded', 'true', { timeout: 15_000 });
+      await expect(digests.last()).toHaveAttribute('aria-expanded', 'false', { timeout: 15_000 });
       await expect(
         page
           .locator('.focus-group')
           .filter({ has: page.locator('.turn-digest') })
           .last()
-          .locator('.turn-segment')
-          .first(),
-      ).toBeVisible();
+          .locator('.turn-segment'),
+      ).toHaveCount(0);
       await expect(digests.first()).toHaveAttribute('aria-expanded', 'false');
 
       await appendAndWaitBroadcast(page, frames, older, [

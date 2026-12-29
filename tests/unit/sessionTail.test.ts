@@ -513,6 +513,68 @@ test('mergeTailWindow keeps older loaded rows and local notices', () => {
   assert.equal(result.prefixRows, 2);
 });
 
+test('mergeTailWindow never rewinds to an older tail version', () => {
+  const current: SessionDetail = {
+    summary: { ...summary('s1'), lastTurnId: 'u2' },
+    items: [
+      { id: 'u1', kind: 'user', text: 'zero', timestamp: null } as Item,
+      { id: 'u2', kind: 'user', text: 'one', timestamp: null } as Item,
+      { id: 'a1', kind: 'assistant', timestamp: null, blocks: [{ kind: 'text', text: 'old' }] } as Item,
+      { id: 'a2', kind: 'assistant', timestamp: null, blocks: [{ kind: 'text', text: 'final' }] } as Item,
+    ],
+    turns: [{ id: 'u2', durationMs: 1080755 } as NonNullable<SessionDetail['turns']>[number]],
+    hasMoreBefore: true,
+    before: 'u1',
+    metaVersion: 'm2',
+    contentOrder: order(20),
+  };
+  const stale: SessionDetail = {
+    summary: { ...summary('s1'), lastTurnId: 'u2' },
+    items: [
+      { id: 'u2', kind: 'user', text: 'one', timestamp: null } as Item,
+      { id: 'a1', kind: 'assistant', timestamp: null, blocks: [{ kind: 'text', text: 'old' }] } as Item,
+    ],
+    turns: [{ id: 'u2' } as NonNullable<SessionDetail['turns']>[number]],
+    hasMoreBefore: true,
+    before: 'u2',
+    metaVersion: 'm1',
+    contentOrder: order(10),
+  };
+  // The stale record's anchor exists in the newer window, but its older
+  // content order must not truncate the final reply or its turn duration.
+  const rejected = mergeTailWindowResult(current, stale);
+  assert.equal(rejected.kind, 'stale');
+  assert.equal(rejected.detail, current);
+  assert.deepEqual(
+    rejected.detail.items.map((item) => item.id),
+    ['u1', 'u2', 'a1', 'a2'],
+  );
+  assert.equal(rejected.detail.metaVersion, 'm2');
+  assert.equal(rejected.detail.turns?.[0]?.durationMs, 1080755);
+
+  // The same order with a different version is also not a newer window.
+  const sameOrder = mergeTailWindowResult(current, { ...stale, contentOrder: order(20), metaVersion: 'mx' });
+  assert.equal(sameOrder.kind, 'stale');
+  assert.equal(sameOrder.detail, current);
+
+  // A genuinely newer window still merges over the prefix.
+  const newer = mergeTailWindowResult(current, {
+    ...stale,
+    items: [
+      { id: 'u2', kind: 'user', text: 'one', timestamp: null } as Item,
+      { id: 'a3', kind: 'assistant', timestamp: null, blocks: [{ kind: 'text', text: 'newer' }] } as Item,
+    ],
+    metaVersion: 'm3',
+    contentOrder: order(30),
+  });
+  assert.equal(newer.kind, 'merged');
+  assert.deepEqual(
+    newer.detail.items.map((item) => item.id),
+    ['u1', 'u2', 'a3'],
+  );
+  assert.equal(newer.detail.metaVersion, 'm3');
+});
+
 test('mergeTailWindow replaces the window when turns cannot prove the same branch', () => {
   const current: SessionDetail = {
     summary: { ...summary('s1'), lastTurnId: 'u1' },

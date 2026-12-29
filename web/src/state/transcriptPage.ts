@@ -1,4 +1,4 @@
-import type { Item, SessionDetail } from '@hermit/protocol';
+import { compareOrder, type Item, type SessionDetail } from '@hermit/protocol';
 
 /**
  * Replace rows that changed in place (the open turn's plan card is rewritten on
@@ -370,9 +370,11 @@ export interface TailWindowMerge {
    * `fresh`: there was no base window; `merged`: the incoming tail still
    * connects to the base window and keeps its older prefix; `replaced`: a base
    * existed but its prefix was invalidated (branch/reset/truncation/partial
-   * metadata) and the whole window was replaced.
+   * metadata) and the whole window was replaced; `stale`: the incoming window
+   * carries an older content version than the base and is ignored instead of
+   * rewinding it.
    */
-  kind: 'fresh' | 'merged' | 'replaced';
+  kind: 'fresh' | 'merged' | 'replaced' | 'stale';
   /** Rows kept in front of the incoming window from the base. */
   prefixRows: number;
 }
@@ -415,15 +417,40 @@ export function selectTailMergeBase(
 }
 
 /**
+ * Whether `incoming` is an older content version than `current` and must not
+ * replace or merge over it. Orders from another epoch or either window missing
+ * a version stay comparable the legacy way.
+ */
+function incomingTailIsStale(current: SessionDetail, incoming: SessionDetail): boolean {
+  const baseOrder = current.contentOrder;
+  const nextOrder = incoming.contentOrder;
+  if (!baseOrder || !nextOrder) return false;
+  const cmp = compareOrder(baseOrder, nextOrder);
+  if (cmp === null) return false;
+  if (cmp > 0) return true;
+  return (
+    cmp === 0 &&
+    Boolean(current.metaVersion) &&
+    Boolean(incoming.metaVersion) &&
+    current.metaVersion !== incoming.metaVersion
+  );
+}
+
+/**
  * Merge a freshly confirmed tail window into the active transcript.
  *
  * A tail update must not throw away already loaded older history (when the
  * server cursor still anchors it), local notices, or the renderer-owned live
- * run. Branch resets / truncated history replace the window instead.
+ * run. Branch resets / truncated history replace the window instead. An older
+ * incoming version (for example a cached unconfirmed tail record painted while
+ * a newer window is already in memory) never rewinds the window.
  */
 export function mergeTailWindowResult(current: SessionDetail | null, incoming: SessionDetail): TailWindowMerge {
   if (!current || current.summary.id !== incoming.summary.id) {
     return { detail: incoming, kind: 'fresh', prefixRows: 0 };
+  }
+  if (incomingTailIsStale(current, incoming)) {
+    return { detail: current, kind: 'stale', prefixRows: 0 };
   }
   const localNotices = current.items.filter(
     (item) => isLocalRow(item) && !incoming.items.some((next) => next.id === item.id),

@@ -587,3 +587,79 @@ test('local_output is a local notice and survives resync without duplicating', (
   const notices = state.runs.r1?.items.filter((item) => item.kind === 'notice' && item.text === '/help output') ?? [];
   assert.equal(notices.length, 1);
 });
+
+test('a new assistant message settles the previous message open blocks without touching another turn', () => {
+  const runId = 'r-settle-open';
+  const events: ServerMsg[] = [
+    { type: 'assistant_started', runId, itemId: 'a1', timestamp: '2026-01-01T00:00:01.000Z', turnId: 't1' },
+    {
+      type: 'block_started',
+      runId,
+      itemId: 'a1',
+      blockId: 'a1:0',
+      block: { kind: 'thinking', text: 'plan', done: false },
+    },
+    {
+      type: 'block_started',
+      runId,
+      itemId: 'a1',
+      blockId: 'a1:1',
+      block: { kind: 'tool', id: 'ghost', name: 'Write', input: {}, running: true },
+    },
+    // Next message in the same turn: the stream moved on, so a1's open
+    // thinking and ghost tool are resolved residue.
+    { type: 'assistant_started', runId, itemId: 'a2', timestamp: '2026-01-01T00:00:02.000Z', turnId: 't1' },
+    {
+      type: 'block_started',
+      runId,
+      itemId: 'a2',
+      blockId: 'a2:0',
+      block: { kind: 'tool', id: 'live', name: 'Bash', input: {}, running: true },
+    },
+  ];
+  const acc = new RunLiveAccumulator({
+    runId,
+    sessionId: 's1',
+    backend: 'claude-code',
+    startedAt: '2026-01-01T00:00:00.000Z',
+  });
+  let state: RunsState = emptyRuns;
+  for (const event of events) {
+    acc.apply(event);
+    state = runsReducer(state, { type: 'event', message: event });
+    assert.deepEqual(normalizeItems(state.runs[runId]!.items), normalizeItems(acc.snapshotItems()));
+  }
+  const items = state.runs[runId]!.items;
+  const a1 = items.find((item) => item.id === 'a1');
+  assert.equal(a1?.kind, 'assistant');
+  if (a1?.kind === 'assistant') {
+    assert.equal(a1.blocks[0]?.kind === 'thinking' ? a1.blocks[0].done : undefined, true);
+    const ghost = a1.blocks[1];
+    assert.equal(ghost?.kind === 'tool' ? ghost.running : undefined, false);
+  }
+  const a2 = items.find((item) => item.id === 'a2');
+  assert.equal(a2?.kind, 'assistant');
+  if (a2?.kind === 'assistant') {
+    const live = a2.blocks[0];
+    assert.equal(live?.kind === 'tool' ? live.running : undefined, true);
+  }
+
+  // A late message from an older turn must not settle the current turn's tool.
+  const stale: ServerMsg = {
+    type: 'assistant_started',
+    runId,
+    itemId: 'a-old',
+    timestamp: '2026-01-01T00:00:00.500Z',
+    turnId: 't0',
+    currentTurnId: 't1',
+  };
+  acc.apply(stale);
+  state = runsReducer(state, { type: 'event', message: stale });
+  assert.deepEqual(normalizeItems(state.runs[runId]!.items), normalizeItems(acc.snapshotItems()));
+  const after = state.runs[runId]!.items.find((item) => item.id === 'a2');
+  assert.equal(after?.kind, 'assistant');
+  if (after?.kind === 'assistant') {
+    const live = after.blocks[0];
+    assert.equal(live?.kind === 'tool' ? live.running : undefined, true);
+  }
+});

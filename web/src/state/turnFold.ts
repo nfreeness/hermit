@@ -139,21 +139,6 @@ export interface FoldableGroupFacts {
 }
 
 /**
- * Whether a group is process/bookkeeping rather than the turn's reply prose.
- *
- * A turn made only of these rows still keeps its header (a static digest)
- * when it has no closing answer to fold around; a plain reply does not.
- */
-export function isProcessGroup(group: FoldableGroupFacts): boolean {
-  if (group.kind === 'process' || group.kind === 'internal') return true;
-  const node = group.node;
-  if (node?.kind === 'text') return node.phase === 'commentary';
-  if (node?.kind !== 'divider') return false;
-  if (node.item?.kind === 'plan') return true;
-  return node.item?.kind === 'compact' && node.item.trigger !== 'manual';
-}
-
-/**
  * Whether a folded turn hides this group.
  *
  * Process runs and bookkeeping rows are always process. A finished turn also
@@ -171,9 +156,6 @@ export function foldableGroup(
   foldedAnswerKey: string | null,
   live: boolean,
 ): boolean {
-  // A finished turn with no recognizable answer does not fold: hiding only
-  // its process would leave a digest with nothing to read.
-  if (!live && foldedReplies === 'final' && foldedAnswerKey === null) return false;
   if (group.kind === 'process' || group.kind === 'internal') return true;
   const node = group.node;
   if (node?.kind === 'text') {

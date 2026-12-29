@@ -76,6 +76,11 @@ function mutableLookup(state: LiveRunItemState, now: () => string): RunItemLooku
 function applyEffect(state: LiveRunItemState, effect: RunItemEffect): boolean {
   switch (effect.kind) {
     case 'append':
+      if (effect.settled) {
+        for (const settled of effect.settled) {
+          replaceItemAt(state, settled.index, settled.item, settled.weightDelta);
+        }
+      }
       indexItem(state, effect.item);
       return true;
     case 'replace':

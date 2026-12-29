@@ -1115,14 +1115,7 @@ test.describe('with motion', () => {
     await resetMotion(page);
     mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID, durationMs: 4200 });
     await expect(button).toHaveClass(/turn-digest/);
-    await expect(button).toHaveClass(/static/);
     await expect(button.locator('.turn-digest-layer')).toHaveClass(/is-active/);
-    await expect(button.locator('.turn-head-caret')).toHaveCount(0);
-    await expect(button).not.toHaveAttribute('aria-expanded');
-    // A turn with only process and no closing answer keeps its static digest
-    // header and leaves the process visible rather than folding it away.
-    await expect(group.locator('.turn-segment')).toBeVisible();
-    await expect(group.locator('.turn-tool')).toBeVisible();
 
     // The leaving snapshot is taken by the mutation observer in the commit
     // that starts the handoff, before the 150ms timer clears it.
@@ -1147,11 +1140,15 @@ test.describe('with motion', () => {
     expect([leave.runningOpacity, leave.digestOpacity].every((value) => value !== '')).toBe(true);
     expect(leave.layout.layerClass).toContain('turn-digest-layer');
     expect(leave.layout.height).toBe(33);
+    expect(leave.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(leave.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(leave.layout.rowGap).toBeGreaterThan(120);
     expect(leave.layout.buttonScrollWidth).toBeLessThanOrEqual(leave.layout.buttonClientWidth);
     expect(leave.layout.docScrollWidth).toBeLessThanOrEqual(leave.layout.viewportWidth);
+    expect(leave.layout.caretWithinButton).toBe(true);
     expect(leave.text).not.toBe('');
 
-    // The same button and layers survive; the timer clears leaving and
+    // The same button, layers and caret survive; the timer clears leaving and
     // the running content but leaves the digest in place.
     await expect.poll(async () => (await motionState(page)).headerCleared !== undefined, { timeout: 2_000 }).toBe(true);
     const after = await motionState(page);
@@ -1168,18 +1165,36 @@ test.describe('with motion', () => {
     expect(cleared.ts - leave.ts).toBeGreaterThanOrEqual(100);
     expect(cleared.layout.layerClass).toContain('turn-digest-layer');
     expect(cleared.layout.height).toBe(33);
+    expect(cleared.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(cleared.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(cleared.layout.rowGap).toBeGreaterThan(120);
     expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
     expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);
+    expect(cleared.layout.caretWithinButton).toBe(true);
+    // The handoff window and the cleaned-up digest share the same geometry;
+    // clearing the running snapshot must not move the caret.
+    expect(Math.abs(cleared.layout.caretCenter! - leave.layout.caretCenter!)).toBeLessThanOrEqual(
+      CARET_HANDOFF_TOLERANCE,
+    );
     expect(Math.abs(cleared.layout.layersWidth! - leave.layout.layersWidth!)).toBeLessThanOrEqual(0.5);
     await expect(button).toContainText('已完成');
     await expect(button).toBeFocused();
-    expect(await button.evaluate((node) => node.getAttribute('tabindex'))).toBe('-1');
-    const digestLayout = await button.evaluate((node) => {
-      const buttonRect = node.getBoundingClientRect();
-      return { height: buttonRect.height, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth };
-    });
-    expect(digestLayout.height).toBe(33);
-    expect(digestLayout.scrollWidth).toBeLessThanOrEqual(digestLayout.clientWidth);
+    await expect(button).toHaveAttribute('aria-expanded', 'false');
+    const digestLayout = await headerLayout(page);
+    for (const [state, layout] of [
+      ['running', runningLayout],
+      ['digest', digestLayout],
+    ] as const) {
+      expect(layout.height, state).toBe(33);
+      // The shared caret follows the visible status text (the button's 6px
+      // gap), rather than being pushed to the far right of the whole row.
+      expect(layout.caretGap, state).toBeGreaterThanOrEqual(4);
+      expect(layout.caretGap, state).toBeLessThanOrEqual(24);
+      expect(layout.rowGap, state).toBeGreaterThan(120);
+      expect(layout.buttonScrollWidth, state).toBeLessThanOrEqual(layout.buttonClientWidth);
+      expect(layout.docScrollWidth, state).toBeLessThanOrEqual(layout.viewportWidth);
+      expect(layout.caretWithinButton, state).toBe(true);
+    }
     expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
     await page.screenshot({ path: path.join(artifacts, 'conversation-motion-digest.png') });
   });
@@ -1287,7 +1302,7 @@ test.describe('with motion', () => {
     expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
   });
 
-  test('a frozen waiting header hands off to a static digest without folding the process', async ({ page }) => {
+  test('a frozen waiting header hands off to the digest without moving the caret', async ({ page }) => {
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(String(error)));
     page.on('console', (message) => {
@@ -1338,12 +1353,7 @@ test.describe('with motion', () => {
     await resetMotion(page);
     mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID, durationMs: 62_000 });
     await expect(button).toHaveClass(/turn-digest/);
-    await expect(button).toHaveClass(/static/);
     await expect(button.locator('.turn-digest-layer')).toHaveClass(/is-active/);
-    await expect(button.locator('.turn-head-caret')).toHaveCount(0);
-    await expect(button).not.toHaveAttribute('aria-expanded');
-    await expect(group.locator('.turn-segment')).toBeVisible();
-    await expect(group.locator('.turn-tool')).toBeVisible();
     await expect.poll(async () => (await motionState(page)).leave !== undefined, { timeout: 2_000 }).toBe(true);
     const during = await motionState(page);
     const leave = during.leave!;
@@ -1362,8 +1372,13 @@ test.describe('with motion', () => {
     expect(leave.digestAnimations).toContain('opacity');
     expect(leave.layout.layerClass).toContain('turn-digest-layer');
     expect(leave.layout.height).toBe(33);
+    expect(leave.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(leave.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(leave.layout.rowGap).toBeGreaterThan(100);
     expect(leave.layout.buttonScrollWidth).toBeLessThanOrEqual(leave.layout.buttonClientWidth);
     expect(leave.layout.docScrollWidth).toBeLessThanOrEqual(leave.layout.viewportWidth);
+    expect(leave.layout.caretWithinButton).toBe(true);
+    expect(leave.layout.runningRight).toBeLessThanOrEqual(leave.layout.caretLeft ?? Number.POSITIVE_INFINITY);
     expect(leave.layout.runningWidth ?? 0).toBeLessThanOrEqual((leave.layout.layersWidth ?? 0) + 0.5);
 
     await expect.poll(async () => (await motionState(page)).headerCleared !== undefined, { timeout: 2_000 }).toBe(true);
@@ -1379,6 +1394,12 @@ test.describe('with motion', () => {
     expect(cleared.height).toBe(33);
     expect(cleared.focused).toBe(true);
     expect(cleared.ts - leave.ts).toBeGreaterThanOrEqual(100);
+    expect(cleared.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(cleared.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(cleared.layout.rowGap).toBeGreaterThan(100);
+    expect(Math.abs(cleared.layout.caretCenter! - leave.layout.caretCenter!)).toBeLessThanOrEqual(
+      CARET_HANDOFF_TOLERANCE,
+    );
     expect(Math.abs(cleared.layout.layersWidth! - leave.layout.layersWidth!)).toBeLessThanOrEqual(0.5);
     expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
     expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);

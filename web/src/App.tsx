@@ -220,15 +220,7 @@ import {
   WINDOW_ROWS,
 } from './state/memoryBudget';
 import type { HistoryLoadOutcome } from './state/historyLoad';
-import {
-  TurnViewContext,
-  bindRevealLatestRow,
-  revealLatestReady,
-  type createTurnViewStore,
-  revealLatestMatches,
-  turnViewStoreForScope,
-  type RevealLatestIntent,
-} from './state/turnView';
+import { TurnViewContext, type createTurnViewStore, turnViewStoreForScope } from './state/turnView';
 import { KeyedRowMetrics, type KeyedAnchor } from './utils/virtualRows';
 import { isLocalRow, lastServerRow, newestTrimLimitFor } from './state/transcriptPage';
 import {
@@ -1828,21 +1820,6 @@ export default function App() {
   /** Bumped when a paired device appeared, left, or changed its name. */
   const [devicesRevision, setDevicesRevision] = useState(0);
   const [sessionsRevision, setSessionsRevision] = useState(0);
-  /**
-   * An unread entry or explicit jump-to-latest asks the newest turn to open so
-   * its closing answer is visible. Ordinary bottom returns and streaming never
-   * set this, and a manual fold choice still wins.
-   */
-  const [revealLatestIntent, setRevealLatestIntent] = useState<RevealLatestIntent | null>(null);
-  const revealLatestSeqRef = useRef(0);
-  const markRevealLatest = useCallback((sessionId: string | null) => {
-    if (!sessionId) return;
-    revealLatestSeqRef.current += 1;
-    setRevealLatestIntent({ sessionId, seq: revealLatestSeqRef.current, rowKey: null });
-  }, []);
-  useEffect(() => {
-    setRevealLatestIntent((current) => (current && current.sessionId !== activeSessionId ? null : current));
-  }, [activeSessionId]);
   const [tailHelloVersion, setTailHelloVersion] = useState(0);
   /** Bumped when the page returns to the foreground so deferred reads rerun once. */
   const [pageVisibleVersion, setPageVisibleVersion] = useState(0);
@@ -5495,13 +5472,6 @@ export default function App() {
   }, [openRight, rightVisible]);
 
   const renderEntries = useMemo(() => groupRowTurns(visibleRows, turnsById), [visibleRows, turnsById]);
-  const latestTurnEntryIndex = useMemo(() => {
-    let latest = -1;
-    for (let index = 0; index < renderEntries.length; index += 1) {
-      if (renderEntries[index]?.kind === 'turn') latest = index;
-    }
-    return latest;
-  }, [renderEntries]);
   // The running turn is identified by the run's current turn id, not by the
   // last rendered group: a trailing CLI notice or optimistic question without
   // a turn id must not demote the live turn to a completed summary.
@@ -5576,23 +5546,6 @@ export default function App() {
     });
     return out;
   }, [renderEntries]);
-
-  const latestTurnRowKey = useMemo(() => {
-    for (const row of renderRows) {
-      if (row.kind === 'entry' && row.index === latestTurnEntryIndex && row.entry.kind === 'turn') return row.key;
-    }
-    return null;
-  }, [renderRows, latestTurnEntryIndex]);
-
-  // Pin the reveal intent to the turn that was newest when the confirmed
-  // content landed, so a stale cached/remembered window cannot bind it to an
-  // older turn and a later turn completing in the same session cannot inherit
-  // it.
-  const revealLatestAllowed = revealLatestReady(openState, activeSessionId);
-  useEffect(() => {
-    if (!revealLatestAllowed) return;
-    setRevealLatestIntent((current) => bindRevealLatestRow(current, activeSessionId, latestTurnRowKey));
-  }, [activeSessionId, latestTurnRowKey, revealLatestAllowed]);
 
   /** Row key of every transcript/run item id and turn id, for jumps and reveals. */
   const rowKeyByItemId = useMemo(() => {
@@ -6029,7 +5982,6 @@ export default function App() {
       const sessionId = activeSessionRef.current;
       if (!sessionId) return;
       const entry = navEntriesRef.current.find((candidate) => candidate.id === clicked.id) ?? clicked;
-      if (clicked.id === navEntriesRef.current.at(-1)?.id) markRevealLatest(sessionId);
       cancelActiveNavJump('superseded');
       cancelDestination();
       cancelRestoreRef.current('reader');
@@ -9145,9 +9097,8 @@ export default function App() {
     const enteringUnread = session.id !== activeSessionRef.current && Boolean(session.unreadAt);
     if (enteringUnread) {
       // An unread conversation opens at its newest reply, not a stale saved
-      // anchor, and asks the last turn to show its closing answer.
+      // anchor; the finished turn stays folded like any other.
       forgetSessionView(session.id);
-      markRevealLatest(session.id);
     }
     setView('chat');
     if (isMobile) setMobileChatOpen(true);
@@ -9195,7 +9146,6 @@ export default function App() {
    */
   const revealLatestInSession = (id: string) => {
     forgetSessionView(id);
-    markRevealLatest(id);
     if (!transcriptVisibleRef.current) {
       // The conversation stays the same; only bring its pane back without
       // re-applying the draft or pushing a second copy of its URL.
@@ -9226,7 +9176,6 @@ export default function App() {
         return;
       }
       forgetSessionView(id);
-      markRevealLatest(id);
     }
     // An open for the conversation already on screen must not re-apply it:
     // that reloads the draft. A notification still has to scroll, so it took
@@ -12525,15 +12474,6 @@ export default function App() {
                         onFork: controlled || optimisticDraft ? undefined : forkFromMessage,
                         onManualToggle: detachFromBottom,
                         onViewportWrite: acknowledgeViewport,
-                        revealLatest:
-                          revealLatestAllowed &&
-                          revealLatestMatches(
-                            revealLatestIntent,
-                            activeSessionId,
-                            row.key,
-                            entryIndex,
-                            latestTurnEntryIndex,
-                          ),
                         onPreviewImage: previewImages,
                         onPreviewFile: previewFile,
                         onUsePrompt: usePrompt,
@@ -12708,7 +12648,6 @@ export default function App() {
                     // make the layout change from revealing the last answer
                     // (or a late row measure) detach again.
                     window.getSelection()?.removeAllRanges();
-                    markRevealLatest(activeSessionRef.current);
                     followBottomIntent();
                     if (element) pinToBottom(element, true);
                   }}
