@@ -5,14 +5,25 @@
  * temporary home and starts real Hermit servers with two build ids.
  */
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { initDesktopLog } from '../../../desktop/electron/log.js';
+import { initDesktopLog, logDesktopEvent } from '../../../desktop/electron/log.js';
 import { LocalServer } from '../../../desktop/electron/localServer.js';
 import { ServerUpgradeCoordinator } from '../../../desktop/electron/serverUpgrade.js';
 import { ensureRuntimeAsync, type RuntimeLayout } from '../../../desktop/electron/runtime.js';
+import { manualSwitchDialogSpec, trayServerItems } from '../../../desktop/electron/shellPolicy.js';
 import {
   acquireUpgradeLock,
   readUpgradeLock,
@@ -27,6 +38,7 @@ const repoRoot = path.resolve(here, '../../..');
 const serverRoot = path.join(repoRoot, 'server');
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const cleanupPids = new Set<number>();
+const fakeSockets: WebSocket[] = [];
 
 function track(pid: number | null | undefined): void {
   if (typeof pid === 'number' && pid > 0) cleanupPids.add(pid);
@@ -156,6 +168,22 @@ function makePreSlice4(layout: RuntimeLayout): void {
   );
 }
 
+/**
+ * Older server shape without `server_stop`, `activeTerminals` or runtime
+ * identity fields: the coordinator must confirm (legacy + unknown terminals)
+ * and stop it through the signal fallback.
+ */
+function makeLegacyNoStop(layout: RuntimeLayout): void {
+  makePreSlice4(layout);
+  const api = path.join(layout.serverDir, 'src', 'http', 'api.ts');
+  replaceSource(api, '      activeTerminals: deps.activeTerminals?.() ?? 0,\n', '');
+  replaceSource(
+    api,
+    '        capabilities: [...SERVER_CAPABILITIES],',
+    "        capabilities: [...SERVER_CAPABILITIES].filter((cap) => cap !== 'server_stop'),",
+  );
+}
+
 /** Delay actual exit after an explicit stop so another caller sees draining. */
 function makeSlowShutdown(layout: RuntimeLayout, delayMs: number): void {
   replaceSource(
@@ -247,6 +275,13 @@ async function healthBody(): Promise<Record<string, unknown> | null> {
 }
 
 async function stopEverything(servers: LocalServer[]): Promise<void> {
+  for (const ws of fakeSockets.splice(0)) {
+    try {
+      ws.close();
+    } catch {
+      /* already closed */
+    }
+  }
   for (const s of servers) {
     try {
       await s.stop({ confirm: true });
@@ -854,6 +889,555 @@ async function scenarioManualDowngrade(): Promise<unknown> {
   };
 }
 
+function readServerLog(): Array<{ level?: string; msg?: string; data?: Record<string, unknown> }> {
+  const file = path.join(HERMIT_HOME, 'logs', 'server.jsonl');
+  if (!existsSync(file)) return [];
+  const events: Array<{ level?: string; msg?: string; data?: Record<string, unknown> }> = [];
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      events.push(JSON.parse(line));
+    } catch {
+      /* ignore */
+    }
+  }
+  return events;
+}
+
+function readTextOrNull(file: string): string | null {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function readJsonlArray(file: string): Array<Record<string, unknown>> {
+  if (!existsSync(file)) return [];
+  const rows: Array<Record<string, unknown>> = [];
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      rows.push(JSON.parse(line) as Record<string, unknown>);
+    } catch {
+      /* ignore */
+    }
+  }
+  return rows;
+}
+
+function fakeStateDir(): string {
+  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  if (!configDir) throw new Error('CLAUDE_CONFIG_DIR is required for fake CLI scenarios');
+  return path.join(configDir, 'fake-claude');
+}
+
+function fakeRunningMarkers(): Array<{ pid?: number; sessionId?: string }> {
+  const dir = path.join(fakeStateDir(), 'running');
+  if (!existsSync(dir)) return [];
+  const markers: Array<{ pid?: number; sessionId?: string }> = [];
+  for (const name of readdirSafe(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const value = readJson(path.join(dir, name));
+    if (value) markers.push(value as { pid?: number; sessionId?: string });
+  }
+  return markers;
+}
+
+function readdirSafe(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+function fakeResultMarker(sessionId: string): Record<string, unknown> | null {
+  return readJson(path.join(fakeStateDir(), `result-${sessionId}.json`));
+}
+
+async function apiRequest(
+  pathname: string,
+  options: { method?: string; body?: unknown } = {},
+): Promise<{ status: number; text: string; body: Record<string, unknown> | null }> {
+  const token = readFileSync(TOKEN_FILE, 'utf8').trim();
+  const response = await fetch(`http://127.0.0.1:${PORT}${pathname}`, {
+    method: options.method ?? 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
+    },
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+    signal: AbortSignal.timeout(3000),
+  });
+  const text = await response.text();
+  let body: Record<string, unknown> | null = null;
+  try {
+    body = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+  } catch {
+    body = null;
+  }
+  return { status: response.status, text, body };
+}
+
+async function startFakeRun(input: {
+  runId: string;
+  sessionId: string;
+  label: string;
+}): Promise<{ sessionId: string; projectDir: string; transcriptPath: string }> {
+  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  if (!configDir) throw new Error('CLAUDE_CONFIG_DIR is required for fake CLI scenarios');
+  if (!process.env.CLAUDE_BIN) throw new Error('CLAUDE_BIN is required for fake CLI scenarios');
+  const projectDir = path.join(path.dirname(HERMIT_HOME), 'project');
+  mkdirSync(projectDir, { recursive: true });
+  const canonical = realpathSync(projectDir);
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(
+    path.join(configDir, 'fake-claude.json'),
+    `${JSON.stringify({ mode: 'long', label: input.label, sessionId: input.sessionId, writeTranscript: true })}\n`,
+  );
+  const registered = await apiRequest('/api/projects', { method: 'POST', body: { path: canonical } });
+  if (registered.status !== 200) {
+    throw new Error(`register project failed: ${registered.status} ${registered.text}`);
+  }
+  await waitFor(async () => (await apiRequest('/api/projects')).text.includes(canonical), 15_000, 'project listed');
+  await sleep(600);
+  const ticket = await apiRequest('/api/ws-ticket', { method: 'POST', body: {} });
+  if (ticket.status !== 200 || typeof ticket.body?.ticket !== 'string') {
+    throw new Error(`ws ticket failed: ${ticket.status} ${ticket.text}`);
+  }
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?ticket=${encodeURIComponent(ticket.body.ticket)}`);
+  fakeSockets.push(ws);
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('ws connect timeout')), 5000);
+    ws.addEventListener(
+      'open',
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+    ws.addEventListener(
+      'error',
+      () => {
+        clearTimeout(timer);
+        reject(new Error('ws connect error'));
+      },
+      { once: true },
+    );
+  });
+  ws.send(
+    JSON.stringify({
+      type: 'run',
+      runId: input.runId,
+      sessionId: null,
+      cwd: canonical,
+      text: 'manual switch long task',
+      permissionMode: 'default',
+      backend: 'claude-code',
+    }),
+  );
+  await waitFor(
+    async () => {
+      const health = await healthBody();
+      return health && Number(health.activeRuns) >= 1;
+    },
+    15_000,
+    'activeRuns >= 1',
+  );
+  await waitFor(
+    () =>
+      readJsonlArray(path.join(fakeStateDir(), 'events.jsonl')).some((event) => event.event === 'init')
+        ? true
+        : undefined,
+    15_000,
+    'fake init',
+  );
+  await waitFor(() => (fakeRunningMarkers().length > 0 ? true : undefined), 15_000, 'fake running marker');
+  const encoded = canonical.replace(/[^A-Za-z0-9]/g, '-');
+  return {
+    sessionId: input.sessionId,
+    projectDir: canonical,
+    transcriptPath: path.join(configDir, 'projects', encoded, `${input.sessionId}.jsonl`),
+  };
+}
+
+type ManualPlan = NonNullable<Awaited<ReturnType<ServerUpgradeCoordinator['prepareManualSwitch']>>>;
+
+function describeManualPlan(plan: ManualPlan): Record<string, unknown> {
+  const spec = manualSwitchDialogSpec({
+    kind: plan.kind,
+    counts: plan.confirm.counts,
+    terminalsUnknown: plan.confirm.terminalsUnknown,
+    legacyServer: plan.confirm.legacyServer,
+    rollbackUnavailable: plan.confirm.rollbackUnavailable,
+  });
+  return {
+    kind: plan.kind,
+    target: plan.target,
+    confirm: plan.confirm,
+    activePid: plan.activePid,
+    spec,
+  };
+}
+
+/** Fake main-process UI wiring: read-only plan, optional dialog, then request. */
+async function runManualUi(
+  coordinator: ServerUpgradeCoordinator,
+  options: { downgrade?: boolean; answer: 'cancel' | 'confirm' | 'direct' },
+): Promise<{
+  described: Record<string, unknown> | null;
+  action: 'cancel' | 'confirm' | 'direct' | 'none';
+  switched: boolean;
+}> {
+  const plan = await coordinator.prepareManualSwitch({ downgrade: options.downgrade === true });
+  if (!plan) return { described: null, action: 'none', switched: false };
+  const described = describeManualPlan(plan);
+  if (plan.confirm.needsConfirm && options.answer === 'cancel') {
+    logDesktopEvent('server_upgrade_deferred', undefined, {
+      reason: 'cancelled',
+      manual: true,
+      kind: plan.kind,
+      ...(plan.activePid !== null ? { activePid: plan.activePid } : {}),
+    });
+    return { described, action: 'cancel', switched: false };
+  }
+  const confirmed = plan.confirm.needsConfirm && options.answer === 'confirm';
+  const switched = await coordinator.requestSwitch({
+    manual: true,
+    confirmed,
+    kind: plan.kind,
+    target: plan.target,
+  });
+  return { described, action: plan.confirm.needsConfirm ? 'confirm' : 'direct', switched };
+}
+
+async function waitActive(input: { buildKey: string; timeoutMs?: number }): Promise<{
+  state: ReturnType<typeof readUpgradeState>['state'];
+  health: Record<string, unknown> | null;
+  pid: number;
+}> {
+  await waitFor(
+    () => {
+      const state = readUpgradeState(HERMIT_HOME).state;
+      return state && state.active?.buildKey === input.buildKey && state.pending === null;
+    },
+    input.timeoutMs ?? 25_000,
+    `active ${input.buildKey}`,
+  );
+  const pid = (await serverPidOf())!;
+  track(pid);
+  return { state: readUpgradeState(HERMIT_HOME).state, health: await healthBody(), pid };
+}
+
+async function scenarioManualBusyCancel(): Promise<unknown> {
+  const layoutA = await makeLayout({
+    name: 'a',
+    buildId: 'desktop@0.2.2',
+    buildKey: 'keyA000000000001',
+    builtAt: '2026-12-01T00:00:00.000Z',
+  });
+  const layoutB = await makeLayout({
+    name: 'b',
+    buildId: 'desktop@0.2.3',
+    buildKey: 'keyB000000000002',
+    builtAt: '2026-12-02T00:00:00.000Z',
+  });
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  const run = await startFakeRun({
+    runId: 'g-cancel-run',
+    sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    label: 'g-cancel',
+  });
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  const stateFile = path.join(HERMIT_HOME, 'runtime', 'upgrade.json');
+  const before = {
+    state: readTextOrNull(stateFile),
+    lock: existsSync(upgradeLockPath(HERMIT_HOME)),
+    pid: await serverPidOf(),
+    health: await healthBody(),
+    markers: fakeRunningMarkers().map((marker) => marker.pid),
+    transcript: readTextOrNull(run.transcriptPath),
+  };
+  const ui = await runManualUi(coordinator, { answer: 'cancel' });
+  const afterCancel = {
+    state: readTextOrNull(stateFile),
+    lock: existsSync(upgradeLockPath(HERMIT_HOME)),
+    pid: await serverPidOf(),
+    health: await healthBody(),
+    markers: fakeRunningMarkers().map((marker) => marker.pid),
+    transcript: readTextOrNull(run.transcriptPath),
+    marker: readJson(STOP_MARKER_FILE),
+  };
+  const log = readDesktopLog();
+  const serverStopRequested = readServerLog()
+    .filter((line) => line.msg === 'server_stop_requested')
+    .map((line) => line.data);
+  coordinator.dispose();
+  await stopEverything([newServer, oldServer]);
+  return {
+    oldPid,
+    before,
+    afterCancel,
+    ui,
+    cancelledLog: log.some(
+      (line) =>
+        line.msg === 'server_upgrade_deferred' && line.data?.reason === 'cancelled' && line.data?.manual === true,
+    ),
+    started: log.some((line) => line.msg === 'server_upgrade_started'),
+    completed: log.some((line) => line.msg === 'server_upgrade_completed'),
+    stopRequested: serverStopRequested,
+  };
+}
+
+async function scenarioManualBusyConfirm(): Promise<unknown> {
+  const layoutA = await makeLayout({
+    name: 'a',
+    buildId: 'desktop@0.2.2',
+    buildKey: 'keyA000000000001',
+    builtAt: '2026-12-01T00:00:00.000Z',
+  });
+  const layoutB = await makeLayout({
+    name: 'b',
+    buildId: 'desktop@0.2.3',
+    buildKey: 'keyB000000000002',
+    builtAt: '2026-12-02T00:00:00.000Z',
+  });
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  const sessionId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const run = await startFakeRun({ runId: 'g-confirm-run', sessionId, label: 'g-confirm' });
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  const ui = await runManualUi(coordinator, { answer: 'confirm' });
+  const active = await waitActive({ buildKey: layoutB.buildKey });
+  const result = await waitFor(() => fakeResultMarker(sessionId), 8000, 'fake interrupt result').catch(() => null);
+  const session = await apiRequest(`/api/sessions/${sessionId}`);
+  const transcript = readTextOrNull(run.transcriptPath);
+  const desktop = readDesktopLog();
+  const server = readServerLog();
+  coordinator.dispose();
+  await stopEverything([newServer, oldServer]);
+  return {
+    oldPid,
+    newPid: active.pid,
+    oldDead: !isAlive(oldPid),
+    health: active.health,
+    state: active.state,
+    ui,
+    result,
+    markers: fakeRunningMarkers().length,
+    sessionStatus: session.status,
+    sessionHasReply: session.text.includes('g-confirm reply to:'),
+    transcriptHasReply: Boolean(transcript && transcript.includes('g-confirm reply to:')),
+    stopRequestedServer: server.filter((line) => line.msg === 'server_stop_requested').map((line) => line.data),
+    stopRequestedDesktop: desktop.filter((line) => line.msg === 'server_stop_requested').map((line) => line.data),
+    startedManual: desktop.some(
+      (line) => line.msg === 'server_upgrade_started' && line.data?.manual === true && line.data?.activeRuns === 1,
+    ),
+    completedManual: desktop.some((line) => line.msg === 'server_upgrade_completed' && line.data?.manual === true),
+    failed: desktop.filter((line) => line.msg === 'server_upgrade_failed').map((line) => line.data),
+  };
+}
+
+async function scenarioManualIdleDirect(): Promise<unknown> {
+  const layoutA = await makeLayout({
+    name: 'a',
+    buildId: 'desktop@0.2.2',
+    buildKey: 'keyA000000000001',
+    builtAt: '2026-12-01T00:00:00.000Z',
+  });
+  const layoutB = await makeLayout({
+    name: 'b',
+    buildId: 'desktop@0.2.3',
+    buildKey: 'keyB000000000002',
+    builtAt: '2026-12-02T00:00:00.000Z',
+  });
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  const ui = await runManualUi(coordinator, { answer: 'direct' });
+  const active = await waitActive({ buildKey: layoutB.buildKey });
+  const desktop = readDesktopLog();
+  const server = readServerLog();
+  coordinator.dispose();
+  await stopEverything([newServer, oldServer]);
+  return {
+    oldPid,
+    newPid: active.pid,
+    oldDead: !isAlive(oldPid),
+    health: active.health,
+    state: active.state,
+    ui,
+    stopRequestedServer: server.filter((line) => line.msg === 'server_stop_requested').map((line) => line.data),
+    startedManual: desktop.some((line) => line.msg === 'server_upgrade_started' && line.data?.manual === true),
+    completedManual: desktop.some((line) => line.msg === 'server_upgrade_completed' && line.data?.manual === true),
+  };
+}
+
+async function scenarioManualRollbackRisk(): Promise<unknown> {
+  const layoutA = await makeLayout({
+    name: 'a',
+    buildId: 'desktop@0.2.2',
+    buildKey: 'keyA000000000001',
+    builtAt: '2026-12-01T00:00:00.000Z',
+  });
+  const layoutB = await makeLayout({
+    name: 'b',
+    buildId: 'desktop@0.2.3',
+    buildKey: 'keyB000000000002',
+    builtAt: '2026-12-02T00:00:00.000Z',
+  });
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  unlinkSync(layoutA.entry);
+  const ui = await runManualUi(coordinator, { answer: 'confirm' });
+  const active = await waitActive({ buildKey: layoutB.buildKey });
+  const desktop = readDesktopLog();
+  coordinator.dispose();
+  await stopEverything([newServer, oldServer]);
+  return {
+    oldPid,
+    newPid: active.pid,
+    oldDead: !isAlive(oldPid),
+    health: active.health,
+    state: active.state,
+    ui,
+    completedManual: desktop.some((line) => line.msg === 'server_upgrade_completed' && line.data?.manual === true),
+    skipped: desktop.filter((line) => line.msg === 'server_upgrade_skipped').map((line) => line.data),
+  };
+}
+
+async function scenarioManualLegacySignal(): Promise<unknown> {
+  const layoutA = await makeLayout({
+    name: 'a',
+    buildId: 'desktop@0.2.2',
+    buildKey: 'keyA000000000001',
+    builtAt: '2026-12-01T00:00:00.000Z',
+  });
+  const layoutB = await makeLayout({
+    name: 'b',
+    buildId: 'desktop@0.2.3',
+    buildKey: 'keyB000000000002',
+    builtAt: '2026-12-02T00:00:00.000Z',
+  });
+  makeLegacyNoStop(layoutA);
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const oldPid = (await serverPidOf())!;
+  track(oldPid);
+  const oldHealth = await healthBody();
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
+  await coordinator.observeAttached();
+  const ui = await runManualUi(coordinator, { answer: 'confirm' });
+  const active = await waitActive({ buildKey: layoutB.buildKey });
+  const desktop = readDesktopLog();
+  const server = readServerLog();
+  const marker = readJson(STOP_MARKER_FILE);
+  coordinator.dispose();
+  await stopEverything([newServer, oldServer]);
+  return {
+    oldPid,
+    newPid: active.pid,
+    oldDead: !isAlive(oldPid),
+    oldHealth,
+    health: active.health,
+    state: active.state,
+    ui,
+    marker,
+    stopResult: desktop.filter((line) => line.msg === 'server_stop_result').map((line) => line.data),
+    serverStopRequested: server.filter((line) => line.msg === 'server_stop_requested').map((line) => line.data),
+    completedManual: desktop.some((line) => line.msg === 'server_upgrade_completed' && line.data?.manual === true),
+    failed: desktop.filter((line) => line.msg === 'server_upgrade_failed').map((line) => line.data),
+  };
+}
+
+async function scenarioManualDowngradeConfirm(): Promise<unknown> {
+  const layoutA = await makeLayout({
+    name: 'a',
+    buildId: 'desktop@0.2.2',
+    buildKey: 'keyA000000000001',
+    builtAt: '2026-12-01T00:00:00.000Z',
+  });
+  const layoutB = await makeLayout({
+    name: 'b',
+    buildId: 'desktop@0.2.3',
+    buildKey: 'keyB000000000002',
+    builtAt: '2026-12-02T00:00:00.000Z',
+  });
+  const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
+  await newServer.start();
+  const bPid = (await serverPidOf())!;
+  track(bPid);
+  const sessionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const run = await startFakeRun({ runId: 'g-downgrade-run', sessionId, label: 'g-downgrade' });
+  const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
+  await oldServer.start();
+  const coordinator = makeCoordinator(oldServer, layoutA, 'desktop@0.2.2', '0.2.2');
+  await coordinator.observeAttached();
+  const statusBefore = coordinator.status();
+  const tray = trayServerItems({
+    dev: false,
+    stopped: false,
+    stopping: false,
+    pendingState: statusBefore.pending?.status ?? null,
+    activeNewer: statusBefore.activeNewer,
+    switchable: statusBefore.targetMatchesOwn && !statusBefore.switching,
+  });
+  const ui = await runManualUi(coordinator, { downgrade: true, answer: 'confirm' });
+  const active = await waitActive({ buildKey: layoutA.buildKey });
+  const result = await waitFor(() => fakeResultMarker(sessionId), 8000, 'fake downgrade interrupt').catch(() => null);
+  const session = await apiRequest(`/api/sessions/${sessionId}`);
+  const transcript = readTextOrNull(run.transcriptPath);
+  const desktop = readDesktopLog();
+  const server = readServerLog();
+  const statusAfter = coordinator.status();
+  coordinator.dispose();
+  await stopEverything([oldServer, newServer]);
+  return {
+    bPid,
+    newPid: active.pid,
+    bDead: !isAlive(bPid),
+    statusBefore,
+    tray,
+    ui,
+    health: active.health,
+    state: active.state,
+    statusAfter,
+    result,
+    sessionStatus: session.status,
+    sessionHasReply: session.text.includes('g-downgrade reply to:'),
+    transcriptHasReply: Boolean(transcript && transcript.includes('g-downgrade reply to:')),
+    stopRequestedServer: server.filter((line) => line.msg === 'server_stop_requested').map((line) => line.data),
+    startedManual: desktop.some((line) => line.msg === 'server_upgrade_started' && line.data?.manual === true),
+    completedManual: desktop.some((line) => line.msg === 'server_upgrade_completed' && line.data?.manual === true),
+  };
+}
+
 const scenarios: Record<string, () => Promise<unknown>> = {
   'auto-switch': scenarioAutoSwitch,
   rollback: scenarioRollback,
@@ -866,6 +1450,12 @@ const scenarios: Record<string, () => Promise<unknown>> = {
   'user-stop-race': scenarioUserStopDrainingRace,
   'new-server-api-marker-race': scenarioNewServerApiMarkerRace,
   'manual-downgrade': scenarioManualDowngrade,
+  'manual-busy-cancel': scenarioManualBusyCancel,
+  'manual-busy-confirm': scenarioManualBusyConfirm,
+  'manual-idle-direct': scenarioManualIdleDirect,
+  'manual-rollback-risk': scenarioManualRollbackRisk,
+  'manual-legacy-signal': scenarioManualLegacySignal,
+  'manual-downgrade-confirm': scenarioManualDowngradeConfirm,
 };
 
 async function main(): Promise<void> {

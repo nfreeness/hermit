@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../..');
 const harness = fileURLToPath(new URL('./fixtures/serverUpgradeHarness.ts', import.meta.url));
+const fakeCli = path.join(repoRoot, 'tests', 'fixtures', 'fake-claude-cli.mjs');
 const tsxCli = path.join(repoRoot, 'server', 'node_modules', 'tsx', 'dist', 'cli.mjs');
 
 const tempDirs: string[] = [];
@@ -48,6 +49,7 @@ function isolatedEnv(home: string, port: number): NodeJS.ProcessEnv {
   env.HERMIT_TERMINAL_DISABLED = '1';
   env.CLAUDE_CONFIG_DIR = path.join(home, 'claude');
   env.CODEX_HOME = path.join(home, 'codex');
+  env.CLAUDE_BIN = fakeCli;
   return env;
 }
 
@@ -254,4 +256,154 @@ test('explicit manual downgrade switches a newer active runtime back to this she
   assert.equal(result.completed, true);
   assert.equal(result.upgraded.manual, true);
   assert.equal(result.upgraded.targetBuildKey, 'keyA000000000001');
+});
+
+test('manual busy switch cancelled from the dialog changes nothing', async () => {
+  const result = await runScenario('manual-busy-cancel');
+  assert.equal(result.ui.action, 'cancel');
+  assert.equal(result.ui.switched, false);
+  assert.equal(result.ui.described.confirm.busy, true);
+  assert.equal(result.ui.described.confirm.needsConfirm, true);
+  assert.equal(result.ui.described.confirm.counts.activeRuns, 1);
+  assert.equal(result.ui.described.confirm.counts.activeTerminals, 0);
+  assert.equal(result.ui.described.spec.defaultId, 0);
+  assert.equal(result.ui.described.spec.cancelId, 0);
+  assert.equal(result.ui.described.spec.confirmIndex, 1);
+  assert.deepEqual(result.ui.described.spec.buttons, ['Cancel', 'Interrupt and Switch']);
+  assert.ok(result.ui.described.spec.detail.includes('1 session, 0 background tasks, and 0 terminals are running'));
+  assert.equal(result.before.state, result.afterCancel.state);
+  assert.equal(result.afterCancel.state.includes('keyB000000000002'), true);
+  assert.equal(result.before.lock, false);
+  assert.equal(result.afterCancel.lock, false);
+  assert.equal(result.afterCancel.pid, result.before.pid);
+  assert.equal(result.afterCancel.health.activeRuns, 1);
+  assert.deepEqual(result.afterCancel.markers, result.before.markers);
+  assert.equal(result.afterCancel.transcript, result.before.transcript);
+  assert.equal(result.afterCancel.marker, null);
+  assert.equal(result.cancelledLog, true);
+  assert.equal(result.started, false);
+  assert.equal(result.completed, false);
+  assert.deepEqual(result.stopRequested, []);
+});
+
+test('manual busy switch confirmed interrupts the run with confirm:true intent switch', async () => {
+  const result = await runScenario('manual-busy-confirm');
+  assert.equal(result.ui.action, 'confirm');
+  assert.equal(result.ui.switched, true);
+  assert.equal(result.ui.described.confirm.busy, true);
+  assert.equal(result.ui.described.confirm.counts.activeRuns, 1);
+  assert.equal(result.ui.described.spec.defaultId, 0);
+  assert.equal(result.ui.described.spec.cancelId, 0);
+  assert.equal(result.ui.described.spec.confirmIndex, 1);
+  assert.equal(result.oldDead, true);
+  assert.notEqual(result.newPid, result.oldPid);
+  assert.equal(result.health.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.health.buildId, 'desktop@0.2.3');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyB000000000002');
+  assert.equal(result.health.activeRuns, 0);
+  assert.equal(result.sessionStatus, 200);
+  assert.equal(result.sessionHasReply, true);
+  assert.equal(result.transcriptHasReply, true);
+  assert.equal(result.startedManual, true);
+  assert.equal(result.completedManual, true);
+  assert.deepEqual(result.failed, []);
+  assert.ok(
+    result.stopRequestedServer.some((entry: any) => entry?.confirmed === true && entry?.intent === 'switch'),
+    JSON.stringify(result.stopRequestedServer),
+  );
+  assert.ok(
+    result.stopRequestedDesktop.some((entry: any) => entry?.confirmed === true && entry?.intent === 'switch'),
+    JSON.stringify(result.stopRequestedDesktop),
+  );
+});
+
+test('manual idle switch skips the dialog and switches directly', async () => {
+  const result = await runScenario('manual-idle-direct');
+  assert.equal(result.ui.action, 'direct');
+  assert.equal(result.ui.switched, true);
+  assert.equal(result.ui.described.confirm.needsConfirm, false);
+  assert.equal(result.ui.described.confirm.busy, false);
+  assert.equal(result.ui.described.spec.defaultId, 0);
+  assert.equal(result.ui.described.spec.cancelId, 0);
+  assert.equal(result.oldDead, true);
+  assert.notEqual(result.newPid, result.oldPid);
+  assert.equal(result.health.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyB000000000002');
+  assert.equal(result.startedManual, true);
+  assert.equal(result.completedManual, true);
+  assert.ok(result.stopRequestedServer.some((entry: any) => entry?.confirmed === false && entry?.intent === 'switch'));
+});
+
+test('manual switch without rollback available still confirms with the no-rollback line', async () => {
+  const result = await runScenario('manual-rollback-risk');
+  assert.equal(result.ui.action, 'confirm');
+  assert.equal(result.ui.switched, true);
+  assert.equal(result.ui.described.confirm.rollbackUnavailable, true);
+  assert.equal(result.ui.described.confirm.needsConfirm, true);
+  assert.equal(result.ui.described.confirm.legacyServer, false);
+  assert.ok(result.ui.described.spec.detail.includes('cannot be restored automatically'));
+  assert.equal(result.oldDead, true);
+  assert.equal(result.health.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.completedManual, true);
+});
+
+test('manual switch from a legacy server warns and uses the signal fallback', async () => {
+  const result = await runScenario('manual-legacy-signal');
+  assert.equal(result.ui.action, 'confirm');
+  assert.equal(result.ui.switched, true);
+  assert.equal(result.ui.described.confirm.legacyServer, true);
+  assert.equal(result.ui.described.confirm.terminalsUnknown, true);
+  assert.equal(result.ui.described.confirm.needsConfirm, true);
+  assert.equal(result.ui.described.spec.defaultId, 0);
+  assert.equal(result.ui.described.spec.cancelId, 0);
+  assert.ok(result.ui.described.spec.detail.includes('does not support graceful drain checks'));
+  assert.ok(result.ui.described.spec.detail.includes('does not report terminals'));
+  assert.equal(result.oldHealth.activeTerminals, undefined);
+  assert.equal(result.oldHealth.runtimeBuildKey, undefined);
+  assert.ok(
+    result.stopResult.some(
+      (entry: any) => entry?.ok === true && (entry?.method === 'signal' || entry?.method === 'sigkill'),
+    ),
+    JSON.stringify(result.stopResult),
+  );
+  assert.ok(result.serverStopRequested.some((entry: any) => entry?.reason === 'SIGTERM'));
+  assert.equal(result.oldDead, true);
+  assert.equal(result.health.runtimeBuildKey, 'keyB000000000002');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.completedManual, true);
+  assert.deepEqual(result.failed, []);
+});
+
+test('explicit manual downgrade confirms busy work and switches back to this shell', async () => {
+  const result = await runScenario('manual-downgrade-confirm');
+  assert.equal(result.statusBefore.activeNewer, true);
+  assert.equal(result.statusBefore.pending, null);
+  assert.deepEqual(
+    result.tray.map((item: any) => item.kind),
+    ['downgrade', 'stop'],
+  );
+  assert.equal(result.ui.action, 'confirm');
+  assert.equal(result.ui.switched, true);
+  assert.equal(result.ui.described.kind, 'downgrade');
+  assert.equal(result.ui.described.confirm.busy, true);
+  assert.equal(result.ui.described.confirm.counts.activeRuns, 1);
+  assert.equal(result.ui.described.spec.defaultId, 0);
+  assert.equal(result.ui.described.spec.cancelId, 0);
+  assert.deepEqual(result.ui.described.spec.buttons, ['Cancel', 'Downgrade to This Version']);
+  assert.equal(result.bDead, true);
+  assert.equal(result.health.runtimeBuildKey, 'keyA000000000001');
+  assert.equal(result.health.buildId, 'desktop@0.2.2');
+  assert.equal(result.state.pending, null);
+  assert.equal(result.state.active.buildKey, 'keyA000000000001');
+  assert.equal(result.statusAfter.activeNewer, false);
+  assert.equal(result.health.activeRuns, 0);
+  assert.equal(result.sessionStatus, 200);
+  assert.equal(result.sessionHasReply, true);
+  assert.equal(result.transcriptHasReply, true);
+  assert.ok(result.stopRequestedServer.some((entry: any) => entry?.confirmed === true && entry?.intent === 'switch'));
+  assert.equal(result.startedManual, true);
+  assert.equal(result.completedManual, true);
 });
