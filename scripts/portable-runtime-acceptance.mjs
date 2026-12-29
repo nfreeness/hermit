@@ -15,7 +15,10 @@
  *   4. two-version archives (ad-hoc VERSION/buildKey derived from the real
  *      archive): idle upgrade switch, busy refusal / `--if-idle`, downgrade
  *      refusal / explicit `--downgrade --force`, bad package auto rollback,
- *      wrapper after upgrade, retained old build, exit codes 0/1/2/64/65.
+ *      wrapper after upgrade, retained old build, isolated service
+ *      install/status/uninstall via fake launchctl + launch-agents override,
+ *      exit codes 0/1/2/64/65. Never touches real launchd/LaunchAgents; real
+ *      macOS LaunchAgent isolation runs via scripts/verify-service-launchagent.mjs.
  *
  * Usage:
  *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4]
@@ -401,6 +404,55 @@ function cleanEnv(extra = {}) {
   env.CLAUDE_BIN = fakeCli;
   env.HERMIT_LOG_LEVEL = 'info';
   return { ...env, ...extra };
+}
+
+function writeFakeLaunchctl(dir, stateFile) {
+  mkdirSync(dir, { recursive: true });
+  const script = [
+    '#!/bin/sh',
+    'cmd="$1"',
+    'case "$cmd" in',
+    '  version)',
+    '    echo "launchctl version 1.0"',
+    '    exit 0',
+    '    ;;',
+    '  print)',
+    '    if [ -f "$FAKE_LAUNCHCTL_STATE" ] && [ "$(cat "$FAKE_LAUNCHCTL_STATE")" = "loaded" ]; then',
+    '      echo "state = not running"',
+    '      echo "last exit code = 0"',
+    '      exit 0',
+    '    fi',
+    '    echo "Could not find service" >&2',
+    '    exit 1',
+    '    ;;',
+    '  bootstrap)',
+    '    printf "loaded" > "$FAKE_LAUNCHCTL_STATE"',
+    '    exit 0',
+    '    ;;',
+    '  enable)',
+    '    exit 0',
+    '    ;;',
+    '  bootout)',
+    '    rm -f "$FAKE_LAUNCHCTL_STATE"',
+    '    exit 0',
+    '    ;;',
+    '  kickstart)',
+    '    printf "loaded" > "$FAKE_LAUNCHCTL_STATE"',
+    '    exit 0',
+    '    ;;',
+    '  kill)',
+    '    rm -f "$FAKE_LAUNCHCTL_STATE"',
+    '    exit 0',
+    '    ;;',
+    '  *)',
+    '    exit 0',
+    '    ;;',
+    'esac',
+    '',
+  ].join('\n');
+  const file = path.join(dir, 'launchctl');
+  writeFileSync(file, script, { mode: 0o755 });
+  return file;
 }
 
 function wrapperPathFor(root, platform) {
@@ -1780,14 +1832,139 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
   checks.check('usage error exits 64', usageBad.exitCode === 64 && usageBad.stderr.includes('未知参数'), {
     exitCode: usageBad.exitCode,
   });
-  const serviceStub = scenario.runWrapper(wrapper, ['service', 'install', '--json']);
+  // Service management uses an isolated fake launchctl and launch-agents
+  // directory so the acceptance run never touches the real launchd domain.
+  const fakeServiceBin = path.join(scenario.dir, 'fake-service-bin');
+  const fakeLaunchctlState = path.join(scenario.dir, 'fake-launchctl.state');
+  writeFakeLaunchctl(fakeServiceBin, fakeLaunchctlState);
+  const isolatedLaunchAgents = path.join(scenario.dir, 'isolated-launch-agents');
+  const serviceEnv = {
+    ...scenario.env,
+    PATH: `${fakeServiceBin}${path.delimiter}${scenario.env.PATH ?? ''}`,
+    HERMIT_SERVICE_LAUNCH_AGENTS_DIR: isolatedLaunchAgents,
+    FAKE_LAUNCHCTL_STATE: fakeLaunchctlState,
+  };
+  const expectedServiceLabel = `dev.hermitai.server.${createHash('sha256')
+    .update(path.resolve(scenario.home))
+    .digest('hex')
+    .slice(0, 8)}`;
+  const serviceStatusBefore = scenario.runWrapper(wrapper, ['service', 'status', '--json'], {
+    env: serviceEnv,
+  });
   checks.check(
-    'service stub exits 65 without fake success',
-    serviceStub.exitCode === 65 &&
-      serviceStub.json?.ok === false &&
-      serviceStub.json?.code === 'service_unsupported' &&
-      serviceStub.json?.reason === 'not_implemented',
-    { exitCode: serviceStub.exitCode, code: serviceStub.json?.code },
+    'service status before install is not_installed with stable fields',
+    serviceStatusBefore.exitCode === 0 &&
+      serviceStatusBefore.json?.ok === true &&
+      serviceStatusBefore.json?.state === 'not_installed' &&
+      serviceStatusBefore.json?.kind === 'launchd' &&
+      serviceStatusBefore.json?.label === expectedServiceLabel &&
+      serviceStatusBefore.json?.managedRunning === false &&
+      serviceStatusBefore.json?.lastResult === null,
+    { status: serviceStatusBefore.json },
+  );
+  const serviceInstall = scenario.runWrapper(wrapper, ['service', 'install', '--json'], {
+    env: serviceEnv,
+  });
+  const servicePlist = path.join(isolatedLaunchAgents, `${expectedServiceLabel}.plist`);
+  const servicePlistText = existsSync(servicePlist) ? readFileSync(servicePlist, 'utf8') : '';
+  checks.check(
+    'service install writes isolated launch agent and defers handover for running server',
+    serviceInstall.exitCode === 0 &&
+      serviceInstall.json?.ok === true &&
+      serviceInstall.json?.action === 'install' &&
+      serviceInstall.json?.state === 'installed_enabled' &&
+      serviceInstall.json?.kind === 'launchd' &&
+      serviceInstall.json?.label === expectedServiceLabel &&
+      serviceInstall.json?.serverRunning === true &&
+      serviceInstall.json?.changed === true &&
+      serviceInstall.json?.handoverDeferred === true &&
+      serviceInstall.json?.managedRunning === false &&
+      serviceInstall.json?.lastResult === '0',
+    { result: serviceInstall.json, exitCode: serviceInstall.exitCode },
+  );
+  checks.check(
+    'isolated launch agent plist is atomic 0600 with stable paths and no token',
+    existsSync(servicePlist) &&
+      fileMode(servicePlist) === 0o600 &&
+      servicePlistText.includes('HERMIT_SERVICE_MANAGED') &&
+      servicePlistText.includes(path.join(scenario.home, 'runtime', 'current', 'server', 'src', 'index.ts')) &&
+      servicePlistText.includes(path.join(scenario.home, 'runtime', 'node', 'current', 'bin', 'node')) &&
+      servicePlistText.includes(path.join(scenario.home, 'logs')) &&
+      /<key>HERMIT_SERVICE_MANAGED<\/key>\s*<string>1<\/string>/.test(servicePlistText) &&
+      servicePlistText.includes('<key>KeepAlive</key>') &&
+      servicePlistText.includes('<false/>') &&
+      servicePlistText.includes('<key>ThrottleInterval</key>') &&
+      servicePlistText.includes('<integer>10</integer>') &&
+      servicePlistText.includes('<key>RunAtLoad</key>') &&
+      servicePlistText.includes('<true/>') &&
+      scenario.token &&
+      !servicePlistText.includes(scenario.token) &&
+      !servicePlistText.includes(path.join(scenario.home, 'token')),
+    { mode: fileMode(servicePlist), label: expectedServiceLabel },
+  );
+  const serviceStatusAfterInstall = scenario.runWrapper(wrapper, ['service', 'status', '--json'], {
+    env: serviceEnv,
+  });
+  checks.check(
+    'service status reports installed_enabled and deferred handover while server runs',
+    serviceStatusAfterInstall.exitCode === 0 &&
+      serviceStatusAfterInstall.json?.ok === true &&
+      serviceStatusAfterInstall.json?.state === 'installed_enabled' &&
+      serviceStatusAfterInstall.json?.managedRunning === false &&
+      serviceStatusAfterInstall.json?.serverRunning === true &&
+      serviceStatusAfterInstall.json?.serviceManaged === false &&
+      serviceStatusAfterInstall.json?.handoverDeferred === true &&
+      serviceStatusAfterInstall.json?.label === expectedServiceLabel,
+    { status: serviceStatusAfterInstall.json },
+  );
+  const serviceLogs = await scenario.desktopEvents();
+  const serviceLogEvents = serviceLogs.filter((event) => String(event.msg ?? '').startsWith('service_'));
+  checks.check(
+    'service install logs handover_deferred and installed without home or token',
+    serviceLogEvents.some(
+      (event) => event.msg === 'service_handover_deferred' && event.data?.reason === 'server_running',
+    ) &&
+      serviceLogEvents.some((event) => event.msg === 'service_installed' && event.data?.handover === 'deferred') &&
+      serviceLogEvents.every((event) => {
+        const serialized = JSON.stringify(event.data ?? {});
+        return (
+          !serialized.includes(scenario.home) &&
+          !serialized.includes(scenario.dir) &&
+          (!scenario.token || !serialized.includes(scenario.token))
+        );
+      }),
+    { events: serviceLogEvents.map((event) => event.msg) },
+  );
+  const serviceUninstall = scenario.runWrapper(wrapper, ['service', 'uninstall', '--json'], {
+    env: serviceEnv,
+  });
+  checks.check(
+    'service uninstall removes only the isolated unit and leaves detached server running',
+    serviceUninstall.exitCode === 0 &&
+      serviceUninstall.json?.ok === true &&
+      serviceUninstall.json?.action === 'uninstall' &&
+      serviceUninstall.json?.state === 'not_installed' &&
+      serviceUninstall.json?.kind === 'launchd' &&
+      serviceUninstall.json?.label === expectedServiceLabel &&
+      serviceUninstall.json?.changed === true &&
+      serviceUninstall.json?.managedRunning === false &&
+      serviceUninstall.json?.serviceStopped === false &&
+      serviceUninstall.json?.detachedServerRunning === true &&
+      !existsSync(servicePlist) &&
+      isAlive(pid5),
+    { result: serviceUninstall.json, plistExists: existsSync(servicePlist) },
+  );
+  const serviceStatusAfterUninstall = scenario.runWrapper(wrapper, ['service', 'status', '--json'], {
+    env: serviceEnv,
+  });
+  checks.check(
+    'service status after uninstall is not_installed',
+    serviceStatusAfterUninstall.exitCode === 0 &&
+      serviceStatusAfterUninstall.json?.state === 'not_installed' &&
+      serviceStatusAfterUninstall.json?.managedRunning === false &&
+      serviceStatusAfterUninstall.json?.serverRunning === true &&
+      serviceStatusAfterUninstall.json?.handoverDeferred === false,
+    { status: serviceStatusAfterUninstall.json },
   );
   const cleanupStub = scenario.runWrapper(wrapper, ['cleanup', '--json']);
   checks.check(
@@ -1799,7 +1976,7 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
     { exitCode: cleanupStub.exitCode, code: cleanupStub.json?.code },
   );
   checks.check(
-    'stubs left active runtime unchanged',
+    'unsupported cleanup and isolated service checks left active runtime unchanged',
     readJson(path.join(scenario.home, 'runtime', 'upgrade.json')).active?.buildKey === manifest2.buildKey,
   );
 
@@ -1980,10 +2157,20 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
       busyOrRefused: 1,
       rollbackUnavailable: rollbackUnavailable.status,
       usage: usageBad.exitCode,
-      unsupported: serviceStub.exitCode,
+      unsupported: cleanupStub.exitCode,
     },
     usage: scenario.record(usageBad),
-    serviceStub: scenario.record(serviceStub),
+    service: {
+      label: expectedServiceLabel,
+      plistMode: fileMode(servicePlist),
+      statusBefore: scenario.record(serviceStatusBefore),
+      install: scenario.record(serviceInstall),
+      statusAfterInstall: scenario.record(serviceStatusAfterInstall),
+      uninstall: scenario.record(serviceUninstall),
+      statusAfterUninstall: scenario.record(serviceStatusAfterUninstall),
+      logEvents: serviceLogEvents.map((event) => event.msg),
+      isolatedManager: 'fake launchctl + HERMIT_SERVICE_LAUNCH_AGENTS_DIR; real launchd untouched',
+    },
     cleanupStub: scenario.record(cleanupStub),
     finalStop: scenario.record(stopFinal),
     rollbackUnavailable: {
@@ -2049,6 +2236,7 @@ async function main() {
     unrunCommands: unrunCommands(),
     notes: [
       '真实归档场景使用隔离数据目录、隔离 CLAUDE_CONFIG_DIR/CODEX_HOME 与随机端口；未触碰正式 ~/.hermit-ai、LaunchAgents 或已安装应用。',
+      '场景 4 的系统服务检查使用隔离目录里的假 launchctl 与 HERMIT_SERVICE_LAUNCH_AGENTS_DIR，不调用真实 launchd，也不读写 ~/Library/LaunchAgents；真实 macOS LaunchAgent 隔离验收用 pnpm runtime:verify-service --real-service 单独执行。',
       '场景 1 做冷安装；场景 2–4 用解压出的真实归档预置共享 node/deps 缓存（clone/reflink/copy）避免重复复制数百 MB，安装命令仍从真实归档准备构建。',
       '未执行任何真实模型回合；场景 3/4 使用 tests/fixtures/fake-claude-cli.mjs。',
       'K2/Kbad 两版本归档为基于真实归档的 ad-hoc 副本，仅修改 VERSION 与 .hermit-stage.json（及坏包的 server/src/index.ts），其 SHA256SUMS 不校验，仅用于升级/回滚状态机验收。',

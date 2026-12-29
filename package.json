@@ -90,7 +90,8 @@
     "runtime:stage": "node desktop/scripts/stage-server.mjs",
     "runtime:dist": "node desktop/scripts/package-runtime.mjs",
     "runtime:dist:fast": "node desktop/scripts/package-runtime.mjs --fast",
-    "runtime:verify": "node scripts/portable-runtime-acceptance.mjs"
+    "runtime:verify": "node scripts/portable-runtime-acceptance.mjs",
+    "runtime:verify-service": "node scripts/verify-service-launchagent.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",
