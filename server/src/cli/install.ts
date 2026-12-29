@@ -7,6 +7,7 @@ import { installedWrapperScripts } from '@hermit/runtime/wrapper';
 import { CLI_EXIT, CliError, errorCodeOf } from './errors.js';
 import type { CliContext, CliOutcome } from './context.js';
 import { probeHealth, resolveArchiveSource, type ArchiveSource } from './runtimeState.js';
+import { installService } from './service.js';
 
 function writeWrapperFile(file: string, content: string, mode: number): void {
   const temp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
@@ -27,15 +28,6 @@ export function writeInstalledWrappers(home: string, platform: string): { hermit
 }
 
 export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
-  if (ctx.args.service) {
-    ctx.log('cli_install', { ok: false, reason: 'service_unsupported' });
-    throw new CliError(
-      'service_unsupported',
-      '服务托管（--service）尚未启用，将在后续版本提供；请先使用 hermit start',
-      CLI_EXIT.UNSUPPORTED,
-      { reason: 'not_implemented' },
-    );
-  }
   let source: ArchiveSource;
   try {
     source = resolveArchiveSource(ctx.args.positionals[0], ctx.io.defaultArchiveRoot(), ctx.io.platform, ctx.io.arch);
@@ -87,7 +79,10 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
     return {
       ok: true,
       exitCode: CLI_EXIT.OK,
-      lines: [`[dry-run] 将安装运行时 ${source.buildId}（buildKey=${candidate.buildKey}）`],
+      lines: [
+        `[dry-run] 将安装运行时 ${source.buildId}（buildKey=${candidate.buildKey}）`,
+        ...(ctx.args.service ? ['[dry-run] 将同时开启系统服务托管（未修改系统服务）'] : []),
+      ],
       data: {
         dryRun: true,
         buildId: source.buildId,
@@ -98,6 +93,7 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
         arch: ctx.io.arch,
         nodeKey: source.manifest.nodeKey,
         nodeVersion: source.manifest.nodeVersion,
+        ...(ctx.args.service ? { service: { action: 'install', dryRun: true } } : {}),
       },
       logFields: { buildKey: candidate.buildKey },
     };
@@ -158,6 +154,21 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
   }
   writeUpgradeState(ctx.paths.home, { version: 1, active: activeRecord, pending });
   const durationMs = ctx.io.now() - durationStarted;
+  let serviceOutcome: CliOutcome | null = null;
+  if (ctx.args.service) {
+    try {
+      serviceOutcome = await installService(ctx);
+    } catch (error) {
+      if (error instanceof CliError) {
+        ctx.log('cli_install', { ok: false, reason: error.reason ?? error.code, buildKey: candidate.buildKey });
+        throw new CliError(error.code, `运行时已安装，但开启系统服务失败：${error.message}`, error.exitCode, {
+          ...(error.details ?? {}),
+          ...(error.reason ? { reason: error.reason } : {}),
+        });
+      }
+      throw error;
+    }
+  }
   ctx.log('cli_install', {
     ok: true,
     buildKey: candidate.buildKey,
@@ -165,12 +176,16 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
     nodeKey: source.manifest.nodeKey,
     reused,
     durationMs,
+    ...(serviceOutcome ? { service: String(serviceOutcome.data?.state ?? 'installed_enabled') } : {}),
   });
   const lines = [
     `已安装运行时 ${source.buildId}（buildKey=${candidate.buildKey}，launcher=node，nodeKey=${source.manifest.nodeKey}）`,
     `安装包装：${wrappers.hermit} / ${wrappers.hermitCmd}`,
   ];
-  if (!runningSame) lines.push('未启动服务；运行 hermit start 启动，hermit open 查看访问地址');
+  if (!serviceOutcome && !runningSame) {
+    lines.push('未启动服务；运行 hermit start 启动，hermit open 查看访问地址');
+  }
+  if (serviceOutcome?.lines) lines.push(...serviceOutcome.lines);
   return {
     ok: true,
     exitCode: CLI_EXIT.OK,
@@ -188,6 +203,7 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
       nodeVersion: source.manifest.nodeVersion,
       version: source.version,
       wrapper: wrappers,
+      ...(serviceOutcome ? { service: serviceOutcome.data } : {}),
     },
     logFields: { buildKey: candidate.buildKey },
   };

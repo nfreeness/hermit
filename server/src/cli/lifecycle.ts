@@ -153,14 +153,18 @@ async function startCore(ctx: CliContext): Promise<{ data: Record<string, unknow
   const port = ctx.paths.port;
   const url = `http://127.0.0.1:${port}`;
   const buildKey = health.runtimeBuildKey ?? null;
+  const managedBy = server.managedBy;
   ctx.log('cli_start', {
     ok: true,
     mode,
+    managedBy,
     ...(pid !== null ? { pid } : {}),
     ...(buildKey ? { buildKey } : {}),
   });
   const data: Record<string, unknown> = {
     mode,
+    managedBy,
+    serviceManaged: managedBy === 'service',
     adopted: mode === 'adopted',
     pid,
     port,
@@ -175,6 +179,9 @@ async function startCore(ctx: CliContext): Promise<{ data: Record<string, unknow
     mode === 'adopted'
       ? `已附着到运行中的本地服务（pid=${pid ?? '?'}，端口=${port}）`
       : `本地服务已启动（pid=${pid ?? '?'}，端口=${port}）`,
+    managedBy === 'service'
+      ? '托管方式：系统服务（登录自启，崩溃由系统自动重启）'
+      : '托管方式：当前命令行会话直接启动（detached）',
     `访问地址：${url}`,
     `运行时：buildId=${health.buildId ?? '?'} buildKey=${buildKey ?? '?'} launcher=${health.runtimeLauncher ?? '?'}`,
   ];
@@ -206,7 +213,7 @@ async function stopWithTransientRetry(
   return result;
 }
 
-async function stopCore(ctx: CliContext): Promise<StopSummary & { result: StopResult }> {
+export async function stopCore(ctx: CliContext): Promise<StopSummary & { result: StopResult }> {
   const server = createCliLocalServer(ctx);
   let result = await stopWithTransientRetry(server, false);
   if (!result.ok && result.reason === 'busy') {
@@ -372,10 +379,19 @@ async function serviceSummary(ctx: CliContext): Promise<Record<string, unknown>>
       label: status.label,
       ...(status.reason ? { reason: status.reason } : {}),
       ...(status.running !== undefined ? { running: status.running } : {}),
-      ...(status.lastResult ? { lastResult: status.lastResult } : {}),
+      managedRunning: status.managedRunning === true,
+      ...(status.pid !== undefined ? { pid: status.pid } : {}),
+      lastResult: status.lastResult ?? null,
     };
   } catch {
-    return { state: 'unavailable', kind: null, label: '', reason: 'status_failed' };
+    return {
+      state: 'unavailable',
+      kind: null,
+      label: '',
+      reason: 'status_failed',
+      managedRunning: false,
+      lastResult: null,
+    };
   }
 }
 
@@ -407,6 +423,11 @@ export async function runStatus(ctx: CliContext): Promise<CliOutcome> {
           : 'stopped';
   const service = await serviceSummary(ctx);
   const pid = running ? (health?.pid ?? instance?.pid ?? null) : null;
+  const serviceManaged =
+    service.state === 'installed_enabled' &&
+    service.managedRunning === true &&
+    (typeof service.pid !== 'number' || service.pid === pid);
+  const handoverDeferred = service.state === 'installed_enabled' && running && !serviceManaged;
   const pick = <T>(primary: T | undefined, fallback: T | undefined | null): T | null =>
     primary !== undefined ? primary : fallback !== undefined && fallback !== null ? fallback : null;
   const data: Record<string, unknown> = {
@@ -447,7 +468,11 @@ export async function runStatus(ctx: CliContext): Promise<CliOutcome> {
       active: summarizeActive(state?.active as Record<string, unknown> | null | undefined),
       pending: summarizePending(state?.pending as Record<string, unknown> | null | undefined),
     },
-    service,
+    service: {
+      ...service,
+      serviceManaged,
+      handoverDeferred,
+    },
   };
   const stateText: Record<string, string> = {
     running: '运行中',
@@ -486,7 +511,16 @@ export async function runStatus(ctx: CliContext): Promise<CliOutcome> {
       : 'pending=无';
     lines.push(`升级：${activeText}；${pendingText}`);
   }
-  lines.push(`服务：${String(service.state ?? 'unknown')}${service.kind ? `（${String(service.kind)}）` : ''}`);
+  let serviceLine = `服务：${String(service.state ?? 'unknown')}${service.kind ? `（${String(service.kind)}）` : ''}`;
+  if (service.state === 'installed_enabled') {
+    serviceLine += serviceManaged
+      ? `；当前本地服务由系统服务托管${typeof service.pid === 'number' ? `（pid=${service.pid}）` : ''}`
+      : handoverDeferred
+        ? '；已启用但当前本地服务非管理器托管（下次启动或切换后由系统服务托管）'
+        : '；当前本地服务未运行';
+  }
+  if (service.lastResult) serviceLine += `；上次结果=${String(service.lastResult)}`;
+  lines.push(serviceLine);
   if (ctx.args.json) {
     return {
       ok: running,

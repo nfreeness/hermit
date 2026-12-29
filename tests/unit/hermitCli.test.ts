@@ -116,7 +116,7 @@ test('runCli prints help and usage errors with stable exit codes', async () => {
   assert.ok(unknown.stderr.join('\n').includes('未知参数'));
 });
 
-test('service and cleanup stubs exit 65 without faking success and log cli_command minimally', async () => {
+test('cleanup remains unavailable (exit 65) without faking success and logs cli_command minimally', async () => {
   const home = tempDir('hermit-cli-stub-');
   try {
     const tokenFile = path.join(home, 'token');
@@ -124,23 +124,17 @@ test('service and cleanup stubs exit 65 without faking success and log cli_comma
     const token = 'cli-stub-token-1234567890';
     writeFileSync(tokenFile, `${token}\n`);
 
-    for (const [argv, expectedCode, expectedReason] of [
-      [['--home', home, 'service', 'install', '--json'], 'service_unsupported', 'not_implemented'],
-      [['--home', home, 'service', 'status', '--json'], 'service_unsupported', 'not_implemented'],
-      [['--home', home, 'cleanup', '--json'], 'cleanup_unsupported', 'not_implemented'],
-    ] as const) {
-      const captured = captureIO({ env: {} });
-      const code = await runCli([...argv], captured.io);
-      assert.equal(code, CLI_EXIT.UNSUPPORTED, argv.join(' '));
-      const payload = JSON.parse(captured.stdout.join('\n')) as Record<string, unknown>;
-      assert.equal(payload.ok, false);
-      assert.equal(payload.code, expectedCode);
-      assert.equal(payload.reason, expectedReason);
-      assert.equal(captured.stderr.length, 0);
-    }
+    const captured = captureIO({ env: {} });
+    const code = await runCli(['--home', home, 'cleanup', '--json'], captured.io);
+    assert.equal(code, CLI_EXIT.UNSUPPORTED);
+    const payload = JSON.parse(captured.stdout.join('\n')) as Record<string, unknown>;
+    assert.equal(payload.ok, false);
+    assert.equal(payload.code, 'cleanup_unsupported');
+    assert.equal(payload.reason, 'not_implemented');
+    assert.equal(captured.stderr.length, 0);
 
     const events = readDesktopLog(home).filter((event) => event.msg === 'cli_command');
-    assert.ok(events.length >= 3);
+    assert.ok(events.length >= 1);
     for (const event of events) {
       const data = event.data ?? {};
       assert.deepEqual(Object.keys(data).sort(), ['command', 'ok', 'reason']);
@@ -352,24 +346,5 @@ test('start rejects an installed Electron launcher layout with runtime_launcher_
     assert.equal(startEvents[0]?.data?.reason, 'electron_only');
   } finally {
     rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('install --service refuses without touching the runtime layout', async () => {
-  const home = tempDir('hermit-cli-service-');
-  try {
-    mkdirSync(home, { recursive: true });
-    const captured = captureIO({ env: {} });
-    const code = await runCli(['--home', home, 'install', '--service', '--json'], captured.io);
-    assert.equal(code, CLI_EXIT.UNSUPPORTED);
-    const payload = JSON.parse(captured.stdout.join('\n')) as Record<string, unknown>;
-    assert.equal(payload.code, 'service_unsupported');
-    assert.equal(payload.reason, 'not_implemented');
-    assert.equal(existsSync(path.join(home, 'runtime', 'current')), false);
-    const events = readDesktopLog(home).filter((event) => event.msg === 'cli_install');
-    assert.equal(events[0]?.data?.ok, false);
-    assert.equal(events[0]?.data?.reason, 'service_unsupported');
-  } finally {
-    rmSync(home, { recursive: true, force: true });
   }
 });

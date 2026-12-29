@@ -157,6 +157,7 @@ export function createCliLocalServer(
     buildId: 'cli',
     owner: 'cli',
     allowElectron: false,
+    service: ctx.host.service,
     log: (msg, data) => ctx.log(msg, data),
     ensureOwnRuntime: async () => {
       if (overrides.ensureOwnRuntime) return overrides.ensureOwnRuntime();

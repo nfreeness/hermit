@@ -28,7 +28,7 @@ async function dispatch(ctx: CliContext): Promise<CliOutcome> {
     case 'upgrade':
       return runUpgrade(ctx);
     case 'service':
-      return runService(ctx) as Promise<CliOutcome>;
+      return runService(ctx);
     case 'cleanup':
       return runCleanup(ctx) as Promise<CliOutcome>;
     default:

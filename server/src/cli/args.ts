@@ -149,7 +149,7 @@ export function parseCliArgs(argv: string[]): ParseArgsResult {
   const positionals = args.positionals.length;
   switch (args.command) {
     case 'install':
-      if (positionals > 1) return { ok: false, message: '用法：hermit install [archive|dir]' };
+      if (positionals > 1) return { ok: false, message: '用法：hermit install [archive|dir] [--service]' };
       break;
     case 'upgrade':
       if (positionals !== 1)
@@ -189,7 +189,7 @@ export const CLI_USAGE = `[hermit] 用法：hermit <command> [options]
   logs [--lines N]             查看本地日志尾部（自动脱敏）
   open                         打印本机访问 URL 与令牌文件位置
   upgrade <archive|dir>        切换运行时（空闲直接切换；失败回滚）
-  service install|uninstall|status   系统服务托管（尚未启用）
+  service install|uninstall|status   系统服务托管（登录自启 + 崩溃重启；默认不开启）
   cleanup                      清理旧运行时（尚未启用）
 
 选项：
@@ -201,7 +201,7 @@ export const CLI_USAGE = `[hermit] 用法：hermit <command> [options]
   --downgrade                  显式允许降级到较旧版本
   --lines <N>                  logs 行数（默认 100，最大 2000）
   --dry-run                    （预留）只预览清理范围
-  --service                    （预留）安装时同时注册系统服务
+  --service                    安装运行时后同时开启系统服务托管
   -h, --help                   显示帮助
 
 退出码：0 成功；1 一般失败/忙拒绝；2 回滚失败需人工；64 用法错误；65 不支持`;
