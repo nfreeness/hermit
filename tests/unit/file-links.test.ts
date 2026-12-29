@@ -156,3 +156,74 @@ test('inline code is converted, links stay flat, fenced code is untouched', () =
   assert.equal(paragraph.children[3]!.url, 'server/src/main.ts');
   assert.equal((tree.children[1] as { type: string }).type, 'code');
 });
+
+test('positions with columns and hash anchors keep the path intact', () => {
+  assert.deepEqual(parseFileLink('src/App.tsx:10:5'), { path: 'src/App.tsx', line: 10 });
+  assert.deepEqual(parseFileLink('src/App.tsx:10-20'), { path: 'src/App.tsx', line: 10 });
+  assert.deepEqual(parseFileLink('src/App.tsx#L10'), { path: 'src/App.tsx', line: 10 });
+  assert.deepEqual(parseFileLink('src/App.tsx#L10C3-L15'), { path: 'src/App.tsx', line: 10 });
+  assert.equal(inlineCodeFilePath('src/App.tsx:10:5'), 'src/App.tsx:10:5');
+  assert.equal(inlineCodeFilePath('src/App.tsx#L10'), 'src/App.tsx#L10');
+});
+
+test('inline code recognizes extensionless, dot and Unicode paths', () => {
+  assert.equal(inlineCodeFilePath('Makefile'), 'Makefile');
+  assert.equal(inlineCodeFilePath('Dockerfile'), 'Dockerfile');
+  assert.equal(inlineCodeFilePath('.gitignore'), '.gitignore');
+  assert.equal(inlineCodeFilePath('src/文档/说明.md'), 'src/文档/说明.md');
+  assert.equal(inlineCodeFilePath('文档/说明.md'), '文档/说明.md');
+  assert.equal(inlineCodeFilePath('/Users/me/My Documents/note.md'), '/Users/me/My Documents/note.md');
+  assert.equal(inlineCodeFilePath('docs/Makefile'), 'docs/Makefile');
+});
+
+test('inline code rejects routes, hosts, versions and commands', () => {
+  assert.equal(inlineCodeFilePath('/api/users.json'), null);
+  assert.equal(inlineCodeFilePath('localhost:3000/app.js'), null);
+  assert.equal(inlineCodeFilePath('127.0.0.1:3000/a.ts'), null);
+  assert.equal(inlineCodeFilePath('example.dev/a.ts'), null);
+  assert.equal(inlineCodeFilePath('bin/python3.12'), null);
+  assert.equal(inlineCodeFilePath('$HOME/.zshrc'), null);
+  assert.equal(inlineCodeFilePath('/usr/local/bin/node server.js'), null);
+  assert.equal(inlineCodeFilePath('/tmp/my file.md'), null);
+  // CSS classes, identifiers and marker files stay plain code.
+  assert.equal(inlineCodeFilePath('turns.durationMs'), null);
+  assert.equal(inlineCodeFilePath('.notice'), null);
+  assert.equal(inlineCodeFilePath('.done'), null);
+  assert.equal(inlineCodeFilePath('com.openai.codex'), null);
+  // A path with a separator is unambiguous even with an uncommon extension.
+  assert.equal(inlineCodeFilePath('tmp/run.done'), 'tmp/run.done');
+});
+
+test('bare paths accept Unicode and positions but not routes or hosts', () => {
+  const nodes = splitBarePaths('见 /Users/me/项目/说明.md，再看 src/App.tsx:10:5 和 docs/Makefile');
+  assert.deepEqual(
+    nodes.map((node) => (node.type === 'link' ? node.url : node.value)),
+    ['见 ', '/Users/me/项目/说明.md', '，再看 ', 'src/App.tsx:10:5', ' 和 ', 'docs/Makefile'],
+  );
+  assert.deepEqual(
+    splitBarePaths('看 file:///tmp/a.md 和 ~/notes/todo.md').map((node) =>
+      node.type === 'link' ? node.url : node.value,
+    ),
+    ['看 ', 'file:///tmp/a.md', ' 和 ', '~/notes/todo.md'],
+  );
+  assert.deepEqual(
+    splitBarePaths('路径 /api/users.json 和 localhost:3000/app.js 不是文件').map((node) =>
+      node.type === 'link' ? node.url : node.value,
+    ),
+    ['路径 /api/users.json 和 localhost:3000/app.js 不是文件'],
+  );
+  assert.deepEqual(
+    splitBarePaths('版本 anthropic/claude-3.5-sonnet 与 bin/python3.12').map((node) =>
+      node.type === 'link' ? node.url : node.value,
+    ),
+    ['版本 anthropic/claude-3.5-sonnet 与 bin/python3.12'],
+  );
+});
+
+test('prose punctuation and quotes around a bare path are trimmed', () => {
+  const nodes = splitBarePaths('（见「/Users/me/a.md」）和 “docs/COPY.md”。');
+  assert.deepEqual(
+    nodes.filter((node) => node.type === 'link').map((node) => node.url),
+    ['/Users/me/a.md', 'docs/COPY.md'],
+  );
+});
