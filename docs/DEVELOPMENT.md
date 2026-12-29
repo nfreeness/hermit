@@ -47,6 +47,8 @@ pnpm perf:desktop-memory --check --mode ci --log ~/.hermit-ai/logs/desktop.log
 pnpm perf:desktop-run --mode nightly --out tmp/perf-desktop-nightly.json
 pnpm perf:validate
 pnpm desktop:verify-lifecycle --app desktop/dist/mac-arm64/Hermit.app --out tmp/desktop-lifecycle-acceptance.json --artifacts artifacts/desktop-lifecycle  # 分离生命周期验收（A–H，假 CLI，隔离 home；--scenarios 默认 A,B,C,D，可选 E,F,G,H / 单场景 / ALL；先用 pnpm desktop:dist:arm64:fast 构建）
+pnpm runtime:stage       # 生成含目标平台 Node 的便携 stage（默认 desktop/stage；固定 Node 与缓存见 OPERATIONS.md）
+pnpm runtime:dist        # 从 stage 生成 Hermit-runtime-<version>-<platform>-<arch>.tar.gz|zip
 
 pnpm app:android          # Android App assembleDebug
 pnpm app:android:install  # 装到已连接的 adb 设备

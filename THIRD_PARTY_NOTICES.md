@@ -28,6 +28,7 @@ Hermit 以 MIT 许可证发布。本项目使用的第三方组件保留各自�
 | `vite` | MIT | 前端构建 |
 | `style-dictionary` | Apache-2.0 | 生成主题 token |
 | `typescript` | Apache-2.0 | 类型检查 |
+| Node.js（固定版本 v24.24.0，见 `desktop/node-runtime.json`） | MIT | 便携运行时（随桌面发布包分发；许可证文本在包内 `node/LICENSE`） |
 
 构建与开发工具（Biome、Playwright、Lingui CLI、concurrently、fake-indexeddb 等）不随运行产物分发，许可证见各自包内的 `LICENSE`。
 

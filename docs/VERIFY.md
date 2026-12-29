@@ -104,6 +104,16 @@
    - 隔离模式安装并替换 App 时 `desktop/scripts/install.mjs` 直接 spawn 带隔离环境，不产生指向错误路径或环境的壳；结束后用本机 API 显式停止清理，确认无残留壳/server。
 8. 记录：平台、构建方式、实际看到的窗口/托盘状态；不写正式 `~/.hermit-ai`。
 
+### 便携运行时与启动器
+
+1. 隔离状态构建（不碰正式状态）：用固定版本 Node 跑 `pnpm runtime:stage --arch=<arch> --skip-web-build` 生成 stage 并核对 `.hermit-stage.json`（version、launcher、nodeKey/nodeVersion、buildKey/depsKey）、`node/.hermit-node.json` 与二进制可执行；再跑 `pnpm runtime:dist --arch=<arch> --skip-stage` 生成归档，核对 `VERSION`、`SHA256SUMS` 全部通过、`hermit` 可执行位与 `hermit.cmd`。
+2. 解压到含空格/中文的临时目录：无 CLI 入口时 `./hermit --help` 以 127 退出并报缺少 `server/src/cli/index.ts`；放占位 CLI 后确认 `./hermit --help` 以 0 退出、`cwd` 为 `server/`、参数原样透传（占位文件用完删除）。
+3. `pnpm desktop:dist:arm64:fast` 后核对包内 `Resources/stage/node/bin/node` 与 App 的 Developer ID/hardened runtime 签名、`claude` 保持原始签名、`codesign --verify --deep --strict` 通过；arch/平台脚本参数校验拒绝交叉构建与非法平台。
+4. 打包 App 隔离启动（`HERMIT_DESKTOP_HOME`/`HERMIT_DESKTOP_PORT`/`HERMIT_DESKTOP_USER_DATA`/`CLAUDE_CONFIG_DIR`/`CODEX_HOME`，home 可用含空格/中文路径）：确认 server 进程由 `runtime/node/<nodeKey>/bin/node --import tsx <runtime>/<build>/server/src/index.ts` 启动（无 Electron+tsx 进程）、health/server.json/runtime marker 的 launcher 与 buildId/buildKey 一致、`runtime/current` 与 `runtime/node/current` 指向正确、`server_runtime_prepared`/`server_attach` 有 launcher/nodeKey/nodeVersion 且无路径/token、退出后无残留进程与端口。
+5. 回退：用不含 `node/` 的旧 stage 经 `HERMIT_DESKTOP_STAGE_DIR` 启动打包 App，确认回退 Electron + `ELECTRON_RUN_AS_NODE=1` 启动、health 无 node launcher、日志 `runtimeLauncher:'electron'`。
+6. 只按证据记录的 pid/命令行/启动时间清理，不按进程名批量杀；删临时 stage、归档解压目录与隔离 home（worktree 内 `desktop/stage`、`desktop/dist` 与缓存也一并清掉）。
+7. 未验证平台（Linux/Windows 的 stage/归档/签名、macOS 公证与真实分发包）在报告写明；Windows 签名钩子只做单元测试与模拟 stage，不冒充真实 signtool 验证。
+
 ### iOS / Android 原生壳 / 桥
 
 1. 按 `docs/MOBILE-APP.md#8-验证状态` 选择模拟器或真机。
