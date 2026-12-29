@@ -11,6 +11,7 @@ import {
   buildTaskSchedulerXml,
   buildWindowsServiceScript,
   encodeTaskSchedulerXml,
+  encodeWindowsServiceScript,
   escapePowerShellSingle,
   windowsServiceScriptArguments,
   windowsServiceScriptPath,
@@ -556,7 +557,7 @@ export function createServiceController(options: ServiceControllerOptions): Serv
       };
       const tempFile = path.join(taskXmlDir, `hermit-service-${process.pid}-${randomBytes(4).toString('hex')}.xml`);
       try {
-        hostFs.atomicWriteFile(scriptPath, scriptContent, { mode: 0o600 });
+        hostFs.atomicWriteFile(scriptPath, encodeWindowsServiceScript(scriptContent), { mode: 0o600 });
         hostFs.atomicWriteFile(tempFile, encodeTaskSchedulerXml(xml), { mode: 0o600 });
         let create = await runner({ file: 'schtasks', args: ['/Create', '/TN', label, '/XML', tempFile, '/F'] });
         if (!create.ok && isMissingCommand(create)) {

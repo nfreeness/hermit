@@ -12,6 +12,12 @@
  * /Create /XML` expects the XML declaration to match the file bytes. The
  * declaration stays `encoding="UTF-16"` and the file is written as UTF-16LE
  * with a BOM (FF FE) via {@link encodeTaskSchedulerXml}.
+ *
+ * The launcher script runs under `powershell.exe` (Windows PowerShell 5.1),
+ * which decodes a BOM-less `.ps1` with the system ANSI code page (e.g. CP936)
+ * instead of UTF-8. Non-ASCII home/env/node paths would therefore corrupt. It
+ * is written as UTF-8 with a BOM (EF BB BF) via
+ * {@link encodeWindowsServiceScript}, which both 5.1 and 7 decode as UTF-8.
  */
 import path from 'node:path';
 
@@ -77,6 +83,24 @@ export function buildWindowsServiceScript(input: WindowsServiceScriptInput): str
     '',
   );
   return lines.join('\n');
+}
+
+/** Encode the launcher script as UTF-8 with a BOM so PowerShell 5.1 and 7 both decode it as UTF-8. */
+export function encodeWindowsServiceScript(script: string): Buffer {
+  return Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(script, 'utf8')]);
+}
+
+/** Decode a launcher script file written by {@link encodeWindowsServiceScript}. */
+export function decodeWindowsServiceScript(data: string | Uint8Array): string {
+  if (typeof data === 'string') return data;
+  const buffer = Buffer.from(data);
+  if (buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return buffer.subarray(3).toString('utf8');
+  }
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return buffer.subarray(2).toString('utf16le');
+  }
+  return buffer.toString('utf8');
 }
 
 export function escapeXmlText(value: string): string {
