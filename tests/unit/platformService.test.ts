@@ -13,6 +13,7 @@ import {
   parseLaunchctlPrint,
   parseSchtasksQuery,
   parseSystemctlEnabled,
+  parseSystemctlMainPid,
   parseTaskSchedulerXml,
   serviceHomeSuffix,
   serviceLabel,
@@ -179,10 +180,15 @@ test('service output parsers classify launchctl, systemctl and schtasks states',
   assert.deepEqual(parseLaunchctlPrint('state = running\npid = 123\nlast exit code = 0\n'), {
     loaded: true,
     running: true,
+    pid: 123,
     lastResult: '0',
   });
+  assert.deepEqual(parseLaunchctlPrint('state = waiting\npid = 0\n'), { loaded: true, running: false });
   assert.equal(parseLaunchctlPrint('state = waiting\n').running, false);
   assert.equal(parseLaunchctlPrint('').loaded, false);
+  assert.equal(parseSystemctlMainPid('4321\n'), 4321);
+  assert.equal(parseSystemctlMainPid('0\n'), null);
+  assert.equal(parseSystemctlMainPid(''), null);
   assert.equal(parseSystemctlEnabled('enabled\n'), 'enabled');
   assert.equal(parseSystemctlEnabled('enabled-runtime'), 'enabled');
   assert.equal(parseSystemctlEnabled('disabled'), 'disabled');
@@ -373,7 +379,7 @@ test('macOS service install, status, start, stop and uninstall drive launchctl i
 test('macOS install bootouts an existing loaded service before bootstrap and reports access denied', async () => {
   const home = tempDir('darwin-reinstall');
   const launchAgentsDir = path.join(home, 'LaunchAgents');
-  let printOk = true;
+  const printOk = true;
   const { runner, calls } = fakeRunner((command) => {
     const args = command.args.join(' ');
     if (args === 'version') return ok();
@@ -522,4 +528,134 @@ test('Windows service falls back to PowerShell registration and maps missing/acc
     env: {},
   });
   assert.equal((await denied.status()).reason, 'access_denied');
+});
+
+test('service controllers expose name, definition path and manager pid', async () => {
+  const home = tempDir('darwin-pid');
+  const launchAgentsDir = path.join(home, 'LaunchAgents');
+  let plistPresent = false;
+  const { runner } = fakeRunner((command) => {
+    const args = command.args.join(' ');
+    if (args === 'version') return ok();
+    if (args.startsWith('print '))
+      return plistPresent ? ok('state = running\npid = 456\nlast exit code = 0\n') : fail('no');
+    if (args.startsWith('bootstrap ')) {
+      plistPresent = true;
+      return ok();
+    }
+    return ok();
+  });
+  const controller = createServiceController({
+    platform: 'darwin',
+    home,
+    defaultHome: home,
+    uid: 501,
+    launchAgentsDir,
+    runner,
+    env: {},
+  });
+  assert.equal(controller.name, 'dev.hermitai.server');
+  assert.equal(controller.serviceFilePath(), path.join(launchAgentsDir, 'dev.hermitai.server.plist'));
+  const installed = await controller.install({
+    nodePath: '/node',
+    entryPath: '/entry',
+    workingDirectory: '/work',
+  });
+  assert.equal(installed.status?.managedRunning, true);
+  assert.equal(installed.status?.pid, 456);
+  assert.equal(controller.serviceFilePath(), path.join(launchAgentsDir, 'dev.hermitai.server.plist'));
+});
+
+test('linux status reads MainPID through systemctl show and reports unavailable on timeout', async () => {
+  const home = tempDir('linux-pid');
+  const systemdUserDir = path.join(home, 'systemd-user');
+  const { runner, calls } = fakeRunner((command) => {
+    const args = command.args.join(' ');
+    if (args.includes('show-environment')) return ok();
+    if (args.includes('is-enabled')) return ok('enabled\n');
+    if (args.includes('is-active')) return ok('active\n');
+    if (args.includes('--property=MainPID')) return ok('9876\n');
+    return ok();
+  });
+  const controller = createServiceController({
+    platform: 'linux',
+    home,
+    defaultHome: home,
+    systemdUserDir,
+    runner,
+    env: {},
+  });
+  await controller.install({
+    nodePath: '/node',
+    entryPath: '/entry',
+    workingDirectory: '/work',
+  });
+  const status = await controller.status();
+  assert.equal(status.state, 'installed_enabled');
+  assert.equal(status.managedRunning, true);
+  assert.equal(status.pid, 9876);
+  assert.ok(calls.some((call) => call.args.join(' ') === '--user show hermit.service --property=MainPID --value'));
+  assert.equal(controller.name, 'hermit.service');
+  assert.equal(controller.serviceFilePath(), path.join(systemdUserDir, 'hermit.service'));
+
+  const timedOut = createServiceController({
+    platform: 'darwin',
+    home,
+    defaultHome: home,
+    uid: 1,
+    launchAgentsDir: path.join(home, 'LaunchAgents'),
+    runner: async () => fail('killed', 'ETIMEDOUT'),
+    env: {},
+  });
+  const unavailable = await timedOut.status();
+  assert.equal(unavailable.state, 'unavailable');
+  assert.equal(unavailable.reason, 'probe_timeout');
+  const failedInstall = await timedOut.install();
+  assert.equal(failedInstall.ok, false);
+  assert.equal(failedInstall.reason, 'probe_timeout');
+});
+
+test('launch agent directory can be isolated through the environment override', () => {
+  const home = tempDir('darwin-env');
+  const override = path.join(home, 'isolated-agents');
+  const controller = createServiceController({
+    platform: 'darwin',
+    home,
+    defaultHome: home,
+    uid: 1,
+    env: { HERMIT_SERVICE_LAUNCH_AGENTS_DIR: override },
+    runner: async () => ok(),
+  });
+  assert.equal(controller.serviceFilePath(), path.join(override, 'dev.hermitai.server.plist'));
+});
+
+test('windows install removes the temporary task XML when registration fails', async () => {
+  const home = tempDir('win-cleanup');
+  const taskXmlDir = path.join(home, 'tmp');
+  let tempPath = '';
+  const { runner } = fakeRunner((command) => {
+    if (command.args.includes('/Create')) {
+      tempPath = command.args[command.args.indexOf('/XML') + 1] ?? '';
+      return fail('Access is denied');
+    }
+    if (command.file === 'powershell.exe') return fail('Access is denied');
+    return fail('Access is denied');
+  });
+  const controller = createServiceController({
+    platform: 'win32',
+    home,
+    defaultHome: home,
+    taskXmlDir,
+    runner,
+    env: {},
+  });
+  const result = await controller.install({
+    nodePath: 'C:\\node.exe',
+    entryPath: 'C:\\Hermit\\server\\src\\index.ts',
+    workingDirectory: 'C:\\Hermit\\server',
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'access_denied');
+  assert.notEqual(tempPath, '');
+  assert.equal(existsSync(tempPath), false);
 });

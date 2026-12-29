@@ -27,7 +27,12 @@ export interface ServiceStatus {
   kind: ServiceKind | null;
   label: string;
   reason?: string;
+  /** The manager reports the job as running (same as managedRunning). */
   running?: boolean;
+  /** The OS service manager currently runs the job for this home. */
+  managedRunning?: boolean;
+  /** Main process pid reported by the manager, when it exposes one. */
+  pid?: number;
   lastResult?: string | null;
 }
 
@@ -80,7 +85,10 @@ export interface ServiceControllerOptions {
 export interface ServiceController {
   readonly kind: ServiceKind | null;
   readonly label: string;
+  /** Manager-facing task/unit/job name (same value as label). */
+  readonly name: string;
   readonly definitionPath: string | null;
+  serviceFilePath(): string | null;
   status(): Promise<ServiceStatus>;
   install(input?: ServiceDefinitionOptions): Promise<ServiceActionOutcome>;
   uninstall(): Promise<ServiceActionOutcome>;
@@ -110,15 +118,31 @@ export function serviceLabel(platform: HostPlatform, home: string, defaultHome?:
   return `Hermit Server${suffix}`;
 }
 
-export function parseLaunchctlPrint(stdout: string): { loaded: boolean; running: boolean; lastResult?: string } {
-  const running = /(?:^|\n)\s*state\s*=\s*running\b/.test(stdout) || /(?:^|\n)\s*pid\s*=\s*\d+/.test(stdout);
+export function parseLaunchctlPrint(stdout: string): {
+  loaded: boolean;
+  running: boolean;
+  pid?: number;
+  lastResult?: string;
+} {
+  const stateRunning = /(?:^|\n)\s*state\s*=\s*running\b/.test(stdout);
+  const pidMatch = /(?:^|\n)\s*pid\s*=\s*(\d+)/.exec(stdout);
+  const pid = pidMatch ? Number(pidMatch[1]) : undefined;
+  const running = stateRunning || (pid !== undefined && pid > 0);
   const codeMatch = /last exit code\s*=\s*(-?\d+)/.exec(stdout);
   const lastResult = codeMatch?.[1] ?? undefined;
   return {
     loaded: stdout.trim().length > 0,
     running,
+    ...(running && pid !== undefined ? { pid } : {}),
     ...(lastResult !== undefined ? { lastResult } : {}),
   };
+}
+
+export function parseSystemctlMainPid(stdout: string): number | null {
+  const match = /(\d+)/.exec(stdout.trim());
+  if (!match) return null;
+  const pid = Number(match[1]);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
 export function parseSystemctlEnabled(stdout: string): 'enabled' | 'disabled' | null {
@@ -156,6 +180,12 @@ function isMissingCommand(result: ServiceCommandResult): boolean {
   return result.code === 'ENOENT' || result.code === 'ENOTFOUND';
 }
 
+function isTimeout(result: ServiceCommandResult): boolean {
+  return result.code === 'ETIMEDOUT' || result.code === 'timeout';
+}
+
+const COMMAND_TIMEOUT_MS = 15_000;
+
 function isAccessDenied(result: ServiceCommandResult): boolean {
   return (
     /E_ACCESSDENIED/i.test(String(result.code)) ||
@@ -177,6 +207,7 @@ function defaultRunner(command: ServiceCommand): Promise<ServiceCommandResult> {
         encoding: 'utf8',
         env: command.env,
         maxBuffer: 8 * 1024 * 1024,
+        timeout: COMMAND_TIMEOUT_MS,
         windowsHide: true,
       },
       (error, stdout, stderr) => {
@@ -184,12 +215,16 @@ function defaultRunner(command: ServiceCommand): Promise<ServiceCommandResult> {
           resolve({ ok: true, stdout: stdout ?? '', stderr: stderr ?? '', code: 0 });
           return;
         }
-        const failure = error as NodeJS.ErrnoException & { status?: number };
+        const failure = error as NodeJS.ErrnoException & { status?: number; killed?: boolean; signal?: string };
+        const timedOut =
+          failure.killed === true ||
+          failure.code === 'ETIMEDOUT' ||
+          (typeof failure.signal === 'string' && failure.signal.length > 0 && failure.code === undefined);
         resolve({
           ok: false,
           stdout: typeof stdout === 'string' ? stdout : '',
           stderr: (typeof stderr === 'string' && stderr.length > 0 ? stderr : error.message) || '',
-          code: failure.code ?? failure.status ?? null,
+          code: timedOut ? 'ETIMEDOUT' : (failure.code ?? failure.status ?? null),
         });
       },
     );
@@ -210,7 +245,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
   const env = options.env ?? process.env;
   const hostFs = options.fs ?? createHostFs({ platform });
   const uid = options.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0);
-  const launchAgentsDir = options.launchAgentsDir ?? path.join(homedir(), 'Library', 'LaunchAgents');
+  const envLaunchAgents = env.HERMIT_SERVICE_LAUNCH_AGENTS_DIR?.trim();
+  const launchAgentsDir =
+    options.launchAgentsDir ?? (envLaunchAgents || path.join(homedir(), 'Library', 'LaunchAgents'));
   const systemdUserDir =
     options.systemdUserDir ??
     path.join(env.XDG_CONFIG_HOME?.trim() || path.join(homedir(), '.config'), 'systemd', 'user');
@@ -247,7 +284,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
           status: { state: 'unsupported', kind, label, reason: 'access_denied' satisfies ServiceUnsupportedReason },
         };
       } else {
-        capability = { status: { state: 'unavailable', kind, label, reason: 'probe_failed' } };
+        capability = {
+          status: { state: 'unavailable', kind, label, reason: isTimeout(result) ? 'probe_timeout' : 'probe_failed' },
+        };
       }
     } else if (platform === 'linux') {
       const result = await runner({ file: 'systemctl', args: ['--user', 'show-environment'] });
@@ -267,7 +306,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
           status: { state: 'unsupported', kind, label, reason: 'access_denied' satisfies ServiceUnsupportedReason },
         };
       } else {
-        capability = { status: { state: 'unavailable', kind, label, reason: 'probe_failed' } };
+        capability = {
+          status: { state: 'unavailable', kind, label, reason: isTimeout(result) ? 'probe_timeout' : 'probe_failed' },
+        };
       }
     } else {
       capability = { status: null };
@@ -315,6 +356,7 @@ export function createServiceController(options: ServiceControllerOptions): Serv
 
   const mapFailureReason = (result: ServiceCommandResult, preferred: string): string => {
     if (isAccessDenied(result)) return 'access_denied';
+    if (isTimeout(result)) return 'timeout';
     if (platform === 'linux' && isMissingCommand(result)) return 'no_systemd';
     if (platform === 'darwin' && isMissingCommand(result)) return 'no_launchd';
     if (platform === 'win32' && isMissingCommand(result)) return 'no_schtasks';
@@ -335,6 +377,8 @@ export function createServiceController(options: ServiceControllerOptions): Serv
           kind,
           label,
           running: parsed.running,
+          managedRunning: parsed.running,
+          ...(parsed.pid !== undefined ? { pid: parsed.pid } : {}),
           ...(parsed.lastResult !== undefined ? { lastResult: parsed.lastResult } : {}),
         };
       }
@@ -357,14 +401,28 @@ export function createServiceController(options: ServiceControllerOptions): Serv
         return { state: 'unavailable', kind, label, reason: 'query_failed' };
       }
       const activeResult = await runner({ file: 'systemctl', args: ['--user', 'is-active', label] });
-      const running =
-        activeResult.ok && (activeResult.stdout.trim() === 'active' || activeResult.stdout.trim() === 'activating');
+      const activeStatus = activeResult.stdout.trim();
+      const running = activeResult.ok && (activeStatus === 'active' || activeStatus === 'activating');
+      let pid: number | undefined;
+      if (running) {
+        const show = await runner({
+          file: 'systemctl',
+          args: ['--user', 'show', label, '--property=MainPID', '--value'],
+        });
+        if (show.ok) {
+          const parsedPid = parseSystemctlMainPid(show.stdout);
+          if (parsedPid !== null) pid = parsedPid;
+        }
+      }
+      const lastResult = !activeResult.ok && activeStatus.length > 0 ? activeStatus : undefined;
       return {
         state: enabledState === 'enabled' ? 'installed_enabled' : 'installed_disabled',
         kind,
         label,
         running,
-        ...(!activeResult.ok && activeResult.stdout.trim() === 'failed' ? { lastResult: 'failed' } : {}),
+        managedRunning: running,
+        ...(pid !== undefined ? { pid } : {}),
+        ...(lastResult !== undefined ? { lastResult } : {}),
       };
     }
 
@@ -376,6 +434,7 @@ export function createServiceController(options: ServiceControllerOptions): Serv
         kind,
         label,
         running: parsed.running,
+        managedRunning: parsed.running,
         ...(parsed.lastResult !== undefined ? { lastResult: parsed.lastResult } : {}),
       };
     }
@@ -573,7 +632,10 @@ export function createServiceController(options: ServiceControllerOptions): Serv
       }
       const result = await runner({ file: 'launchctl', args: ['kickstart', `gui/${uid}/${label}`] });
       if (result.ok) {
-        return { ok: true, status: { state: 'installed_enabled', kind, label, running: true } };
+        return {
+          ok: true,
+          status: { state: 'installed_enabled', kind, label, running: true, managedRunning: true },
+        };
       }
       return {
         ok: false,
@@ -589,7 +651,7 @@ export function createServiceController(options: ServiceControllerOptions): Serv
       }
       const result = await runner({ file: 'systemctl', args: ['--user', 'start', label] });
       if (result.ok) {
-        return { ok: true, status: { state: 'installed_enabled', kind, label, running: true } };
+        return { ok: true, status: { state: 'installed_enabled', kind, label, running: true, managedRunning: true } };
       }
       return {
         ok: false,
@@ -600,7 +662,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
       };
     }
     const result = await runner({ file: 'schtasks', args: ['/Run', '/TN', label] });
-    if (result.ok) return { ok: true, status: { state: 'installed_enabled', kind, label, running: true } };
+    if (result.ok) {
+      return { ok: true, status: { state: 'installed_enabled', kind, label, running: true, managedRunning: true } };
+    }
     if (isMissingCommand(result)) {
       return { ok: false, reason: 'no_schtasks', status: await status() };
     }
@@ -621,7 +685,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
     if (unsupported) return { ok: false, reason: unsupported.reason ?? unsupported.state, status: unsupported };
     if (platform === 'darwin') {
       const result = await runner({ file: 'launchctl', args: ['kill', 'SIGTERM', `gui/${uid}/${label}`] });
-      if (result.ok) return { ok: true, status: { state: 'installed_enabled', kind, label, running: false } };
+      if (result.ok) {
+        return { ok: true, status: { state: 'installed_enabled', kind, label, running: false, managedRunning: false } };
+      }
       return {
         ok: false,
         reason: mapFailureReason(result, 'command_failed'),
@@ -631,7 +697,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
     }
     if (platform === 'linux') {
       const result = await runner({ file: 'systemctl', args: ['--user', 'stop', label] });
-      if (result.ok) return { ok: true, status: { state: 'installed_enabled', kind, label, running: false } };
+      if (result.ok) {
+        return { ok: true, status: { state: 'installed_enabled', kind, label, running: false, managedRunning: false } };
+      }
       return {
         ok: false,
         reason: mapFailureReason(result, 'command_failed'),
@@ -640,7 +708,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
       };
     }
     const result = await runner({ file: 'schtasks', args: ['/End', '/TN', label] });
-    if (result.ok) return { ok: true, status: { state: 'installed_enabled', kind, label, running: false } };
+    if (result.ok) {
+      return { ok: true, status: { state: 'installed_enabled', kind, label, running: false, managedRunning: false } };
+    }
     return {
       ok: false,
       reason: mapFailureReason(result, 'command_failed'),
@@ -652,7 +722,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
   return {
     kind,
     label,
+    name: label,
     definitionPath,
+    serviceFilePath: () => definitionPath,
     status,
     install,
     uninstall,

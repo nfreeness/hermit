@@ -5,7 +5,7 @@ import { readFileSync, readdirSync, unlinkSync } from 'node:fs';
  * Process identity, liveness and ownership-file classification for the three
  * supported host platforms.
  *
- * macOS uses `ps -o lstart=,command=` (LC_ALL=C, TZ=UTC). Linux prefers
+ * macOS uses `ps -o lstart=,command=` (UTF-8 locale, TZ=UTC). Linux prefers
  * `/proc` (last `)` split, btime / uptime fallback, USER_HZ=100) and falls
  * back to `ps`; both unavailable reads as `null`. Windows asks PowerShell for
  * a projected `Get-CimInstance Win32_Process` row with UTC ISO creation time
@@ -142,8 +142,12 @@ export function isHermitServerCommand(command: string): boolean {
   return /(?:^|\/)server\/src\/index\.ts(?:\s|$)/.test(normalized) && /hermit/i.test(normalized);
 }
 
-function psEnv(env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
-  return { ...(env ?? process.env), LC_ALL: 'C', TZ: 'UTC' };
+function psEnv(platform: HostPlatform, env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  // Keep lstart English while preserving UTF-8 command lines: the C locale
+  // escapes non-ASCII paths (e.g. Chinese state directories) into `M-...`,
+  // which breaks runtime-descriptor matching for those homes.
+  const locale = platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8';
+  return { ...(env ?? process.env), LC_ALL: locale, TZ: 'UTC' };
 }
 
 function defaultAsyncExec(file: string, args: string[], options: AsyncExecOptions = {}): Promise<ExecOutput> {
@@ -452,7 +456,7 @@ export function createIdentityOps(context: IdentityContext): IdentityOps {
   const syncPsIdentity = (pid: number): ProcessIdentity | null => {
     try {
       const { stdout } = syncExec('ps', ['-p', String(pid), '-o', 'lstart=,command='], {
-        env: psEnv(env),
+        env: psEnv(platform, env),
         timeoutMs: PS_TIMEOUT_MS,
         maxBuffer: PS_MAX_BUFFER,
       });
@@ -465,7 +469,7 @@ export function createIdentityOps(context: IdentityContext): IdentityOps {
   const syncPsSnapshot = (): ProcessSnapshot | null => {
     try {
       const { stdout } = syncExec('ps', ['-A', '-o', 'pid=,ppid=,pgid=,lstart=,command='], {
-        env: psEnv(env),
+        env: psEnv(platform, env),
         timeoutMs: PS_TIMEOUT_MS,
         maxBuffer: PS_MAX_BUFFER,
       });
@@ -479,7 +483,7 @@ export function createIdentityOps(context: IdentityContext): IdentityOps {
     try {
       const { stdout } = await withTimeout(
         asyncExec('ps', ['-A', '-o', 'pid=,ppid=,pgid=,lstart=,command='], {
-          env: psEnv(env),
+          env: psEnv(platform, env),
           timeoutMs: PS_TIMEOUT_MS,
           maxBuffer: PS_MAX_BUFFER,
         }),
@@ -668,7 +672,7 @@ export function createIdentityOps(context: IdentityContext): IdentityOps {
     }
     try {
       const { stdout } = syncExec('ps', ['-p', String(pid), '-o', 'pgid='], {
-        env: psEnv(env),
+        env: psEnv(platform, env),
         timeoutMs: PS_TIMEOUT_MS,
         maxBuffer: PS_MAX_BUFFER,
       });
