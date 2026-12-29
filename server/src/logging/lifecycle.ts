@@ -54,6 +54,9 @@ export interface BootLifecycleOptions {
   owner: string;
   buildId: string;
   runtimeBuildKey?: string;
+  runtimePlatform?: string;
+  runtimeArch?: string;
+  runtimeLauncher?: string;
   stateDir: string;
   node?: string;
   startedAt?: string;
@@ -252,6 +255,9 @@ export function createBootLifecycle(options: BootLifecycleOptions): BootLifecycl
         owner: options.owner,
         buildId: options.buildId,
         ...(options.runtimeBuildKey ? { runtimeBuildKey: options.runtimeBuildKey } : {}),
+        ...(options.runtimePlatform ? { runtimePlatform: options.runtimePlatform } : {}),
+        ...(options.runtimeArch ? { runtimeArch: options.runtimeArch } : {}),
+        ...(options.runtimeLauncher ? { runtimeLauncher: options.runtimeLauncher } : {}),
         stateDir: options.stateDir,
         node: options.node ?? process.version,
       });

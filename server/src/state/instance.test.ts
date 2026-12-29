@@ -188,16 +188,25 @@ test('server.json carries bootId when the runtime provides one and stays compati
   assert.equal('bootId' in legacyClaimed, false);
   assert.equal('runtimeBuildKey' in legacyClaimed, false);
   assert.equal('runtimeBuiltAt' in legacyClaimed, false);
+  assert.equal('runtimePlatform' in legacyClaimed, false);
+  assert.equal('runtimeArch' in legacyClaimed, false);
+  assert.equal('runtimeLauncher' in legacyClaimed, false);
   releaseInstance();
 
   claimInstance({
     ...runtime,
     runtimeBuildKey: 'runtimekey1234',
     runtimeBuiltAt: '2026-12-20T01:02:03.000Z',
+    runtimePlatform: 'darwin',
+    runtimeArch: 'arm64',
+    runtimeLauncher: 'node',
   });
   const runtimeClaimed = JSON.parse(readFileSync(serverFile, 'utf8')) as Record<string, unknown>;
   assert.equal(runtimeClaimed.runtimeBuildKey, 'runtimekey1234');
   assert.equal(runtimeClaimed.runtimeBuiltAt, '2026-12-20T01:02:03.000Z');
+  assert.equal(runtimeClaimed.runtimePlatform, 'darwin');
+  assert.equal(runtimeClaimed.runtimeArch, 'arm64');
+  assert.equal(runtimeClaimed.runtimeLauncher, 'node');
   releaseInstance();
 });
 

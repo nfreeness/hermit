@@ -30,7 +30,7 @@ import {
 
 const installScript = fileURLToPath(new URL('../../desktop/scripts/install.mjs', import.meta.url));
 const localServerSource = fs.readFileSync(
-  fileURLToPath(new URL('../../desktop/electron/localServer.ts', import.meta.url)),
+  fileURLToPath(new URL('../../packages/runtime/src/localServer.ts', import.meta.url)),
   'utf8',
 );
 

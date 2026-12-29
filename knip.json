@@ -23,6 +23,9 @@
     "packages/platform": {
       "project": ["src/**/*.ts"]
     },
+    "packages/runtime": {
+      "project": ["src/**/*.ts"]
+    },
     "packages/protocol": {
       "project": ["src/**/*.ts"]
     },

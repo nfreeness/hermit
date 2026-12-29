@@ -414,11 +414,20 @@ test('health reports runtime identity only when the runtime provides it', async 
     });
     assert.equal('runtimeBuildKey' in health.body, false);
     assert.equal('runtimeBuiltAt' in health.body, false);
+    assert.equal('runtimePlatform' in health.body, false);
+    assert.equal('runtimeArch' in health.body, false);
+    assert.equal('runtimeLauncher' in health.body, false);
   } finally {
     await plain.close();
   }
   const withIdentity = await makeApp({
-    runtime: { runtimeBuildKey: 'runtimekey1234', runtimeBuiltAt: '2026-12-20T00:00:00.000Z' },
+    runtime: {
+      runtimeBuildKey: 'runtimekey1234',
+      runtimeBuiltAt: '2026-12-20T00:00:00.000Z',
+      runtimePlatform: 'darwin',
+      runtimeArch: 'arm64',
+      runtimeLauncher: 'node',
+    },
   });
   try {
     const health = await rawRequest(withIdentity.port, {
@@ -427,6 +436,9 @@ test('health reports runtime identity only when the runtime provides it', async 
     });
     assert.equal(health.body.runtimeBuildKey, 'runtimekey1234');
     assert.equal(health.body.runtimeBuiltAt, '2026-12-20T00:00:00.000Z');
+    assert.equal(health.body.runtimePlatform, 'darwin');
+    assert.equal(health.body.runtimeArch, 'arm64');
+    assert.equal(health.body.runtimeLauncher, 'node');
   } finally {
     await withIdentity.close();
   }

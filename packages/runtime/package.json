@@ -1,0 +1,29 @@
+{
+  "name": "@hermit/runtime",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./runtime": "./src/runtime.ts",
+    "./manifest": "./src/manifest.ts",
+    "./paths": "./src/paths.ts",
+    "./log": "./src/log.ts",
+    "./logLevel": "./src/logLevel.ts",
+    "./localServer": "./src/localServer.ts",
+    "./attachPolicy": "./src/attachPolicy.ts",
+    "./stopMarker": "./src/stopMarker.ts",
+    "./restartPolicy": "./src/restartPolicy.ts",
+    "./upgradePolicy": "./src/upgradePolicy.ts",
+    "./upgradeState": "./src/upgradeState.ts",
+    "./serverUpgrade": "./src/serverUpgrade.ts",
+    "./localeCore": "./src/localeCore.ts",
+    "./updatePolicy": "./src/updatePolicy.ts"
+  },
+  "dependencies": {
+    "@hermit/platform": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

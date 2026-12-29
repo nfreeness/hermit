@@ -185,7 +185,7 @@ const runtimeIdentity = resolveServerRuntimeIdentity({
 });
 const runtime: ServerRuntime = {
   version: packageVersion(),
-  buildId: process.env.HERMIT_BUILD_ID || '',
+  buildId: runtimeIdentity.buildId ?? (process.env.HERMIT_BUILD_ID || ''),
   ...runtimeIdentity,
   pid: process.pid,
   pgid: process.pid,

@@ -23,6 +23,7 @@
   },
   "devDependencies": {
     "@hermit/platform": "workspace:*",
+    "@hermit/runtime": "workspace:*",
     "@hermit/web-shell": "workspace:*",
     "@types/node": "^24.19.5",
     "electron": "45.8.1",

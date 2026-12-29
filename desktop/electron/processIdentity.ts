@@ -19,6 +19,7 @@ export {
   IDENTITY_START_SLACK_MS,
   clearStaleInstanceLock,
   isHermitServerCommand,
+  /** @public Retained desktop re-export surface. */
   isProcessAlive,
   parseLstart,
   processIdentityOf,

@@ -300,10 +300,21 @@ test('health and server.json report runtime identity from the runtime marker', {
   writeFileSync(path.join(buildDir, 'web', 'dist', 'index.html'), '<!doctype html><html></html>');
   writeFileSync(
     path.join(buildDir, '.hermit-runtime.json'),
-    JSON.stringify({ format: 1, buildKey: 'markerruntime01', builtAt: '2026-12-20T03:04:05.000Z' }),
+    JSON.stringify({
+      format: 1,
+      buildKey: 'markerruntime01',
+      builtAt: '2026-12-20T03:04:05.000Z',
+      buildId: 'desktop@marker',
+      platform: 'darwin',
+      arch: 'arm64',
+      launcher: 'node',
+      nodeKey: 'nodekey-12345678',
+      nodeVersion: 'v26.13.0',
+    }),
   );
   const stateDir = path.join(dir, 'state');
   const env = childEnv(stateDir, port);
+  env.HERMIT_BUILD_ID = 'env-build-fallback';
   env.HERMIT_RUNTIME_BUILD_KEY = 'envbuildkey123';
   env.HERMIT_RUNTIME_BUILT_AT = '2026-01-01T00:00:00.000Z';
   const child = spawn(process.execPath, ['--import', 'tsx', path.join(buildDir, 'server', 'src', 'index.ts')], {
@@ -321,12 +332,27 @@ test('health and server.json report runtime identity from the runtime marker', {
     ).json()) as Record<string, unknown>;
     assert.equal(health.runtimeBuildKey, 'markerruntime01');
     assert.equal(health.runtimeBuiltAt, '2026-12-20T03:04:05.000Z');
+    assert.equal(health.buildId, 'desktop@marker');
+    assert.equal(health.runtimePlatform, 'darwin');
+    assert.equal(health.runtimeArch, 'arm64');
+    assert.equal(health.runtimeLauncher, 'node');
+    // Additive identity fields leave the capability protocol untouched.
+    assert.equal('runtimeNodeKey' in health, false);
     const instance = JSON.parse(readFileSync(path.join(stateDir, 'server.json'), 'utf8')) as Record<string, unknown>;
     assert.equal(instance.runtimeBuildKey, 'markerruntime01');
     assert.equal(instance.runtimeBuiltAt, '2026-12-20T03:04:05.000Z');
+    assert.equal(instance.buildId, 'desktop@marker');
+    assert.equal(instance.runtimePlatform, 'darwin');
+    assert.equal(instance.runtimeArch, 'arm64');
+    assert.equal(instance.runtimeLauncher, 'node');
     const lines = readLines(path.join(stateDir, 'logs', 'server.jsonl'));
     const started = lines.find((line) => line.msg === 'server_started');
     assert.equal(started?.data?.runtimeBuildKey, 'markerruntime01');
+    assert.equal(started?.data?.buildId, 'desktop@marker');
+    assert.equal(started?.data?.runtimePlatform, 'darwin');
+    assert.equal(started?.data?.runtimeArch, 'arm64');
+    assert.equal(started?.data?.runtimeLauncher, 'node');
+    assert.equal('runtimeNodeKey' in (started?.data ?? {}), false);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await exited.catch(() => {});

@@ -148,6 +148,9 @@ test('server_started records runtimeBuildKey and switch exits log server_stopped
     owner: 'desktop',
     buildId: 'desktop@0.2.3',
     runtimeBuildKey: 'runtime-key-1',
+    runtimePlatform: 'darwin',
+    runtimeArch: 'arm64',
+    runtimeLauncher: 'node',
     stateDir: dir,
     node: 'v-test',
     startedAt: '2026-12-20T01:00:00.000Z',
@@ -161,6 +164,9 @@ test('server_started records runtimeBuildKey and switch exits log server_stopped
   const lines = readLines(path.join(dir, 'server.jsonl'));
   assert.equal(lines[0]?.msg, 'server_started');
   assert.equal(lines[0]?.data?.runtimeBuildKey, 'runtime-key-1');
+  assert.equal(lines[0]?.data?.runtimePlatform, 'darwin');
+  assert.equal(lines[0]?.data?.runtimeArch, 'arm64');
+  assert.equal(lines[0]?.data?.runtimeLauncher, 'node');
   assert.deepEqual(lines.at(-1)?.data, { reason: 'switch', uptimeMs: 500 });
 });
 

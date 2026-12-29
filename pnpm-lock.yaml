@@ -41,6 +41,9 @@ importers:
       '@hermit/platform':
         specifier: workspace:*
         version: link:../packages/platform
+      '@hermit/runtime':
+        specifier: workspace:*
+        version: link:../packages/runtime
       '@hermit/web-shell':
         specifier: workspace:*
         version: link:../packages/web-shell
@@ -127,6 +130,12 @@ importers:
   packages/platform: {}
 
   packages/protocol: {}
+
+  packages/runtime:
+    dependencies:
+      '@hermit/platform':
+        specifier: workspace:*
+        version: link:../platform
 
   packages/web-shell: {}
 

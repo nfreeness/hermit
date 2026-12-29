@@ -26,6 +26,7 @@ import {
   readJson,
   writeJsonAtomic,
 } from '../config.js';
+import type { RuntimeLauncher } from './runtime-marker.js';
 
 /**
  * `server.json` is the claim on a `STATE_DIR`: one server owns the port and the
@@ -48,6 +49,11 @@ interface InstanceInfo {
   runtimeBuildKey?: string;
   /** Build time of the runtime layout (ISO), when known. */
   runtimeBuiltAt?: string;
+  /** Target platform/architecture of the runtime layout, when known. */
+  runtimePlatform?: string;
+  runtimeArch?: string;
+  /** Launcher recorded by the runtime marker (`node` or legacy `electron`). */
+  runtimeLauncher?: RuntimeLauncher;
   /** Per-boot id shared with `instance.lock`, `/api/health` and the stop marker. */
   bootId?: string;
   startedAt: string;
@@ -77,6 +83,9 @@ export interface ServerRuntime {
   buildId: string;
   runtimeBuildKey?: string;
   runtimeBuiltAt?: string;
+  runtimePlatform?: string;
+  runtimeArch?: string;
+  runtimeLauncher?: RuntimeLauncher;
   pid: number;
   pgid: number;
   port: number;
@@ -436,6 +445,9 @@ export function claimInstance(runtime: ServerRuntime): InstanceInfo {
     buildId: runtime.buildId,
     ...(runtime.runtimeBuildKey ? { runtimeBuildKey: runtime.runtimeBuildKey } : {}),
     ...(runtime.runtimeBuiltAt ? { runtimeBuiltAt: runtime.runtimeBuiltAt } : {}),
+    ...(runtime.runtimePlatform ? { runtimePlatform: runtime.runtimePlatform } : {}),
+    ...(runtime.runtimeArch ? { runtimeArch: runtime.runtimeArch } : {}),
+    ...(runtime.runtimeLauncher ? { runtimeLauncher: runtime.runtimeLauncher } : {}),
     ...(runtime.bootId ? { bootId: runtime.bootId } : {}),
     startedAt: runtime.startedAt,
     ...(processStart ? { processStart } : {}),
