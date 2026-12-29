@@ -189,6 +189,7 @@ test('child processes never inherit Hermit launch knobs or Electron flags', () =
     HERMIT_CONFIG_FILE: '/Users/someone/.hermit-ai/config.json',
     HERMIT_TOKEN: 'dummy',
     HERMIT_SERVICE_MANAGED: '1',
+    HERMIT_SERVICE_LAUNCH_AGENTS_DIR: '/tmp/launch-agents',
     HERMIT_RUNTIME_GC_GRACE_MS: '5000',
     HERMIT_NODE_BINARY: '/Applications/Hermit.app/Contents/MacOS/node',
     HERMIT_CUSTOM_USER_VAR: 'keep-me',
