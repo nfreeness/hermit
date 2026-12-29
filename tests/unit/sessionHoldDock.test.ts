@@ -47,6 +47,9 @@ test('the dock offers stop/release/confirm and fork with the shared tooltip only
   assert.match(dockSource, /if \(action\.id === 'fork' && view\.forkTooltip\)/);
   assert.doesNotMatch(dockSource, /\btitle=/);
   assert.match(dockSource, /\{action\.spinner && <span className="spinner" aria-hidden="true" \/>\}/);
+  // Every dock action stays a secondary button; no solid primary fill inside the composer.
+  assert.match(dockSource, /variant="ghost"/);
+  assert.doesNotMatch(dockSource, /variant=\{action\.variant\}|danger-btn/);
 });
 
 test('the dock model strips fork actions from confirm and processing steps', () => {

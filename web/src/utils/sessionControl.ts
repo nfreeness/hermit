@@ -216,7 +216,6 @@ export type HoldActionId = 'stop' | 'release' | 'fork' | 'cancel' | 'confirm-sto
 export interface HoldActionView {
   id: HoldActionId;
   label: string;
-  variant: 'primary' | 'ghost';
   danger?: boolean;
   disabled?: boolean;
   spinner?: boolean;
@@ -333,15 +332,15 @@ function holdDescription(control: SessionControl, forkAvailable: boolean): strin
 }
 
 function forkAction(): HoldActionView {
-  return { id: 'fork', label: t`分叉继续`, variant: 'primary' };
+  return { id: 'fork', label: t`分叉继续` };
 }
 
 function stopAction(): HoldActionView {
-  return { id: 'stop', label: t`停止任务`, variant: 'ghost', danger: true };
+  return { id: 'stop', label: t`停止任务`, danger: true };
 }
 
 function releaseAction(): HoldActionView {
-  return { id: 'release', label: t`释放会话`, variant: 'primary' };
+  return { id: 'release', label: t`释放会话` };
 }
 
 /**
@@ -369,7 +368,6 @@ export function sessionHoldView(
         {
           id: 'processing',
           label: processing.buttonLabel,
-          variant: 'primary',
           disabled: true,
           spinner: true,
         },
@@ -387,11 +385,10 @@ export function sessionHoldView(
       title: confirm.title,
       description: confirm.description,
       actions: [
-        { id: 'cancel', label: confirm.cancelLabel, variant: 'ghost' },
+        { id: 'cancel', label: confirm.cancelLabel },
         {
           id: confirm.action === 'stop' ? 'confirm-stop' : 'confirm-release',
           label: confirm.confirmLabel,
-          variant: 'primary',
           ...(confirm.danger ? { danger: true } : {}),
         },
       ],
@@ -403,8 +400,7 @@ export function sessionHoldView(
   let actions: HoldActionView[];
   if (control.holder === 'background') {
     if (control.phase === 'finished') {
-      const forkButton: HoldActionView = { id: 'fork', label: t`分叉继续`, variant: 'ghost' };
-      actions = fork ? [forkButton, releaseAction()] : [releaseAction()];
+      actions = fork ? [forkAction(), releaseAction()] : [releaseAction()];
     } else {
       actions = fork ? [stopAction(), forkAction()] : [stopAction()];
     }

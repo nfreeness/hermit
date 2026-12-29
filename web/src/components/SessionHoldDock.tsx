@@ -81,9 +81,8 @@ export function SessionHoldDock({ control, pending, onStop, onRelease, onFork }:
             const button = (
               <Button
                 key={action.id}
-                variant={action.variant}
-                danger={action.variant === 'ghost' && action.danger === true}
-                className={action.variant === 'primary' && action.danger ? 'danger-btn' : undefined}
+                variant="ghost"
+                danger={action.danger === true}
                 disabled={disabled}
                 onClick={() => run(action.id)}
               >

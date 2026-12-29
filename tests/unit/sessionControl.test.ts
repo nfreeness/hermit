@@ -87,15 +87,15 @@ test('fork plans only exist for full/last-completed-turn with a non-empty token'
   assert.equal(controlAction(ext('running')), null);
 });
 
-test('background dock copy, actions and fork variants follow the state table', () => {
+test('background dock copy, actions and fork availability follow the state table', () => {
   const running = sessionHoldView(bg('running', { fork: lastFork }));
   assert.equal(running.title, '后台任务正在运行，这里不能续聊');
   assert.equal(running.description, '停止任务后就能在这里继续输入；或从上一轮已完成对话分叉。');
   assert.deepEqual(
-    running.actions.map((a) => [a.id, a.label, a.variant, Boolean(a.danger)]),
+    running.actions.map((a) => [a.id, a.label, Boolean(a.danger)]),
     [
-      ['stop', '停止任务', 'ghost', true],
-      ['fork', '分叉继续', 'primary', false],
+      ['stop', '停止任务', true],
+      ['fork', '分叉继续', false],
     ],
   );
   assert.equal(running.forkTooltip, controlForkTooltip('last-completed-turn'));
@@ -121,10 +121,10 @@ test('background dock copy, actions and fork variants follow the state table', (
   assert.equal(finished.title, '后台任务已结束，但还在占用会话');
   assert.equal(finished.description, '释放只解除占用，不会删除对话；释放后就能在这里继续输入，也可以分叉一份。');
   assert.deepEqual(
-    finished.actions.map((a) => [a.id, a.variant]),
+    finished.actions.map((a) => [a.id, a.label]),
     [
-      ['fork', 'ghost'],
-      ['release', 'primary'],
+      ['fork', '分叉继续'],
+      ['release', '释放会话'],
     ],
   );
   assert.equal(finished.forkTooltip, controlForkTooltip('full'));
@@ -169,8 +169,8 @@ test('external dock copy, actions and no-fork variants follow the state table', 
     assert.equal(withFork.title, entry.title);
     assert.equal(withFork.description, `${entry.base.slice(0, -1)}；或从上一轮已完成对话分叉。`);
     assert.deepEqual(
-      withFork.actions.map((a) => [a.id, a.variant]),
-      [['fork', 'primary']],
+      withFork.actions.map((a) => [a.id, a.label]),
+      [['fork', '分叉继续']],
     );
     assert.equal(withFork.forkTooltip, controlForkTooltip('last-completed-turn'));
 
@@ -209,10 +209,10 @@ test('confirm and processing steps use the exact copy and disabled spinner butto
   assert.equal(confirmingStop.title, stop.title);
   assert.equal(confirmingStop.description, stop.description);
   assert.deepEqual(
-    confirmingStop.actions.map((a) => [a.id, a.label, a.variant, Boolean(a.danger)]),
+    confirmingStop.actions.map((a) => [a.id, a.label, Boolean(a.danger)]),
     [
-      ['cancel', '取消', 'ghost', false],
-      ['confirm-stop', '停止任务', 'primary', true],
+      ['cancel', '取消', false],
+      ['confirm-stop', '停止任务', true],
     ],
   );
   assert.equal(confirmingStop.fork, null);
@@ -251,7 +251,6 @@ test('confirm and processing steps use the exact copy and disabled spinner butto
       {
         id: 'processing',
         label: copy.buttonLabel,
-        variant: 'primary',
         disabled: true,
         spinner: true,
       },
