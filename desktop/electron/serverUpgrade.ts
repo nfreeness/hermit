@@ -339,7 +339,13 @@ export class ServerUpgradeCoordinator {
    * the pending target, downgrade back to this shell's own runtime.
    */
   async requestSwitch(
-    input: { manual: boolean; kind?: 'upgrade' | 'downgrade'; target?: RuntimeDescriptor } = { manual: true },
+    input: {
+      manual: boolean;
+      /** True only after the user accepted the busy/risk confirmation dialog. */
+      confirmed?: boolean;
+      kind?: 'upgrade' | 'downgrade';
+      target?: RuntimeDescriptor;
+    } = { manual: true },
   ): Promise<boolean> {
     if (!this.enabled || this.disposed || this.switching) return false;
     const read = readUpgradeState(this.options.home);
@@ -368,6 +374,7 @@ export class ServerUpgradeCoordinator {
     const health = await this.options.localServer.health();
     await this.executeSwitch({
       manual: input.manual,
+      confirmed: input.confirmed === true,
       state: state ?? createEmptyState(),
       target,
       own,
@@ -704,6 +711,7 @@ export class ServerUpgradeCoordinator {
 
   private async executeSwitch(input: {
     manual: boolean;
+    confirmed?: boolean;
     state: UpgradeStateV1;
     target: RuntimeDescriptor;
     own: RuntimeDescriptor;
@@ -913,8 +921,13 @@ export class ServerUpgradeCoordinator {
         activeTerminals: healthForLog?.activeTerminals ?? 0,
       });
 
-      // Step 4: stop old server with switch intent.
-      const stopResult = await this.options.localServer.stop({ confirm: false, intent: 'switch' });
+      // Step 4: stop old server with switch intent. Automatic switches never
+      // confirm; a manual switch only interrupts busy work after the user
+      // accepted the confirmation dialog.
+      const stopResult = await this.options.localServer.stop({
+        confirm: manual && input.confirmed === true,
+        intent: 'switch',
+      });
       // 503 draining means someone else already started shutting the server
       // down (an explicit user/sibling stop); never adopt that as our switch.
       if (stopResult.draining) {

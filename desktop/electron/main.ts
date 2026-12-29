@@ -416,17 +416,23 @@ function showSwitchRollbackFailed(info: { manual: boolean; reason: string; start
     reason: upgradeFailureText(info.startReason ?? info.reason),
     rollbackReason: upgradeFailureText(info.reason),
   })}\n\n${tr('dialog.upgradeRollbackFailedDetail', { log: DESKTOP_LOG_FILE })}`;
-  void dialog
-    .showMessageBox({
-      type: 'error',
-      message: tr('dialog.upgradeRollbackFailedTitle'),
-      detail,
-      buttons: [tr('dialog.startService'), tr('dialog.ok')],
-      defaultId: 0,
-      cancelId: 1,
-    })
+  const options: Electron.MessageBoxOptions = {
+    type: 'error',
+    message: tr('dialog.upgradeRollbackFailedTitle'),
+    detail,
+    buttons: [tr('dialog.startService'), tr('dialog.quit')],
+    defaultId: 0,
+    cancelId: 1,
+  };
+  // A window-less native alert blocks the main event loop on macOS; attach the
+  // error sheet to the primary window when possible so the tray and protocol
+  // bridge stay responsive while the user decides.
+  const win = primaryWindow && alive(primaryWindow) ? primaryWindow : null;
+  const shown = win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options);
+  void shown
     .then(({ response }) => {
       if (response === 0) void startLocalService();
+      else app.quit();
     })
     .catch(() => undefined);
 }
@@ -2562,7 +2568,12 @@ async function switchServerNow(kind: 'upgrade' | 'downgrade' = 'upgrade'): Promi
         return;
       }
     }
-    await upgradeCoordinator.requestSwitch({ manual: true, kind: plan.kind, target: plan.target });
+    await upgradeCoordinator.requestSwitch({
+      manual: true,
+      confirmed: plan.confirm.needsConfirm,
+      kind: plan.kind,
+      target: plan.target,
+    });
   } finally {
     manualSwitchInFlight = false;
     refreshTray();
