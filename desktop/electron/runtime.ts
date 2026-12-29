@@ -15,6 +15,7 @@ export {
   serverDescriptorFromProcess,
   launchCommand,
   alignRuntimeLinks,
+  touchRuntimeMarker,
   layoutCompatible,
   readNodeMarker,
   nodeKeyFor,

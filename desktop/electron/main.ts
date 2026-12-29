@@ -25,6 +25,7 @@ import {
 import { installDockIcon } from './dock-icon.js';
 import { LocalServer, desktopHost, type ServerHealth } from './localServer.js';
 import { ServerUpgradeCoordinator } from './serverUpgrade.js';
+import { runRuntimeGc, runtimeGcGraceMs } from '@hermit/runtime/gc';
 import {
   alignRuntimeLinks,
   ensureRuntimeAsync,
@@ -44,6 +45,7 @@ import {
 } from './log.js';
 import { decideNotification } from './notificationPolicy.js';
 import {
+  DESKTOP_HOST_PATHS,
   DESKTOP_LOG_FILE,
   DEV_HOME,
   DEV_PORT,
@@ -249,6 +251,45 @@ let updateAdapter: UpdateAdapter | null = null;
 
 const upgradeEnabled = !isDev && !process.env.HERMIT_DESKTOP_STAGE_DIR;
 let ownRuntimePromise: Promise<RuntimeLayout> | null = null;
+let runtimeGcStartupTimer: NodeJS.Timeout | null = null;
+let runtimeGcInterval: NodeJS.Timeout | null = null;
+
+/**
+ * Automatic runtime GC only runs in the packaged shell (never dev/external or
+ * an explicit stage override); CLI cleanup stays available for explicit runs.
+ */
+function runtimeGcAutoEnabled(): boolean {
+  return app.isPackaged && !isDev && !process.env.HERMIT_DESKTOP_STAGE_DIR;
+}
+
+function runShellRuntimeGc(trigger: string): void {
+  if (!runtimeGcAutoEnabled() || quitting) return;
+  void runRuntimeGc({
+    paths: DESKTOP_HOST_PATHS,
+    host: desktopHost,
+    trigger,
+    graceMs: runtimeGcGraceMs(process.env),
+    log: (msg, data) => logDesktopEvent(msg, undefined, data),
+  }).catch(() => undefined);
+}
+
+/** One delayed pass after own-runtime preparation + first attach, plus a 24h cadence. */
+function scheduleShellRuntimeGc(): void {
+  if (!runtimeGcAutoEnabled()) return;
+  if (!runtimeGcStartupTimer) {
+    const timer = setTimeout(() => {
+      runtimeGcStartupTimer = null;
+      runShellRuntimeGc('shell_start');
+    }, 60_000);
+    timer.unref?.();
+    runtimeGcStartupTimer = timer;
+  }
+  if (!runtimeGcInterval) {
+    const interval = setInterval(() => runShellRuntimeGc('periodic'), 24 * 60 * 60 * 1000);
+    interval.unref?.();
+    runtimeGcInterval = interval;
+  }
+}
 
 function ownRuntimeReused(buildId: string): boolean {
   try {
@@ -352,6 +393,11 @@ const upgradeCoordinator = new ServerUpgradeCoordinator({
   onRollbackFailed: (info) => {
     refreshTray();
     showSwitchRollbackFailed(info);
+  },
+  onSwitchSettled: (info) => {
+    if (info.outcome === 'upgraded' || info.outcome === 'rolled_back') {
+      runShellRuntimeGc('upgrade');
+    }
   },
   onStateChanged: () => {
     refreshTray();
@@ -3028,6 +3074,14 @@ if (!gotLock) {
     // state directory and keeps running for the next launch or the browser.
     quitting = true;
     upgradeCoordinator.dispose();
+    if (runtimeGcStartupTimer) {
+      clearTimeout(runtimeGcStartupTimer);
+      runtimeGcStartupTimer = null;
+    }
+    if (runtimeGcInterval) {
+      clearInterval(runtimeGcInterval);
+      runtimeGcInterval = null;
+    }
     const reason = packagedQuitReason(updateQuitting);
     server.detach(reason);
     markDesktopCleanExit(reason);
@@ -3138,6 +3192,7 @@ if (!gotLock) {
 
     serverReady = true;
     serverReadyAt = Date.now();
+    scheduleShellRuntimeGc();
     // After the server is up: a check should never compete with the first
     // window's boot, and the install path only detaches the shell.
     setupUpdater();
