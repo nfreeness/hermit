@@ -33,6 +33,33 @@
  *   D7 install --force kills a stopped old shell; desktop_previous_exit is a
  *      warn only and the new shell attaches the same server.
  *   D8 server crash (no marker) is recovered by the supervising shell.
+ *   E  deferred runtime upgrade: pending, idle auto switch, same-version
+ *      rebuild (portable node launcher).
+ *   F1 upgrade failure rolls back to K1, backs off and does not retry.
+ *   F2 failed rollback pauses, returns to the K1 fallback after restore.
+ *   F3 prepare failure keeps the old K1 server running.
+ *   G  manual switch confirm/cancel, idle direct, legacy signal, downgrade.
+ *   H1-H6 old shell/newer server, shared switch, stale lock, backoff/paused,
+ *      explicit stop while pending, no automatic downgrade.
+ *   I  portable runtime: first node runtime preparation, node launcher
+ *      command line, app replacement keeps the old node server, legacy
+ *      Electron fixture still starts and attaches.
+ *   J  cross-type rollback (portable shell rolls back to the Electron
+ *      fixture) and GC: active/pending/fallback/running/current/node links
+ *      stay protected; the old Electron runtime is removed after grace.
+ *   K  service manager collaboration with a fake launchd: running install
+ *      defers handover with zero owner-file side effects, shell starts via
+ *      the manager, switch restarts through the manager, explicit stop stays
+ *      stopped, busy uninstall is refused by default, uninstall stops first
+ *      then removes the plist; dialog policy cancels busy by default.
+ *
+ * Options:
+ *   --scenarios A,B,C,D,E,F,G,H,I,J,K | ALL   (default: A,B,C,D; ALL runs A–K)
+ *   --app <Hermit.app> --out <json> --artifacts <dir> --keep --verbose
+ *
+ * No network, no real model turns, and no writes to ~/.hermit-ai,
+ * ~/Library/LaunchAgents or /Applications. K shadows `launchctl` with a
+ * per-run fake on PATH and isolates HERMIT_SERVICE_LAUNCH_AGENTS_DIR.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -396,16 +423,34 @@ async function makeModifiedApp(baseApp, destination, { version, marker, stageVar
     if (!manifest || manifest.format !== 1 || typeof manifest.depsKey !== 'string') {
       throw new Error('stage manifest 缺少 format/depsKey');
     }
-    fs.writeFileSync(
-      manifestFile,
-      `${JSON.stringify({
-        format: 1,
-        depsKey: manifest.depsKey,
-        buildKey: stageVariant.buildKey,
-        builtAt: stageVariant.builtAt,
-      })}\n`,
-    );
+    const portableFields =
+      manifest.launcher === 'node'
+        ? { launcher: 'node', nodeKey: manifest.nodeKey, nodeVersion: manifest.nodeVersion }
+        : {};
+    if (stageVariant.legacyElectron) {
+      fs.rmSync(path.join(stageDir, 'node'), { recursive: true, force: true });
+    }
+    const nextManifest = {
+      format: 1,
+      depsKey: manifest.depsKey,
+      buildKey: stageVariant.buildKey,
+      builtAt: stageVariant.builtAt,
+      ...(manifest.version !== undefined ? { version } : {}),
+      ...(stageVariant.legacyElectron ? {} : portableFields),
+    };
+    fs.writeFileSync(manifestFile, `${JSON.stringify(nextManifest)}\n`);
     fs.writeFileSync(path.join(stageDir, 'acceptance-variant.txt'), `${stageVariant.contentMarker}\n`);
+  } else {
+    // Keep the bundled stage version consistent with the modified App version so
+    // the portable runtime derives the same build identity a real rebuild would.
+    const stageDir = path.join(destination, 'Contents', 'Resources', 'stage');
+    const manifestFile = path.join(stageDir, '.hermit-stage.json');
+    if (fs.existsSync(manifestFile)) {
+      const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+      if (manifest?.format === 1 && manifest.version !== undefined && manifest.version !== version) {
+        fs.writeFileSync(manifestFile, `${JSON.stringify({ ...manifest, version })}\n`);
+      }
+    }
   }
   const signArgs = ['--force', '--deep', '--sign', '-', '--options', 'runtime'];
   if (fs.existsSync(entitlements)) signArgs.push('--entitlements', entitlements);
@@ -443,6 +488,9 @@ function baseAppInstallInfo() {
     buildKey: manifest.buildKey,
     builtAt:
       typeof manifest.builtAt === 'string' && !Number.isNaN(Date.parse(manifest.builtAt)) ? manifest.builtAt : null,
+    launcher: manifest.launcher ?? 'electron',
+    ...(typeof manifest.nodeKey === 'string' ? { nodeKey: manifest.nodeKey } : {}),
+    ...(typeof manifest.nodeVersion === 'string' ? { nodeVersion: manifest.nodeVersion } : {}),
   };
 }
 
@@ -456,10 +504,14 @@ function acceptanceVariants() {
   const match = /^(\d+)\.(\d+)\.(\d+)(.*)$/.exec(base.version);
   if (!match) throw new Error(`无法解析 App 版本：${base.version}`);
   const nextVersion = `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
+  const prevVersion =
+    Number(match[3]) > 0
+      ? `${match[1]}.${match[2]}.${Number(match[3]) - 1}`
+      : `${match[1]}.${Math.max(0, Number(match[2]) - 1)}.0`;
   const baseline = base.builtAt ? Date.parse(base.builtAt) : Date.parse('2026-01-01T00:00:00.000Z');
   const keyFor = (label) =>
     createHash('sha256').update(`hermit-lifecycle-variant:${label}:${base.buildKey}`).digest('hex').slice(0, 18);
-  const make = ({ kind, label, version, buildKey, builtAt, uiMarker }) => {
+  const make = ({ kind, label, version, buildKey, builtAt, uiMarker, legacyElectron = false }) => {
     const buildId = `desktop@${version}`;
     return {
       kind,
@@ -470,6 +522,9 @@ function acceptanceVariants() {
       depsKey: base.depsKey,
       builtAt,
       uiMarker,
+      legacyElectron,
+      launcher: legacyElectron ? 'electron' : 'node',
+      ...(legacyElectron ? {} : { nodeKey: base.nodeKey, nodeVersion: base.nodeVersion }),
       appPath: kind === 'K1' ? APP_ARG : null,
       runtimeDirName: `${safeVariantName(buildId)}-${process.platform}-${process.arch}-${buildKey}`,
       contentMarker: kind === 'K1' ? null : `${kind}:${buildKey}`,
@@ -483,6 +538,15 @@ function acceptanceVariants() {
       buildKey: base.buildKey,
       builtAt: base.builtAt,
       uiMarker: null,
+    }),
+    Kold: make({
+      kind: 'Kold',
+      label: 'kold',
+      version: prevVersion,
+      buildKey: keyFor('Kold'),
+      builtAt: new Date(baseline - 3600_000).toISOString(),
+      uiMarker: 'accept-old-electron',
+      legacyElectron: true,
     }),
     K2: make({
       kind: 'K2',
@@ -519,6 +583,7 @@ async function ensureVariantApp(kind) {
         buildKey: spec.buildKey,
         builtAt: spec.builtAt,
         contentMarker: spec.contentMarker,
+        legacyElectron: spec.legacyElectron,
       },
     }).then(() => {
       spec.appPath = destination;
@@ -1827,18 +1892,30 @@ async function runB(ctx, entry) {
   assertCheck(entry, 'old shell pid is gone after install', !alive(shell1.pid));
 
   let backups = fs.readdirSync(ctx.appsDir).filter((name) => name.startsWith('.Hermit.app.backup-'));
-  assertCheck(entry, 'install retained exactly one backup while server runs', backups.length === 1, backups);
-  entry.evidence.backup = backups[0];
-  fs.rmSync(path.join(ctx.appsDir, backups[0]), { recursive: true, force: true });
-  await sleep(300);
-  const healthAfterBackup = await fetchHealth(ctx.port, ctx.token);
-  assertCheck(
-    entry,
-    'removing the retained backup leaves server and run untouched',
-    healthAfterBackup.ok && healthAfterBackup.body.pid === serverPid && healthAfterBackup.body.activeRuns === 1,
-    healthAfterBackup.body,
-  );
-  assertCheck(entry, 'fake CLI alive after backup removal', fakeRunningMarkers(ctx).length === 1);
+  const installLauncher = healthInstall.body?.runtimeLauncher;
+  if (installLauncher === 'node') {
+    // Portable runtime servers run from the shared runtime, so the replaced bundle is not in use.
+    assertCheck(entry, 'install removes obsolete backup when server runs from shared runtime', backups.length === 0, {
+      backups,
+      launcher: installLauncher,
+    });
+  } else {
+    assertCheck(entry, 'install retained exactly one backup while legacy Electron server runs', backups.length === 1, {
+      backups,
+      launcher: installLauncher,
+    });
+    entry.evidence.backup = backups[0];
+    fs.rmSync(path.join(ctx.appsDir, backups[0]), { recursive: true, force: true });
+    await sleep(300);
+    const healthAfterBackup = await fetchHealth(ctx.port, ctx.token);
+    assertCheck(
+      entry,
+      'removing the retained backup leaves server and run untouched',
+      healthAfterBackup.ok && healthAfterBackup.body.pid === serverPid && healthAfterBackup.body.activeRuns === 1,
+      healthAfterBackup.body,
+    );
+    assertCheck(entry, 'fake CLI alive after backup removal', fakeRunningMarkers(ctx).length === 1);
+  }
 
   const installShells = policy.shellPidsForPath(psRows(), ctx.appPath);
   for (const pid of installShells) {
@@ -1981,6 +2058,28 @@ async function runC(ctx, entry) {
     fs.readFileSync(path.join(APP_ARG, 'Contents/Resources/stage/.hermit-stage.json'), 'utf8'),
   );
   pass(entry, 'stage manifest has build key', { depsKey: stageManifest.depsKey, buildKey: stageManifest.buildKey });
+  const stageNodeMarkerFile = path.join(APP_ARG, 'Contents', 'Resources', 'stage', 'node', '.hermit-node.json');
+  const stageNodeBinary = path.join(APP_ARG, 'Contents', 'Resources', 'stage', 'node', 'bin', 'node');
+  const stageNodeMarker = fs.existsSync(stageNodeMarkerFile)
+    ? JSON.parse(fs.readFileSync(stageNodeMarkerFile, 'utf8'))
+    : null;
+  const expectedNodeKey = `node-${stageNodeMarker?.nodeVersion ?? ''}-${process.platform}-${process.arch}`;
+  assertCheck(
+    entry,
+    'fast build stage carries a portable node runtime matching the manifest',
+    stageManifest.launcher === 'node' &&
+      typeof stageManifest.nodeKey === 'string' &&
+      typeof stageManifest.nodeVersion === 'string' &&
+      fs.existsSync(stageNodeBinary) &&
+      fs.existsSync(path.join(APP_ARG, 'Contents', 'Resources', 'stage', 'node', 'LICENSE')) &&
+      stageNodeMarker?.format === 1 &&
+      stageNodeMarker.nodeKey === stageManifest.nodeKey &&
+      stageNodeMarker.nodeVersion === stageManifest.nodeVersion &&
+      stageNodeMarker.platform === process.platform &&
+      stageNodeMarker.arch === process.arch &&
+      stageManifest.nodeKey === expectedNodeKey,
+    { stageManifest, stageNodeMarker, stageNodeBinaryExists: fs.existsSync(stageNodeBinary) },
+  );
 
   const dryTarget = path.join(ctx.root, 'dry-apps', 'Hermit.app');
   const dryRun = await runCommand(
@@ -3234,12 +3333,31 @@ async function runE(ctx, entry) {
     fakeResultMarker(ctx, SESSION_E)?.reason === 'complete' &&
       fs.readFileSync(transcript, 'utf8').includes('e-lifecycle reply to:'),
   );
-  const sessionAfter = await apiRequest(ctx.port, ctx.token, `/api/sessions/${SESSION_E}`);
+  // A fresh server may answer from its origin record before the read-model index lists the
+  // transcript after a switch; poll briefly until the completed session body is readable.
+  let sessionAfter = await apiRequest(ctx.port, ctx.token, `/api/sessions/${SESSION_E}`);
+  let sessionAttempts = 1;
+  const sessionDeadline = Date.now() + 15_000;
+  while (
+    Date.now() < sessionDeadline &&
+    !(sessionAfter.status === 200 && sessionAfter.text.includes('e-lifecycle reply to:'))
+  ) {
+    await sleep(300);
+    sessionAfter = await apiRequest(ctx.port, ctx.token, `/api/sessions/${SESSION_E}`);
+    sessionAttempts += 1;
+  }
+  const sessionAfterBody = sessionAfter.body ?? {};
   assertCheck(
     entry,
     'session and result remain readable from the new K2 server',
     sessionAfter.status === 200 && sessionAfter.text.includes('e-lifecycle reply to:'),
-    { status: sessionAfter.status, bytes: sessionAfter.text.length },
+    {
+      status: sessionAfter.status,
+      bytes: sessionAfter.text.length,
+      attempts: sessionAttempts,
+      keys: Object.keys(sessionAfterBody),
+      itemCount: Array.isArray(sessionAfterBody.items) ? sessionAfterBody.items.length : null,
+    },
   );
   const uiAfter = await readUiState(debug2);
   assertCheck(
@@ -3809,6 +3927,2053 @@ async function runF3(ctx, entry) {
   );
   recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
   await stopServerCleanly(ctx, entry);
+}
+
+/* ------------------------- shared CLI/runtime helpers ---------------------- */
+
+const SERVER_ROOT = path.join(repoRoot, 'server');
+const CLI_ENTRY = path.join(SERVER_ROOT, 'src', 'cli', 'index.ts');
+
+function parseJsonOutput(text) {
+  const lines = String(text ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    try {
+      const value = JSON.parse(lines[index]);
+      if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+    } catch {
+      /* ignore non-json output */
+    }
+  }
+  return null;
+}
+
+async function runCliFor(ctx, env, args, { timeoutMs = 120_000 } = {}) {
+  const result = await runCommand(
+    process.execPath,
+    ['--import', 'tsx', CLI_ENTRY, '--home', ctx.home, '--port', String(ctx.port), ...args],
+    { env, cwd: SERVER_ROOT, timeoutMs },
+  );
+  return { ...result, json: parseJsonOutput(result.stdout) };
+}
+
+function sha256OfFile(file) {
+  if (!fs.existsSync(file)) return null;
+  return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+}
+
+function snapshotHomeFiles(home, relatives) {
+  const snapshot = {};
+  for (const relative of relatives) snapshot[relative] = sha256OfFile(path.join(home, relative));
+  return snapshot;
+}
+
+const OWNER_FILE_SNAPSHOT = ['server.json', 'token', 'instance.lock', 'server.stop.json', 'logs/last-run.json'];
+
+function snapshotAppendOnlyLogs(home) {
+  const snapshot = {};
+  for (const relative of ['logs/server.log', 'logs/server.jsonl']) {
+    const file = path.join(home, relative);
+    snapshot[relative] = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  }
+  return snapshot;
+}
+
+function gcEntry(summary, kind, name) {
+  return summary?.entries?.find((entry) => entry.kind === kind && entry.name === name) ?? null;
+}
+
+const FAKE_LAUNCHCTL_SOURCE = String.raw`import { execFileSync, spawn } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+const STATE_DIR = __STATE_DIR__;
+const WATCHER = __WATCHER__;
+const jobsDir = path.join(STATE_DIR, 'jobs');
+const logFile = path.join(STATE_DIR, 'launchctl.log');
+mkdirSync(jobsDir, { recursive: true });
+const args = process.argv.slice(2);
+const cmd = args[0] || '';
+function log(extra) {
+  try {
+    appendFileSync(logFile, JSON.stringify(Object.assign({ ts: new Date().toISOString(), cmd: cmd, args: args }, extra || {})) + '\n');
+  } catch (error) {}
+}
+function alive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return Boolean(error && error.code === 'EPERM'); }
+}
+function jobPath(label) { return path.join(jobsDir, label + '.json'); }
+function readJob(label) {
+  try { return JSON.parse(readFileSync(jobPath(label), 'utf8')); } catch (error) { return null; }
+}
+function writeJob(label, value) {
+  const file = jobPath(label);
+  const tmp = file + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(36).slice(2, 7) + '.tmp';
+  writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n');
+  renameSync(tmp, file);
+}
+function labelOf(target) {
+  return String(target || '').split('/').filter(Boolean).pop() || '';
+}
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+if (cmd === 'version') {
+  log({});
+  console.log('launchctl fake');
+  process.exit(0);
+}
+if (cmd === 'print') {
+  const label = labelOf(args[1]);
+  log({ label: label });
+  const job = readJob(label);
+  if (!job || job.loaded === false) {
+    console.error('Could not find service "' + label + '" in domain');
+    process.exit(1);
+  }
+  const running = alive(job.pid);
+  const lastExit = Number.isInteger(job.lastExit) ? job.lastExit : 0;
+  const domain = args[1] || ('gui/0/' + label);
+  if (running) {
+    console.log(domain + ' = {\n\tstate = running\n\tpid = ' + job.pid + '\n\tlast exit code = ' + lastExit + '\n}');
+  } else {
+    console.log(domain + ' = {\n\tstate = not running\n\tlast exit code = ' + lastExit + '\n}');
+  }
+  process.exit(0);
+}
+if (cmd === 'bootstrap') {
+  const plistPath = args[2];
+  const label = path.basename(plistPath || '', '.plist');
+  log({ label: label, plist: plistPath });
+  writeJob(label, { loaded: true, plistPath: plistPath, running: false, lastExit: 0 });
+  process.exit(0);
+}
+if (cmd === 'enable') {
+  const label = labelOf(args[1]);
+  log({ label: label });
+  process.exit(0);
+}
+if (cmd === 'kickstart') {
+  const label = labelOf(args[1]);
+  const job = readJob(label);
+  if (!job) {
+    console.error('Could not find service "' + label + '" in domain');
+    process.exit(1);
+  }
+  if (alive(job.pid)) {
+    log({ label: label, alreadyRunning: true, pid: job.pid });
+    process.exit(0);
+  }
+  const child = spawn(process.execPath, [WATCHER, STATE_DIR, label, job.plistPath], {
+    detached: true,
+    stdio: 'ignore',
+    env: process.env,
+  });
+  child.unref();
+  writeJob(label, {
+    loaded: true,
+    plistPath: job.plistPath,
+    watcherPid: child.pid,
+    running: false,
+    pid: null,
+    lastExit: Number.isInteger(job.lastExit) ? job.lastExit : 0,
+  });
+  log({ label: label, watcherPid: child.pid });
+  process.exit(0);
+}
+if (cmd === 'kill') {
+  const signal = args[1] || 'SIGTERM';
+  const label = labelOf(args[2]);
+  const job = readJob(label);
+  log({ label: label, signal: signal });
+  if (job && alive(job.pid)) {
+    try { process.kill(job.pid, signal); } catch (error) {}
+  }
+  process.exit(0);
+}
+if (cmd === 'bootout') {
+  const label = labelOf(args[1]);
+  const job = readJob(label);
+  log({ label: label });
+  const targets = [job && job.watcherPid, job && job.pid].filter(alive);
+  for (const pid of targets) {
+    try { process.kill(pid, 'SIGTERM'); } catch (error) {}
+  }
+  const deadline = Date.now() + 1200;
+  while (Date.now() < deadline && targets.some(alive)) sleepSync(50);
+  for (const pid of targets) {
+    if (alive(pid)) {
+      try { process.kill(pid, 'SIGKILL'); } catch (error) {}
+    }
+  }
+  try { rmSync(jobPath(label), { force: true }); } catch (error) {}
+  process.exit(0);
+}
+log({ unsupported: true });
+process.exit(0);
+`;
+
+const FAKE_LAUNCHD_WATCHER_SOURCE = String.raw`import { execFileSync, spawn } from 'node:child_process';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+const stateDir = process.argv[2];
+const label = process.argv[3];
+const plistPath = process.argv[4];
+const jobsDir = path.join(stateDir, 'jobs');
+const jobFile = path.join(jobsDir, label + '.json');
+const logFile = path.join(stateDir, 'launchctl.log');
+mkdirSync(jobsDir, { recursive: true });
+function logEvent(event, extra) {
+  try {
+    appendFileSync(logFile, JSON.stringify(Object.assign({ ts: new Date().toISOString(), cmd: 'watcher', event: event, label: label }, extra || {})) + '\n');
+  } catch (error) {}
+}
+function alive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return Boolean(error && error.code === 'EPERM'); }
+}
+function writeJob(patch) {
+  let current = {};
+  try { current = JSON.parse(readFileSync(jobFile, 'utf8')); } catch (error) {}
+  if (!existsSync(jobFile)) return;
+  const next = Object.assign({}, current, patch);
+  const tmp = jobFile + '.' + process.pid + '.' + Date.now() + '.' + Math.random().toString(36).slice(2, 7) + '.tmp';
+  try {
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n');
+    if (!existsSync(jobFile)) {
+      rmSync(tmp, { force: true });
+      return;
+    }
+    renameSync(tmp, jobFile);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch (ignored) {}
+  }
+}
+let cfg;
+try {
+  cfg = JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], { encoding: 'utf8' }));
+} catch (error) {
+  logEvent('plist_error', { message: String(error && error.message) });
+  process.exit(1);
+}
+const programArgs = Array.isArray(cfg.ProgramArguments) ? cfg.ProgramArguments : [];
+if (programArgs.length === 0) {
+  logEvent('plist_empty');
+  process.exit(1);
+}
+const rawEnv = cfg.EnvironmentVariables && typeof cfg.EnvironmentVariables === 'object' ? cfg.EnvironmentVariables : {};
+const env = Object.assign({}, rawEnv, {
+  HOME: process.env.HOME || '',
+  USER: process.env.USER || '',
+  LOGNAME: process.env.LOGNAME || '',
+  TMPDIR: process.env.TMPDIR || '',
+});
+let stopping = false;
+let child = null;
+let lastExit = 0;
+function openLog(file) {
+  if (!file) return 'ignore';
+  try { return openSync(file, 'a', 0o600); } catch (error) { return 'ignore'; }
+}
+function startChild() {
+  if (stopping || !existsSync(jobFile)) {
+    logEvent('watcher_exit', { reason: 'stopped_or_removed' });
+    process.exit(0);
+  }
+  let outFd = 'ignore';
+  let errFd = 'ignore';
+  outFd = openLog(cfg.StandardOutPath);
+  errFd = openLog(cfg.StandardErrorPath);
+  let proc;
+  try {
+    proc = spawn(programArgs[0], programArgs.slice(1), {
+      cwd: cfg.WorkingDirectory || path.dirname(plistPath),
+      env: env,
+      stdio: ['ignore', outFd, errFd],
+    });
+  } catch (error) {
+    logEvent('spawn_error', { message: String(error && error.message) });
+    writeJob({ loaded: true, plistPath: plistPath, running: false, pid: null, watcherPid: process.pid, lastExit: 1 });
+    lastExit = 1;
+    setTimeout(startChild, 500);
+    return;
+  } finally {
+    if (typeof outFd === 'number') {
+      try { closeSync(outFd); } catch (error) {}
+    }
+    if (typeof errFd === 'number') {
+      try { closeSync(errFd); } catch (error) {}
+    }
+  }
+  child = proc;
+  writeJob({
+    loaded: true,
+    plistPath: plistPath,
+    running: true,
+    pid: proc.pid,
+    watcherPid: process.pid,
+    lastExit: lastExit,
+  });
+  logEvent('spawned', { pid: proc.pid });
+  proc.once('exit', function (code, signal) {
+    if (child !== proc) return;
+    child = null;
+    const exitCode = typeof code === 'number' ? code : 1;
+    lastExit = exitCode;
+    logEvent('exited', { pid: proc.pid, code: code, signal: signal });
+    if (stopping) process.exit(0);
+    if (!existsSync(jobFile)) process.exit(0);
+    writeJob({ loaded: true, plistPath: plistPath, running: false, pid: null, watcherPid: process.pid, lastExit: exitCode });
+    if (exitCode !== 0) {
+      setTimeout(startChild, 400);
+    } else {
+      process.exit(0);
+    }
+  });
+}
+function stopFromSignal(signal) {
+  if (stopping) return;
+  stopping = true;
+  logEvent('watcher_signal', { signal: signal });
+  if (child && alive(child.pid)) {
+    try { child.kill('SIGTERM'); } catch (error) {}
+  }
+  setTimeout(function () {
+    if (child && alive(child.pid)) {
+      try { child.kill('SIGKILL'); } catch (error) {}
+    }
+    process.exit(0);
+  }, 500);
+}
+process.on('SIGTERM', function () { stopFromSignal('SIGTERM'); });
+process.on('SIGINT', function () { stopFromSignal('SIGINT'); });
+const initial = (function () {
+  try { return JSON.parse(readFileSync(jobFile, 'utf8')); } catch (error) { return null; }
+})();
+if (!initial) process.exit(0);
+writeJob({
+  loaded: true,
+  plistPath: plistPath,
+  watcherPid: process.pid,
+  running: false,
+  lastExit: Number.isInteger(initial.lastExit) ? initial.lastExit : 0,
+});
+startChild();
+`;
+
+function setupFakeLaunchd(ctx, tag) {
+  const root = path.join(ctx.root, `fake-launchd-${tag}`);
+  const binDir = path.join(root, 'bin');
+  const stateDir = path.join(root, 'state');
+  const jobsDir = path.join(stateDir, 'jobs');
+  const launchAgentsDir = path.join(root, 'LaunchAgents');
+  for (const dir of [binDir, stateDir, jobsDir, launchAgentsDir]) fs.mkdirSync(dir, { recursive: true });
+  const watcherPath = path.join(stateDir, 'watcher.mjs');
+  fs.writeFileSync(watcherPath, FAKE_LAUNCHD_WATCHER_SOURCE, { mode: 0o755 });
+  const launchctlPath = path.join(binDir, 'launchctl');
+  const launchctlSource = FAKE_LAUNCHCTL_SOURCE.replace('__STATE_DIR__', JSON.stringify(stateDir)).replace(
+    '__WATCHER__',
+    JSON.stringify(watcherPath),
+  );
+  fs.writeFileSync(launchctlPath, `#!${process.execPath}\n${launchctlSource}`, { mode: 0o755 });
+  const logFile = path.join(stateDir, 'launchctl.log');
+  const fake = {
+    root,
+    binDir,
+    stateDir,
+    jobsDir,
+    launchAgentsDir,
+    watcherPath,
+    launchctlPath,
+    logFile,
+    env: {
+      PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      HERMIT_SERVICE_LAUNCH_AGENTS_DIR: launchAgentsDir,
+    },
+    jobs() {
+      if (!fs.existsSync(jobsDir)) return [];
+      const jobs = [];
+      for (const name of fs.readdirSync(jobsDir)) {
+        if (!name.endsWith('.json')) continue;
+        try {
+          const value = JSON.parse(fs.readFileSync(path.join(jobsDir, name), 'utf8'));
+          jobs.push({ label: name.slice(0, -5), ...value });
+        } catch {
+          /* partial write */
+        }
+      }
+      return jobs;
+    },
+    job(label) {
+      return fake.jobs().find((job) => job.label === label) ?? null;
+    },
+    events() {
+      if (!fs.existsSync(logFile)) return [];
+      const events = [];
+      for (const line of fs.readFileSync(logFile, 'utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          events.push(JSON.parse(line));
+        } catch {
+          /* ignore malformed line */
+        }
+      }
+      return events;
+    },
+  };
+  ctx.cleanups.push(async () => {
+    const pids = new Set();
+    for (const job of fake.jobs()) {
+      if (Number.isInteger(job.watcherPid)) pids.add(job.watcherPid);
+      if (Number.isInteger(job.pid)) pids.add(job.pid);
+    }
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        /* gone */
+      }
+    }
+    await sleep(350);
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        /* gone */
+      }
+    }
+    for (const name of await fs.promises.readdir(jobsDir).catch(() => [])) {
+      fs.rmSync(path.join(jobsDir, name), { force: true });
+    }
+  });
+  return fake;
+}
+
+async function runI(ctx, entry) {
+  const base = baseAppInstallInfo();
+  const k1 = acceptanceVariants().K1;
+  const kold = await ensureVariantApp('Kold');
+  const koldPath = variantAppInContext(ctx, kold);
+
+  // 1) Legacy Electron fixture still starts and attaches (no node directory).
+  const markOld = markLogs(ctx);
+  const debugOld = await freePort();
+  const shellOld = spawnAppShell(ctx, { env: variantEnv(ctx, 'i-kold'), debugPort: debugOld, appPath: koldPath });
+  entry.evidence.shellOldPid = shellOld.pid;
+  const healthOld = await waitHealth(ctx, 60_000, { label: 'I old electron health' });
+  const oldPid = healthOld.body.pid;
+  const oldIdentity = psIdentity(oldPid);
+  const oldMarker = runtimeMarkerOf(ctx, kold);
+  assertCheck(
+    entry,
+    'old Electron fixture starts a server from its legacy Electron runtime',
+    healthOld.body.runtimeLauncher === 'electron' &&
+      healthOld.body.runtimeBuildKey === kold.buildKey &&
+      healthOld.body.buildId === kold.buildId &&
+      oldMarker?.launcher === 'electron' &&
+      !oldMarker?.nodeKey &&
+      Boolean(oldIdentity?.command.includes(`${runtimeDirOf(ctx, kold)}/server/src/index.ts`)) &&
+      Boolean(oldIdentity?.command.includes('Contents/MacOS/Hermit')) &&
+      !oldIdentity?.command.includes('/runtime/node/'),
+    { health: healthOld.body, marker: oldMarker, command: oldIdentity?.command },
+  );
+  const oldAttach = await waitLogAfter(
+    ctx,
+    markOld,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.serverPid === oldPid &&
+      line.data?.runtimeLauncher === 'electron',
+    25_000,
+    'I old electron spawn attach',
+  );
+  assertCheck(
+    entry,
+    'old Electron shell attaches with runtimeLauncher electron',
+    oldAttach[0]?.data?.runtimeLauncher === 'electron',
+    oldAttach[0]?.data,
+  );
+  await waitLogAfter(ctx, markOld, (line) => line.msg === 'window_loaded', 20_000, 'I old electron window_loaded');
+  const uiOld = await readUiState(debugOld);
+  assertCheck(
+    entry,
+    'old Electron window loads its legacy UI',
+    uiOld.hasToken && uiOld.prefsStatus === 200 && uiOld.marker === kold.uiMarker,
+    uiOld,
+  );
+
+  const markOldAttach = markLogs(ctx);
+  const debugOld2 = await freePort();
+  const shellOld2 = spawnAppShell(ctx, { env: variantEnv(ctx, 'i-kold2'), debugPort: debugOld2, appPath: koldPath });
+  entry.evidence.shellOld2Pid = shellOld2.pid;
+  const healthOld2 = await waitHealth(ctx, 40_000, { expectedPid: oldPid, label: 'I old electron adopted health' });
+  const oldAdopt = await waitLogAfter(
+    ctx,
+    markOldAttach,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'adopted' &&
+      line.data?.serverPid === oldPid &&
+      line.data?.runtimeLauncher === 'electron',
+    20_000,
+    'I old electron adopted attach',
+  );
+  assertCheck(
+    entry,
+    'old Electron fixture attaches an existing legacy server',
+    healthOld2.body.pid === oldPid &&
+      healthOld2.body.runtimeLauncher === 'electron' &&
+      oldAdopt[0]?.data?.runtimeLauncher === 'electron',
+    { health: healthOld2.body, attach: oldAdopt[0]?.data },
+  );
+  await stopShellProcess(ctx, shellOld2.pid);
+  await stopShellProcess(ctx, shellOld.pid);
+  await stopServerCleanly(ctx, entry);
+  await waitDead(oldPid, 10_000);
+
+  // Fresh isolated runtime state for the portable first-launch checks.
+  for (const relative of ['runtime', 'server.json', 'instance.lock', 'server.stop.json', 'logs/last-run.json']) {
+    fs.rmSync(path.join(ctx.home, relative), { recursive: true, force: true });
+  }
+
+  // 2) Portable shell prepares the node runtime once and launches node directly.
+  const markPrep = markLogs(ctx);
+  const debugBase = await freePort();
+  const shellBase = spawnAppShell(ctx, { env: isolatedEnv(ctx, 'i-base'), debugPort: debugBase });
+  entry.evidence.shellBasePid = shellBase.pid;
+  const healthBase = await waitHealth(ctx, 90_000, { label: 'I portable health' });
+  const basePid = healthBase.body.pid;
+  const preparedEvents = await waitLogAfter(
+    ctx,
+    markPrep,
+    (line) => line.msg === 'server_runtime_prepared' && line.data?.buildKey === base.buildKey,
+    60_000,
+    'I server_runtime_prepared',
+  );
+  const prepared = preparedEvents.at(-1)?.data ?? {};
+  assertCheck(
+    entry,
+    'new App first prepares the portable node runtime',
+    prepared.launcher === 'node' &&
+      prepared.nodeVersion === base.nodeVersion &&
+      prepared.nodeKey === base.nodeKey &&
+      prepared.buildId === `desktop@${base.version}` &&
+      prepared.appVersion === base.version &&
+      prepared.platform === process.platform &&
+      prepared.arch === process.arch &&
+      typeof prepared.durationMs === 'number' &&
+      prepared.durationMs >= 0 &&
+      prepared.reused === false,
+    prepared,
+  );
+  const baseAttach = await waitLogAfter(
+    ctx,
+    markPrep,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.serverPid === basePid &&
+      line.data?.appVersion === base.version,
+    25_000,
+    'I base attach',
+  );
+  const baseAttachData = baseAttach.at(-1)?.data ?? {};
+  assertCheck(
+    entry,
+    'portable shell attach records runtimeLauncher node and nodeVersion',
+    baseAttachData.runtimeLauncher === 'node' &&
+      baseAttachData.nodeVersion === base.nodeVersion &&
+      baseAttachData.managedBy === 'shell',
+    baseAttachData,
+  );
+  await waitLogAfter(ctx, markPrep, (line) => line.msg === 'window_loaded', 20_000, 'I base window_loaded');
+  const baseIdentity = psIdentity(basePid);
+  const baseRuntimeDir = runtimeDirOf(ctx, k1);
+  const baseMarker = runtimeMarkerOf(ctx, k1);
+  assertCheck(
+    entry,
+    'portable server runs from runtime/node/<nodeKey>/bin/node, not the App Electron binary',
+    healthBase.body.runtimeLauncher === 'node' &&
+      healthBase.body.runtimeBuildKey === base.buildKey &&
+      healthBase.body.buildId === `desktop@${base.version}` &&
+      Boolean(
+        baseIdentity?.command.includes(`${ctx.home}/runtime/node/${base.nodeKey}/bin/node`) &&
+          baseIdentity?.command.includes(`--import tsx`) &&
+          baseIdentity?.command.includes(`${baseRuntimeDir}/server/src/index.ts`) &&
+          !baseIdentity?.command.includes(`${ctx.appPath}/Contents/MacOS/Hermit`),
+      ) &&
+      baseMarker?.launcher === 'node' &&
+      baseMarker?.nodeKey === base.nodeKey &&
+      baseMarker?.nodeVersion === base.nodeVersion &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'current')) === fs.realpathSync(baseRuntimeDir) &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'node', 'current')) ===
+        fs.realpathSync(path.join(ctx.home, 'runtime', 'node', base.nodeKey)) &&
+      fs.existsSync(path.join(ctx.home, 'runtime', 'node', base.nodeKey, 'bin', 'node')),
+    { health: healthBase.body, marker: baseMarker, command: baseIdentity?.command },
+  );
+  const prepEvents = readJsonl(desktopLogFile(ctx))
+    .slice(markPrep)
+    .filter((line) => line.msg === 'server_runtime_prepared' || line.msg === 'server_attach');
+  assertCheck(
+    entry,
+    'runtime prepared/attach events carry no home path or owner token',
+    prepEvents.length > 0 &&
+      prepEvents.every((line) => {
+        const serialized = JSON.stringify(line);
+        return !serialized.includes(ctx.home) && !serialized.includes(ctx.token);
+      }),
+    prepEvents.slice(-4),
+  );
+
+  // 3) Replace the App while the node server runs: the old node server continues.
+  const replacementVersion = '0.2.3';
+  const replacementMarker = 'accept-i-replacement';
+  const newSource = path.join(ctx.root, 'new-source', 'Hermit.app');
+  await makeModifiedApp(APP_ARG, newSource, { version: replacementVersion, marker: replacementMarker });
+  const markReplace = markLogs(ctx);
+  const install = await runCommand(
+    process.execPath,
+    [INSTALL_SCRIPT, '--app-path', ctx.appPath, '--source', newSource],
+    { env: isolatedEnv(ctx, 'i-install'), timeoutMs: 90_000 },
+  );
+  assertCheck(entry, 'isolated App replacement exits 0 while the node server runs', install.code === 0, {
+    code: install.code,
+    stdoutTail: redact(install.stdout, [ctx.token]).split('\n').slice(-8).join('\n'),
+    stderrTail: redact(install.stderr, [ctx.token]).split('\n').slice(-6).join('\n'),
+  });
+  const healthAfterReplace = await fetchHealth(ctx.port, ctx.token);
+  const identityAfterReplace = psIdentity(basePid);
+  assertCheck(
+    entry,
+    'old node server pid/identity/launcher survive App replacement',
+    healthAfterReplace.ok &&
+      healthAfterReplace.body.pid === basePid &&
+      healthAfterReplace.body.runtimeLauncher === 'node' &&
+      identityAfterReplace?.lstart === baseIdentity?.lstart &&
+      identityAfterReplace?.command === baseIdentity?.command,
+    { health: healthAfterReplace.body, identity: identityAfterReplace },
+  );
+  const replaceAttach = await waitLogAfter(
+    ctx,
+    markReplace,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'adopted' &&
+      line.data?.serverPid === basePid &&
+      line.data?.appVersion === replacementVersion,
+    30_000,
+    'I replaced App attach',
+  );
+  assertCheck(
+    entry,
+    'replaced App attaches the old node server with runtimeLauncher node',
+    replaceAttach.at(-1)?.data?.runtimeLauncher === 'node' &&
+      replaceAttach.at(-1)?.data?.nodeVersion === base.nodeVersion,
+    replaceAttach.at(-1)?.data,
+  );
+  await waitLogAfter(ctx, markReplace, (line) => line.msg === 'window_loaded', 20_000, 'I replaced window_loaded');
+  for (const pid of policy.shellPidsForPath(psRows(), ctx.appPath)) {
+    rememberShell(ctx, pid);
+    await stopShellProcess(ctx, pid);
+  }
+  const healthAfterReplaceShells = await fetchHealth(ctx.port, ctx.token);
+  assertCheck(
+    entry,
+    'old node server stays alive after the replacement shell exits',
+    healthAfterReplaceShells.ok &&
+      healthAfterReplaceShells.body.pid === basePid &&
+      psIdentity(basePid)?.command === baseIdentity?.command,
+    healthAfterReplaceShells.body,
+  );
+  await stopServerCleanly(ctx, entry);
+  await waitDead(basePid, 10_000);
+}
+
+function serviceLabelFor(home) {
+  return `dev.hermitai.server.${createHash('sha256').update(path.resolve(home)).digest('hex').slice(0, 8)}`;
+}
+
+function formalLaunchAgentsSnapshot() {
+  const dir = path.join(os.homedir(), 'Library', 'LaunchAgents');
+  try {
+    const entries = fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+    const formal = path.join(dir, 'dev.hermitai.server.plist');
+    return {
+      dirExists: fs.existsSync(dir),
+      entries,
+      formalExists: fs.existsSync(formal),
+      formalHash: sha256OfFile(formal),
+    };
+  } catch {
+    return { dirExists: false, entries: [], formalExists: false, formalHash: null };
+  }
+}
+
+async function busyDisableDialogPolicy(ctx) {
+  const script = path.join(ctx.root, 'policy-check.mts');
+  const policyFile = path.join(repoRoot, 'desktop', 'electron', 'shellPolicy.ts');
+  fs.writeFileSync(
+    script,
+    `import { serviceDisableDialogSpec } from ${JSON.stringify(policyFile)};\n` +
+      `const spec = serviceDisableDialogSpec({ serviceManaged: true, serverRunning: true, counts: { activeRuns: 2, activeTasks: 1, activeTerminals: 0 } });\n` +
+      `process.stdout.write(JSON.stringify({ message: spec.message, detail: spec.detail, buttons: spec.buttons, defaultId: spec.defaultId, cancelId: spec.cancelId, confirmIndex: spec.confirmIndex }));\n`,
+  );
+  const result = await runCommand(
+    process.execPath,
+    [path.join(SERVER_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs'), script],
+    { env: isolatedEnv(ctx, 'k-policy'), cwd: SERVER_ROOT, timeoutMs: 30_000 },
+  );
+  if (result.code !== 0) throw new Error(`policy-check failed: ${result.stderr || result.stdout}`);
+  return JSON.parse(result.stdout);
+}
+
+async function runJ(ctx, entry) {
+  const k2 = await ensureVariantApp('K2');
+  const kold = await ensureVariantApp('Kold');
+  const k2Path = variantAppInContext(ctx, k2);
+  const koldPath = variantAppInContext(ctx, kold);
+  const cliEnv = isolatedEnv(ctx, 'j-cleanup', { HERMIT_RUNTIME_GC_GRACE_MS: '0' });
+  const koldDir = runtimeDirOf(ctx, kold);
+  const k2Dir = runtimeDirOf(ctx, k2);
+  const koldLeaf = path.basename(koldDir);
+  const k2Leaf = path.basename(k2Dir);
+  const upgradeFile = path.join(ctx.home, 'runtime', 'upgrade.json');
+
+  // 0) Legacy Electron fixture starts as the active runtime.
+  const markOld = markLogs(ctx);
+  const debugOld = await freePort();
+  const shellOld = spawnAppShell(ctx, { env: variantEnv(ctx, 'j-old'), debugPort: debugOld, appPath: koldPath });
+  entry.evidence.shellOldPid = shellOld.pid;
+  const healthOld = await waitHealth(ctx, 60_000, { label: 'J old electron health' });
+  const oldPid = healthOld.body.pid;
+  const oldIdentity = psIdentity(oldPid);
+  const oldAttach = await waitLogAfter(
+    ctx,
+    markOld,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.serverPid === oldPid &&
+      line.data?.runtimeLauncher === 'electron',
+    25_000,
+    'J old electron attach',
+  );
+  await waitLogAfter(ctx, markOld, (line) => line.msg === 'window_loaded', 20_000, 'J old electron window_loaded');
+  const stateOld = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      return state?.active?.buildKey === kold.buildKey ? state : undefined;
+    },
+    25_000,
+    'J old electron active state',
+    200,
+  );
+  assertCheck(
+    entry,
+    'J old Electron fixture starts as active Electron runtime',
+    healthOld.body.runtimeLauncher === 'electron' &&
+      healthOld.body.runtimeBuildKey === kold.buildKey &&
+      healthOld.body.buildId === kold.buildId &&
+      oldAttach[0]?.data?.runtimeLauncher === 'electron' &&
+      Boolean(oldIdentity?.command.includes(`${koldDir}/server/src/index.ts`)) &&
+      !oldIdentity?.command.includes('/runtime/node/') &&
+      stateOld.active?.runtimeDir === `runtime/${kold.runtimeDirName}`,
+    { health: healthOld.body, command: oldIdentity?.command, active: stateOld.active },
+  );
+
+  // 1) GC dry-run while the old Electron runtime is active and running.
+  const gcActiveDry = await runCliFor(ctx, cliEnv, ['cleanup', '--dry-run', '--json']);
+  const activeDryEntry = gcEntry(gcActiveDry.json, 'build', koldLeaf);
+  assertCheck(
+    entry,
+    'J GC dry-run protects active/running/current legacy Electron runtime',
+    gcActiveDry.code === 0 &&
+      gcActiveDry.json?.ok === true &&
+      gcActiveDry.json?.dryRun === true &&
+      gcActiveDry.json?.skipped === null &&
+      Array.isArray(gcActiveDry.json?.plan?.builds) &&
+      gcActiveDry.json.plan.builds.length === 0 &&
+      activeDryEntry?.action === 'protected' &&
+      ['upgrade_active', 'current_link', 'process_reference'].every((reason) =>
+        activeDryEntry.reasons.includes(reason),
+      ) &&
+      fs.existsSync(koldDir),
+    {
+      exitCode: gcActiveDry.code,
+      plan: gcActiveDry.json?.plan,
+      entry: activeDryEntry,
+      stderr: gcActiveDry.stderr.slice(-500),
+    },
+  );
+  assertCheck(entry, 'J old Electron shell exits leaving its server alive', await stopShellProcess(ctx, shellOld.pid));
+  const healthDetachedOld = await fetchHealth(ctx.port, ctx.token);
+  assertCheck(
+    entry,
+    'J old Electron server keeps serving after its shell exits',
+    healthDetachedOld.ok && healthDetachedOld.body.pid === oldPid,
+  );
+
+  // 2) K2 (portable shell) registers pending; broken K2 entry forces rollback to legacy Electron.
+  const markK2 = markLogs(ctx);
+  const debugK2 = await freePort();
+  const shellK2 = spawnAppShell(ctx, { env: variantEnv(ctx, 'j-k2a'), debugPort: debugK2, appPath: k2Path });
+  entry.evidence.shellK2Pid = shellK2.pid;
+  const attachK2 = await waitLogAfter(
+    ctx,
+    markK2,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'adopted' &&
+      line.data?.serverPid === oldPid &&
+      line.data?.runtimeLauncher === 'electron',
+    30_000,
+    'J K2 shell adopts old electron server',
+  );
+  assertCheck(entry, 'J K2 shell adopts the old Electron server', attachK2.length > 0, attachK2[0]?.data);
+  await waitLogAfter(ctx, markK2, (line) => line.msg === 'window_loaded', 25_000, 'J K2 window_loaded');
+  const pending = await waitVariantPending(ctx, k2, 45_000);
+  assertCheck(
+    entry,
+    'J K2 registers pending against the legacy Electron active state',
+    pending.state.active?.buildKey === kold.buildKey && pending.state.pending?.target?.buildKey === k2.buildKey,
+    pending.state.pending,
+  );
+  const originalK2Entry = fs.readFileSync(runtimeEntryOf(ctx, k2), 'utf8');
+  fs.writeFileSync(runtimeEntryOf(ctx, k2), 'process.exit(1);\n');
+  const rolledState = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      if (
+        state?.pending?.status === 'backoff' &&
+        state.pending.attempts === 1 &&
+        state.pending.lastAttempt?.result === 'rolled_back' &&
+        state.pending.lastAttempt?.rolledBack === true &&
+        state.pending.lastAttempt?.reason === 'exited'
+      ) {
+        return state;
+      }
+      return undefined;
+    },
+    60_000,
+    'J rollback state',
+    250,
+  );
+  const rolledHealth = await waitHealth(ctx, 30_000, { notPid: oldPid, label: 'J rollback health' });
+  const rbPid = rolledHealth.body.pid;
+  const rbIdentity = psIdentity(rbPid);
+  entry.evidence.rollback = {
+    oldPid,
+    rbPid,
+    state: rolledState,
+    health: rolledHealth.body,
+    command: rbIdentity?.command,
+  };
+  assertCheck(entry, 'J old Electron pid exits during failed switch', await waitDead(oldPid, 8000), { oldPid });
+  assertCheck(
+    entry,
+    'J failed portable target rolls back by launching the old Electron layout with the K2 shell binary',
+    rolledHealth.body.runtimeLauncher === 'electron' &&
+      rolledHealth.body.runtimeBuildKey === kold.buildKey &&
+      rolledHealth.body.buildId === kold.buildId &&
+      Boolean(
+        rbIdentity?.command.includes(`${koldDir}/server/src/index.ts`) &&
+          rbIdentity?.command.includes(`${k2Path}/`) &&
+          rbIdentity?.command.includes('Contents/MacOS/Hermit') &&
+          !rbIdentity?.command.includes('/runtime/node/'),
+      ) &&
+      rolledState.active?.buildKey === kold.buildKey &&
+      rolledState.active?.pid === rbPid &&
+      rolledState.pending?.target?.buildKey === k2.buildKey,
+    { health: rolledHealth.body, command: rbIdentity?.command, state: rolledState },
+  );
+  const failedEventsJ = readJsonl(desktopLogFile(ctx)).slice(markK2);
+  const failedStartJ = failedEventsJ.find((line) => line.msg === 'server_upgrade_failed');
+  const rolledLogJ = failedEventsJ.find((line) => line.msg === 'server_upgrade_rolled_back');
+  assertCheck(
+    entry,
+    'J logs record cross-type start failure and rollback to the old Electron runtime',
+    failedStartJ?.data?.phase === 'start' &&
+      failedStartJ?.data?.reason === 'exited' &&
+      failedStartJ?.data?.targetBuildKey === k2.buildKey &&
+      failedStartJ?.data?.manual === false &&
+      rolledLogJ?.data?.oldRuntimeBuildKey === kold.buildKey &&
+      rolledLogJ?.data?.oldPid === oldPid &&
+      rolledLogJ?.data?.newPid === rbPid,
+    { failed: failedStartJ?.data, rolledBack: rolledLogJ?.data },
+  );
+  const uiRolled = await waitUntil(
+    async () => {
+      try {
+        const ui = await readUiState(debugK2);
+        return ui.hasToken && ui.prefsStatus === 200 && ui.marker === k2.uiMarker ? ui : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    15_000,
+    'J K2 shell UI usable after rollback',
+    300,
+  );
+  assertCheck(entry, 'J K2 shell window stays usable after cross-type rollback', uiRolled.prefsStatus === 200, {
+    marker: uiRolled.marker,
+    appVersion: uiRolled.appVersion,
+  });
+
+  // 3) GC real cleanup with active Electron + pending K2 backoff: nothing removed.
+  const gcProtected = await runCliFor(ctx, cliEnv, ['cleanup', '--json']);
+  const gcKoldEntry = gcEntry(gcProtected.json, 'build', koldLeaf);
+  const gcK2Entry = gcEntry(gcProtected.json, 'build', k2Leaf);
+  assertCheck(
+    entry,
+    'J GC keeps active Electron runtime and backoff pending portable target',
+    gcProtected.code === 0 &&
+      gcProtected.json?.ok === true &&
+      gcProtected.json?.dryRun === false &&
+      gcProtected.json?.skipped === null &&
+      gcProtected.json?.removed?.builds?.length === 0 &&
+      gcProtected.json?.counts?.removedBuilds === 0 &&
+      gcKoldEntry?.action === 'protected' &&
+      ['upgrade_active', 'current_link', 'process_reference'].every((reason) => gcKoldEntry.reasons.includes(reason)) &&
+      gcK2Entry?.action === 'protected' &&
+      gcK2Entry.reasons.includes('upgrade_pending_backoff') &&
+      fs.existsSync(koldDir) &&
+      fs.existsSync(k2Dir),
+    {
+      exitCode: gcProtected.code,
+      kold: gcKoldEntry,
+      k2: gcK2Entry,
+      removed: gcProtected.json?.removed,
+      stderr: gcProtected.stderr.slice(-500),
+    },
+  );
+  const healthAfterProtected = await fetchHealth(ctx.port, ctx.token);
+  assertCheck(
+    entry,
+    'J GC leaves the rolled-back Electron server untouched',
+    healthAfterProtected.ok && healthAfterProtected.body.pid === rbPid,
+  );
+
+  // 4) Synthesised paused/fallback state protects both fallback and pending paused target.
+  assertCheck(
+    entry,
+    'J rollback shell exits leaving the rolled-back server alive',
+    await stopShellProcess(ctx, shellK2.pid),
+  );
+  const savedStateRaw = fs.readFileSync(upgradeFile, 'utf8');
+  try {
+    const state = JSON.parse(savedStateRaw);
+    const activeDescriptor = { ...state.active };
+    delete activeDescriptor.pid;
+    delete activeDescriptor.bootId;
+    delete activeDescriptor.observedAt;
+    const fallbackState = {
+      ...state,
+      pending: { ...state.pending, status: 'paused', fallback: activeDescriptor },
+    };
+    fs.writeFileSync(upgradeFile, `${JSON.stringify(fallbackState, null, 2)}\n`, { mode: 0o600 });
+    const gcFallback = await runCliFor(ctx, cliEnv, ['cleanup', '--dry-run', '--json']);
+    const fallbackOld = gcEntry(gcFallback.json, 'build', koldLeaf);
+    const fallbackK2 = gcEntry(gcFallback.json, 'build', k2Leaf);
+    assertCheck(
+      entry,
+      'J GC dry-run protects fallback runtime and paused pending target',
+      gcFallback.code === 0 &&
+        gcFallback.json?.ok === true &&
+        gcFallback.json?.skipped === null &&
+        fallbackOld?.action === 'protected' &&
+        fallbackOld.reasons.includes('upgrade_fallback') &&
+        fallbackOld.reasons.includes('upgrade_active') &&
+        fallbackK2?.action === 'protected' &&
+        fallbackK2.reasons.includes('upgrade_pending_paused') &&
+        Array.isArray(gcFallback.json?.plan?.builds) &&
+        gcFallback.json.plan.builds.length === 0,
+      {
+        state: fallbackState.pending,
+        old: fallbackOld,
+        k2: fallbackK2,
+        exitCode: gcFallback.code,
+        stderr: gcFallback.stderr.slice(-300),
+      },
+    );
+    entry.evidence.fallbackProtection = {
+      oldReasons: fallbackOld?.reasons ?? [],
+      k2Reasons: fallbackK2?.reasons ?? [],
+      plan: gcFallback.json?.plan,
+    };
+  } finally {
+    fs.writeFileSync(upgradeFile, savedStateRaw, { mode: 0o600 });
+  }
+
+  // 5) Successful old Electron -> portable switch after repairing K2 and resetting pending.
+  fs.writeFileSync(runtimeEntryOf(ctx, k2), originalK2Entry);
+  const currentState = JSON.parse(fs.readFileSync(upgradeFile, 'utf8'));
+  const resetPending = {
+    ...currentState.pending,
+    status: 'pending',
+    attempts: 0,
+    nextEligibleAt: new Date(Date.now() - 1000).toISOString(),
+  };
+  delete resetPending.lastAttempt;
+  delete resetPending.fallback;
+  fs.writeFileSync(
+    upgradeFile,
+    `${JSON.stringify({ ...currentState, active: currentState.active, pending: resetPending }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  const markSwitch = markLogs(ctx);
+  const debugSwitch = await freePort();
+  const shellSwitch = spawnAppShell(ctx, { env: variantEnv(ctx, 'j-k2b'), debugPort: debugSwitch, appPath: k2Path });
+  entry.evidence.shellSwitchPid = shellSwitch.pid;
+  const switchedHealth = await waitUntil(
+    async () => {
+      const token = readToken(ctx.home) || ctx.token;
+      const health = await fetchHealth(ctx.port, token, 1500);
+      if (
+        health.ok &&
+        health.body?.pid !== rbPid &&
+        health.body?.runtimeBuildKey === k2.buildKey &&
+        health.body?.buildId === k2.buildId
+      ) {
+        ctx.token = token;
+        ctx.tokens.add(token);
+        return health;
+      }
+      return undefined;
+    },
+    90_000,
+    'J portable switch health',
+    300,
+  );
+  const newPid = switchedHealth.body.pid;
+  recordServer(ctx, newPid, ctx.home);
+  await waitDead(rbPid, 10_000);
+  const switchedState = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      return state?.active?.buildKey === k2.buildKey && state?.pending === null ? state : undefined;
+    },
+    15_000,
+    'J switched state',
+    200,
+  );
+  const newIdentity = psIdentity(newPid);
+  const completedJ = await waitLogAfter(
+    ctx,
+    markSwitch,
+    (line) =>
+      line.msg === 'server_upgrade_completed' &&
+      line.data?.targetBuildKey === k2.buildKey &&
+      line.data?.oldPid === rbPid &&
+      line.data?.newPid === newPid,
+    20_000,
+    'J switch completed log',
+  );
+  const spawnedAttachJ = await waitLogAfter(
+    ctx,
+    markSwitch,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.serverPid === newPid &&
+      line.data?.runtimeLauncher === 'node',
+    20_000,
+    'J switch spawned node attach',
+  );
+  assertCheck(
+    entry,
+    'J successful switch starts the portable node server and exits the old Electron server',
+    switchedHealth.body.runtimeLauncher === 'node' &&
+      Boolean(
+        newIdentity?.command.includes(`${ctx.home}/runtime/node/${k2.nodeKey}/bin/node`) &&
+          newIdentity?.command.includes(`${k2Dir}/server/src/index.ts`) &&
+          !newIdentity?.command.includes(`${ctx.appPath}/Contents/MacOS/Hermit`),
+      ) &&
+      switchedState.active?.pid === newPid &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'current')) === fs.realpathSync(k2Dir) &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'node', 'current')) ===
+        fs.realpathSync(path.join(ctx.home, 'runtime', 'node', k2.nodeKey)) &&
+      completedJ.length > 0 &&
+      spawnedAttachJ.length > 0,
+    {
+      health: switchedHealth.body,
+      command: newIdentity?.command,
+      state: switchedState.active,
+      completed: completedJ[0]?.data,
+      attach: spawnedAttachJ[0]?.data,
+    },
+  );
+  const uiSwitched = await waitUntil(
+    async () => {
+      try {
+        const ui = await readUiState(debugSwitch);
+        return ui.hasToken && ui.prefsStatus === 200 && ui.marker === k2.uiMarker ? ui : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    15_000,
+    'J K2 shell UI after switch',
+    300,
+  );
+  snapshotUpgradeState(ctx, entry, 'J-switched');
+  entry.evidence.switch = {
+    oldPid: rbPid,
+    newPid,
+    state: switchedState,
+    health: switchedHealth.body,
+    command: newIdentity?.command,
+    uiMarker: uiSwitched.marker,
+  };
+
+  // 6) GC after successful switch removes the old Electron build once outside grace.
+  const markCleanup = markLogs(ctx);
+  const gcDry = await runCliFor(ctx, cliEnv, ['cleanup', '--dry-run', '--json']);
+  const dryOldEntry = gcEntry(gcDry.json, 'build', koldLeaf);
+  const dryK2Entry = gcEntry(gcDry.json, 'build', k2Leaf);
+  const dryNodeEntry = gcEntry(gcDry.json, 'node', `node/${k2.nodeKey}`);
+  const dryDepsEntry = gcEntry(gcDry.json, 'deps', `deps/${k2.depsKey}`);
+  assertCheck(
+    entry,
+    'J GC dry-run plans only the old Electron build and protects active build, node and deps',
+    gcDry.code === 0 &&
+      gcDry.json?.ok === true &&
+      gcDry.json?.dryRun === true &&
+      Array.isArray(gcDry.json?.plan?.builds) &&
+      gcDry.json.plan.builds.includes(koldLeaf) &&
+      !gcDry.json.plan.builds.includes(k2Leaf) &&
+      dryOldEntry?.action === 'remove' &&
+      dryK2Entry?.action === 'protected' &&
+      ['upgrade_active', 'current_link', 'process_reference'].every((reason) => dryK2Entry.reasons.includes(reason)) &&
+      dryNodeEntry?.action === 'protected' &&
+      ['node_current_link', 'referenced', 'process_reference'].every((reason) =>
+        dryNodeEntry.reasons.includes(reason),
+      ) &&
+      dryDepsEntry?.action === 'protected' &&
+      dryDepsEntry.reasons.includes('referenced') &&
+      fs.existsSync(koldDir),
+    {
+      exitCode: gcDry.code,
+      plan: gcDry.json?.plan,
+      old: dryOldEntry,
+      k2: dryK2Entry,
+      node: dryNodeEntry,
+      deps: dryDepsEntry,
+      stderr: gcDry.stderr.slice(-300),
+    },
+  );
+  const gcReal = await runCliFor(ctx, cliEnv, ['cleanup', '--json']);
+  assertCheck(
+    entry,
+    'J GC real cleanup removes the old Electron build only',
+    gcReal.code === 0 &&
+      gcReal.json?.ok === true &&
+      gcReal.json?.dryRun === false &&
+      gcReal.json?.skipped === null &&
+      gcReal.json?.removed?.builds?.includes(koldLeaf) &&
+      gcReal.json?.removed?.deps?.length === 0 &&
+      gcReal.json?.removed?.nodes?.length === 0 &&
+      gcReal.json?.counts?.removedBuilds === 1 &&
+      gcReal.json?.freedBytes > 0 &&
+      !fs.existsSync(koldDir) &&
+      fs.existsSync(k2Dir) &&
+      fs.existsSync(path.join(ctx.home, 'runtime', 'node', k2.nodeKey)) &&
+      fs.existsSync(path.join(ctx.home, 'runtime', 'deps', k2.depsKey)) &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'current')) === fs.realpathSync(k2Dir) &&
+      fs.existsSync(koldPath),
+    {
+      exitCode: gcReal.code,
+      removed: gcReal.json?.removed,
+      counts: gcReal.json?.counts,
+      freedBytes: gcReal.json?.freedBytes,
+      koldExists: fs.existsSync(koldDir),
+      k2Exists: fs.existsSync(k2Dir),
+      stderr: gcReal.stderr.slice(-300),
+    },
+  );
+  const healthAfterGc = await fetchHealth(ctx.port, ctx.token);
+  const gcEvents = readJsonl(desktopLogFile(ctx))
+    .slice(markCleanup)
+    .filter((line) => String(line.msg ?? '').startsWith('runtime_gc_'));
+  const cliGcEvents = gcEvents.filter((line) => line.data?.trigger === 'cli');
+  const gcStartedLog = cliGcEvents.find((line) => line.msg === 'runtime_gc_started');
+  const gcCompletedLog = cliGcEvents.find(
+    (line) => line.msg === 'runtime_gc_completed' && line.data?.removedBuilds === 1,
+  );
+  assertCheck(
+    entry,
+    'J running server and UI survive GC, and GC logs carry no home/token',
+    healthAfterGc.ok &&
+      healthAfterGc.body.pid === newPid &&
+      healthAfterGc.body.bootId === switchedHealth.body.bootId &&
+      gcStartedLog?.data?.trigger === 'cli' &&
+      gcCompletedLog?.data?.trigger === 'cli' &&
+      gcCompletedLog?.data?.removedBuilds === 1 &&
+      gcEvents.length > 0 &&
+      gcEvents.every((line) => {
+        const serialized = JSON.stringify(line);
+        return !serialized.includes(ctx.home) && !serialized.includes(ctx.token);
+      }) &&
+      (await apiRequest(ctx.port, ctx.token, '/api/preferences')).status === 200,
+    {
+      health: healthAfterGc.body,
+      started: gcStartedLog?.data,
+      completed: gcCompletedLog?.data,
+      triggers: gcEvents.map((line) => `${line.msg}:${line.data?.trigger ?? ''}`),
+    },
+  );
+  entry.evidence.cleanup = {
+    dryPlan: gcDry.json?.plan,
+    removed: gcReal.json?.removed,
+    counts: gcReal.json?.counts,
+    freedBytes: gcReal.json?.freedBytes,
+    events: gcEvents,
+  };
+  await stopServerCleanly(ctx, entry);
+  await stopShellProcess(ctx, shellSwitch.pid);
+}
+
+async function runK(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const k2Path = variantAppInContext(ctx, k2);
+  const fake = setupFakeLaunchd(ctx, 'k');
+  const cliEnv = isolatedEnv(ctx, 'k-cli', fake.env);
+  const shellEnv = (name) => variantEnv(ctx, name, fake.env);
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const label = serviceLabelFor(ctx.home);
+  const plistPath = path.join(fake.launchAgentsDir, `${label}.plist`);
+  const formalBefore = formalLaunchAgentsSnapshot();
+  assertCheck(
+    entry,
+    'K isolated service label carries the home hash and differs from the formal label',
+    label !== 'dev.hermitai.server' &&
+      /^dev\.hermitai\.server\.[0-9a-f]{8}$/.test(label) &&
+      label === `dev.hermitai.server.${createHash('sha256').update(path.resolve(ctx.home)).digest('hex').slice(0, 8)}`,
+    { label },
+  );
+
+  // 1) Base shell starts a node server managed by the shell.
+  const mark1 = markLogs(ctx);
+  const debug1 = await freePort();
+  const shell1 = spawnAppShell(ctx, { env: shellEnv('k1'), debugPort: debug1 });
+  entry.evidence.shell1Pid = shell1.pid;
+  const health1 = await waitHealth(ctx, 90_000, { label: 'K shell1 health' });
+  const pid1 = health1.body.pid;
+  const bootId1 = health1.body.bootId;
+  await waitLogAfter(
+    ctx,
+    mark1,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.managedBy === 'shell' &&
+      line.data?.serverPid === pid1 &&
+      line.data?.runtimeLauncher === 'node',
+    30_000,
+    'K shell1 attach',
+  );
+  await waitLogAfter(ctx, mark1, (line) => line.msg === 'window_loaded', 20_000, 'K shell1 window_loaded');
+  assertCheck(
+    entry,
+    'K shell-managed server runs from the prepared portable node runtime',
+    health1.body.runtimeLauncher === 'node' &&
+      health1.body.runtimeBuildKey === k1.buildKey &&
+      health1.body.buildId === `desktop@${k1.version}` &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'current')) === fs.realpathSync(runtimeDirOf(ctx, k1)),
+    health1.body,
+  );
+
+  const statusInitial = await runCliFor(ctx, cliEnv, ['service', 'status', '--json']);
+  assertCheck(
+    entry,
+    'K service status before install is not_installed with the hashed isolated label',
+    statusInitial.code === 0 &&
+      statusInitial.json?.ok === true &&
+      statusInitial.json?.state === 'not_installed' &&
+      statusInitial.json?.kind === 'launchd' &&
+      statusInitial.json?.label === label &&
+      statusInitial.json?.managedRunning === false &&
+      statusInitial.json?.serverRunning === true &&
+      statusInitial.json?.serverPid === pid1 &&
+      statusInitial.json?.serviceManaged === false &&
+      statusInitial.json?.handoverDeferred === false &&
+      !fs.existsSync(plistPath),
+    { exitCode: statusInitial.code, json: statusInitial.json, stderr: statusInitial.stderr.slice(-300) },
+  );
+
+  // 2) Redundant service-managed invocation while an instance is live: B1 zero side effects.
+  const ownerBeforeB1 = snapshotHomeFiles(ctx.home, OWNER_FILE_SNAPSHOT);
+  const logsBeforeB1 = snapshotAppendOnlyLogs(ctx.home);
+  const serviceLogPath = path.join(ctx.home, 'logs', 'service.log');
+  const b1Env = {
+    ...cliEnv,
+    PORT: String(ctx.port),
+    HOST: '::',
+    HERMIT_STATE_DIR: ctx.home,
+    HERMIT_CONFIG_FILE: path.join(ctx.home, 'config.json'),
+    HERMIT_OWNER: 'cli',
+    HERMIT_KEEP_AWAKE: '0',
+    HERMIT_SERVICE_MANAGED: '1',
+    HERMIT_LOG_FILE: path.join(ctx.home, 'logs', 'server.log'),
+  };
+  const b1Run = await runCommand(process.execPath, ['--import', 'tsx', path.join(SERVER_ROOT, 'src', 'index.ts')], {
+    env: b1Env,
+    cwd: SERVER_ROOT,
+    timeoutMs: 20_000,
+  });
+  const b1Event = parseJsonOutput(b1Run.stderr);
+  const ownerAfterB1 = snapshotHomeFiles(ctx.home, OWNER_FILE_SNAPSHOT);
+  const logsAfterB1 = snapshotAppendOnlyLogs(ctx.home);
+  const logsAppendOnlyB1 =
+    logsAfterB1['logs/server.log'].startsWith(logsBeforeB1['logs/server.log']) &&
+    logsAfterB1['logs/server.jsonl'].startsWith(logsBeforeB1['logs/server.jsonl']) &&
+    !logsAfterB1['logs/server.log'].includes('server_service_skipped_busy') &&
+    !logsAfterB1['logs/server.jsonl'].includes('server_service_skipped_busy');
+  const serviceLogText = fs.existsSync(serviceLogPath) ? fs.readFileSync(serviceLogPath, 'utf8') : '';
+  const healthAfterB1 = await fetchHealth(ctx.port, ctx.token);
+  assertCheck(
+    entry,
+    'K B1 service-managed second invocation exits 0 with structured busy event and leaves owner files untouched',
+    b1Run.code === 0 &&
+      b1Run.signal === null &&
+      b1Event?.event === 'server_service_skipped_busy' &&
+      typeof b1Event?.reason === 'string' &&
+      b1Event.reason.length > 0 &&
+      typeof b1Event?.ts === 'string' &&
+      typeof b1Event?.pid === 'number' &&
+      JSON.stringify(ownerAfterB1) === JSON.stringify(ownerBeforeB1) &&
+      ownerAfterB1['server.stop.json'] === null &&
+      logsAppendOnlyB1 &&
+      serviceLogText.includes('server_service_skipped_busy') &&
+      !serviceLogText.includes(ctx.token) &&
+      healthAfterB1.ok &&
+      healthAfterB1.body.pid === pid1 &&
+      healthAfterB1.body.bootId === bootId1,
+    {
+      code: b1Run.code,
+      signal: b1Run.signal,
+      stderrTail: b1Run.stderr.slice(-500),
+      event: b1Event,
+      ownerUnchanged: JSON.stringify(ownerAfterB1) === JSON.stringify(ownerBeforeB1),
+      ownerChanged: Object.keys(ownerBeforeB1).filter((key) => ownerBeforeB1[key] !== ownerAfterB1[key]),
+      logsAppendOnlyB1,
+      serviceLogFound: serviceLogText.includes('server_service_skipped_busy'),
+    },
+  );
+  entry.evidence.b1 = {
+    code: b1Run.code,
+    event: b1Event,
+    ownerUnchanged: JSON.stringify(ownerAfterB1) === JSON.stringify(ownerBeforeB1),
+    logsAppendOnly: logsAppendOnlyB1,
+  };
+
+  // 3) Install service while a shell-managed server is running: deferred handover, no interruption.
+  const markInstall = markLogs(ctx);
+  const ownerBeforeInstall = snapshotHomeFiles(ctx.home, OWNER_FILE_SNAPSHOT);
+  const fakeMarkInstall = fake.events().length;
+  const serviceInstall = await runCliFor(ctx, cliEnv, ['service', 'install', '--json']);
+  const installEvents = fake.events().slice(fakeMarkInstall);
+  const healthAfterInstall = await fetchHealth(ctx.port, ctx.token);
+  const ownerAfterInstall = snapshotHomeFiles(ctx.home, OWNER_FILE_SNAPSHOT);
+  const plistText = fs.existsSync(plistPath) ? fs.readFileSync(plistPath, 'utf8') : '';
+  const plistMode = fs.existsSync(plistPath) ? fs.statSync(plistPath).mode & 0o777 : null;
+  const installLogEvents = readJsonl(desktopLogFile(ctx)).slice(markInstall);
+  const serviceEventsInstall = installLogEvents.filter((line) => String(line.msg ?? '').startsWith('service_'));
+  const handoverEvent = installLogEvents.find((line) => line.msg === 'service_handover_deferred');
+  const installedEvent = installLogEvents.find((line) => line.msg === 'service_installed');
+  const cliInstallEvent = installLogEvents.find(
+    (line) => line.msg === 'cli_command' && line.data?.command === 'service' && line.data?.ok === true,
+  );
+  assertCheck(
+    entry,
+    'K service install while server is running succeeds with deferred handover and no owner-file changes',
+    serviceInstall.code === 0 &&
+      serviceInstall.json?.ok === true &&
+      serviceInstall.json?.action === 'install' &&
+      serviceInstall.json?.state === 'installed_enabled' &&
+      serviceInstall.json?.kind === 'launchd' &&
+      serviceInstall.json?.label === label &&
+      serviceInstall.json?.serverRunning === true &&
+      serviceInstall.json?.changed === true &&
+      serviceInstall.json?.handoverDeferred === true &&
+      serviceInstall.json?.managedRunning === false &&
+      JSON.stringify(ownerAfterInstall) === JSON.stringify(ownerBeforeInstall) &&
+      ownerAfterInstall['server.stop.json'] === null &&
+      healthAfterInstall.ok &&
+      healthAfterInstall.body.pid === pid1 &&
+      healthAfterInstall.body.bootId === bootId1 &&
+      handoverEvent?.data?.reason === 'server_running' &&
+      installedEvent?.data?.handover === 'deferred' &&
+      Boolean(cliInstallEvent) &&
+      serviceEventsInstall.length > 0 &&
+      serviceEventsInstall.every((line) => {
+        const serialized = JSON.stringify(line);
+        return !serialized.includes(ctx.home) && !serialized.includes(ctx.token);
+      }),
+    {
+      exitCode: serviceInstall.code,
+      json: serviceInstall.json,
+      stderr: serviceInstall.stderr.slice(-400),
+      ownerUnchanged: JSON.stringify(ownerAfterInstall) === JSON.stringify(ownerBeforeInstall),
+      handover: handoverEvent?.data,
+      installed: installedEvent?.data,
+    },
+  );
+  assertCheck(
+    entry,
+    'K fake launchd received bootstrap then enable and plist is 0600 with stable paths/env and no token',
+    fs.existsSync(plistPath) &&
+      plistMode === 0o600 &&
+      plistText.includes(label) &&
+      plistText.includes('HERMIT_SERVICE_MANAGED') &&
+      plistText.includes(path.join(ctx.home, 'runtime', 'current', 'server', 'src', 'index.ts')) &&
+      plistText.includes(path.join(ctx.home, 'runtime', 'node', 'current', 'bin', 'node')) &&
+      plistText.includes(path.join(ctx.home, 'logs', 'service.out.log')) &&
+      plistText.includes(path.join(ctx.home, 'logs', 'service.err.log')) &&
+      plistText.includes(ctx.claudeDir) &&
+      plistText.includes(ctx.codexDir) &&
+      plistText.includes('<integer>10</integer>') &&
+      plistText.includes('<false/>') &&
+      !plistText.includes(ctx.token) &&
+      installEvents.some((event) => event.cmd === 'bootstrap' && event.label === label) &&
+      installEvents.some((event) => event.cmd === 'enable' && event.label === label) &&
+      installEvents.findIndex((event) => event.cmd === 'bootstrap') <
+        installEvents.findIndex((event) => event.cmd === 'enable'),
+    {
+      plistMode,
+      plistExists: fs.existsSync(plistPath),
+      tokenInPlist: Boolean(plistText.includes(ctx.token)),
+      commands: installEvents.map((event) => event.cmd),
+    },
+  );
+  const statusHandover = await runCliFor(ctx, cliEnv, ['service', 'status', '--json']);
+  assertCheck(
+    entry,
+    'K service status after deferred install reports loaded idle job and deferred handover',
+    statusHandover.code === 0 &&
+      statusHandover.json?.ok === true &&
+      statusHandover.json?.state === 'installed_enabled' &&
+      statusHandover.json?.kind === 'launchd' &&
+      statusHandover.json?.label === label &&
+      statusHandover.json?.managedRunning === false &&
+      statusHandover.json?.serverRunning === true &&
+      statusHandover.json?.serverPid === pid1 &&
+      statusHandover.json?.serviceManaged === false &&
+      statusHandover.json?.handoverDeferred === true &&
+      statusHandover.json?.lastResult === '0',
+    statusHandover.json,
+  );
+  entry.evidence.install = {
+    status: serviceInstall.json,
+    statusAfter: statusHandover.json,
+    handoverEvent: handoverEvent?.data,
+    installedEvent: installedEvent?.data,
+  };
+
+  // 4) Close the shell, reopen another shell: adopts the shell-managed server with deferred handover.
+  assertCheck(entry, 'K shell1 exits leaving the shell-managed server alive', await stopShellProcess(ctx, shell1.pid));
+  const mark2 = markLogs(ctx);
+  const debug2 = await freePort();
+  const shell2 = spawnAppShell(ctx, { env: shellEnv('k2'), debugPort: debug2 });
+  const health2 = await waitHealth(ctx, 45_000, { expectedPid: pid1, label: 'K shell2 adopted health' });
+  const handoverAttach = await waitLogAfter(
+    ctx,
+    mark2,
+    (line) => line.msg === 'service_handover_deferred' && line.data?.reason === 'server_running',
+    20_000,
+    'K attach handover deferred log',
+  );
+  const attach2 = await waitLogAfter(
+    ctx,
+    mark2,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'adopted' &&
+      line.data?.serverPid === pid1 &&
+      line.data?.managedBy === 'shell' &&
+      line.data?.runtimeLauncher === 'node' &&
+      line.data?.appVersion === k1.version,
+    20_000,
+    'K shell2 adopted attach',
+  );
+  await waitLogAfter(ctx, mark2, (line) => line.msg === 'window_loaded', 20_000, 'K shell2 window_loaded');
+  assertCheck(
+    entry,
+    'K reopened shell adopts the running server as shell-managed and logs deferred service handover',
+    health2.body.pid === pid1 &&
+      handoverAttach.length > 0 &&
+      attach2.length > 0 &&
+      attach2[0]?.data?.runtimeLauncher === 'node',
+    { attach: attach2[0]?.data, handover: handoverAttach[0]?.data },
+  );
+  assertCheck(entry, 'K shell2 exits cleanly', await stopShellProcess(ctx, shell2.pid));
+
+  const stopShellServer = await runCliFor(ctx, cliEnv, ['stop', '--json']);
+  assertCheck(
+    entry,
+    'K CLI stop stops the shell-managed server while the service job stays idle',
+    stopShellServer.code === 0 &&
+      stopShellServer.json?.ok === true &&
+      stopShellServer.json?.stopped === true &&
+      (await waitDead(pid1, 10_000)),
+    { exitCode: stopShellServer.code, json: stopShellServer.json },
+  );
+  await waitUntil(
+    async () => ((await fetchHealth(ctx.port, ctx.token, 1200)).ok ? undefined : true),
+    10_000,
+    'K health down after stop',
+  );
+
+  // 5) Shell start with service enabled starts the server through the fake launchd watcher.
+  const markSvcStart = markLogs(ctx);
+  const fakeMarkStart = fake.events().length;
+  const debug3 = await freePort();
+  const shell3 = spawnAppShell(ctx, { env: shellEnv('k3'), debugPort: debug3 });
+  const health3 = await waitHealth(ctx, 90_000, { notPid: pid1, label: 'K service start health' });
+  const pidSvc = health3.body.pid;
+  recordServer(ctx, pidSvc, ctx.home);
+  const svcStartReq = await waitLogAfter(
+    ctx,
+    markSvcStart,
+    (line) =>
+      line.msg === 'service_start_requested' &&
+      line.data?.kind === 'launchd' &&
+      line.data?.targetBuildKey === k1.buildKey,
+    25_000,
+    'K service_start_requested',
+  );
+  const svcAttach = await waitLogAfter(
+    ctx,
+    markSvcStart,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.managedBy === 'service' &&
+      line.data?.serverPid === pidSvc &&
+      line.data?.runtimeLauncher === 'node',
+    25_000,
+    'K service spawned attach',
+  );
+  await waitLogAfter(ctx, markSvcStart, (line) => line.msg === 'window_loaded', 20_000, 'K shell3 window_loaded');
+  const svcIdentity = psIdentity(pidSvc);
+  const svcJob = await waitUntil(
+    () => {
+      const job = fake.job(label);
+      return job?.running === true && job.pid === pidSvc ? job : undefined;
+    },
+    15_000,
+    'K fake job running',
+    150,
+  );
+  const startEvents = fake.events().slice(fakeMarkStart);
+  assertCheck(
+    entry,
+    'K shell start launches the node server via fake launchd and records managedBy service',
+    health3.body.runtimeLauncher === 'node' &&
+      health3.body.runtimeBuildKey === k1.buildKey &&
+      health3.body.buildId === `desktop@${k1.version}` &&
+      svcStartReq.length > 0 &&
+      svcAttach.length > 0 &&
+      Boolean(
+        svcIdentity?.command.includes(`${ctx.home}/runtime/node/current/bin/node`) &&
+          svcIdentity?.command.includes(`${ctx.home}/runtime/current/server/src/index.ts`) &&
+          svcIdentity?.command.includes('--import tsx') &&
+          !svcIdentity?.command.includes(`${ctx.appPath}/Contents/MacOS/Hermit`),
+      ) &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'current')) === fs.realpathSync(runtimeDirOf(ctx, k1)) &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'node', 'current')) ===
+        fs.realpathSync(path.join(ctx.home, 'runtime', 'node', k1.nodeKey)) &&
+      svcJob.loaded === true &&
+      svcJob.plistPath === plistPath &&
+      alive(svcJob.watcherPid) &&
+      startEvents.some((event) => event.cmd === 'kickstart' && event.label === label),
+    {
+      health: health3.body,
+      command: svcIdentity?.command,
+      startRequested: svcStartReq[0]?.data,
+      attach: svcAttach[0]?.data,
+      job: svcJob,
+      commands: startEvents.map((event) => event.cmd),
+    },
+  );
+  const statusService = await runCliFor(ctx, cliEnv, ['service', 'status', '--json']);
+  assertCheck(
+    entry,
+    'K service status reports the node server as managedRunning and serviceManaged',
+    statusService.code === 0 &&
+      statusService.json?.ok === true &&
+      statusService.json?.state === 'installed_enabled' &&
+      statusService.json?.managedRunning === true &&
+      statusService.json?.pid === pidSvc &&
+      statusService.json?.serverRunning === true &&
+      statusService.json?.serverPid === pidSvc &&
+      statusService.json?.serviceManaged === true &&
+      statusService.json?.handoverDeferred === false,
+    statusService.json,
+  );
+  entry.evidence.serviceStart = {
+    pid: pidSvc,
+    health: health3.body,
+    attach: svcAttach[0]?.data,
+    status: statusService.json,
+    job: { loaded: svcJob.loaded, running: svcJob.running, pid: svcJob.pid },
+  };
+  assertCheck(
+    entry,
+    'K shell3 exits leaving the service-managed server running',
+    await stopShellProcess(ctx, shell3.pid),
+  );
+  const healthAfterShell3Exit = await fetchHealth(ctx.port, ctx.token);
+  assertCheck(
+    entry,
+    'K service-managed server survives shell exit',
+    healthAfterShell3Exit.ok && healthAfterShell3Exit.body.pid === pidSvc,
+  );
+
+  // 6) K2 shell adopts the managed server and switches it through the fake service manager.
+  const markSwitch = markLogs(ctx);
+  const fakeMarkSwitch = fake.events().length;
+  const debug4 = await freePort();
+  const shell4 = spawnAppShell(ctx, { env: shellEnv('k4'), debugPort: debug4, appPath: k2Path });
+  entry.evidence.shell4Pid = shell4.pid;
+  const attachBeforeSwitch = await waitLogAfter(
+    ctx,
+    markSwitch,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'adopted' &&
+      line.data?.managedBy === 'service' &&
+      line.data?.serverPid === pidSvc &&
+      line.data?.runtimeLauncher === 'node',
+    30_000,
+    'K K2 shell adopts service-managed server',
+  );
+  assertCheck(
+    entry,
+    'K K2 shell adopts the existing service-managed server',
+    attachBeforeSwitch.length > 0,
+    attachBeforeSwitch[0]?.data,
+  );
+  const switchedHealth = await waitUntil(
+    async () => {
+      const token = readToken(ctx.home) || ctx.token;
+      const health = await fetchHealth(ctx.port, token, 1500);
+      if (
+        health.ok &&
+        health.body?.pid !== pidSvc &&
+        health.body?.runtimeBuildKey === k2.buildKey &&
+        health.body?.buildId === k2.buildId
+      ) {
+        ctx.token = token;
+        ctx.tokens.add(token);
+        return health;
+      }
+      return undefined;
+    },
+    90_000,
+    'K K2 switch health',
+    300,
+  );
+  const pidK2 = switchedHealth.body.pid;
+  recordServer(ctx, pidK2, ctx.home);
+  await waitDead(pidSvc, 10_000);
+  const switchState = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      return state?.active?.buildKey === k2.buildKey && state?.pending === null ? state : undefined;
+    },
+    20_000,
+    'K switched state',
+    200,
+  );
+  const k2StartReq = await waitLogAfter(
+    ctx,
+    markSwitch,
+    (line) =>
+      line.msg === 'service_start_requested' &&
+      line.data?.kind === 'launchd' &&
+      line.data?.targetBuildKey === k2.buildKey,
+    20_000,
+    'K K2 service_start_requested',
+  );
+  const k2Completed = await waitLogAfter(
+    ctx,
+    markSwitch,
+    (line) =>
+      line.msg === 'server_upgrade_completed' &&
+      line.data?.targetBuildKey === k2.buildKey &&
+      line.data?.oldPid === pidSvc &&
+      line.data?.newPid === pidK2,
+    20_000,
+    'K K2 upgrade completed',
+  );
+  const k2Attach = await waitLogAfter(
+    ctx,
+    markSwitch,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.managedBy === 'service' &&
+      line.data?.serverPid === pidK2 &&
+      line.data?.runtimeLauncher === 'node',
+    20_000,
+    'K K2 service spawned attach',
+  );
+  const k2Job = await waitUntil(
+    () => {
+      const job = fake.job(label);
+      return job?.running === true && job.pid === pidK2 ? job : undefined;
+    },
+    15_000,
+    'K fake job running K2',
+    150,
+  );
+  const switchEvents = fake.events().slice(fakeMarkSwitch);
+  assertCheck(
+    entry,
+    'K K2 switch restarts the server through the service manager with portable node runtime',
+    switchedHealth.body.runtimeLauncher === 'node' &&
+      switchState.active?.pid === pidK2 &&
+      k2StartReq.length > 0 &&
+      k2Completed.length > 0 &&
+      k2Attach.length > 0 &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'current')) === fs.realpathSync(runtimeDirOf(ctx, k2)) &&
+      fs.realpathSync(path.join(ctx.home, 'runtime', 'node', 'current')) ===
+        fs.realpathSync(path.join(ctx.home, 'runtime', 'node', k2.nodeKey)) &&
+      k2Job.plistPath === plistPath &&
+      alive(k2Job.watcherPid) &&
+      switchEvents.some((event) => event.cmd === 'kickstart' && event.label === label),
+    {
+      health: switchedHealth.body,
+      state: switchState.active,
+      startRequested: k2StartReq[0]?.data,
+      completed: k2Completed[0]?.data,
+      attach: k2Attach[0]?.data,
+      job: k2Job,
+      commands: switchEvents.map((event) => event.cmd),
+    },
+  );
+  const statusK2 = await runCliFor(ctx, cliEnv, ['service', 'status', '--json']);
+  assertCheck(
+    entry,
+    'K service status reports the K2 node server managed by the fake service job',
+    statusK2.code === 0 &&
+      statusK2.json?.ok === true &&
+      statusK2.json?.state === 'installed_enabled' &&
+      statusK2.json?.managedRunning === true &&
+      statusK2.json?.pid === pidK2 &&
+      statusK2.json?.serverPid === pidK2 &&
+      statusK2.json?.serviceManaged === true,
+    statusK2.json,
+  );
+  const uiK2 = await waitUntil(
+    async () => {
+      try {
+        const ui = await readUiState(debug4);
+        return ui.hasToken && ui.prefsStatus === 200 && ui.marker === k2.uiMarker ? ui : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    15_000,
+    'K shell4 UI after switch',
+    300,
+  );
+  entry.evidence.switch = {
+    oldPid: pidSvc,
+    newPid: pidK2,
+    health: switchedHealth.body,
+    status: statusK2.json,
+    uiMarker: uiK2.marker,
+  };
+
+  // 7) Explicit stop while service-managed stays stopped and is not restarted.
+  const markStop = markLogs(ctx);
+  const fakeSpawnedBeforeStop = fake
+    .events()
+    .filter((event) => event.cmd === 'watcher' && event.event === 'spawned').length;
+  const stopManaged = await runCliFor(ctx, cliEnv, ['stop', '--json']);
+  assertCheck(
+    entry,
+    'K explicit CLI stop exits 0 and stops the service-managed K2 server',
+    stopManaged.code === 0 &&
+      stopManaged.json?.ok === true &&
+      stopManaged.json?.stopped === true &&
+      (await waitDead(pidK2, 10_000)),
+    { exitCode: stopManaged.code, json: stopManaged.json },
+  );
+  const intentional = await waitLogAfter(
+    ctx,
+    markStop,
+    (line) =>
+      line.msg === 'server_intentional_stop_detected' && line.data?.serverPid === pidK2 && line.data?.reason === 'api',
+    12_000,
+    'K intentional stop detected',
+  );
+  await sleep(3500);
+  const healthStopped = await fetchHealth(ctx.port, ctx.token, 1200);
+  const jobStopped = fake.job(label);
+  const stopEvents = readJsonl(desktopLogFile(ctx)).slice(markStop);
+  const fakeSpawnedAfterStop = fake
+    .events()
+    .filter((event) => event.cmd === 'watcher' && event.event === 'spawned').length;
+  assertCheck(
+    entry,
+    'K explicit stop is not restarted by the shell or service job and no new watcher spawns',
+    intentional.length > 0 &&
+      !healthStopped.ok &&
+      runtimeServerRows(ctx).length === 0 &&
+      jobStopped?.loaded === true &&
+      jobStopped?.running === false &&
+      fakeSpawnedAfterStop === fakeSpawnedBeforeStop &&
+      !stopEvents.some((line) => line.msg === 'server_recovered') &&
+      !stopEvents.some((line) => line.msg === 'server_attach' && line.data?.mode === 'spawned'),
+    {
+      intentional: intentional[0]?.data,
+      health: healthStopped,
+      job: jobStopped,
+      spawnedBefore: fakeSpawnedBeforeStop,
+      spawnedAfter: fakeSpawnedAfterStop,
+      stopEvents: stopEvents.map((line) => line.msg),
+    },
+  );
+  assertCheck(entry, 'K shell4 exits cleanly after explicit stop', await stopShellProcess(ctx, shell4.pid));
+
+  // 8) Restart through the manager, busy uninstall refused by default, then uninstall stops first.
+  const mark5 = markLogs(ctx);
+  const debug5 = await freePort();
+  const shell5 = spawnAppShell(ctx, { env: shellEnv('k5'), debugPort: debug5, appPath: k2Path });
+  entry.evidence.shell5Pid = shell5.pid;
+  const health5 = await waitHealth(ctx, 90_000, { label: 'K shell5 restart health' });
+  const pid5 = health5.body.pid;
+  recordServer(ctx, pid5, ctx.home);
+  const attach5 = await waitLogAfter(
+    ctx,
+    mark5,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.managedBy === 'service' &&
+      line.data?.serverPid === pid5 &&
+      line.data?.runtimeLauncher === 'node',
+    30_000,
+    'K shell5 service spawned attach',
+  );
+  await waitLogAfter(ctx, mark5, (line) => line.msg === 'window_loaded', 20_000, 'K shell5 window_loaded');
+  const ui5 = await waitUntil(
+    async () => {
+      try {
+        const ui = await readUiState(debug5);
+        return ui.hasToken && ui.prefsStatus === 200 && ui.marker === k2.uiMarker ? ui : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    15_000,
+    'K shell5 UI',
+    300,
+  );
+  assertCheck(
+    entry,
+    'K reopened shell restarts the server through the service manager and loads the K2 UI',
+    attach5.length > 0 &&
+      health5.body.runtimeBuildKey === k2.buildKey &&
+      health5.body.runtimeLauncher === 'node' &&
+      ui5.prefsStatus === 200 &&
+      ui5.marker === k2.uiMarker,
+    { health: health5.body, attach: attach5[0]?.data, uiMarker: ui5.marker },
+  );
+  const status5 = await runCliFor(ctx, cliEnv, ['service', 'status', '--json']);
+  assertCheck(
+    entry,
+    'K shell5 server is reported serviceManaged',
+    status5.code === 0 &&
+      status5.json?.state === 'installed_enabled' &&
+      status5.json?.managedRunning === true &&
+      status5.json?.pid === pid5 &&
+      status5.json?.serviceManaged === true,
+    status5.json,
+  );
+
+  const policySpec = await busyDisableDialogPolicy(ctx);
+  assertCheck(
+    entry,
+    'K tray disable-service dialog cancels by default and lists busy counts in its detail',
+    policySpec.defaultId === 0 &&
+      policySpec.cancelId === 0 &&
+      policySpec.confirmIndex === 1 &&
+      Array.isArray(policySpec.buttons) &&
+      policySpec.buttons.length === 2 &&
+      typeof policySpec.message === 'string' &&
+      policySpec.message.length > 0 &&
+      typeof policySpec.detail === 'string' &&
+      policySpec.detail.includes('2') &&
+      policySpec.detail.includes('1'),
+    policySpec,
+  );
+  entry.evidence.busyPolicy = policySpec;
+
+  const terminal = await openTerminal(ctx, { view: 'k-busy', terminalId: 'term-k-busy', cwd: ctx.projectDir });
+  const busyHealth = await waitUntil(
+    async () => {
+      const health = await fetchHealth(ctx.port, ctx.token, 1500);
+      return health.ok && (health.body?.activeTerminals ?? 0) >= 1 ? health : undefined;
+    },
+    10_000,
+    'K terminal busy health',
+    200,
+  );
+  const markBusy = markLogs(ctx);
+  const uninstallBusy = await runCliFor(ctx, cliEnv, ['service', 'uninstall', '--json']);
+  const busyEvents = readJsonl(desktopLogFile(ctx)).slice(markBusy);
+  const busyFailed = busyEvents.find((line) => line.msg === 'service_uninstall_failed');
+  const healthAfterBusy = await fetchHealth(ctx.port, ctx.token);
+  const jobBusy = fake.job(label);
+  const statusBusy = await runCliFor(ctx, cliEnv, ['service', 'status', '--json']);
+  assertCheck(
+    entry,
+    'K busy service uninstall is refused by default without stopping the server or removing the plist',
+    busyHealth.body.activeTerminals >= 1 &&
+      uninstallBusy.code === 1 &&
+      uninstallBusy.json?.ok === false &&
+      (uninstallBusy.json?.code === 'busy' || uninstallBusy.json?.reason === 'busy') &&
+      busyFailed?.data?.reason === 'busy' &&
+      !busyEvents.some((line) => line.msg === 'service_uninstalled') &&
+      healthAfterBusy.ok &&
+      healthAfterBusy.body.pid === pid5 &&
+      (healthAfterBusy.body.activeTerminals ?? 0) >= 1 &&
+      fs.existsSync(plistPath) &&
+      jobBusy?.running === true &&
+      jobBusy?.pid === pid5 &&
+      statusBusy.json?.state === 'installed_enabled' &&
+      statusBusy.json?.serviceManaged === true &&
+      statusBusy.json?.serverPid === pid5,
+    {
+      exitCode: uninstallBusy.code,
+      json: uninstallBusy.json,
+      failedEvent: busyFailed?.data,
+      health: healthAfterBusy.body,
+      plistExists: fs.existsSync(plistPath),
+      job: jobBusy,
+    },
+  );
+  entry.evidence.busyUninstall = {
+    exitCode: uninstallBusy.code,
+    json: uninstallBusy.json,
+    failedEvent: busyFailed?.data,
+  };
+
+  terminal.ws.send(JSON.stringify({ type: 'terminal_terminate', terminalId: 'term-k-busy' }));
+  await waitUntil(
+    async () => {
+      const health = await fetchHealth(ctx.port, ctx.token, 1500);
+      return health.ok && (health.body?.activeTerminals ?? 0) === 0 ? health : undefined;
+    },
+    15_000,
+    'K terminal cleared',
+    200,
+  );
+  try {
+    terminal.ws.close();
+  } catch {
+    /* already closed */
+  }
+
+  const markUninstall = markLogs(ctx);
+  const fakeMarkUninstall = fake.events().length;
+  const uninstall = await runCliFor(ctx, cliEnv, ['service', 'uninstall', '--json']);
+  const uninstallLogs = readJsonl(desktopLogFile(ctx)).slice(markUninstall);
+  const stopLogIdx = uninstallLogs.findIndex((line) => line.msg === 'cli_stop' && line.data?.ok === true);
+  const uninstallLogIdx = uninstallLogs.findIndex(
+    (line) => line.msg === 'service_uninstalled' && line.data?.stopped === true,
+  );
+  const uninstallFakeEvents = fake.events().slice(fakeMarkUninstall);
+  assertCheck(
+    entry,
+    'K service uninstall stops the managed server first, then removes the plist and job',
+    uninstall.code === 0 &&
+      uninstall.json?.ok === true &&
+      uninstall.json?.action === 'uninstall' &&
+      uninstall.json?.state === 'not_installed' &&
+      uninstall.json?.kind === 'launchd' &&
+      uninstall.json?.label === label &&
+      uninstall.json?.managedRunning === false &&
+      uninstall.json?.changed === true &&
+      uninstall.json?.serviceStopped === true &&
+      uninstall.json?.detachedServerRunning === false &&
+      uninstall.json?.stop?.stopped === true &&
+      uninstall.json?.stop?.pid === pid5 &&
+      (await waitDead(pid5, 10_000)) &&
+      stopLogIdx >= 0 &&
+      uninstallLogIdx >= 0 &&
+      stopLogIdx < uninstallLogIdx &&
+      !fs.existsSync(plistPath) &&
+      fake.job(label) === null &&
+      uninstallFakeEvents.some((event) => event.cmd === 'bootout' && event.label === label) &&
+      !uninstallFakeEvents.some((event) => event.cmd === 'kickstart'),
+    {
+      exitCode: uninstall.code,
+      json: uninstall.json,
+      stopLogIdx,
+      uninstallLogIdx,
+      plistExists: fs.existsSync(plistPath),
+      job: fake.job(label),
+      commands: uninstallFakeEvents.map((event) => event.cmd),
+    },
+  );
+  await waitUntil(
+    async () => ((await fetchHealth(ctx.port, ctx.token, 1200)).ok ? undefined : true),
+    10_000,
+    'K health down after uninstall',
+  );
+  const printAfter = await runCommand(fake.launchctlPath, ['print', `gui/${uid}/${label}`], {
+    env: cliEnv,
+    timeoutMs: 5000,
+  });
+  const statusFinal = await runCliFor(ctx, cliEnv, ['service', 'status', '--json']);
+  const formalAfter = formalLaunchAgentsSnapshot();
+  assertCheck(
+    entry,
+    'K after uninstall launchctl print cannot find the job, status is not_installed and the formal LaunchAgents remain untouched',
+    printAfter.code === 1 &&
+      /Could not find service/.test(printAfter.stderr) &&
+      statusFinal.code === 0 &&
+      statusFinal.json?.ok === true &&
+      statusFinal.json?.state === 'not_installed' &&
+      statusFinal.json?.kind === 'launchd' &&
+      statusFinal.json?.label === label &&
+      statusFinal.json?.managedRunning === false &&
+      statusFinal.json?.serverRunning === false &&
+      statusFinal.json?.serverPid === null &&
+      statusFinal.json?.serviceManaged === false &&
+      statusFinal.json?.handoverDeferred === false &&
+      runtimeServerRows(ctx).length === 0 &&
+      JSON.stringify(formalAfter) === JSON.stringify(formalBefore),
+    {
+      printAfter: { code: printAfter.code, stderr: printAfter.stderr.trim().slice(0, 200) },
+      statusFinal: statusFinal.json,
+      runtimeServers: runtimeServerRows(ctx),
+      formalBefore,
+      formalAfter,
+    },
+  );
+  assertCheck(entry, 'K shell5 exits cleanly', await stopShellProcess(ctx, shell5.pid));
+
+  const allFakeEvents = fake.events();
+  entry.evidence.fakeLaunchd = {
+    label,
+    commands: allFakeEvents.reduce((counts, event) => {
+      const key = event.cmd === 'watcher' ? `watcher:${event.event}` : event.cmd;
+      counts[key] = (counts[key] ?? 0) + 1;
+      return counts;
+    }, {}),
+    jobRemoved: fake.job(label) === null,
+    plistRemoved: !fs.existsSync(plistPath),
+  };
+  entry.evidence.finalStatus = statusFinal.json;
 }
 
 /* ------------------------------- scenario G -------------------------------- */
@@ -4872,6 +7037,9 @@ try {
     ['H4', 'backoff and paused survive restart without early retry', runH4],
     ['H5', 'explicit stop while pending then reopen starts K2 and clears pending', runH5],
     ['H6', 'old App on newer server does not auto downgrade', runH6],
+    ['I', 'portable runtime: node preparation, replacement survival, legacy Electron fixture', runI],
+    ['J', 'cross-type rollback and runtime GC protection/cleanup', runJ],
+    ['K', 'service manager collaboration with fake launchd', runK],
   ];
   for (const [id, title, fn] of cases) {
     if (!selected(id)) continue;

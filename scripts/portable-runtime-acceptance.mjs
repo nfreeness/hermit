@@ -19,20 +19,28 @@
  *      install/status/uninstall via fake launchctl + launch-agents override,
  *      exit codes 0/1/2/64/65. Never touches real launchd/LaunchAgents; real
  *      macOS LaunchAgent isolation runs via scripts/verify-service-launchagent.mjs.
+ *   5. runtime GC via `cleanup`: dry-run vs real removal of stale
+ *      builds/deps/nodes/temps/locks under grace, protection of active,
+ *      pending/backoff, fallback, running/current/node/upgrade/deps references,
+ *      lock/ops busy deferral, `--json` record and decision timing.
+ *   6. service manager: isolated fake launchctl install/status/uninstall and
+ *      a second-instance busy skip; with `--real-service` (macOS) one guarded
+ *      real LaunchAgent under an isolated label/home, cleaned up afterwards.
  *
  * Usage:
- *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4]
+ *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4,5,6]
  *     [--archive <tar.gz|zip>] [--platform=darwin-arm64]
- *     [--evidence-dir <dir>] [--keep-temp]
+ *     [--evidence-dir <dir>] [--json[=<path>]] [--real-service] [--keep-temp]
  *
  * Real execution requires the host platform/arch to match `--platform`.
  * Linux/Windows portions (commands, extraction, cmd wrapper, process query)
  * are parameterized; the matching runner commands for unrun targets are
  * recorded in the summary JSON.
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   cpSync,
   existsSync,
@@ -47,6 +55,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
@@ -72,7 +81,7 @@ function argValue(argv, name) {
 }
 
 function parseArgs(argv) {
-  const knownFlags = new Set(['--keep-temp', '--help', '-h']);
+  const knownFlags = new Set(['--keep-temp', '--help', '-h', '--json', '--real-service']);
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (!token.startsWith('-')) continue;
@@ -85,14 +94,14 @@ function parseArgs(argv) {
     return { ok: false, message: `未知参数：${name}` };
   }
   const scenariosRaw = argValue(argv, 'scenarios');
-  let scenarios = ['1', '2', '3', '4'];
+  let scenarios = ['1', '2', '3', '4', '5', '6'];
   if (scenariosRaw !== null) {
     const list = scenariosRaw
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean);
-    if (list.length === 0 || list.some((item) => !['1', '2', '3', '4'].includes(item))) {
-      return { ok: false, message: '--scenarios 仅支持 1,2,3,4 的组合' };
+    if (list.length === 0 || list.some((item) => !['1', '2', '3', '4', '5', '6'].includes(item))) {
+      return { ok: false, message: '--scenarios 仅支持 1–6 的组合' };
     }
     scenarios = [...new Set(list)];
   }
@@ -103,6 +112,12 @@ function parseArgs(argv) {
   if (!['darwin', 'linux', 'win32'].includes(platformName) || !arch) {
     return { ok: false, message: `无效 --platform：${platform}` };
   }
+  const jsonFlag = argv.find((token) => token === '--json' || token.startsWith('--json='));
+  const jsonPath = jsonFlag
+    ? jsonFlag.startsWith('--json=') && jsonFlag.length > '--json='.length
+      ? path.resolve(jsonFlag.slice('--json='.length))
+      : path.join(repoRoot, 'tmp', 'portable-runtime-acceptance.json')
+    : null;
   return {
     ok: true,
     scenarios,
@@ -112,6 +127,8 @@ function parseArgs(argv) {
     archiveArg: argValue(argv, 'archive'),
     evidenceArg: argValue(argv, 'evidence-dir'),
     keepTemp: argv.includes('--keep-temp'),
+    realService: argv.includes('--real-service'),
+    jsonPath,
     help: argv.includes('--help') || argv.includes('-h'),
   };
 }
@@ -120,10 +137,12 @@ function usage() {
   return `[runtime:verify] 用法：node scripts/portable-runtime-acceptance.mjs [options]
 
 选项：
-  --scenarios=1,2,3,4       要运行的场景（默认全部）
+  --scenarios=1,2,3,4,5,6   要运行的场景（默认全部）
   --archive <path>          便携运行时归档（默认 desktop/dist/Hermit-runtime-<version>-<platform>-<arch>.*）
-  --platform=darwin-arm64   目标平台（真实执行需与宿主一致）
+  --platform=<platform>-<arch>   目标平台（真实执行需与宿主一致）
   --evidence-dir <dir>      证据目录（默认主工作区 artifacts/portable-runtime/<runId>/）
+  --json[=<path>]           同时把汇总 JSON 写到 tmp/portable-runtime-acceptance.json（可指定路径）
+  --real-service            macOS 上允许场景 6 追加一次隔离真实 LaunchAgent 验收（默认只跑 fake manager）
   --keep-temp               失败时保留隔离临时目录便于排查（默认清理）
   --help                    显示帮助
 
@@ -410,6 +429,7 @@ function writeFakeLaunchctl(dir, stateFile) {
   mkdirSync(dir, { recursive: true });
   const script = [
     '#!/bin/sh',
+    'if [ -n "${FAKE_LAUNCHCTL_LOG:-}" ]; then printf "%s\\n" "$*" >> "$FAKE_LAUNCHCTL_LOG"; fi',
     'cmd="$1"',
     'case "$cmd" in',
     '  version)',
@@ -1966,17 +1986,19 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
       serviceStatusAfterUninstall.json?.handoverDeferred === false,
     { status: serviceStatusAfterUninstall.json },
   );
-  const cleanupStub = scenario.runWrapper(wrapper, ['cleanup', '--json']);
+  const cleanupDryRun = scenario.runWrapper(wrapper, ['cleanup', '--dry-run', '--json']);
   checks.check(
-    'cleanup stub exits 65 without fake success',
-    cleanupStub.exitCode === 65 &&
-      cleanupStub.json?.ok === false &&
-      cleanupStub.json?.code === 'cleanup_unsupported' &&
-      cleanupStub.json?.reason === 'not_implemented',
-    { exitCode: cleanupStub.exitCode, code: cleanupStub.json?.code },
+    'cleanup --dry-run succeeds and plans no deletion of the active/grace-protected runtime',
+    cleanupDryRun.exitCode === 0 &&
+      cleanupDryRun.json?.ok === true &&
+      cleanupDryRun.json?.dryRun === true &&
+      cleanupDryRun.json?.counts?.removedBuilds === 0 &&
+      Array.isArray(cleanupDryRun.json?.plan?.builds) &&
+      cleanupDryRun.json.plan.builds.length === 0,
+    { exitCode: cleanupDryRun.exitCode, plan: cleanupDryRun.json?.plan },
   );
   checks.check(
-    'unsupported cleanup and isolated service checks left active runtime unchanged',
+    'cleanup dry-run and isolated service checks left active runtime unchanged',
     readJson(path.join(scenario.home, 'runtime', 'upgrade.json')).active?.buildKey === manifest2.buildKey,
   );
 
@@ -2157,7 +2179,7 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
       busyOrRefused: 1,
       rollbackUnavailable: rollbackUnavailable.status,
       usage: usageBad.exitCode,
-      unsupported: cleanupStub.exitCode,
+      cleanupDryRun: cleanupDryRun.exitCode,
     },
     usage: scenario.record(usageBad),
     service: {
@@ -2171,7 +2193,7 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
       logEvents: serviceLogEvents.map((event) => event.msg),
       isolatedManager: 'fake launchctl + HERMIT_SERVICE_LAUNCH_AGENTS_DIR; real launchd untouched',
     },
-    cleanupStub: scenario.record(cleanupStub),
+    cleanupDryRun: scenario.record(cleanupDryRun),
     finalStop: scenario.record(stopFinal),
     rollbackUnavailable: {
       exitCode: rollbackUnavailable.status,
@@ -2179,6 +2201,773 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
     },
     adHocWarning:
       'K2/Kbad 为基于真实归档的 ad-hoc 副本，仅篡改 VERSION 与 .hermit-stage.json 的 version/buildKey/builtAt（坏包另改 server/src/index.ts）；其 SHA256SUMS 不再校验，仅用于升级/回滚状态机验收。',
+  };
+}
+
+const GC_DAY_MS = 24 * 60 * 60 * 1000;
+
+function writeSyntheticDeps(scenario, key, date) {
+  const dir = path.join(scenario.home, 'runtime', 'deps', key);
+  mkdirSync(path.join(dir, 'node_modules', 'dep'), { recursive: true });
+  writeFileSync(path.join(dir, 'node_modules', 'dep', 'index.js'), 'export const dep = 1;\n');
+  writeFileSync(path.join(dir, '.hermit-deps.json'), `${JSON.stringify({ format: 1, depsKey: key })}\n`);
+  const stamp = date ?? new Date(Date.now() - 30 * GC_DAY_MS);
+  for (const file of [
+    path.join(dir, '.hermit-deps.json'),
+    path.join(dir, 'node_modules'),
+    path.join(dir, 'node_modules', 'dep'),
+    dir,
+  ]) {
+    utimesSync(file, stamp, stamp);
+  }
+  return dir;
+}
+
+function writeSyntheticNode(scenario, nodeVersion, date) {
+  const key = `node-${nodeVersion}-${scenario.platform}-${scenario.arch}`;
+  const dir = path.join(scenario.home, 'runtime', 'node', key);
+  const binary = scenario.platform === 'win32' ? 'node.exe' : path.join('bin', 'node');
+  mkdirSync(path.dirname(path.join(dir, binary)), { recursive: true });
+  writeFileSync(path.join(dir, binary), '#!/bin/sh\nsleep 60\n', { mode: 0o755 });
+  writeFileSync(path.join(dir, 'LICENSE'), 'license fixture\n');
+  const marker = path.join(dir, '.hermit-node.json');
+  writeFileSync(
+    marker,
+    `${JSON.stringify({ format: 1, nodeKey: key, nodeVersion, platform: scenario.platform, arch: scenario.arch })}\n`,
+  );
+  const stamp = date ?? new Date(Date.now() - 30 * GC_DAY_MS);
+  utimesSync(marker, stamp, stamp);
+  utimesSync(dir, stamp, stamp);
+  return { key, dir };
+}
+
+function writeSyntheticBuild(scenario, options) {
+  const { buildId, buildKey, depsKey, nodeKey, nodeVersion, date, markerOverrides } = options;
+  const safeBuildId = buildId.replace(/[^A-Za-z0-9._@-]+/g, '_');
+  const name = `${safeBuildId}-${scenario.platform}-${scenario.arch}-${buildKey}`;
+  const dir = path.join(scenario.home, 'runtime', name);
+  mkdirSync(path.join(dir, 'server', 'src'), { recursive: true });
+  mkdirSync(path.join(dir, 'web', 'dist'), { recursive: true });
+  writeFileSync(path.join(dir, 'server', 'src', 'index.ts'), 'console.log("fixture");\n');
+  writeFileSync(path.join(dir, 'web', 'dist', 'index.html'), '<!doctype html><title>fixture</title>');
+  symlinkSync(path.join('..', '..', 'deps', depsKey, 'node_modules'), path.join(dir, 'server', 'node_modules'), 'dir');
+  const marker = path.join(dir, '.hermit-runtime.json');
+  writeFileSync(
+    marker,
+    `${JSON.stringify({
+      format: 1,
+      buildKey,
+      depsKey,
+      buildId,
+      platform: scenario.platform,
+      arch: scenario.arch,
+      builtAt: '2026-12-01T00:00:00.000Z',
+      launcher: 'node',
+      nodeKey,
+      nodeVersion,
+      ...(markerOverrides ?? {}),
+    })}\n`,
+  );
+  const stamp = date ?? new Date(Date.now() - 30 * GC_DAY_MS);
+  utimesSync(marker, stamp, stamp);
+  utimesSync(dir, stamp, stamp);
+  return { name, dir, marker };
+}
+
+function writeUpgradeStateForGc(scenario, state) {
+  const file = path.join(scenario.home, 'runtime', 'upgrade.json');
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+}
+
+function descriptorForGcBuild(buildId, buildKey, depsKey, runtimeDirName, scenario) {
+  return {
+    buildKey,
+    depsKey,
+    buildId,
+    appVersion: buildId.replace(/^desktop@/, ''),
+    builtAt: null,
+    platform: scenario.platform,
+    arch: scenario.arch,
+    runtimeDir: `runtime/${runtimeDirName}`,
+  };
+}
+
+function snapshotRuntimeShallow(home) {
+  const runtimeRoot = path.join(home, 'runtime');
+  const result = {};
+  const list = (relative) => {
+    const dir = relative ? path.join(runtimeRoot, relative) : runtimeRoot;
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir)
+      .sort()
+      .map((name) => {
+        const rel = relative ? `${relative}/${name}` : name;
+        const full = path.join(dir, name);
+        let stats;
+        try {
+          stats = lstatSync(full);
+        } catch {
+          return { rel };
+        }
+        return {
+          rel,
+          kind: stats.isSymbolicLink() ? 'link' : stats.isDirectory() ? 'dir' : 'file',
+          mtimeMs: Math.round(stats.mtimeMs),
+          size: stats.isFile() ? stats.size : undefined,
+        };
+      });
+  };
+  result.root = list('');
+  result.locks = list('.locks');
+  for (const entry of result.root) {
+    if (entry.rel === 'node' || entry.rel === 'deps') {
+      result[entry.rel] = list(entry.rel).map((child) => ({
+        ...child,
+        mtimeMs: existsSync(path.join(runtimeRoot, child.rel))
+          ? Math.round(lstatSync(path.join(runtimeRoot, child.rel)).mtimeMs)
+          : null,
+      }));
+    } else if (entry.kind === 'dir') {
+      const marker = path.join(runtimeRoot, entry.rel, '.hermit-runtime.json');
+      result[entry.rel] = existsSync(marker) ? Math.round(lstatSync(marker).mtimeMs) : null;
+    }
+  }
+  return result;
+}
+
+async function scenario5({ scenario, template, templateManifest, checks, evidenceDir }) {
+  prewarmRuntimeCache(scenario, template, templateManifest);
+  const archiveRoot = cloneTemplate(template, scenario, 'S5 真实');
+  const { result: install } = installFromArchive(scenario, archiveRoot, templateManifest);
+  checks.check('scenario5 install exit 0', install.exitCode === 0 && install.json?.ok === true);
+  const wrapper = scenario.installWrapper;
+  const start = scenario.runWrapper(wrapper, ['start', '--json'], { cwd: scenario.dir });
+  checks.check('scenario5 start exit 0', start.exitCode === 0 && start.json?.ok === true);
+  const serverPid = start.json.pid;
+  scenario.trackedPids.add(serverPid);
+  await scenario.waitRunning(serverPid);
+  await scenario.readToken();
+  const runtimeRoot = path.join(scenario.home, 'runtime');
+  const activeName = pathLinkTarget(scenario.home, 'runtime/current');
+
+  // Isolated fake service enabled alongside the running shell server.
+  const fakeServiceBin = path.join(scenario.dir, 'fake-service-bin');
+  const fakeLaunchctlState = path.join(scenario.dir, 'fake-launchctl.state');
+  writeFakeLaunchctl(fakeServiceBin, fakeLaunchctlState);
+  const isolatedLaunchAgents = path.join(scenario.dir, 'isolated-launch-agents');
+  const serviceEnv = {
+    ...scenario.env,
+    PATH: `${fakeServiceBin}${path.delimiter}${scenario.env.PATH ?? ''}`,
+    HERMIT_SERVICE_LAUNCH_AGENTS_DIR: isolatedLaunchAgents,
+    FAKE_LAUNCHCTL_STATE: fakeLaunchctlState,
+  };
+  const expectedServiceLabel = `dev.hermitai.server.${createHash('sha256')
+    .update(path.resolve(scenario.home))
+    .digest('hex')
+    .slice(0, 8)}`;
+  const serviceInstall = scenario.runWrapper(wrapper, ['service', 'install', '--json'], { env: serviceEnv });
+  const servicePlist = path.join(isolatedLaunchAgents, `${expectedServiceLabel}.plist`);
+  checks.check(
+    'scenario5 service install succeeds with isolated fake launchctl',
+    serviceInstall.exitCode === 0 &&
+      serviceInstall.json?.state === 'installed_enabled' &&
+      serviceInstall.json?.handoverDeferred === true &&
+      existsSync(servicePlist),
+    { exitCode: serviceInstall.exitCode, state: serviceInstall.json?.state },
+  );
+
+  const oldDate = new Date(Date.now() - 30 * GC_DAY_MS);
+  const recentDate = new Date(Date.now() - 60_000);
+  const templateNodeKey = templateManifest.nodeKey;
+  const templateNodeVersion = templateManifest.nodeVersion;
+  const sharedDeps = 'depsShared01';
+  const garbageDeps = 'depsGarbage1';
+  const orphanGarbageDeps = 'depsGarbage2';
+  const orphanDeps = 'depsOrphan01';
+  writeSyntheticDeps(scenario, sharedDeps, oldDate);
+  writeSyntheticDeps(scenario, garbageDeps, oldDate);
+  writeSyntheticDeps(scenario, orphanGarbageDeps, oldDate);
+  writeSyntheticDeps(scenario, orphanDeps, oldDate);
+  const graceNode = writeSyntheticNode(scenario, '21.0.0', oldDate);
+  const processNode = writeSyntheticNode(scenario, '23.0.0', oldDate);
+  const busyNode = writeSyntheticNode(scenario, '22.0.0', oldDate);
+  const garbageNode = writeSyntheticNode(scenario, '19.0.0', oldDate);
+  const orphanNode = writeSyntheticNode(scenario, '20.0.0', oldDate);
+
+  const pausedBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@9.0.1',
+    buildKey: 'pendingx01',
+    depsKey: sharedDeps,
+    nodeKey: templateNodeKey,
+    nodeVersion: templateNodeVersion,
+    date: oldDate,
+  });
+  const fallbackBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@9.0.0',
+    buildKey: 'fallbackx1',
+    depsKey: sharedDeps,
+    nodeKey: templateNodeKey,
+    nodeVersion: templateNodeVersion,
+    date: oldDate,
+  });
+  const backoffBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@9.0.2',
+    buildKey: 'backoffx1',
+    depsKey: sharedDeps,
+    nodeKey: templateNodeKey,
+    nodeVersion: templateNodeVersion,
+    date: oldDate,
+  });
+  const graceBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@9.0.3',
+    buildKey: 'gracex001',
+    depsKey: sharedDeps,
+    nodeKey: graceNode.key,
+    nodeVersion: '21.0.0',
+    date: recentDate,
+  });
+  const copyBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@9.0.4',
+    buildKey: 'copyx001',
+    depsKey: sharedDeps,
+    nodeKey: templateNodeKey,
+    nodeVersion: templateNodeVersion,
+    date: oldDate,
+  });
+  const processBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@9.0.5',
+    buildKey: 'procx001',
+    depsKey: sharedDeps,
+    nodeKey: processNode.key,
+    nodeVersion: '23.0.0',
+    date: oldDate,
+  });
+  const busyBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@9.0.6',
+    buildKey: 'busyx001',
+    depsKey: garbageDeps,
+    nodeKey: busyNode.key,
+    nodeVersion: '22.0.0',
+    date: oldDate,
+  });
+  const garbageBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@9.0.7',
+    buildKey: 'garbx001',
+    depsKey: orphanGarbageDeps,
+    nodeKey: garbageNode.key,
+    nodeVersion: '19.0.0',
+    date: oldDate,
+  });
+
+  const copyLock = path.join(runtimeRoot, '.locks', `build-${copyBuild.name}.lock`);
+  mkdirSync(path.dirname(copyLock), { recursive: true });
+  writeFileSync(
+    copyLock,
+    `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), nonce: 'copy-live' })}\n`,
+    { mode: 0o600 },
+  );
+  const liveLock = path.join(runtimeRoot, '.locks', 'live-other.lock');
+  writeFileSync(
+    liveLock,
+    `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), nonce: 'live' })}\n`,
+    { mode: 0o600 },
+  );
+  const staleLock = path.join(runtimeRoot, '.locks', 'stale-dead.lock');
+  writeFileSync(
+    staleLock,
+    `${JSON.stringify({ pid: 2147483001, startedAt: oldDate.toISOString(), nonce: 'dead' })}\n`,
+    { mode: 0o600 },
+  );
+  utimesSync(staleLock, oldDate, oldDate);
+  utimesSync(liveLock, oldDate, oldDate);
+  utimesSync(copyLock, oldDate, oldDate);
+
+  const oldTmp = path.join(runtimeRoot, `.tmp-${garbageBuild.name}-2147483002-aaa-bbb`);
+  const recentTmp = path.join(runtimeRoot, `.tmp-${garbageBuild.name}-${process.pid}-ccc-ddd`);
+  const activePidTmp = path.join(runtimeRoot, `.tmp-${pausedBuild.name}-${process.pid}-eee-fff`);
+  for (const dir of [oldTmp, recentTmp, activePidTmp]) mkdirSync(dir, { recursive: true });
+  utimesSync(oldTmp, oldDate, oldDate);
+  utimesSync(recentTmp, recentDate, recentDate);
+  utimesSync(activePidTmp, oldDate, oldDate);
+
+  const busyLockedDir = path.join(busyBuild.dir, 'busy');
+  mkdirSync(busyLockedDir, { recursive: true });
+  writeFileSync(path.join(busyLockedDir, 'child.txt'), 'x');
+  utimesSync(busyBuild.dir, oldDate, oldDate);
+
+  const refChild = spawn(
+    process.execPath,
+    ['-e', 'setInterval(() => {}, 1000)', path.join(processBuild.dir, 'server', 'src', 'index.ts')],
+    { stdio: 'ignore' },
+  );
+  scenario.trackedPids.add(refChild.pid);
+  const nodeRefChild = spawn(path.join(processNode.dir, 'bin', 'node'), [], {
+    stdio: 'ignore',
+  });
+  scenario.trackedPids.add(nodeRefChild.pid);
+  await sleep(250);
+
+  const activeDescriptor = {
+    ...descriptorForGcBuild(
+      `desktop@${templateManifest.version}`,
+      templateManifest.buildKey,
+      templateManifest.depsKey,
+      activeName,
+      scenario,
+    ),
+    observedAt: new Date().toISOString(),
+    pid: serverPid,
+  };
+  const fallbackDescriptor = descriptorForGcBuild(
+    'desktop@9.0.0',
+    'fallbackx1',
+    sharedDeps,
+    fallbackBuild.name,
+    scenario,
+  );
+  const pendingBase = {
+    attempts: 1,
+    nextEligibleAt: null,
+    registeredAt: new Date().toISOString(),
+    registeredBy: { appVersion: '9.0.2', pid: process.pid },
+    notified: true,
+    fallback: fallbackDescriptor,
+  };
+  const backoffState = {
+    version: 1,
+    active: activeDescriptor,
+    pending: {
+      ...pendingBase,
+      target: descriptorForGcBuild('desktop@9.0.2', 'backoffx1', sharedDeps, backoffBuild.name, scenario),
+      status: 'backoff',
+    },
+  };
+  const pausedState = {
+    version: 1,
+    active: activeDescriptor,
+    pending: {
+      ...pendingBase,
+      target: descriptorForGcBuild('desktop@9.0.1', 'pendingx01', sharedDeps, pausedBuild.name, scenario),
+      status: 'paused',
+    },
+  };
+  const gcEnv = { ...scenario.env, HERMIT_RUNTIME_GC_GRACE_MS: String(GC_DAY_MS) };
+
+  writeUpgradeStateForGc(scenario, backoffState);
+  const backoffDry = scenario.runWrapper(wrapper, ['cleanup', '--dry-run', '--json'], { env: gcEnv });
+  const backoffEntry = (backoffDry.json?.entries ?? []).find((entry) => entry.name === backoffBuild.name);
+  const backoffNode = (backoffDry.json?.entries ?? []).find((entry) => entry.name === `node/${processNode.key}`);
+  checks.check(
+    'backoff pending target is protected in dry-run and disk is unchanged',
+    backoffDry.exitCode === 0 &&
+      backoffDry.json?.ok === true &&
+      backoffDry.json?.dryRun === true &&
+      backoffEntry?.action === 'protected' &&
+      backoffEntry?.reasons.includes('upgrade_pending_backoff') &&
+      backoffNode?.action === 'protected' &&
+      backoffNode?.reasons.includes('process_reference') &&
+      existsSync(backoffBuild.dir),
+    { entry: backoffEntry, node: backoffNode },
+  );
+
+  writeUpgradeStateForGc(scenario, pausedState);
+  const beforeDry = snapshotRuntimeShallow(scenario.home);
+  const dry = scenario.runWrapper(wrapper, ['cleanup', '--dry-run', '--json'], { env: gcEnv });
+  const afterDry = snapshotRuntimeShallow(scenario.home);
+  const dryEntries = dry.json?.entries ?? [];
+  const entryByName = (name) => dryEntries.find((entry) => entry.name === name);
+  checks.check(
+    'dry-run lists protected/planned entries with reasons and does not modify the runtime tree',
+    dry.exitCode === 0 &&
+      dry.json?.ok === true &&
+      dry.json?.dryRun === true &&
+      dry.json?.plan?.builds?.includes(garbageBuild.name) &&
+      dry.json?.plan?.builds?.includes(backoffBuild.name) &&
+      entryByName(pausedBuild.name)?.action === 'protected' &&
+      entryByName(pausedBuild.name)?.reasons.includes('upgrade_pending_paused') &&
+      entryByName(fallbackBuild.name)?.reasons.includes('upgrade_fallback') &&
+      entryByName(activeName)?.reasons.includes('upgrade_active') &&
+      entryByName(activeName)?.reasons.includes('current_link') &&
+      entryByName(activeName)?.reasons.includes('process_reference') &&
+      entryByName(graceBuild.name)?.reasons.includes('grace') &&
+      entryByName(copyBuild.name)?.reasons.includes('copy_in_progress') &&
+      entryByName(processBuild.name)?.reasons.includes('process_reference') &&
+      entryByName(`node/${templateNodeKey}`)?.reasons.includes('node_current_link') &&
+      JSON.stringify(beforeDry) === JSON.stringify(afterDry) &&
+      !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')) &&
+      !existsSync(path.join(runtimeRoot, '.locks', 'ops.lock')),
+    { dryExit: dry.exitCode, messages: dry.stderr.slice(-300) },
+  );
+  const dryGcEvents = (await scenario.desktopEvents()).filter((event) =>
+    String(event.msg ?? '').startsWith('runtime_gc_'),
+  );
+  checks.check('dry-run writes no runtime_gc log events', dryGcEvents.length === 0, { count: dryGcEvents.length });
+
+  chmodSync(busyLockedDir, 0o555);
+  let real;
+  try {
+    real = scenario.runWrapper(wrapper, ['cleanup', '--json'], { env: gcEnv });
+  } finally {
+    chmodSync(busyLockedDir, 0o755);
+  }
+  const realJson = real.json;
+  const entriesAfter = realJson?.entries ?? [];
+  const afterByName = (name) => entriesAfter.find((entry) => entry.name === name);
+  checks.check(
+    'real cleanup exits 0 with deferred warning and removes only unreferenced expired entries',
+    real.exitCode === 0 &&
+      realJson?.ok === true &&
+      realJson?.dryRun === false &&
+      realJson?.counts?.removedBuilds === 2 &&
+      realJson?.counts?.deferred >= 1 &&
+      real.stderr.includes('警告') &&
+      !existsSync(garbageBuild.dir) &&
+      !existsSync(backoffBuild.dir) &&
+      !existsSync(path.join(runtimeRoot, 'deps', orphanGarbageDeps)) &&
+      !existsSync(path.join(runtimeRoot, 'deps', orphanDeps)) &&
+      !existsSync(garbageNode.dir) &&
+      !existsSync(orphanNode.dir) &&
+      !existsSync(oldTmp) &&
+      !existsSync(staleLock) &&
+      existsSync(recentTmp) &&
+      existsSync(activePidTmp) &&
+      existsSync(liveLock),
+    {
+      exitCode: real.exitCode,
+      counts: realJson?.counts,
+      removed: realJson?.removed,
+      busyEntry: afterByName(busyBuild.name),
+      busyExists: existsSync(busyBuild.dir),
+      stderrTail: real.stderr.slice(-500),
+    },
+  );
+  checks.check(
+    'protected builds and service current layout/node/deps stay intact, shared deps retain references',
+    existsSync(path.join(runtimeRoot, activeName)) &&
+      existsSync(pausedBuild.dir) &&
+      existsSync(fallbackBuild.dir) &&
+      existsSync(graceBuild.dir) &&
+      existsSync(copyBuild.dir) &&
+      existsSync(processBuild.dir) &&
+      existsSync(busyBuild.dir) &&
+      afterByName(pausedBuild.name)?.action === 'protected' &&
+      afterByName(copyBuild.name)?.reasons.includes('copy_in_progress') &&
+      afterByName(processBuild.name)?.reasons.includes('process_reference') &&
+      afterByName(busyBuild.name)?.action === 'deferred' &&
+      afterByName(busyBuild.name)?.reasons.includes('busy') &&
+      existsSync(path.join(runtimeRoot, 'deps', templateManifest.depsKey)) &&
+      existsSync(path.join(runtimeRoot, 'deps', sharedDeps)) &&
+      existsSync(path.join(runtimeRoot, 'deps', garbageDeps)) &&
+      existsSync(path.join(runtimeRoot, 'node', templateNodeKey)) &&
+      existsSync(graceNode.dir) &&
+      existsSync(processNode.dir) &&
+      existsSync(busyNode.dir) &&
+      afterByName(graceBuild.name)?.reasons.includes('grace'),
+    {
+      paused: afterByName(pausedBuild.name),
+      busy: afterByName(busyBuild.name),
+      grace: afterByName(graceBuild.name),
+    },
+  );
+  const serviceStillKeepsCurrent = scenario.runWrapper(wrapper, ['service', 'status', '--json'], { env: serviceEnv });
+  checks.check(
+    'service status still reports the enabled service after GC',
+    serviceStillKeepsCurrent.exitCode === 0 &&
+      serviceStillKeepsCurrent.json?.state === 'installed_enabled' &&
+      existsSync(servicePlist),
+    { state: serviceStillKeepsCurrent.json?.state },
+  );
+
+  const gcEvents = (await scenario.desktopEvents()).filter((event) =>
+    String(event.msg ?? '').startsWith('runtime_gc_'),
+  );
+  checks.check(
+    'GC logs started/completed/entry_failed with relative names and no home/token leaks',
+    gcEvents.some((event) => event.msg === 'runtime_gc_started') &&
+      gcEvents.some((event) => event.msg === 'runtime_gc_completed') &&
+      gcEvents.some(
+        (event) =>
+          event.msg === 'runtime_gc_entry_failed' &&
+          event.level === 'warn' &&
+          event.data?.kind === 'build' &&
+          event.data?.result === 'deferred' &&
+          !String(event.data?.name ?? '').startsWith('/'),
+      ) &&
+      gcEvents.every((event) => {
+        const serialized = JSON.stringify(event.data ?? {});
+        return (
+          !serialized.includes(scenario.home) &&
+          !serialized.includes(scenario.dir) &&
+          !serialized.includes(scenario.token ?? '\u0000')
+        );
+      }) &&
+      typeof realJson?.decisionMs === 'number' &&
+      realJson.decisionMs <= 200,
+    {
+      messages: gcEvents.map((event) => event.msg),
+      decisionMs: realJson?.decisionMs,
+      durationMs: realJson?.durationMs,
+    },
+  );
+
+  // Live gc.lock / ops.lock skip with lock_busy / ops_busy.
+  const gcLock = path.join(runtimeRoot, '.locks', 'gc.lock');
+  writeFileSync(
+    gcLock,
+    `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), nonce: 'live-gc' })}\n`,
+    { mode: 0o600 },
+  );
+  const lockBusy = scenario.runWrapper(wrapper, ['cleanup', '--json'], { env: gcEnv });
+  rmSync(gcLock, { force: true });
+  checks.check(
+    'cleanup exits non-zero with lock_busy while another GC lock is live',
+    lockBusy.exitCode === 1 &&
+      lockBusy.json?.ok === false &&
+      lockBusy.json?.code === 'cleanup_locked' &&
+      lockBusy.json?.reason === 'lock_busy',
+    { exitCode: lockBusy.exitCode, json: lockBusy.json },
+  );
+  const opsLock = path.join(runtimeRoot, '.locks', 'ops.lock');
+  writeFileSync(
+    opsLock,
+    `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), nonce: 'live-ops' })}\n`,
+    { mode: 0o600 },
+  );
+  const opsBusy = scenario.runWrapper(wrapper, ['cleanup', '--json'], { env: gcEnv });
+  rmSync(opsLock, { force: true });
+  checks.check(
+    'cleanup exits non-zero with ops_busy while ops lock is live',
+    opsBusy.exitCode === 1 &&
+      opsBusy.json?.ok === false &&
+      opsBusy.json?.code === 'cleanup_locked' &&
+      opsBusy.json?.reason === 'ops_busy',
+    { exitCode: opsBusy.exitCode, json: opsBusy.json },
+  );
+
+  // Snapshot unavailable: shadow ps with a failing stub so host.snapshot() returns null.
+  const fakePsBin = path.join(scenario.dir, 'fake-ps-bin');
+  mkdirSync(fakePsBin, { recursive: true });
+  writeFileSync(path.join(fakePsBin, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const snapshotUnavailable = scenario.runWrapper(wrapper, ['cleanup', '--json'], {
+    env: { ...gcEnv, PATH: `${fakePsBin}${path.delimiter}${gcEnv.PATH ?? ''}` },
+  });
+  checks.check(
+    'cleanup skips with snapshot_unavailable when process snapshot is unavailable',
+    snapshotUnavailable.exitCode === 1 &&
+      snapshotUnavailable.json?.ok === false &&
+      snapshotUnavailable.json?.code === 'cleanup_failed' &&
+      snapshotUnavailable.json?.reason === 'snapshot_unavailable',
+    { exitCode: snapshotUnavailable.exitCode, json: snapshotUnavailable.json },
+  );
+
+  // Outside explicit home/stage stays untouched.
+  const outsideFile = path.join(scenario.dir, 'outside-keep.txt');
+  writeFileSync(outsideFile, 'keep\n');
+  checks.check(
+    'GC did not touch files outside the isolated home',
+    existsSync(outsideFile) && existsSync(archiveRoot) && existsSync(path.join(template, '.hermit-stage.json')),
+  );
+
+  refChild.kill('SIGTERM');
+  nodeRefChild.kill('SIGTERM');
+  const stop = scenario.runWrapper(wrapper, ['stop', '--json']);
+  checks.check('scenario5 final stop exit 0', stop.exitCode === 0 && stop.json?.stopped === true);
+  await scenario.waitExit(serverPid).catch(() => {});
+  const serviceUninstall = scenario.runWrapper(wrapper, ['service', 'uninstall', '--json'], { env: serviceEnv });
+  checks.check(
+    'scenario5 service uninstall cleans isolated plist',
+    serviceUninstall.exitCode === 0 && serviceUninstall.json?.state === 'not_installed' && !existsSync(servicePlist),
+    { exitCode: serviceUninstall.exitCode, state: serviceUninstall.json?.state },
+  );
+  await scenario.snapshotLogs(evidenceDir, 'scenario5-logs');
+  return {
+    service: {
+      label: expectedServiceLabel,
+      install: scenario.record(serviceInstall),
+      uninstall: scenario.record(serviceUninstall),
+    },
+    dryRun: scenario.record(dry),
+    cleanup: scenario.record(real),
+    deferred: afterByName(busyBuild.name),
+    protectedBuilds: entriesAfter.filter((entry) => entry.kind === 'build' && entry.action === 'protected'),
+    lockBusy: scenario.record(lockBusy),
+    opsBusy: scenario.record(opsBusy),
+    snapshotUnavailable: scenario.record(snapshotUnavailable),
+    performance: {
+      dryRunDecisionMs: dry.json?.decisionMs,
+      dryRunDurationMs: dry.json?.durationMs,
+      decisionMs: realJson?.decisionMs,
+      durationMs: realJson?.durationMs,
+    },
+    artifacts: {
+      activeBuild: activeName,
+      removed: realJson?.removed,
+      counts: realJson?.counts,
+      freedBytes: realJson?.freedBytes,
+    },
+  };
+}
+
+async function scenario6({ scenario, template, templateManifest, checks, evidenceDir, realService }) {
+  prewarmRuntimeCache(scenario, template, templateManifest);
+  const archiveRoot = cloneTemplate(template, scenario, 'S6 真实');
+  const { result: install } = installFromArchive(scenario, archiveRoot, templateManifest);
+  checks.check('scenario6 install exit 0', install.exitCode === 0 && install.json?.ok === true);
+  const wrapper = scenario.installWrapper;
+  const start = scenario.runWrapper(wrapper, ['start', '--json'], { cwd: scenario.dir });
+  checks.check('scenario6 start exit 0', start.exitCode === 0 && start.json?.ok === true);
+  const pid = start.json.pid;
+  scenario.trackedPids.add(pid);
+  await scenario.waitRunning(pid);
+  await scenario.readToken();
+
+  const realAgentsDir = path.join(os.homedir(), 'Library', 'LaunchAgents');
+  const listRealAgents = () => {
+    try {
+      return existsSync(realAgentsDir) ? readdirSync(realAgentsDir).sort() : [];
+    } catch {
+      return [];
+    }
+  };
+  const realAgentsBefore = listRealAgents();
+  const fakeServiceBin = path.join(scenario.dir, 'fake-service-bin');
+  const fakeLaunchctlState = path.join(scenario.dir, 'fake-launchctl.state');
+  const fakeLaunchctlLog = path.join(scenario.dir, 'fake-launchctl.log');
+  writeFakeLaunchctl(fakeServiceBin, fakeLaunchctlState);
+  const isolatedLaunchAgents = path.join(scenario.dir, 'isolated-launch-agents');
+  const serviceEnv = {
+    ...scenario.env,
+    PATH: `${fakeServiceBin}${path.delimiter}${scenario.env.PATH ?? ''}`,
+    HERMIT_SERVICE_LAUNCH_AGENTS_DIR: isolatedLaunchAgents,
+    FAKE_LAUNCHCTL_STATE: fakeLaunchctlState,
+    FAKE_LAUNCHCTL_LOG: fakeLaunchctlLog,
+  };
+  const expectedLabel = `dev.hermitai.server.${createHash('sha256')
+    .update(path.resolve(scenario.home))
+    .digest('hex')
+    .slice(0, 8)}`;
+  const statusBefore = scenario.runWrapper(wrapper, ['service', 'status', '--json'], { env: serviceEnv });
+  const installService = scenario.runWrapper(wrapper, ['service', 'install', '--json'], { env: serviceEnv });
+  const plist = path.join(isolatedLaunchAgents, `${expectedLabel}.plist`);
+  const statusAfter = scenario.runWrapper(wrapper, ['service', 'status', '--json'], { env: serviceEnv });
+  const plistExisted = existsSync(plist);
+  const plistMode = plistExisted ? fileMode(plist) : null;
+  const plistTextBeforeUninstall = plistExisted ? readFileSync(plist, 'utf8') : '';
+  const uninstallService = scenario.runWrapper(wrapper, ['service', 'uninstall', '--json'], { env: serviceEnv });
+  const statusFinal = scenario.runWrapper(wrapper, ['service', 'status', '--json'], { env: serviceEnv });
+  const realAgentsAfter = listRealAgents();
+  checks.check(
+    'fake manager service lifecycle is isolated to temp root and never touches real LaunchAgents',
+    statusBefore.exitCode === 0 &&
+      statusBefore.json?.state === 'not_installed' &&
+      installService.exitCode === 0 &&
+      installService.json?.state === 'installed_enabled' &&
+      installService.json?.label === expectedLabel &&
+      installService.json?.handoverDeferred === true &&
+      plistExisted &&
+      plistMode === 0o600 &&
+      plistTextBeforeUninstall.includes(expectedLabel) &&
+      !plistTextBeforeUninstall.includes(scenario.token ?? '\u0000') &&
+      statusAfter.json?.state === 'installed_enabled' &&
+      uninstallService.exitCode === 0 &&
+      uninstallService.json?.state === 'not_installed' &&
+      !existsSync(plist) &&
+      statusFinal.json?.state === 'not_installed' &&
+      existsSync(fakeLaunchctlLog) &&
+      readFileSync(fakeLaunchctlLog, 'utf8').includes('bootstrap') &&
+      JSON.stringify(realAgentsBefore) === JSON.stringify(realAgentsAfter) &&
+      !existsSync(path.join(realAgentsDir, `${expectedLabel}.plist`)),
+    {
+      install: installService.json,
+      uninstall: uninstallService.json,
+      statusBefore: statusBefore.json,
+      statusAfter: statusAfter.json,
+      statusFinal: statusFinal.json,
+      plistExisted,
+      plistMode,
+      plistTextIncludesLabel: plistTextBeforeUninstall.includes(expectedLabel),
+      plistIncludesToken: Boolean(scenario.token && plistTextBeforeUninstall.includes(scenario.token)),
+      launchctlLogExists: existsSync(fakeLaunchctlLog),
+      launchctlLog: existsSync(fakeLaunchctlLog) ? readFileSync(fakeLaunchctlLog, 'utf8') : '',
+      realAgentsChanged: JSON.stringify(realAgentsBefore) !== JSON.stringify(realAgentsAfter),
+    },
+  );
+
+  const stop = scenario.runWrapper(wrapper, ['stop', '--json']);
+  checks.check('scenario6 stop exit 0', stop.exitCode === 0 && stop.json?.stopped === true);
+  await scenario.waitExit(pid).catch(() => {});
+
+  let realServiceEvidence = { skipped: true, note: '未传 --real-service，默认只运行 fake manager 不写系统 launchd' };
+  if (realService) {
+    checks.check('--real-service requires macOS', process.platform === 'darwin', { platform: process.platform });
+    const realEvidenceDir = path.join(evidenceDir, 'real-service');
+    const realScript = spawnSync(
+      process.execPath,
+      [
+        path.join(repoRoot, 'scripts', 'verify-service-launchagent.mjs'),
+        '--real-service',
+        '--evidence-dir',
+        realEvidenceDir,
+      ],
+      { cwd: repoRoot, env: cleanEnv(), encoding: 'utf8', timeout: 420_000, maxBuffer: 16 * 1024 * 1024 },
+    );
+    let realSummary = null;
+    try {
+      const candidates = [];
+      const stack = [realEvidenceDir];
+      while (stack.length > 0) {
+        const current = stack.pop();
+        if (!existsSync(current)) continue;
+        for (const entry of readdirSync(current, { withFileTypes: true })) {
+          const full = path.join(current, entry.name);
+          if (entry.isDirectory()) stack.push(full);
+          else if (entry.name === 'report.json') candidates.push(full);
+        }
+      }
+      candidates.sort();
+      if (candidates.length > 0) {
+        realSummary = readJson(candidates[candidates.length - 1]);
+      }
+    } catch {
+      realSummary = null;
+    }
+    checks.check(
+      'isolated real macOS LaunchAgent lifecycle passes with source script',
+      realScript.status === 0 && realSummary?.ok === true,
+      {
+        exitCode: realScript.status,
+        stdoutTail: String(realScript.stdout ?? '').slice(-600),
+        stderrTail: String(realScript.stderr ?? '').slice(-600),
+        summaryOk: realSummary?.ok,
+      },
+    );
+    realServiceEvidence = {
+      skipped: false,
+      exitCode: realScript.status,
+      stdoutTail: String(realScript.stdout ?? '').slice(-800),
+      summary: realSummary,
+    };
+  }
+  return {
+    fakeManager: {
+      label: expectedLabel,
+      statusBefore: scenario.record(statusBefore),
+      install: scenario.record(installService),
+      statusAfter: scenario.record(statusAfter),
+      uninstall: scenario.record(uninstallService),
+      statusFinal: scenario.record(statusFinal),
+      realAgentsBefore,
+      realAgentsAfter,
+      fakeLaunchctlCalls: existsSync(fakeLaunchctlLog) ? readFileSync(fakeLaunchctlLog, 'utf8').trim().split('\n') : [],
+      isolatedPlist: sanitizeValue(
+        { existed: true, mode: 0o600, path: '<ISOLATED>' },
+        scenario.secrets,
+        scenario.replacements,
+      ),
+    },
+    realService: realServiceEvidence,
+    stop: scenario.record(stop),
   };
 }
 
@@ -2220,6 +3009,9 @@ async function main() {
     ok: false,
     runId,
     startedAt,
+    platform: parsed.platformLabel,
+    nodeVersion: process.version,
+    buildKey: null,
     host: {
       platform: process.platform,
       arch: process.arch,
@@ -2230,13 +3022,14 @@ async function main() {
     archive: {
       path: sanitizeString(archive, [], [[repoRoot, '<REPO>']]),
       size: statSync(archive).size,
+      sizeMB: Number((statSync(archive).size / (1024 * 1024)).toFixed(2)),
       sha256: sha256File(archive),
     },
     scenarios: {},
     unrunCommands: unrunCommands(),
     notes: [
       '真实归档场景使用隔离数据目录、隔离 CLAUDE_CONFIG_DIR/CODEX_HOME 与随机端口；未触碰正式 ~/.hermit-ai、LaunchAgents 或已安装应用。',
-      '场景 4 的系统服务检查使用隔离目录里的假 launchctl 与 HERMIT_SERVICE_LAUNCH_AGENTS_DIR，不调用真实 launchd，也不读写 ~/Library/LaunchAgents；真实 macOS LaunchAgent 隔离验收用 pnpm runtime:verify-service --real-service 单独执行。',
+      '场景 4/6 的系统服务检查默认使用隔离目录里的假 launchctl 与 HERMIT_SERVICE_LAUNCH_AGENTS_DIR，不调用真实 launchd，也不读写 ~/Library/LaunchAgents；真实 macOS LaunchAgent 隔离验收用 `pnpm runtime:verify --real-service`（场景 6 追加）或 `pnpm runtime:verify-service --real-service` 单独执行。',
       '场景 1 做冷安装；场景 2–4 用解压出的真实归档预置共享 node/deps 缓存（clone/reflink/copy）避免重复复制数百 MB，安装命令仍从真实归档准备构建。',
       '未执行任何真实模型回合；场景 3/4 使用 tests/fixtures/fake-claude-cli.mjs。',
       'K2/Kbad 两版本归档为基于真实归档的 ad-hoc 副本，仅修改 VERSION 与 .hermit-stage.json（及坏包的 server/src/index.ts），其 SHA256SUMS 不校验，仅用于升级/回滚状态机验收。',
@@ -2249,6 +3042,8 @@ async function main() {
     2: scenario2,
     3: scenario3,
     4: scenario4,
+    5: scenario5,
+    6: scenario6,
   };
   let templateRoot = null;
   let templateManifest = null;
@@ -2267,6 +3062,7 @@ async function main() {
     }
     summary.archive.manifest = templateManifest;
     summary.archive.sha256Sums = templateSums;
+    summary.buildKey = templateManifest.buildKey;
 
     for (const id of parsed.scenarios) {
       console.log(`[runtime:verify] 运行场景 ${id} ...`);
@@ -2283,23 +3079,15 @@ async function main() {
       const scenarioStarted = Date.now();
       try {
         const runner = scenariosById[id];
-        const evidence =
-          id === '4'
-            ? await runner({
-                scenario,
-                template: templateRoot,
-                templateManifest,
-                checks,
-                evidenceDir,
-              })
-            : await runner({
-                scenario,
-                template: templateRoot,
-                templateManifest,
-                templateSums,
-                checks,
-                evidenceDir,
-              });
+        const evidence = await runner({
+          scenario,
+          template: templateRoot,
+          templateManifest,
+          templateSums,
+          checks,
+          evidenceDir,
+          realService: parsed.realService,
+        });
         summary.scenarios[id] = {
           ok: true,
           durationMs: Date.now() - scenarioStarted,
@@ -2387,7 +3175,7 @@ async function main() {
     }
     await sleep(300);
     if (!parsed.keepTemp || summary.ok) {
-      rmSync(tempBase, { recursive: true, force: true });
+      rmSync(tempBase, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       summary.cleanup.tempRemoved = !existsSync(tempBase);
     } else {
       summary.cleanup.tempRemoved = false;
@@ -2397,6 +3185,11 @@ async function main() {
     summary.durationMs = Date.parse(summary.finishedAt) - Date.parse(startedAt);
     const summaryPath = path.join(evidenceDir, 'summary.json');
     writeFileSync(summaryPath, `${JSON.stringify(summary, null, 2)}\n`);
+    if (parsed.jsonPath) {
+      mkdirSync(path.dirname(parsed.jsonPath), { recursive: true });
+      writeFileSync(parsed.jsonPath, `${JSON.stringify(summary, null, 2)}\n`);
+      console.log(`[runtime:verify] 汇总 JSON：${parsed.jsonPath}`);
+    }
     console.log(`[runtime:verify] ${summary.ok ? 'PASS' : 'FAIL'}；证据：${summaryPath}`);
   }
   process.exit(exitCode);
