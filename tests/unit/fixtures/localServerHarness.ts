@@ -6,6 +6,10 @@
  *   HERMIT_DESKTOP_HOME=<tmp> HERMIT_DESKTOP_PORT=<free port>
  *   HERMIT_DESKTOP_STAGE_DIR=<repo>/server
  *
+ * `HERMIT_DESKTOP_STAGE_DIR` is the stage's `server/` directory; the stage root
+ * is `dirname(stageServerDir)` and the portable layout addresses Node as
+ * `dirname(stageServerDir)/node` (`stage/node`, not packaged yet).
+ *
  * and reads the single `__RESULT__ <json>` line. Every process started here
  * is tracked and killed on the way out; nothing touches the real state dir.
  */
@@ -55,7 +59,7 @@ function killQuietly(pid: number, signal: NodeJS.Signals = 'SIGKILL'): void {
   }
 }
 
-function identityOf(pid: number): { lstart: string; command: string } | null {
+function identityOf(pid: number): { startToken: string; command: string } | null {
   try {
     const raw = execFileSync('ps', ['-p', String(pid), '-o', 'lstart=,command='], {
       encoding: 'utf8',
@@ -63,7 +67,7 @@ function identityOf(pid: number): { lstart: string; command: string } | null {
     }).trim();
     const match = /^(.*?)\s{2,}(.*)$/.exec(raw) ?? /^(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/.exec(raw);
     if (!match) return null;
-    return { lstart: match[1].replace(/\s+/g, ' ').trim(), command: match[2].trim() };
+    return { startToken: match[1].replace(/\s+/g, ' ').trim(), command: match[2].trim() };
   } catch {
     return null;
   }
@@ -273,7 +277,7 @@ async function startFakeServer(
     buildId: 'fake-build',
     owner: 'cli',
     logFile: '',
-    processStart: identity.lstart,
+    processStart: identity.startToken,
     startedAt,
     ...(options.bootId ? { bootId: options.bootId } : {}),
   };
@@ -285,11 +289,11 @@ async function startFakeServer(
         pid,
         bootId: options.bootId ?? 'fake-boot',
         startedAt,
-        processStart: identity.lstart,
+        processStart: identity.startToken,
       }),
     );
   }
-  return { pid, processStart: identity.lstart, startedAt };
+  return { pid, processStart: identity.startToken, startedAt };
 }
 
 async function waitDead(pid: number, timeoutMs = 8000): Promise<boolean> {

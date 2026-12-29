@@ -451,10 +451,14 @@ export class ServerUpgradeCoordinator {
     return {
       pid,
       ...(bootId ? { bootId } : {}),
-      ...((snapshot.processStart ?? identity?.lstart ?? (instance?.pid === pid ? instance?.processStart : undefined))
+      ...((snapshot.processStart ??
+      identity?.startToken ??
+      (instance?.pid === pid ? instance?.processStart : undefined))
         ? {
             processStart:
-              snapshot.processStart ?? identity?.lstart ?? (instance?.pid === pid ? instance?.processStart : undefined),
+              snapshot.processStart ??
+              identity?.startToken ??
+              (instance?.pid === pid ? instance?.processStart : undefined),
           }
         : {}),
       ...((snapshot.startedAt ?? (instance?.pid === pid ? instance?.startedAt : undefined))
@@ -846,7 +850,7 @@ export class ServerUpgradeCoordinator {
         version: 1,
         owner: {
           pid: process.pid,
-          ...(ownerIdentity?.lstart ? { processStart: ownerIdentity.lstart } : {}),
+          ...(ownerIdentity?.startToken ? { processStart: ownerIdentity.startToken } : {}),
           startedAt: nowIso,
         },
         acquiredAt: nowIso,

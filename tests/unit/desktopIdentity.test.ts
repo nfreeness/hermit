@@ -64,10 +64,10 @@ function lookupOf(identity: ProcessIdentity | null, alive = true): ClaimLookup {
 }
 
 const HERMIT_IDENTITY: ProcessIdentity = {
-  lstart: 'Sun Dec 20 15:57:01 2026',
+  startToken: 'Sun Dec 20 15:57:01 2026',
   command: 'node --import tsx /opt/hermit/server/src/index.ts',
 };
-const START_MS = desktopParseLstart(HERMIT_IDENTITY.lstart);
+const START_MS = desktopParseLstart(HERMIT_IDENTITY.startToken);
 
 test('recorded process identity follows exact start time, legacy tolerance and ps failure', () => {
   const status = (
@@ -77,15 +77,21 @@ test('recorded process identity follows exact start time, legacy tolerance and p
     alive = true,
   ) => recordedProcessStatus(record, { requireHermitCommand }, lookupOf(identity, alive));
 
-  assert.equal(status({ pid: 42, processStart: HERMIT_IDENTITY.lstart }, true, HERMIT_IDENTITY), 'live');
+  assert.equal(status({ pid: 42, processStart: HERMIT_IDENTITY.startToken }, true, HERMIT_IDENTITY), 'live');
   assert.equal(status({ pid: 42, processStart: 'Fri Dec 19 00:00:00 2025' }, true, HERMIT_IDENTITY), 'stale');
   assert.equal(
-    status({ pid: 42, processStart: HERMIT_IDENTITY.lstart }, true, { ...HERMIT_IDENTITY, command: '/bin/sleep 30' }),
+    status({ pid: 42, processStart: HERMIT_IDENTITY.startToken }, true, {
+      ...HERMIT_IDENTITY,
+      command: '/bin/sleep 30',
+    }),
     'stale',
     'a server.json claim requires the Hermit command line',
   );
   assert.equal(
-    status({ pid: 42, processStart: HERMIT_IDENTITY.lstart }, false, { ...HERMIT_IDENTITY, command: '/bin/sleep 30' }),
+    status({ pid: 42, processStart: HERMIT_IDENTITY.startToken }, false, {
+      ...HERMIT_IDENTITY,
+      command: '/bin/sleep 30',
+    }),
     'live',
     'new lock format relies on the exact start identity',
   );
@@ -116,15 +122,15 @@ test('recorded process identity follows exact start time, legacy tolerance and p
   );
   assert.equal(status({ pid: 42 }, true, HERMIT_IDENTITY), 'stale', 'legacy file without startedAt');
   assert.equal(status({ pid: 42, startedAt: new Date(START_MS).toISOString() }, true, null), 'unverifiable');
-  assert.equal(status({ pid: 42, processStart: HERMIT_IDENTITY.lstart }, true, null), 'unverifiable');
-  assert.equal(status({ pid: 42, processStart: HERMIT_IDENTITY.lstart }, true, null, false), 'stale');
+  assert.equal(status({ pid: 42, processStart: HERMIT_IDENTITY.startToken }, true, null), 'unverifiable');
+  assert.equal(status({ pid: 42, processStart: HERMIT_IDENTITY.startToken }, true, null, false), 'stale');
 });
 
 test('real process identity distinguishes a recycled record from the live pid', () => {
   const own = processIdentityOf(process.pid);
   assert.ok(own, 'ps should identify the test process');
   assert.equal(
-    recordedProcessStatus({ pid: process.pid, processStart: own.lstart }, { requireHermitCommand: false }),
+    recordedProcessStatus({ pid: process.pid, processStart: own.startToken }, { requireHermitCommand: false }),
     'live',
   );
   assert.equal(
@@ -136,14 +142,14 @@ test('real process identity distinguishes a recycled record from the live pid', 
   );
   assert.equal(
     recordedProcessStatus(
-      { pid: process.pid, startedAt: new Date(desktopParseLstart(own.lstart)).toISOString() },
+      { pid: process.pid, startedAt: new Date(own.startedAtMs ?? desktopParseLstart(own.startToken)).toISOString() },
       { requireHermitCommand: true },
     ),
     'stale',
     'the test process is not a Hermit server command',
   );
   assert.equal(
-    recordedProcessStatus({ pid: 999_999, processStart: own.lstart }, { requireHermitCommand: false }),
+    recordedProcessStatus({ pid: 999_999, processStart: own.startToken }, { requireHermitCommand: false }),
     'stale',
   );
   assert.equal(processIdentityOf(999_999), null);
@@ -175,7 +181,7 @@ test('clearStaleInstanceLock keeps live matching locks and removes only proven s
   };
   const base = { pid: 42, bootId: 'boot', startedAt: new Date(START_MS).toISOString() };
 
-  const matching = writeLock({ ...base, processStart: HERMIT_IDENTITY.lstart });
+  const matching = writeLock({ ...base, processStart: HERMIT_IDENTITY.startToken });
   clearStaleInstanceLock(matching, lookupOf(HERMIT_IDENTITY));
   assert.equal(existsSync(matching), true, 'a live lock whose identity matches must not be removed');
 
@@ -183,7 +189,7 @@ test('clearStaleInstanceLock keeps live matching locks and removes only proven s
   clearStaleInstanceLock(legacyMatching, lookupOf(HERMIT_IDENTITY));
   assert.equal(existsSync(legacyMatching), true, 'a legacy live Hermit lock must not be removed');
 
-  const unverifiable = writeLock({ ...base, processStart: HERMIT_IDENTITY.lstart });
+  const unverifiable = writeLock({ ...base, processStart: HERMIT_IDENTITY.startToken });
   clearStaleInstanceLock(unverifiable, lookupOf(null));
   assert.equal(existsSync(unverifiable), true, 'an unverifiable live lock is left to the server');
 
@@ -195,7 +201,7 @@ test('clearStaleInstanceLock keeps live matching locks and removes only proven s
   clearStaleInstanceLock(legacyOther, lookupOf({ ...HERMIT_IDENTITY, command: '/bin/sleep 30' }));
   assert.equal(existsSync(legacyOther), false, 'a legacy lock without a Hermit command line is stale');
 
-  const dead = writeLock({ ...base, processStart: HERMIT_IDENTITY.lstart });
+  const dead = writeLock({ ...base, processStart: HERMIT_IDENTITY.startToken });
   clearStaleInstanceLock(dead, lookupOf(HERMIT_IDENTITY, false));
   assert.equal(existsSync(dead), false, 'a dead pid is stale');
 
@@ -217,7 +223,7 @@ test('clearStaleInstanceLock keeps live matching locks and removes only proven s
     pid: process.pid,
     bootId: 'boot-live',
     startedAt: new Date().toISOString(),
-    processStart: own.lstart,
+    processStart: own.startToken,
   });
   clearStaleInstanceLock(liveDefault);
   assert.equal(existsSync(liveDefault), true);

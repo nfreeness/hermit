@@ -299,7 +299,7 @@ async function stopShells(pids, filterPath, { graceMs = 5000, forceKillWait = fa
   const stillSame = (item) => {
     if (!item.identity || !isAlive(item.pid)) return false;
     const now = processIdentityOf(item.pid);
-    if (!now || now.lstart !== item.identity.lstart) return false;
+    if (!now || now.startToken !== item.identity.startToken) return false;
     return filterPath
       ? isAppMainForPath(now.command, filterPath)
       : isAppMainCommand(now.command) && !isHermitServerCommandForInstall(now.command);
@@ -425,7 +425,9 @@ function readAdditionalLogLines(file, state, sinceMs) {
 function serverIdentityMatches(pid, beforeIdentity) {
   if (!beforeIdentity) return false;
   const live = processIdentityOf(pid);
-  return Boolean(live && isHermitServerCommandForInstall(live.command) && live.lstart === beforeIdentity.lstart);
+  return Boolean(
+    live && isHermitServerCommandForInstall(live.command) && live.startToken === beforeIdentity.startToken,
+  );
 }
 
 async function waitForAttach({

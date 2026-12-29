@@ -215,7 +215,7 @@ test('upgrade.lock is exclusive 0600, schema-checked, released only by its owner
   assert.equal(acquireUpgradeLock(file, live), true);
   const lookup = {
     alive: () => true,
-    identityOf: () => ({ lstart: 'Sun Dec 20 10:00:00 2026' }),
+    identityOf: () => ({ startToken: 'Sun Dec 20 10:00:00 2026' }),
   };
   live.owner.processStart = 'Sun Dec 20 10:00:00 2026';
   assert.equal(releaseUpgradeLock(file), true);
@@ -224,13 +224,15 @@ test('upgrade.lock is exclusive 0600, schema-checked, released only by its owner
   assert.equal(clearStaleUpgradeLockFile(file, lookup).removed, false);
   const wrongStart = readUpgradeLockFile(file, {
     alive: () => true,
-    identityOf: () => ({ lstart: 'Mon Dec 21 10:00:00 2026' }),
+    identityOf: () => ({ startToken: 'Mon Dec 21 10:00:00 2026' }),
   });
   assert.equal(wrongStart.status, 'present');
   if (wrongStart.status === 'present') assert.equal(wrongStart.holder, 'stale');
   assert.equal(
-    clearStaleUpgradeLockFile(file, { alive: () => true, identityOf: () => ({ lstart: 'Mon Dec 21 10:00:00 2026' }) })
-      .removed,
+    clearStaleUpgradeLockFile(file, {
+      alive: () => true,
+      identityOf: () => ({ startToken: 'Mon Dec 21 10:00:00 2026' }),
+    }).removed,
     true,
   );
 

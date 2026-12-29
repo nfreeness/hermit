@@ -1119,7 +1119,7 @@ export class LocalServer {
     const spawnedPid = this.pid;
     if (spawnedPid === null) throw errorWithCode(new Error(tr('start.exited')), 'exited');
     const instanceAfter = readInstance();
-    const processStart = processIdentityOf(spawnedPid)?.lstart ?? instanceAfter?.processStart;
+    const processStart = processIdentityOf(spawnedPid)?.startToken ?? instanceAfter?.processStart;
     this.adoptedRecord = {
       pid: spawnedPid,
       ...(processStart ? { processStart } : {}),
@@ -1326,7 +1326,7 @@ export class LocalServer {
     this.pid = child.pid;
     this.adoptedRecord = { pid: child.pid };
     this.adoptedBuildId = buildId;
-    this.spawnedStart = processIdentityOf(child.pid)?.lstart ?? null;
+    this.spawnedStart = processIdentityOf(child.pid)?.startToken ?? null;
     // `unref()` only detaches the handle from the event loop; the exit event
     // still fires, and it is the whole basis of supervision.
     this.exitListener = (code, signal) => this.handleExit(child, code, signal);
@@ -1662,7 +1662,7 @@ export class LocalServer {
       // exited the pid may belong to an unrelated process by now.
       if (childRunning(child)) {
         const live = processIdentityOf(pid);
-        const identityOk = !live || !this.spawnedStart || live.lstart === this.spawnedStart;
+        const identityOk = !live || !this.spawnedStart || live.startToken === this.spawnedStart;
         if (identityOk) {
           killGroup(pid, 'SIGTERM');
           if (!(await waitDead(pid, 3_000)) && childRunning(child)) killGroup(pid, 'SIGKILL');
@@ -2014,14 +2014,14 @@ export class LocalServer {
       if (record) {
         record = {
           ...record,
-          ...(!record.processStart && liveIdentity ? { processStart: liveIdentity.lstart } : {}),
+          ...(!record.processStart && liveIdentity ? { processStart: liveIdentity.startToken } : {}),
           ...(!record.bootId && instance?.pid === pid && instance.bootId ? { bootId: instance.bootId } : {}),
           ...(!record.startedAt && instance?.pid === pid && instance.startedAt
             ? { startedAt: instance.startedAt }
             : {}),
         };
       } else if (liveIdentity) {
-        record = { pid, processStart: liveIdentity.lstart };
+        record = { pid, processStart: liveIdentity.startToken };
       }
 
       const statusNow = (): ReturnType<typeof recordedProcessStatus> => {

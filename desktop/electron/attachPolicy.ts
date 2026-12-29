@@ -9,6 +9,10 @@
  * second stand-alone poll cap).
  */
 
+import { resolveSignalTarget, type ClaimStatus, type HostPlatform } from '@hermit/platform';
+
+export type { ClaimStatus };
+
 export type ProbeResult = 'hermit' | 'unauthorized' | 'foreign' | 'down' | 'shuttingDown';
 
 /** How long a newly started server may take before it is treated as stuck. */
@@ -34,8 +38,6 @@ export const ADOPTED_WATCH_INTERVAL_MS = 10_000;
 export const WAIT_POLL_MS = 150;
 /** Minimum gap between throttled `server_health_failed` warnings. */
 export const HEALTH_FAILED_LOG_INTERVAL_MS = 60_000;
-
-export type ClaimStatus = 'live' | 'stale' | 'unverifiable';
 
 /** Epoch ms at which a booting server stops being "still starting". */
 export function bootWaitDeadlineMs(startedAtMs: number): number {
@@ -246,8 +248,12 @@ export function decideAdoptedLoss(status: ClaimStatus, markerMatched: boolean): 
  * group (`pgid === pid`) is signalled as a group (`-pid`); otherwise only the
  * single pid is touched so an unrelated group is never hit.
  */
-export function stopSignalTarget(pid: number, pgid: number | null | undefined): number {
-  return pgid === pid ? -pid : pid;
+export function stopSignalTarget(
+  pid: number,
+  pgid: number | null | undefined,
+  platform: HostPlatform = process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux',
+): number {
+  return resolveSignalTarget(pid, pgid, platform);
 }
 
 /** Whether the health payload's boot id still matches the recorded one. */

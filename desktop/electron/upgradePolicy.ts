@@ -658,7 +658,7 @@ export function isRollbackFailureReason(reason: string): boolean {
 
 export interface LockLookup {
   alive(pid: number): boolean;
-  identityOf(pid: number): { lstart: string } | null;
+  identityOf(pid: number): { startToken: string } | null;
 }
 
 export type LockHolderStatus = 'live' | 'stale' | 'unverifiable';
@@ -672,7 +672,7 @@ export function classifyLockHolder(
   const identity = lookup.identityOf(owner.pid);
   if (!identity) return 'unverifiable';
   if (!owner.processStart) return 'unverifiable';
-  return identity.lstart === owner.processStart ? 'live' : 'stale';
+  return identity.startToken === owner.processStart ? 'live' : 'stale';
 }
 
 export function isLockHeld(status: LockHolderStatus | null | undefined): boolean {

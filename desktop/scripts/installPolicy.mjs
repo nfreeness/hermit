@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { isHermitServerCommand } from '../../packages/platform/src/identity.ts';
 
 /**
  * Pure decisions for the installer: target/launch selection, process
@@ -71,14 +72,12 @@ export function resolveAppTarget({ appPathArg, env = {}, homeDir = '' } = {}) {
   };
 }
 
-/** Mirrors `desktop/electron/processIdentity.ts` for the installer's ps rows. */
-export function isHermitServerCommand(command) {
-  const normalized = String(command ?? '').replace(/\s+/g, ' ');
-  const namesServerEntry = /(?:^|\s)(?:\S*\/)?src\/index\.ts(?:\s|$)/.test(normalized);
-  if (!namesServerEntry) return false;
-  if (/\btsx\b/.test(normalized)) return true;
-  return /(?:^|\/)server\/src\/index\.ts(?:\s|$)/.test(normalized) && /hermit/i.test(normalized);
-}
+/**
+ * Shared command matcher from `@hermit/platform`. This file is pure policy
+ * imported directly by Node tests/install scripts; the platform identity module
+ * has no relative runtime imports so Node's type stripping can load it.
+ */
+export { isHermitServerCommand };
 
 /** A running Hermit app main process (not the Electron-as-Node server). */
 export function isAppMainCommand(command) {

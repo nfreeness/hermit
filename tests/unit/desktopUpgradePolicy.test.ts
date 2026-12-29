@@ -444,7 +444,11 @@ test('lock holder staleness, stale lock recovery and switch detection', () => {
   const lookup = {
     alive: (pid: number) => pid === 10 || pid === 20,
     identityOf: (pid: number) =>
-      pid === 10 ? { lstart: 'Sun Dec 20 10:00:00 2026' } : pid === 20 ? { lstart: 'Mon Dec 21 10:00:00 2026' } : null,
+      pid === 10
+        ? { startToken: 'Sun Dec 20 10:00:00 2026' }
+        : pid === 20
+          ? { startToken: 'Mon Dec 21 10:00:00 2026' }
+          : null,
   };
   assert.equal(classifyLockHolder({ pid: 10, processStart: 'Sun Dec 20 10:00:00 2026' }, lookup), 'live');
   assert.equal(classifyLockHolder({ pid: 10, processStart: 'Sun Dec 20 11:00:00 2026' }, lookup), 'stale');
