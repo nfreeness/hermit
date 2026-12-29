@@ -116,6 +116,32 @@ function entryOf(summary: Awaited<ReturnType<GcFixture['run']>>, name: string) {
   return summary.entries.find((entry) => entry.name === name);
 }
 
+function writeInstance(fixture: GcFixture, record: Record<string, unknown>): void {
+  writeFileSync(path.join(fixture.home, 'server.json'), `${JSON.stringify(record)}\n`);
+}
+
+function instanceRecord(
+  buildKey: string | undefined,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    app: 'hermit',
+    pid: 8888,
+    port: 18787,
+    host: '127.0.0.1',
+    version: '1.0.0',
+    buildId: 'desktop@1.0.0',
+    ...(buildKey !== undefined ? { runtimeBuildKey: buildKey } : {}),
+    runtimePlatform: 'darwin',
+    runtimeArch: 'arm64',
+    runtimeLauncher: 'node',
+    startedAt: '2027-01-01T00:00:00.000Z',
+    owner: 'cli',
+    logFile: '/tmp/server.log',
+    ...overrides,
+  };
+}
+
 test('runtimeGcGraceMs parses env override with safe fallback', () => {
   assert.equal(runtimeGcGraceMs({}), RUNTIME_GC_DEFAULT_GRACE_MS);
   assert.equal(runtimeGcGraceMs({ HERMIT_RUNTIME_GC_GRACE_MS: '0' }), 0);
@@ -709,5 +735,209 @@ test('acquireRuntimeOpsLock is an exclusive lock that releases by nonce and can 
     const third = await acquireRuntimeOpsLock(fixture.paths, fixture.host, { waitMs: 0 });
     assert.ok(third);
     third.release();
+  });
+});
+
+test('GC protects the build and node/deps recorded by server.json when a stable-link server runs from runtime/current', async () => {
+  await withFixture(async (fixture) => {
+    const oldNodeKey = 'node-22.0.0-darwin-arm64';
+    fixture.makeNode({ nodeVersion: '22.0.0' });
+    fixture.makeNode();
+    fixture.makeDeps({ key: 'depsOldKey01' });
+    fixture.makeDeps({ key: 'depsNewKey01' });
+    const old = fixture.makeBuild({
+      buildId: 'desktop@1.0.0',
+      buildKey: 'oldbuild001',
+      depsKey: 'depsOldKey01',
+      nodeKey: oldNodeKey,
+      nodeVersion: '22.0.0',
+    });
+    const current = fixture.makeBuild({
+      buildId: 'desktop@2.0.0',
+      buildKey: 'newbuild001',
+      depsKey: 'depsNewKey01',
+    });
+    fixture.link('current', current.name);
+    fixture.link('node/current', DEFAULT_NODE_KEY);
+    writeInstance(fixture, instanceRecord(old.marker.buildKey as string));
+    fixture.setSnapshot(
+      makeSnapshot([
+        {
+          pid: 8888,
+          command: `/usr/local/bin/node ${fixture.runtimeRoot}/current/server/src/index.ts --port 18787`,
+        },
+      ]),
+    );
+
+    const dry = await fixture.run({ dryRun: true });
+    assert.deepEqual(dry.plan.builds, []);
+    assert.equal(entryOf(dry, old.name)?.action, 'protected');
+    assert.ok(entryOf(dry, old.name)?.reasons.includes('runtime_instance_running'));
+    assert.equal(entryOf(dry, current.name)?.action, 'protected');
+    assert.ok(entryOf(dry, current.name)?.reasons.includes('current_link'));
+    assert.ok(existsSync(old.dir));
+
+    const real = await fixture.run();
+    assert.deepEqual(real.removed.builds, []);
+    assert.deepEqual(real.removed.deps, []);
+    assert.deepEqual(real.removed.nodes, []);
+    const oldEntry = entryOf(real, old.name);
+    assert.equal(oldEntry?.action, 'protected');
+    assert.ok(oldEntry?.reasons.includes('runtime_instance_running'));
+    assert.ok(existsSync(old.dir));
+    assert.ok(existsSync(path.join(fixture.runtimeRoot, 'deps', 'depsOldKey01')));
+    assert.ok(existsSync(path.join(fixture.runtimeRoot, 'node', oldNodeKey)));
+    assert.ok(existsSync(current.dir));
+  });
+});
+
+test('GC re-verifies server.json and stable-link server processes before deleting a planned build', async () => {
+  await withFixture(async (fixture) => {
+    const oldNodeKey = 'node-22.0.0-darwin-arm64';
+    fixture.makeNode({ nodeVersion: '22.0.0' });
+    fixture.makeDeps({ key: 'depsOldKey01' });
+    const old = fixture.makeBuild({
+      buildId: 'desktop@1.0.0',
+      buildKey: 'oldbuild001',
+      depsKey: 'depsOldKey01',
+      nodeKey: oldNodeKey,
+      nodeVersion: '22.0.0',
+    });
+    let calls = 0;
+    fixture.setSnapshotFactory(async () => {
+      calls += 1;
+      if (calls === 1) return new Map();
+      writeInstance(fixture, instanceRecord('oldbuild001'));
+      return makeSnapshot([
+        {
+          pid: 8888,
+          command: `/usr/local/bin/node ${fixture.runtimeRoot}/current/server/src/index.ts --port 18787`,
+        },
+      ]);
+    });
+
+    const summary = await fixture.run();
+    assert.ok(calls >= 2);
+    assert.deepEqual(summary.plan.builds, []);
+    assert.deepEqual(summary.removed.builds, []);
+    const entry = entryOf(summary, old.name);
+    assert.equal(entry?.action, 'protected');
+    assert.ok(entry?.reasons.includes('runtime_instance_running'));
+    assert.ok(existsSync(old.dir));
+    assert.ok(existsSync(path.join(fixture.runtimeRoot, 'deps', 'depsOldKey01')));
+    assert.ok(existsSync(path.join(fixture.runtimeRoot, 'node', oldNodeKey)));
+  });
+});
+
+test('GC conservatively skips deps/node and protects builds when a live instance record is unverified', async () => {
+  type Case = {
+    label: string;
+    write?: 'malformed' | Record<string, unknown>;
+    snapshot: 'stable' | 'pid' | 'empty';
+  };
+  const cases: Case[] = [
+    { label: 'missing server.json with stable-link process', snapshot: 'stable' },
+    { label: 'malformed server.json', write: 'malformed', snapshot: 'empty' },
+    { label: 'record without runtimeBuildKey', write: instanceRecord(undefined), snapshot: 'pid' },
+    { label: 'record with unknown buildKey', write: instanceRecord('missingKey01'), snapshot: 'pid' },
+    {
+      label: 'record platform mismatch',
+      write: instanceRecord('buildkey001', { runtimePlatform: 'linux' }),
+      snapshot: 'pid',
+    },
+    {
+      label: 'record launcher mismatch',
+      write: instanceRecord('buildkey001', { runtimeLauncher: 'electron' }),
+      snapshot: 'pid',
+    },
+  ];
+  for (const item of cases) {
+    await withFixture(async (fixture) => {
+      fixture.makeNode();
+      fixture.makeDeps({ key: 'depsKey0001' });
+      const build = fixture.makeBuild();
+      if (item.write === 'malformed') {
+        writeFileSync(path.join(fixture.home, 'server.json'), '{not-json');
+      } else if (item.write) {
+        writeInstance(fixture, item.write);
+      }
+      const pidCommand = `/usr/bin/node /somewhere/hermit-server.js`;
+      const stableCommand = `/usr/local/bin/node ${fixture.runtimeRoot}/current/server/src/index.ts`;
+      fixture.setSnapshot(
+        item.snapshot === 'empty'
+          ? new Map()
+          : makeSnapshot(
+              item.snapshot === 'stable'
+                ? [{ pid: 8888, command: stableCommand }]
+                : [{ pid: 8888, command: pidCommand }],
+            ),
+      );
+
+      const summary = await fixture.run();
+      assert.ok(summary.skippedReasons.includes('unverified_present'), item.label);
+      assert.deepEqual(summary.removed.builds, [], item.label);
+      assert.deepEqual(summary.removed.deps, [], item.label);
+      assert.deepEqual(summary.removed.nodes, [], item.label);
+      const buildEntry = entryOf(summary, build.name);
+      assert.equal(buildEntry?.action, 'protected', item.label);
+      assert.ok(buildEntry?.reasons.includes('runtime_instance_unverified'), item.label);
+      const depsEntry = entryOf(summary, 'deps/depsKey0001');
+      assert.ok(depsEntry?.reasons.includes('unverified_present'), item.label);
+      const nodeEntry = entryOf(summary, `node/${DEFAULT_NODE_KEY}`);
+      assert.ok(nodeEntry?.reasons.includes('unverified_present'), item.label);
+      assert.ok(existsSync(build.dir), item.label);
+      assert.ok(existsSync(path.join(fixture.runtimeRoot, 'deps', 'depsKey0001')), item.label);
+      assert.ok(existsSync(path.join(fixture.runtimeRoot, 'node', DEFAULT_NODE_KEY)), item.label);
+    });
+  }
+});
+
+test('GC treats a stale valid server.json from a dead pid as inactive when no stable-link server runs', async () => {
+  await withFixture(async (fixture) => {
+    fixture.makeNode();
+    fixture.makeDeps({ key: 'depsKey0001' });
+    const build = fixture.makeBuild();
+    writeInstance(fixture, instanceRecord('buildkey001'));
+    fixture.setSnapshot(new Map());
+    const summary = await fixture.run();
+    assert.deepEqual(summary.removed.builds, [build.name]);
+    assert.deepEqual(summary.removed.deps, ['deps/depsKey0001']);
+    assert.deepEqual(summary.removed.nodes, [`node/${DEFAULT_NODE_KEY}`]);
+    assert.equal(existsSync(build.dir), false);
+  });
+});
+
+test('GC pre-delete revalidation treats a newly unreadable server.json as unverified and keeps deps/node', async () => {
+  await withFixture(async (fixture) => {
+    const oldNodeKey = 'node-22.0.0-darwin-arm64';
+    fixture.makeNode({ nodeVersion: '22.0.0' });
+    fixture.makeDeps({ key: 'depsOldKey01' });
+    const old = fixture.makeBuild({
+      buildId: 'desktop@1.0.0',
+      buildKey: 'oldbuild001',
+      depsKey: 'depsOldKey01',
+      nodeKey: oldNodeKey,
+      nodeVersion: '22.0.0',
+    });
+    let calls = 0;
+    fixture.setSnapshotFactory(async () => {
+      calls += 1;
+      if (calls === 1) return new Map();
+      writeFileSync(path.join(fixture.home, 'server.json'), '{broken');
+      return new Map();
+    });
+    const summary = await fixture.run();
+    assert.deepEqual(summary.removed.builds, []);
+    assert.deepEqual(summary.removed.deps, []);
+    assert.deepEqual(summary.removed.nodes, []);
+    const buildEntry = entryOf(summary, old.name);
+    assert.equal(buildEntry?.action, 'protected');
+    assert.ok(buildEntry?.reasons.includes('runtime_instance_unverified'));
+    assert.ok(summary.skippedReasons.includes('unverified_present'));
+    assert.ok(entryOf(summary, 'deps/depsOldKey01')?.reasons.includes('unverified_present'));
+    assert.ok(entryOf(summary, `node/${oldNodeKey}`)?.reasons.includes('unverified_present'));
+    assert.ok(existsSync(old.dir));
+    assert.ok(existsSync(path.join(fixture.runtimeRoot, 'deps', 'depsOldKey01')));
+    assert.ok(existsSync(path.join(fixture.runtimeRoot, 'node', oldNodeKey)));
   });
 });

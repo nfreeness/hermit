@@ -23,6 +23,8 @@ const REASON_LABEL: Record<string, string> = {
   grace: '最近使用宽限期内',
   copy_in_progress: '复制/安装进行中',
   process_reference: '被运行中的进程引用',
+  runtime_instance_running: 'server.json 记录运行中实例使用的构建',
+  runtime_instance_unverified: '运行中实例记录无法核验',
   unverified: '校验失败',
   referenced: '仍被其他运行时包引用',
   recent: '最近创建',

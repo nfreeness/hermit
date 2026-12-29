@@ -601,6 +601,129 @@ interface UpgradeScan {
   refs: UpgradeRef[];
 }
 
+interface RuntimeInstanceRecord {
+  pid: number;
+  runtimeBuildKey?: string;
+  runtimePlatform?: string;
+  runtimeArch?: string;
+  runtimeLauncher?: string;
+}
+
+interface RuntimeInstanceScan {
+  state: 'absent' | 'invalid' | 'valid';
+  record?: RuntimeInstanceRecord;
+}
+
+async function readRuntimeInstance(paths: HostPaths, host: HostAdapter): Promise<RuntimeInstanceScan> {
+  let text: string;
+  try {
+    text = await readFile(host.fs.fsPath(paths.instanceFile), 'utf8');
+  } catch (error) {
+    return { state: errorCodeOf(error) === 'ENOENT' ? 'absent' : 'invalid' };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { state: 'invalid' };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { state: 'invalid' };
+  const record = raw as Record<string, unknown>;
+  if (record.app !== 'hermit') return { state: 'invalid' };
+  if (typeof record.pid !== 'number' || !Number.isInteger(record.pid) || record.pid <= 0) {
+    return { state: 'invalid' };
+  }
+  let runtimeBuildKey: string | undefined;
+  if (record.runtimeBuildKey !== undefined) {
+    if (typeof record.runtimeBuildKey !== 'string' || !KEY_PATTERN.test(record.runtimeBuildKey)) {
+      return { state: 'invalid' };
+    }
+    runtimeBuildKey = record.runtimeBuildKey;
+  }
+  let runtimePlatform: string | undefined;
+  if (record.runtimePlatform !== undefined) {
+    if (typeof record.runtimePlatform !== 'string' || !BUILD_PLATFORMS.has(record.runtimePlatform)) {
+      return { state: 'invalid' };
+    }
+    runtimePlatform = record.runtimePlatform;
+  }
+  let runtimeArch: string | undefined;
+  if (record.runtimeArch !== undefined) {
+    if (typeof record.runtimeArch !== 'string' || !BUILD_ARCHES.has(record.runtimeArch)) {
+      return { state: 'invalid' };
+    }
+    runtimeArch = record.runtimeArch;
+  }
+  let runtimeLauncher: string | undefined;
+  if (record.runtimeLauncher !== undefined) {
+    if (record.runtimeLauncher !== 'node' && record.runtimeLauncher !== 'electron') {
+      return { state: 'invalid' };
+    }
+    runtimeLauncher = record.runtimeLauncher;
+  }
+  return {
+    state: 'valid',
+    record: {
+      pid: record.pid,
+      ...(runtimeBuildKey ? { runtimeBuildKey } : {}),
+      ...(runtimePlatform ? { runtimePlatform } : {}),
+      ...(runtimeArch ? { runtimeArch } : {}),
+      ...(runtimeLauncher ? { runtimeLauncher } : {}),
+    },
+  };
+}
+
+interface RuntimeInstanceProtection {
+  /**
+   * A live (or unreadable) instance record could not be mapped to a trusted
+   * build layout; protect every verified build and skip deps/node.
+   */
+  unverified: boolean;
+  /** Verified build directory names the live instance was launched from. */
+  buildNames: string[];
+}
+
+function computeRuntimeInstanceProtection(
+  scan: RuntimeInstanceScan,
+  snapshot: ProcessSnapshot,
+  builds: BuildCandidate[],
+  rootVariants: Set<string>,
+  caseFold: (value: string) => string,
+): RuntimeInstanceProtection {
+  if (scan.state === 'invalid') return { unverified: true, buildNames: [] };
+  let stableServerProcess = false;
+  for (const entry of snapshot.values()) {
+    const command = caseFold(normalizeCommandForMatch(entry.identity.command));
+    for (const root of rootVariants) {
+      if (command.includes(`${root}/current/server/src/index.ts`)) {
+        stableServerProcess = true;
+        break;
+      }
+    }
+    if (stableServerProcess) break;
+  }
+  if (scan.state === 'absent') {
+    return stableServerProcess ? { unverified: true, buildNames: [] } : { unverified: false, buildNames: [] };
+  }
+  const record = scan.record;
+  if (!record) return { unverified: true, buildNames: [] };
+  if (!snapshot.has(record.pid) && !stableServerProcess) return { unverified: false, buildNames: [] };
+  if (!record.runtimeBuildKey) return { unverified: true, buildNames: [] };
+  const matches = builds.filter((build) => {
+    if (build.parts.buildKey !== record.runtimeBuildKey) return false;
+    if (record.runtimePlatform && build.parts.platform !== record.runtimePlatform) return false;
+    if (record.runtimeArch && build.parts.arch !== record.runtimeArch) return false;
+    if (record.runtimeLauncher && build.marker) {
+      const launcher = build.marker.launcher ?? 'electron';
+      if (launcher !== record.runtimeLauncher) return false;
+    }
+    return true;
+  });
+  if (matches.length === 0) return { unverified: true, buildNames: [] };
+  if (matches.some((build) => !build.verified)) return { unverified: true, buildNames: [] };
+  return { unverified: false, buildNames: matches.map((build) => build.name) };
+}
+
 async function readUpgradeRefs(home: string, host: HostAdapter): Promise<UpgradeScan> {
   let text: string;
   try {
@@ -1172,6 +1295,22 @@ export async function runRuntimeGc(options: RuntimeGcOptions): Promise<RuntimeGc
     };
     const pidAliveInSnapshot = (pid: number): boolean => snapshot.has(pid);
 
+    // A server launched through runtime/current records the layout it booted
+    // from in server.json; resolve that buildKey to the real build directory
+    // instead of trusting the current link (which may already point at a new
+    // build). Unreadable/ambiguous live records are protected conservatively.
+    const instanceScan = await readRuntimeInstance(options.paths, host);
+    const instanceProtection = computeRuntimeInstanceProtection(instanceScan, snapshot, builds, rootVariants, caseFold);
+    const instanceBuildReasons = new Map<string, string>();
+    if (instanceProtection.unverified) {
+      unverifiedPresent = true;
+      for (const build of builds) {
+        if (build.verified) instanceBuildReasons.set(build.name, 'runtime_instance_unverified');
+      }
+    } else {
+      for (const name of instanceProtection.buildNames) instanceBuildReasons.set(name, 'runtime_instance_running');
+    }
+
     // ---- Build decisions ----
     const buildEntries = new Map<string, RuntimeGcEntry>();
     const buildCandidates: BuildCandidate[] = [];
@@ -1191,6 +1330,8 @@ export async function runRuntimeGc(options: RuntimeGcOptions): Promise<RuntimeGc
       }
       if (liveLockKeys.has(`build-${build.name}`)) reasons.push('copy_in_progress');
       if (commandReferences(`${build.name}/server/src/index.ts`, commands)) reasons.push('process_reference');
+      const instanceReason = instanceBuildReasons.get(build.name);
+      if (instanceReason) reasons.push(instanceReason);
       if (reasons.length > 0) {
         entry.action = 'protected';
         entry.reasons = reasons;
@@ -1334,6 +1475,26 @@ export async function runRuntimeGc(options: RuntimeGcOptions): Promise<RuntimeGc
           }
         } catch {
           /* no build lock */
+        }
+        const freshInstanceScan = await readRuntimeInstance(options.paths, host);
+        const freshInstanceProtection = computeRuntimeInstanceProtection(
+          freshInstanceScan,
+          freshSnapshot,
+          builds,
+          rootVariants,
+          caseFold,
+        );
+        if (freshInstanceProtection.unverified) {
+          freshReasons.push('runtime_instance_unverified');
+          if (!unverifiedPresent) {
+            unverifiedPresent = true;
+            if (!summary.skippedReasons.includes('unverified_present')) {
+              summary.skippedReasons.push('unverified_present');
+            }
+            log('runtime_gc_skipped', { reason: 'unverified_present' });
+          }
+        } else if (freshInstanceProtection.buildNames.includes(candidate.name)) {
+          freshReasons.push('runtime_instance_running');
         }
         if (freshReasons.length > 0) {
           entry.action = 'protected';

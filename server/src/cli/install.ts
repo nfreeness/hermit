@@ -43,18 +43,35 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
   }
   const candidate = source.descriptor;
   const probe = ctx.args.dryRun ? { state: 'down' as const, reachable: false } : await probeHealth(ctx.paths);
-  if (
-    probe.state === 'running' &&
-    probe.health?.runtimeBuildKey &&
-    probe.health.runtimeBuildKey !== candidate.buildKey
-  ) {
-    ctx.log('cli_install', { ok: false, reason: 'server_running', buildKey: candidate.buildKey });
+  if (probe.state === 'unauthorized') {
+    ctx.log('cli_install', { ok: false, reason: 'identity_unverified', buildKey: candidate.buildKey });
     throw new CliError(
       'server_running',
-      '本地服务正在运行且使用的是另一个构建；请先 hermit stop，或使用 hermit upgrade 切换',
+      '本地服务正在运行但鉴权失败（Unauthorized），无法确认其运行时构建；请先 hermit stop 后再安装',
       CLI_EXIT.FAILED,
-      { reason: 'server_running' },
+      { reason: 'identity_unverified' },
     );
+  }
+  if (probe.state === 'running') {
+    const runningKey = probe.health?.runtimeBuildKey;
+    if (!runningKey) {
+      ctx.log('cli_install', { ok: false, reason: 'runtime_build_unknown', buildKey: candidate.buildKey });
+      throw new CliError(
+        'server_running',
+        '本地服务正在运行但未报告 runtimeBuildKey，无法确认其运行时构建；请先 hermit stop 后再安装',
+        CLI_EXIT.FAILED,
+        { reason: 'runtime_build_unknown' },
+      );
+    }
+    if (runningKey !== candidate.buildKey) {
+      ctx.log('cli_install', { ok: false, reason: 'server_running', buildKey: candidate.buildKey });
+      throw new CliError(
+        'server_running',
+        '本地服务正在运行且使用的是另一个构建；请先 hermit stop，或使用 hermit upgrade 切换',
+        CLI_EXIT.FAILED,
+        { reason: 'server_running' },
+      );
+    }
   }
   const existingState = readUpgradeState(ctx.paths.home).state;
   const active = existingState?.active ?? null;

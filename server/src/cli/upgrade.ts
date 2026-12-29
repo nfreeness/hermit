@@ -643,6 +643,34 @@ export async function runUpgrade(ctx: CliContext): Promise<CliOutcome> {
   const target = source.descriptor;
   const targetBuildKey = target.buildKey as string;
   const probe = await probeHealth(ctx.paths);
+  if (probe.state === 'unauthorized') {
+    ctx.log('cli_upgrade', {
+      ok: false,
+      outcome: 'failed',
+      reason: 'identity_unverified',
+      buildKey: targetBuildKey,
+    });
+    throw new CliError(
+      'server_running',
+      '本地服务正在运行但鉴权失败（Unauthorized），无法确认其运行时构建；请先 hermit stop 后再升级',
+      CLI_EXIT.FAILED,
+      { reason: 'identity_unverified' },
+    );
+  }
+  if (probe.state === 'running' && !probe.health?.runtimeBuildKey) {
+    ctx.log('cli_upgrade', {
+      ok: false,
+      outcome: 'failed',
+      reason: 'runtime_build_unknown',
+      buildKey: targetBuildKey,
+    });
+    throw new CliError(
+      'server_running',
+      '本地服务正在运行但未报告 runtimeBuildKey，无法确认其运行时构建；请先 hermit stop 后再升级',
+      CLI_EXIT.FAILED,
+      { reason: 'runtime_build_unknown' },
+    );
+  }
   const running = probe.state === 'running';
   const health = probe.health ?? null;
   const state = readUpgradeState(ctx.paths.home).state;
