@@ -8,7 +8,9 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
@@ -809,6 +811,7 @@ test('service-managed upgrade switches through ensureStarted and rolls back to t
     fake.autoRestart = false;
     const rig = makeServer({ home, port, layout: layoutA, fake, allowElectron: false });
     const coordinatorEvents: LogEvent[] = [];
+    const settled: Array<{ outcome: string; manual: boolean; targetBuildKey: string; lockPresent: boolean }> = [];
     const coordinator = new ServerUpgradeCoordinator({
       home,
       localServer: rig.server,
@@ -823,9 +826,18 @@ test('service-managed upgrade switches through ensureStarted and rolls back to t
       healthRetryMaxMs: 320,
       stopWaitMs: 5_000,
       log: (msg, data) => coordinatorEvents.push({ msg, data }),
+      onSwitchSettled: (info) =>
+        settled.push({ ...info, lockPresent: existsSync(path.join(home, 'runtime', 'upgrade.lock')) }),
     });
     try {
+      const markerA = path.join(layoutA.buildDir, '.hermit-runtime.json');
+      const oldMarkerTime = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      utimesSync(markerA, oldMarkerTime, oldMarkerTime);
       assert.equal(await rig.server.start(), 'spawned');
+      assert.ok(
+        statSync(markerA).mtimeMs > oldMarkerTime.getTime() + 60 * 60 * 1000,
+        'service start refreshes the runtime marker mtime',
+      );
       assert.equal(rig.server.managedBy, 'service');
       const pidA = rig.server.identitySnapshot().pid;
       assert.ok(pidA);
@@ -859,6 +871,9 @@ test('service-managed upgrade switches through ensureStarted and rolls back to t
       );
       const serverCallsBefore = fake.startServiceCalls + fake.stopServiceCalls;
       assert.equal(serverCallsBefore, 0);
+      assert.deepEqual(settled, [
+        { outcome: 'upgraded', manual: true, targetBuildKey: layoutB.buildKey, lockPresent: false },
+      ]);
     } finally {
       coordinator.dispose();
       await stopRig(rig);
@@ -876,6 +891,7 @@ test('service-managed upgrade switches through ensureStarted and rolls back to t
     fake.autoRestart = false;
     const rig = makeServer({ home, port, layout: layoutA, fake, allowElectron: false });
     const coordinatorEvents: LogEvent[] = [];
+    const settled: Array<{ outcome: string; manual: boolean; targetBuildKey: string; lockPresent: boolean }> = [];
     const coordinator = new ServerUpgradeCoordinator({
       home,
       localServer: rig.server,
@@ -890,6 +906,8 @@ test('service-managed upgrade switches through ensureStarted and rolls back to t
       healthRetryMaxMs: 320,
       stopWaitMs: 5_000,
       log: (msg, data) => coordinatorEvents.push({ msg, data }),
+      onSwitchSettled: (info) =>
+        settled.push({ ...info, lockPresent: existsSync(path.join(home, 'runtime', 'upgrade.lock')) }),
     });
     try {
       assert.equal(await rig.server.start(), 'spawned');
@@ -924,9 +942,76 @@ test('service-managed upgrade switches through ensureStarted and rolls back to t
         coordinatorEvents.some((event) => event.msg === 'server_upgrade_failed' && event.data?.phase === 'start'),
       );
       assert.ok(coordinatorEvents.some((event) => event.msg === 'server_upgrade_rolled_back'));
+      assert.deepEqual(settled, [
+        { outcome: 'rolled_back', manual: true, targetBuildKey: layoutB.buildKey, lockPresent: false },
+      ]);
     } finally {
       coordinator.dispose();
       await stopRig(rig);
     }
+  }
+});
+
+test('auto switch resolves the old layout when runtime/current already points at the prepared target', {
+  timeout: 120_000,
+}, async () => {
+  const { stageA, stageB } = await fixtureStages();
+  const { home, port } = await makeHome('service-upgrade-current-moved');
+  const layoutA = await layoutFromStage(home, stageA.root, 'desktop@0.2.2');
+  const layoutB = await layoutFromStage(home, stageB.root, 'desktop@0.2.3');
+  const fake = new FakeService().configure(home, port);
+  fake.installed = true;
+  fake.enabled = true;
+  fake.autoRestart = false;
+  const rig = makeServer({ home, port, layout: layoutA, fake, allowElectron: false });
+  const coordinatorEvents: LogEvent[] = [];
+  const settled: Array<{ outcome: string; manual: boolean; targetBuildKey: string }> = [];
+  const coordinator = new ServerUpgradeCoordinator({
+    home,
+    localServer: rig.server,
+    getOwnRuntime: async () => layoutB,
+    buildId: 'desktop@0.2.3',
+    appVersion: '0.2.3',
+    enabled: true,
+    pollIntervalMs: 60,
+    pollJitterMs: 0,
+    random: () => 0,
+    healthRetryBaseMs: 80,
+    healthRetryMaxMs: 320,
+    stopWaitMs: 5_000,
+    log: (msg, data) => coordinatorEvents.push({ msg, data }),
+    onSwitchSettled: (info) =>
+      settled.push({ outcome: info.outcome, manual: info.manual, targetBuildKey: info.targetBuildKey }),
+  });
+  try {
+    assert.equal(await rig.server.start(), 'spawned');
+    const pidA = rig.server.identitySnapshot().pid;
+    assert.ok(pidA);
+    // The newer shell prepares its own runtime before the idle coordinator
+    // observes the running server: `runtime/current` now points at B while the
+    // old service-managed process was launched through that symlink.
+    const aligned = alignRuntimeLinks(layoutB);
+    assert.equal(aligned.failed.length, 0);
+    assert.equal(realpathSync(path.join(home, 'runtime', 'current')), realpathSync(layoutB.buildDir));
+
+    await coordinator.observeAttached();
+    coordinator.start();
+    await waitFor(() => settled.length >= 1, 30_000, 'auto switch settled');
+    assert.equal(settled[0]?.outcome, 'upgraded', JSON.stringify({ settled, coordinatorEvents, events: rig.events }));
+    assert.equal(settled[0]?.manual, false);
+    assert.equal(settled[0]?.targetBuildKey, layoutB.buildKey);
+    assert.equal(
+      coordinatorEvents.some((event) => event.msg === 'server_upgrade_skipped'),
+      false,
+      JSON.stringify(coordinatorEvents),
+    );
+    const health = await rig.server.health();
+    assert.equal(health?.runtimeBuildKey, layoutB.buildKey);
+    assert.equal(health?.buildId, 'desktop@0.2.3');
+    assert.equal(isAlive(pidA), false);
+    assert.equal(realpathSync(path.join(home, 'runtime', 'current')), realpathSync(layoutB.buildDir));
+  } finally {
+    coordinator.dispose();
+    await stopRig(rig);
   }
 });

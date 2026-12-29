@@ -110,6 +110,8 @@ export interface ServerUpgradeCoordinatorOptions {
     newPid: number | null;
   }) => void;
   onRollbackFailed?: (info: { manual: boolean; reason: string; startReason?: string }) => void;
+  /** Called after a successful switch or rollback recovery once the upgrade lock is released. */
+  onSwitchSettled?: (info: { outcome: 'upgraded' | 'rolled_back'; manual: boolean; targetBuildKey: string }) => void;
 }
 
 export interface ServerUpgradeStatus {
@@ -516,20 +518,25 @@ export class ServerUpgradeCoordinator {
       healthNow?.runtimeBuildKey ?? (instance?.pid === pid ? instance.runtimeBuildKey : undefined) ?? base?.buildKey;
     const runtimeBuiltAt = healthNow?.runtimeBuiltAt ?? (instance?.pid === pid ? instance.runtimeBuiltAt : undefined);
     const buildId = healthNow?.buildId ?? (instance?.pid === pid ? instance.buildId : undefined) ?? base?.buildId;
+    // A server launched through `runtime/current` keeps that symlink in its
+    // command line; once another shell prepares a new runtime the link points
+    // at the new build, so process-derived layout fields are only trusted when
+    // they still match the build key reported by health/instance state.
+    const baseUsable = base && (!base.buildKey || !runtimeBuildKey || base.buildKey === runtimeBuildKey) ? base : null;
     const platform =
-      base?.platform ??
+      baseUsable?.platform ??
       healthNow?.runtimePlatform ??
       (instance?.pid === pid ? instance.runtimePlatform : undefined) ??
       process.platform;
     const arch =
-      base?.arch ??
+      baseUsable?.arch ??
       healthNow?.runtimeArch ??
       (instance?.pid === pid ? instance.runtimeArch : undefined) ??
       process.arch;
     // `serverDescriptorFromProcess` depends on the OS command line, which may be
     // escaped/truncated for non-ASCII home paths. Fall back to the persisted
     // active record or the deterministic runtime directory name.
-    let runtimeDir = base?.runtimeDir;
+    let runtimeDir = baseUsable?.runtimeDir;
     if (!runtimeDir && runtimeBuildKey) {
       const persisted = readUpgradeState(this.options.home).state?.active;
       if (persisted?.runtimeDir && persisted.buildKey === runtimeBuildKey) {
@@ -541,17 +548,21 @@ export class ServerUpgradeCoordinator {
       }
     }
     const descriptor: RuntimeDescriptor & { pid?: number; bootId?: string } = {
-      ...(base ?? {}),
+      ...(baseUsable ?? {}),
       ...(runtimeBuildKey ? { buildKey: runtimeBuildKey } : {}),
       ...(runtimeBuiltAt !== undefined
         ? { builtAt: runtimeBuiltAt }
-        : base?.builtAt !== undefined
-          ? { builtAt: base.builtAt }
+        : baseUsable?.builtAt !== undefined
+          ? { builtAt: baseUsable.builtAt }
           : {}),
       ...(buildId ? { buildId } : {}),
-      ...(base?.appVersion ? {} : appVersionOfBuildId(buildId) ? { appVersion: appVersionOfBuildId(buildId) } : {}),
-      ...(base?.platform ? {} : { platform }),
-      ...(base?.arch ? {} : { arch }),
+      ...(baseUsable?.appVersion
+        ? {}
+        : appVersionOfBuildId(buildId)
+          ? { appVersion: appVersionOfBuildId(buildId) }
+          : {}),
+      ...(baseUsable?.platform ? {} : { platform }),
+      ...(baseUsable?.arch ? {} : { arch }),
       ...(runtimeDir ? { runtimeDir } : {}),
       pid,
       ...(bootId ? { bootId } : {}),
@@ -842,6 +853,7 @@ export class ServerUpgradeCoordinator {
     const targetBuildKey = target.buildKey ?? '';
     let lock: UpgradeLockV1 | null = null;
     let lockOwner: UpgradeLockV1['owner'] | null = null;
+    let settledOutcome: 'upgraded' | 'rolled_back' | null = null;
     const releaseLock = (): void => {
       if (!lock || !lockOwner) return;
       releaseUpgradeLock(upgradeLockPath(this.options.home), lockOwner);
@@ -1218,6 +1230,7 @@ export class ServerUpgradeCoordinator {
           /* hook must not break switch */
         }
         this.pendingTargetKey = target.buildKey ?? null;
+        settledOutcome = 'upgraded';
         return {
           outcome: 'upgraded',
           targetBuildKey,
@@ -1350,6 +1363,7 @@ export class ServerUpgradeCoordinator {
           } catch {
             /* ignore */
           }
+          settledOutcome = 'rolled_back';
           return {
             outcome: 'rolled_back',
             reason: startReason,
@@ -1401,6 +1415,13 @@ export class ServerUpgradeCoordinator {
       releaseLock();
       this.switching = false;
       this.emitStateChanged();
+      if (settledOutcome) {
+        try {
+          this.options.onSwitchSettled?.({ outcome: settledOutcome, manual, targetBuildKey });
+        } catch {
+          /* hook must not break switch */
+        }
+      }
     }
     return { outcome: 'failed', reason: 'unknown', targetBuildKey };
   }
