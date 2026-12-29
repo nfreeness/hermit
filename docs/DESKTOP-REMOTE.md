@@ -56,7 +56,7 @@ macOS 桌面壳、远程入口、手机 Web 适配和后台任务面板的实现
 - **本地 UI 来源**：打包版窗口加载 App 自带的 `Resources/ui`（打包时由 `web/dist` 复制而来），由主进程用 `session.defaultSession.protocol.handle('http')` 在 `APP_ORIGIN` 同源托管：本地 GET/HEAD 走 UI 目录，`/api`、`/ws`、`/ws/term` 与非 GET/HEAD 经 `net.fetch(..., { bypassCustomProtocolHandlers: true })` 透传给本地 server；WebSocket 升级不经过该 handler。窗口始终打开 `APP_ORIGIN`，页面与 API 同源；server 自带的 `web/dist`（位于 `Resources/stage/web` 与状态目录 runtime 副本）只服务浏览器（托盘「在浏览器打开」）和手机。打包版始终使用 `Resources/ui`，忽略 `HERMIT_DESKTOP_URL` 与 `HERMIT_DESKTOP_UI_DIR`；启动前检查 UI 目录、`index.html` 与 `assets/`，缺失或损坏时写 `ui_bundle_missing`/`ui_bundle_invalid`（error）并弹三语原生错误提示后退出 1，不创建窗口。
 - **Vite dev 与本地 UI 模式**：只有未打包且设置了 `HERMIT_DESKTOP_URL` 时才走 Vite dev（`pnpm dev` / `pnpm desktop:dev`），此时不注册 `http` handler，窗口加载 Vite 地址；未打包且未设 `HERMIT_DESKTOP_URL` 时走本地 UI 模式，目录取 `HERMIT_DESKTOP_UI_DIR`（验收用），否则为仓库 `web/dist`，不注入 dev 标记与 dev CSP。两种模式的骨架页、隐藏加载、启动门禁与 preload 接口一致。preload 仅在本地 UI 模式（`servingMode === 'local'`）收到规范化后的 `--hermit-server-origin=<APP_ORIGIN>` 并暴露可选 `window.hermitDesktop.serverOrigin`；Vite dev 不传该参数，Web 回退 `location.origin` 继续走 Vite proxy，旧壳没有该字段同样回退。
 - **与旧版本互通**：桌面窗口始终用 App 自带 UI，`/api/meta.capabilities` 缺失（旧 server）按基线 `[]` 处理，基线流程不依赖新能力；旧 App（无本地 UI）连新 server 时窗口由新 server 自带的 `web/dist` 提供（新界面），旧 preload 无 `serverOrigin` 走 `location.origin` 回退，旧请求/WS 字段仍被新 server 接受。完整组合矩阵见 [ARCHITECTURE.md §8](ARCHITECTURE.md#8-客户端)。
-- **隔离验收启动**（不碰正式 `~/.hermit-ai`）：用独立 `HERMIT_DESKTOP_HOME`、`HERMIT_DESKTOP_PORT`、`HERMIT_DESKTOP_USER_DATA`，并在 `userData/login-item-setup` 写 `1` 跳过登录项；`HERMIT_DESKTOP_STAGE_DIR` 指向 stage 的 `server/` 目录（可指向一份不含 `web/` 的 stage 副本，验证窗口仍从 `Resources/ui` 加载）。`HERMIT_DESKTOP_HOME` 下的壳使用内存 keychain（`use-mock-keychain`），不读写登录钥匙串。开发壳可运行 `pnpm perf:desktop-run --mode nightly --duration-ms 6000 --home <临时状态目录> --out <报告路径>`，它会自动隔离 home、端口与 userData；打包版可直接以同样环境变量启动 `desktop/dist/mac-arm64/Hermit.app/Contents/MacOS/Hermit`；整套分离生命周期用 `pnpm desktop:verify-lifecycle` 自动验收（步骤见 [VERIFY.md](VERIFY.md)）。
+- **隔离验收启动**（不碰正式 `~/.hermit-ai`）：用独立 `HERMIT_DESKTOP_HOME`、`HERMIT_DESKTOP_PORT`、`HERMIT_DESKTOP_USER_DATA`，并在 `userData/login-item-setup` 写 `1` 跳过登录项；`HERMIT_DESKTOP_STAGE_DIR` 指向 stage 的 `server/` 目录（可指向一份不含 `web/` 的 stage 副本，验证窗口仍从 `Resources/ui` 加载），stage 根为 `dirname(stageServerDir)`，便携布局的 Node 运行时约定路径为 `stage/node`（`dirname(stageServerDir)/node`；当前打包尚不包含 `node`）。`HERMIT_DESKTOP_HOME` 下的壳使用内存 keychain（`use-mock-keychain`），不读写登录钥匙串。开发壳可运行 `pnpm perf:desktop-run --mode nightly --duration-ms 6000 --home <临时状态目录> --out <报告路径>`，它会自动隔离 home、端口与 userData；打包版可直接以同样环境变量启动 `desktop/dist/mac-arm64/Hermit.app/Contents/MacOS/Hermit`；整套分离生命周期用 `pnpm desktop:verify-lifecycle` 自动验收（步骤见 [VERIFY.md](VERIFY.md)）。
 
 ## 手机壳
 
@@ -159,7 +159,7 @@ Codex 的后台任务是 app-server 的线程级终端，复用同一份「后�
 | `HERMIT_DESKTOP_UI_DIR` | 未打包本地 UI 模式的 UI 目录覆盖（默认仓库 `web/dist`）；打包版忽略，固定读 `Resources/ui` |
 | `HERMIT_NO_DESKTOP` | `pnpm dev` 设为 `1` 时不拉起桌面窗口 |
 | `HERMIT_DESKTOP_APP_PATH` | 仅安装脚本使用的隔离验收目标 App 路径（等价 `--app-path`，须在 `/Applications` 外）；存在 `HERMIT_DESKTOP_*` 隔离变量时必须显式指定目标 |
-| `HERMIT_DESKTOP_STAGE_DIR` | 隔离验收时指向 stage 的 `server/` 目录（验收旧 server 或本地 UI 组合）；安装隔离模式会原样传给新壳 |
+| `HERMIT_DESKTOP_STAGE_DIR` | 隔离验收时指向 stage 的 `server/` 目录（验收旧 server 或本地 UI 组合），stage 根为 `dirname(stageServerDir)`；便携布局的 Node 运行时路径约定为 `stage/node`（即 `dirname(stageServerDir)/node`，当前 stage 尚未打包 `node`）；安装隔离模式会原样传给新壳 |
 | `HERMIT_DESKTOP_APP_NAME` | 覆盖应用名（进而决定默认 userData 目录）；隔离验收用于分开单实例锁 |
 
 其余变量见 [OPERATIONS.md](OPERATIONS.md#1-环境变量)。

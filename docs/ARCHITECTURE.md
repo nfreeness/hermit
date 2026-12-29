@@ -27,7 +27,8 @@ server (Node)
   └─ 进程登记、清扫、排空
 ```
 
-- 一个 `STATE_DIR` 只允许一个 server：启动时核对 `instance.lock` 与 `server.json` 里已有实例的进程身份（启动标识与 Hermit 命令行），确认存活的 Hermit 就拒绝启动，陈旧所有权文件按陈旧回收，清扫上次遗留的子进程，再 `listen`。
+- 一个 `STATE_DIR` 只允许一个 server：启动时核对 `instance.lock` 与 `server.json` 里已有实例的进程身份（平台启动身份 token 与 Hermit 命令行），确认存活的 Hermit 就拒绝启动，陈旧所有权文件按陈旧回收，清扫上次遗留的子进程，再 `listen`。
+- **平台适配层**：`packages/platform`（`@hermit/platform`，无第三方依赖）提供 host adapter、进程身份、进程树回收/信号、文件系统（原子写/独占创建/长路径/删除重试）与系统服务定义/控制器；server 的进程、文件与实例身份能力都经它，desktop 薄重导出同一份身份实现。退出码契约：正常停止 0、非托管忙 75、`HERMIT_SERVICE_MANAGED=1` 托管忙 0（零所有权文件副作用，只向 stderr 留一行 `server_service_skipped_busy` JSON 并追加 `logs/service.log`）。Windows 无 POSIX 信号/进程组：终止逐 pid 先做新鲜身份核验再发终止，核验失败/超时/token 变化即停止剩余终止（不调用 kill、不用 `taskkill /T`），树成员从核验根逐跳核对祖先链。
 - 桌面壳关闭窗口只是隐藏到托盘；打包版退出、应用内更新、安装替换和 SIGTERM 只解除壳侧附着，server 与运行中的会话/任务继续（`detach()` 不杀 server、不写停止标记）。只有显式停止（托盘「停止本地服务…」或 `POST /api/server/stop`）、系统/旧版停止信号与 dev supervisor 排空才停止 server；停止后壳展示停止态，需用户点「启动服务」或重新打开 App 才再次拉起。开发壳的 server 归 `pnpm dev`，退出开发壳由 supervisor 停掉 server 与 web。
 - **显式停止**：`POST /api/server/stop` 仅接受本机 header `Authorization: Bearer <owner token>`（不接受 query token 或设备令牌）；有活跃 run / task / 终端时需要 `confirm:true`，否则返回 409 `server_busy` 与活跃计数；请求体可带 `intent:'switch'`（仅用于延迟升级切换，记录到 marker/日志/审计，不新增能力或权限面，其他值忽略）；排空中经 `/api` 门返回 503 `server_draining`，调用方等待进程退出。成功响应 `{ ok:true, stopping:true, pid, bootId }` 后服务端优雅排空。API 或 SIGTERM/SIGINT 触发停止时先原子写状态目录 `server.stop.json`（0600，`{ version:1, pid, bootId?, processStart?, startedAt?, requestedAt, reason }`，`reason` 为 `api`/`switch`/`SIGTERM`/`SIGINT`）；server 下次成功启动提交 boot 后删除旧标记，桌面壳启动前只清理身份已陈旧/不匹配的标记；旧 server 的信号回退由发起的桌面壳写同一 schema（`reason:'switch'` 或 `'SIGTERM'`），未能停止时清理。
 - **延迟运行时升级**：打包壳把自身 stage 准备为内容寻址的 `<STATE_DIR>/runtime/<name>-<platform>-<arch>-<buildKey>`，与正在运行的 server 隔离；启动时若附着的是旧 runtime 且自身 buildKey 更新，只登记 `<STATE_DIR>/runtime/upgrade.json` 的 `pending` 目标（不立即切），空闲（`/api/health` 的 runs/tasks/terminals 全为 0 且具备 `server_stop`）时由壳主进程协调器经 `runtime/upgrade.lock` 串行切到新布局，仍忙碌或存在风险时手动切换先确认且默认取消；失败只回收本次新进程并回滚旧布局、按次数退避/暂停，回滚失败保留旧 runtime/数据与 `fallback` 并弹不阻塞主进程的错误框，待切换时显式停止优先且重开按 preferred 布局拉起。`upgrade.json`（0600 原子写）与 `upgrade.lock`（0600 `wx`，带 owner 身份可回收）仅含 buildKey/buildId/相对 runtimeDir/pid/bootId 与时间，不含 token 或绝对路径。`/api/health` 与 `server.json` 在可用时附可选 `runtimeBuildKey`/`runtimeBuiltAt`（旧 server 缺失表示运行时身份未知）。开发壳与 `HERMIT_DESKTOP_STAGE_DIR` 直跑模式不启用延迟升级。
@@ -42,6 +43,7 @@ server (Node)
 packages/protocol   前后端共享的消息类型与协议
 packages/export     纯导出渲染（Markdown / HTML、三语编译 catalog、构建期 token/组件 CSS 模块），server 与 web 共用
 packages/web-shell  UI 静态壳规则（CSP 哈希与策略、dev 注入、路径分类、MIME/缓存/安全头），server 与 desktop 共用
+packages/platform   平台适配层（无第三方依赖）：宿主适配器、进程身份核验、进程树回收与信号、文件系统原子写/长路径、服务定义与控制，server 与 desktop 共用
 server
   agent/     RunManager、Claude runner、事件映射、上下文、后台任务
   claude/    jsonl 解析与缓存、会话操作、能力、扩展、Claude 设置、计划文件

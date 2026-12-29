@@ -12,7 +12,7 @@
 ```bash
 pnpm install
 pnpm verify             # 提交前全量检查（CI 跑同一组命令）
-pnpm typecheck          # 全仓类型检查（server / web / desktop / tests）
+pnpm typecheck          # 全仓类型检查（packages/platform / server / web / desktop / tests）
 pnpm build              # web 生产构建
 pnpm test:unit          # tests/unit 单测
 pnpm test:server        # server 单测
