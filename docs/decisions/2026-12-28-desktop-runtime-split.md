@@ -29,8 +29,8 @@ Status: accepted (2026-12-28)
 
 - 首次安装或依赖变化后需要在状态目录复制一份依赖（APFS 克隆，一次数秒）；之后按内容键复用。
 - 客户端与 server 可以版本不一致，必须维护 API 兼容与能力协商；新界面要能降级连接旧 server。
-- 旧 runtime 版本目录需要等没有进程引用后再回收，回收策略后补。
-- server 仍借当前 App 的 Electron 二进制作为 Node 启动；独立 Node/打包入口留给三平台与单独发布阶段。
+- 旧 runtime 版本目录需要等没有进程引用后再回收；已由 `@hermit/runtime/gc` 与 CLI `cleanup` 落地（见 [ARCHITECTURE.md](../ARCHITECTURE.md) 旧运行时回收、[OPERATIONS.md](../OPERATIONS.md) GC 一节），不提供自动即时回收，依赖保留宽限期与引用保护。
+- server 启动已改用随包分发的便携 Node 运行时（`runtime/node/<nodeKey>`），不再借当前 App 的 Electron 二进制；旧 Electron-only runtime 仍可附着与跨类型回滚。
 
 ## 验证
 

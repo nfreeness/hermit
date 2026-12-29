@@ -47,7 +47,7 @@
 安装由主进程负责，renderer 只能请求，不能指定 URL 或版本：
 
 1. 置 `quitting` / `updateQuitting` 守卫，不调用 `server.stop()`；退出交接在 `before-quit` 中只 `server.detach('update')` 并写 `desktop_stopped(reason:'update')`，server 与运行中的会话/任务保持运行。
-2. `autoUpdater.quitAndInstall(true, true)` 交给 Squirrel.Mac；成功后新 App 启动并附着到同一 server。新 App 并行准备自身 runtime，不立即重启；若自身 runtime 比运行中的 server 新则登记待切换（`runtime/upgrade.json` 的 `pending`），主窗口加载后发一次待切换通知，托盘提供「立即切换到新版本…」/重试。空闲时协调器自动切换，用户显式停止优先（保留 pending、不起新服务）；切换失败回滚旧服务，回滚失败保留旧 runtime 与数据并弹不阻塞主进程的错误框（「启动服务」/「退出」）并保留重试/降级路径。新旧 server 共享同一状态目录，任务数据不丢。
+2. `autoUpdater.quitAndInstall(true, true)` 交给 Squirrel.Mac；成功后新 App 启动并附着到同一 server。新 App 并行准备自身 runtime（含便携 Node 运行时与构建目录；旧 Electron-only runtime 兼容读取），不立即重启；若自身 runtime 比运行中的 server 新则登记待切换（`runtime/upgrade.json` 的 `pending`），主窗口加载后发一次待切换通知，托盘提供「立即切换到新版本…」/重试。空闲时协调器自动切换，用户显式停止优先（保留 pending、不起新服务）；切换失败回滚旧服务（跨类型时可按旧布局 `launcher` 用 Electron 回退启动），回滚失败保留旧 runtime 与数据并弹不阻塞主进程的错误框（「启动服务」/「退出」）并保留重试/降级路径。旧 Electron runtime 与当前 portable node runtime 并存时，安装脚本只在运行中 server 的 `runtimeLauncher` 为 `electron` 或缺失时保留旧 App 备份；成功后旧 build 在保护外按宽限由 GC 回收。新旧 server 共享同一状态目录，任务数据不丢。
 3. 安装同步抛错时恢复守卫并返回 `error`，server 未被触碰；Squirrel 在 `quitAndInstall()` 返回后才报告的异步失败经 `updater.reportError()` 落到 `installing → error`，同时释放守卫，用户可直接重试安装。取消/稍后不改 server 状态。回滚安装到较旧 App 时不会自动降级正在运行的较新 server；只有用户显式点托盘「降级到此版本…」且无待切换时才切回本 App 版本。
 
 打包版要求应用位于 `/Applications`；从其他位置启动时先提示移动，不尝试原地替换。旧版本首次自动更新时仍可能走旧逻辑先停 server；升级到带 detach 的版本后，后续自动更新才只重启应用。
@@ -197,6 +197,7 @@ Developer ID 证书签名；没有证书时只能验证到下载与校验完成�
 
 - 目前只有 macOS 桌面壳有更新；Windows / Linux 未验证。
 - 应用必须位于 `/Applications` 才能安装。
+- 旧无 `node/` 的 Electron runtime 兼容运行与回滚，但系统服务托管只用于 portable node runtime；回滚/降级到 Electron-only layout 由桌面壳直接启动（服务托管需等下次升级回 node runtime），CLI 显式切换返回 `service_target_incompatible`。旧 App 回滚安装后旧壳按原有方式忽略新字段并使用 Electron 启动。
 - 首个版本之后的第一次更新是全量下载；差分下载从第二次更新开始生效。
 - ad-hoc 签名的本地构建仍会显示更新入口；安装会在 Squirrel 校验签名时失败。公开版本必须用
   同一个 Developer ID 证书签名。
