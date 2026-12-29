@@ -319,6 +319,12 @@ export interface LocalServerOptions {
    * ensureStarted + health verification) instead of a detached child spawn.
    */
   service?: ServiceController;
+  /**
+   * Desktop shell: keep supervision timers and the spawned child referenced
+   * so the Electron main loop wakes for them while the UI is idle. CLI leaves
+   * this false so short-lived commands exit without clearing timers first.
+   */
+  holdEventLoop?: boolean;
 }
 
 export class LocalServer {
@@ -1537,7 +1543,7 @@ export class LocalServer {
     } finally {
       closeSync(fd);
     }
-    child.unref();
+    if (!this.options.holdEventLoop) child.unref();
     if (!child.pid) throw errorWithCode(new Error(tr('start.spawnFailed')), 'spawn_failed');
     this.managedBy = 'shell';
     this.child = child;
@@ -1548,7 +1554,9 @@ export class LocalServer {
     this.adoptedNodeVersion = layout.nodeVersion ?? null;
     this.spawnedStart = this.host.identityOf(child.pid)?.startToken ?? null;
     // `unref()` only detaches the handle from the event loop; the exit event
-    // still fires, and it is the whole basis of supervision.
+    // still fires, and it is the whole basis of supervision. The desktop
+    // shell keeps the child referenced (see holdEventLoop) so an idle main
+    // loop still delivers it.
     this.exitListener = (code, signal) => this.handleExit(child, code, signal);
     child.once('exit', this.exitListener);
     touchRuntimeMarker(layout);
@@ -1607,6 +1615,7 @@ export class LocalServer {
     this.supervised = false;
     this.pid = null;
     this.adoptedRecord = null;
+    this.child?.unref?.();
     this.child = null;
     this.mode = 'stopped';
     this.managedBy = 'shell';
@@ -1667,7 +1676,12 @@ export class LocalServer {
       this.restartTimer = null;
       void this.recover();
     }, delay);
-    this.restartTimer.unref?.();
+    this.maybeUnref(this.restartTimer);
+  }
+
+  /** Unref a supervision timer unless the shell must keep the main loop waking. */
+  private maybeUnref(timer: NodeJS.Timeout): void {
+    if (!this.options.holdEventLoop) timer.unref?.();
   }
 
   private async recover(): Promise<void> {
@@ -1730,7 +1744,7 @@ export class LocalServer {
   private startAdoptedWatch(intervalMs = ADOPTED_WATCH_INTERVAL_MS): void {
     this.stopAdoptedWatch();
     this.adoptedWatch = setInterval(() => this.checkAdopted(), intervalMs);
-    this.adoptedWatch.unref?.();
+    this.maybeUnref(this.adoptedWatch);
   }
 
   private checkAdopted(): void {
@@ -1826,7 +1840,7 @@ export class LocalServer {
       this.switchTimer = null;
       void this.pollSwitching();
     }, WAIT_POLL_MS);
-    this.switchTimer.unref?.();
+    this.maybeUnref(this.switchTimer);
   }
 
   private async pollSwitching(): Promise<void> {
@@ -1925,7 +1939,7 @@ export class LocalServer {
       this.stableTimer = null;
       this.attempts = 0;
     }, STABLE_AFTER_MS);
-    this.stableTimer.unref?.();
+    this.maybeUnref(this.stableTimer);
   }
 
   private clearStableTimer(): void {
@@ -2123,6 +2137,7 @@ export class LocalServer {
     this.pendingRestart = false;
     this.supervised = false;
     this.stopping = false;
+    this.child?.unref?.();
     this.child = null;
     this.pid = null;
     this.adoptedRecord = null;
@@ -2546,6 +2561,7 @@ export class LocalServer {
       this.child.removeListener('exit', this.exitListener);
     }
     this.exitListener = null;
+    this.child?.unref?.();
     this.child = null;
     this.pid = null;
     this.adoptedRecord = null;

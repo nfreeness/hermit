@@ -350,6 +350,7 @@ function ensureOwnRuntimeForShell(): Promise<RuntimeLayout> {
 
 const server = new LocalServer({
   dev: isDev,
+  holdEventLoop: true,
   envPath: loginShellPath(),
   buildId: `desktop@${app.getVersion()}`,
   appVersion: app.getVersion(),
