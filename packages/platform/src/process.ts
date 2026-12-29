@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   IDENTITY_START_SLACK_MS,
   createIdentityOps,
+  hostPlatform,
   isHermitServerCommand,
   isProcessAlive,
   parseLstart,
@@ -137,10 +138,6 @@ export interface ProcessOperations {
   describePort(port: number): string | null;
   keepAwake(pid: number, options?: KeepAwakeOptions): KeepAwakeHandle | null;
   defaultShell(): { file: string; args: string[] };
-}
-
-function hostPlatform(): HostPlatform {
-  return process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
 }
 
 function throwCode(error: unknown): string | number | undefined {

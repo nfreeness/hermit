@@ -8,7 +8,7 @@ import {
   writeSync as nodeWriteSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-import type { HostPlatform } from './identity.js';
+import { hostPlatform, type HostPlatform } from './identity.js';
 
 /**
  * Filesystem primitives shared by the server, desktop main and (later) the
@@ -23,10 +23,6 @@ export const REMOVE_TREE_DEFAULT_RETRIES = 5;
 export const REMOVE_TREE_DEFAULT_RETRY_DELAY_MS = 200;
 const BUSY_CODES = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY', 'EACCES']);
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
-
-function hostPlatform(): HostPlatform {
-  return process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
-}
 
 /** Convert a Windows absolute path to its extended-length form when long. */
 export function toLongWindowsPath(file: string): string {

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHostFs, type HostFs } from './fs.js';
 import {
   createIdentityOps,
+  hostPlatform,
   type AsyncExec,
   type HostPlatform,
   type IdentityOps,
@@ -45,10 +46,6 @@ export interface HostAdapterOptions {
 export interface HostAdapter extends ProcessOperations {
   readonly fs: HostFs;
   readonly service: ServiceController;
-}
-
-function hostPlatform(): HostPlatform {
-  return process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
 }
 
 function runnerFromExec(exec: AsyncExec, env: NodeJS.ProcessEnv): ServiceRunner {

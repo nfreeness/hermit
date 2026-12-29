@@ -19,6 +19,11 @@ import { readFileSync, readdirSync, unlinkSync } from 'node:fs';
 
 export type HostPlatform = 'darwin' | 'linux' | 'win32';
 
+/** Host OS family used by the platform adapters; anything not darwin/win32 is linux. */
+export function hostPlatform(): HostPlatform {
+  return process.platform === 'win32' ? 'win32' : process.platform === 'darwin' ? 'darwin' : 'linux';
+}
+
 export interface ProcessIdentity {
   /** Stable per-platform identity token: normalized lstart, linux:b:s or win32:ms. */
   startToken: string;
