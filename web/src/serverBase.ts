@@ -110,7 +110,12 @@ function classifyCandidate(value: unknown): Candidate {
 
 function documentBase(value: unknown): { base: ServerBase; invalid: boolean } {
   const candidate = classifyCandidate(value);
-  if (candidate.kind === 'valid') return { base: createServerBase(candidate.origin), invalid: false };
+  if (candidate.kind === 'valid') {
+    const base = createServerBase(candidate.origin);
+    // Same-origin browser assets (images, downloads) keep root-relative URLs:
+    // the document already resolves them against the server origin.
+    return { base: { ...base, assetUrl: (url) => url }, invalid: false };
+  }
   return { base: createServerBase(''), invalid: candidate.kind === 'invalid' };
 }
 

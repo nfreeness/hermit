@@ -129,6 +129,12 @@ test('resolveServerBase prefers an explicit valid origin, then desktop, then the
     assert.equal(fallback.base.origin, 'http://localhost:5173', JSON.stringify(absent));
     assert.equal(fallback.source, 'document');
     assert.equal(fallback.invalidSource, null);
+    assert.equal(fallback.base.url('/api/meta'), 'http://localhost:5173/api/meta');
+    assert.equal(
+      fallback.base.assetUrl('/api/files/image?sig=x'),
+      '/api/files/image?sig=x',
+      'document-origin assets stay root-relative',
+    );
   }
 
   const noDocument = resolveServerBase({});
