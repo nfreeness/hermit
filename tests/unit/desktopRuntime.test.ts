@@ -107,12 +107,14 @@ test('reuses a ready runtime without copying again', () => {
 
     const first = ensureRuntime({ stageRoot, home, buildId: 'desktop@1.0.0', platform: 'darwin', arch: 'arm64' });
     const entryInode = fs.statSync(first.entry).ino;
-    const markerMtime = fs.statSync(path.join(first.buildDir, RUNTIME_MARKER_FILE)).mtimeMs;
+    const marker = path.join(first.buildDir, RUNTIME_MARKER_FILE);
+    const oldMarkerTime = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    fs.utimesSync(marker, oldMarkerTime, oldMarkerTime);
     const second = ensureRuntime({ stageRoot, home, buildId: 'desktop@1.0.0', platform: 'darwin', arch: 'arm64' });
 
     assert.equal(second.buildDir, first.buildDir);
     assert.equal(fs.statSync(second.entry).ino, entryInode);
-    assert.equal(fs.statSync(path.join(second.buildDir, RUNTIME_MARKER_FILE)).mtimeMs, markerMtime);
+    assert.ok(fs.statSync(marker).mtimeMs > oldMarkerTime.getTime() + 60 * 60 * 1000);
     assert.equal(
       fs.readFileSync(path.join(second.serverDir, 'node_modules', 'dep', 'index.js'), 'utf8'),
       'export const dep = 1;\n',

@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./runtime": "./src/runtime.ts",
     "./manifest": "./src/manifest.ts",
+    "./gc": "./src/gc.ts",
     "./paths": "./src/paths.ts",
     "./log": "./src/log.ts",
     "./logLevel": "./src/logLevel.ts",

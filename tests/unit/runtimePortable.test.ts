@@ -12,6 +12,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -188,9 +189,12 @@ test('ensureRuntime copies stage/node once, shares it, and writes node markers',
     assert.equal(layoutCompatible(layout, 'darwin', 'x64'), false);
     assert.equal(layoutCompatible(layout, 'linux', 'arm64'), false);
 
-    // Reuse path: node and build are not copied again.
+    // Reuse path: node and build are not copied again, but the marker is
+    // touched so GC grace recognizes the runtime as recently used.
     const nodeMtime = statSync(path.join(nodeDir, 'bin', 'node')).mtimeMs;
-    const buildMtime = statSync(path.join(layout.buildDir, RUNTIME_MARKER_FILE)).mtimeMs;
+    const markerFile = path.join(layout.buildDir, RUNTIME_MARKER_FILE);
+    const oldMarkerTime = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    utimesSync(markerFile, oldMarkerTime, oldMarkerTime);
     const second = await ensureRuntimeAsync({
       stageRoot,
       home,
@@ -201,7 +205,10 @@ test('ensureRuntime copies stage/node once, shares it, and writes node markers',
     assert.equal(second.buildDir, layout.buildDir);
     assert.equal(second.nodeBinary, layout.nodeBinary);
     assert.equal(statSync(path.join(nodeDir, 'bin', 'node')).mtimeMs, nodeMtime);
-    assert.equal(statSync(path.join(layout.buildDir, RUNTIME_MARKER_FILE)).mtimeMs, buildMtime);
+    assert.ok(
+      statSync(markerFile).mtimeMs > oldMarkerTime.getTime() + 60 * 60 * 1000,
+      'reuse refreshes the runtime marker mtime for GC grace',
+    );
     assert.equal(existsSync(path.join(home, 'runtime', 'deps', layout.depsKey, DEPS_MARKER_FILE)), true);
     assert.equal(fsLinkIsSymlink(path.join(home, 'runtime', 'current')), true);
     assert.equal(fsLinkIsSymlink(path.join(home, 'runtime', 'node', 'current')), true);

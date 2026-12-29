@@ -36,10 +36,12 @@ import {
   layoutFromDescriptor,
   layoutIsComplete,
   serverDescriptorFromProcess,
+  touchRuntimeMarker,
   type RuntimeLauncher,
   type RuntimeLayout,
 } from './runtime.js';
 import { readUpgradeLock, readUpgradeState } from './upgradeState.js';
+import { acquireRuntimeOpsLock } from './gc.js';
 import {
   detectSwitchInProgress,
   isFailedPendingTarget,
@@ -703,7 +705,10 @@ export class LocalServer {
     const adoptedLayout = this.layoutForPid(decision.pid);
     this.adoptedLauncher = adoptedLayout?.launcher ?? probe.runtimeLauncher ?? 'electron';
     this.adoptedNodeVersion = adoptedLayout?.nodeVersion ?? null;
-    if (adoptedLayout) this.alignLinksForLayout(adoptedLayout);
+    if (adoptedLayout) {
+      this.alignLinksForLayout(adoptedLayout);
+      touchRuntimeMarker(adoptedLayout);
+    }
     if (decision.owner === 'unverifiable') {
       this.log('server_identity_unverifiable', { serverPid: decision.pid, kept: true });
     }
@@ -1065,50 +1070,64 @@ export class LocalServer {
     if (guard === 'retry') return 'retry';
 
     let layout: RuntimeLayout | null;
-    try {
-      layout = await this.resolveSpawnLayout();
-    } catch (error) {
-      this.log('server_attach_failed', {
-        reason: 'spawn_failed',
-        serverPort: this.paths.port,
-        appVersion: this.appVersion(),
-        ...(this.pid !== null ? { pid: this.pid } : {}),
-      });
-      throw errorWithCode(error instanceof Error ? error : new Error(String(error)), 'spawn_failed');
-    }
-    this.assertCurrent(generation);
-    if (this.options.service && !this.paths.stageDirect) {
-      const serviceStatus = this.lastServiceStatus;
-      if (requireService && serviceStatus?.state !== 'installed_enabled') {
-        const reason = 'not_enabled';
-        this.log('service_start_failed', {
-          kind: serviceStatus?.kind ?? this.options.service.kind ?? 'unknown',
-          targetBuildKey: layout?.buildKey,
-          result: 'failed',
-          reason,
-          durationMs: 0,
-        });
-        throw errorWithCode(new Error(tr('service.startFailed', { reason })), 'service_start_failed');
-      }
-      if (serviceStatus?.state === 'installed_enabled' && layout) {
-        const outcome = await this.startViaService(layout, serviceStatus, generation, startedAt, allowServiceFallback);
-        if (outcome === 'started') return 'spawned';
-      }
-    }
     let spawnedLayout: RuntimeLayout | null = null;
+    // GC must not delete the selected layout between selection and spawn/fork:
+    // hold the short ops lock for this window. Startup waits at most 5s and
+    // then proceeds (startup priority; GC re-verifies before deleting).
+    const opsLock = await acquireRuntimeOpsLock(this.paths, this.host, { waitMs: 5_000 });
     try {
-      spawnedLayout = await this.spawnServer(layout);
-    } catch (error) {
-      const base = error instanceof Error ? error : new Error(String(error));
-      const innerCode = upgradeErrorCodeOf(base);
-      const code = errorWithCode(base, innerCode ?? 'spawn_failed');
-      this.log('server_attach_failed', {
-        reason: upgradeErrorCodeOf(code) ?? 'spawn_failed',
-        serverPort: this.paths.port,
-        appVersion: this.appVersion(),
-        ...(this.pid !== null ? { pid: this.pid } : {}),
-      });
-      throw code;
+      try {
+        layout = await this.resolveSpawnLayout();
+      } catch (error) {
+        this.log('server_attach_failed', {
+          reason: 'spawn_failed',
+          serverPort: this.paths.port,
+          appVersion: this.appVersion(),
+          ...(this.pid !== null ? { pid: this.pid } : {}),
+        });
+        throw errorWithCode(error instanceof Error ? error : new Error(String(error)), 'spawn_failed');
+      }
+      this.assertCurrent(generation);
+      if (this.options.service && !this.paths.stageDirect) {
+        const serviceStatus = this.lastServiceStatus;
+        if (requireService && serviceStatus?.state !== 'installed_enabled') {
+          const reason = 'not_enabled';
+          this.log('service_start_failed', {
+            kind: serviceStatus?.kind ?? this.options.service.kind ?? 'unknown',
+            targetBuildKey: layout?.buildKey,
+            result: 'failed',
+            reason,
+            durationMs: 0,
+          });
+          throw errorWithCode(new Error(tr('service.startFailed', { reason })), 'service_start_failed');
+        }
+        if (serviceStatus?.state === 'installed_enabled' && layout) {
+          const outcome = await this.startViaService(
+            layout,
+            serviceStatus,
+            generation,
+            startedAt,
+            allowServiceFallback,
+          );
+          if (outcome === 'started') return 'spawned';
+        }
+      }
+      try {
+        spawnedLayout = await this.spawnServer(layout);
+      } catch (error) {
+        const base = error instanceof Error ? error : new Error(String(error));
+        const innerCode = upgradeErrorCodeOf(base);
+        const code = errorWithCode(base, innerCode ?? 'spawn_failed');
+        this.log('server_attach_failed', {
+          reason: upgradeErrorCodeOf(code) ?? 'spawn_failed',
+          serverPort: this.paths.port,
+          appVersion: this.appVersion(),
+          ...(this.pid !== null ? { pid: this.pid } : {}),
+        });
+        throw code;
+      }
+    } finally {
+      opsLock?.release();
     }
     const child = this.child;
     try {
@@ -1362,6 +1381,7 @@ export class LocalServer {
     this.startAdoptedWatch(SERVICE_WATCH_INTERVAL_MS);
     this.armStableTimer();
     this.logAttach('spawned', ready.pid, startedAt);
+    touchRuntimeMarker(layout);
     return 'started';
   }
 
@@ -1531,6 +1551,7 @@ export class LocalServer {
     // still fires, and it is the whole basis of supervision.
     this.exitListener = (code, signal) => this.handleExit(child, code, signal);
     child.once('exit', this.exitListener);
+    touchRuntimeMarker(layout);
     return layout;
   }
 

@@ -91,7 +91,8 @@ export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLo
     msg === 'service_install_failed' ||
     msg === 'service_uninstall_failed' ||
     msg === 'service_start_failed' ||
-    msg === 'service_target_incompatible'
+    msg === 'service_target_incompatible' ||
+    msg === 'runtime_gc_entry_failed'
   ) {
     return 'warn';
   }

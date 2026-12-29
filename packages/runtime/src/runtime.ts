@@ -17,6 +17,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -935,8 +936,25 @@ export function ensureRuntime(options: EnsureRuntimeOptions): RuntimeLayout {
     }
   }
   const layout = layoutFromPrepared(prepared);
+  touchRuntimeMarker(layout);
   if (options.alignLinks !== false) alignRuntimeLinks(layout, { platform, log: options.log });
   return layout;
+}
+
+/** Refresh the runtime marker mtime after a successful prepare/start/attach. */
+export function touchRuntimeMarker(
+  layout: Pick<RuntimeLayout, 'buildDir' | 'runtimeDir'>,
+  now: number | Date = Date.now(),
+): boolean {
+  if (!layout.runtimeDir) return false;
+  const marker = path.join(layout.buildDir, RUNTIME_MARKER_FILE);
+  try {
+    const when = now instanceof Date ? now : new Date(now);
+    utimesSync(marker, when, when);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -960,6 +978,7 @@ export async function ensureRuntimeAsync(options: EnsureRuntimeOptions): Promise
     if (!acquired) break;
   }
   const layout = layoutFromPrepared(prepared);
+  touchRuntimeMarker(layout);
   if (options.alignLinks !== false) alignRuntimeLinks(layout, { platform, log: options.log });
   return layout;
 }

@@ -84,13 +84,7 @@ export function nodeBinaryPath(platform: string): string {
   return platform === 'win32' ? 'node.exe' : 'bin/node';
 }
 
-export function readNodeMarker(directory: string): NodeRuntimeMarker | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(readFileSync(path.join(directory, NODE_MARKER_FILE), 'utf8'));
-  } catch {
-    return null;
-  }
+export function parseNodeMarker(value: unknown): NodeRuntimeMarker | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (record.format !== RUNTIME_FORMAT) return null;
@@ -105,6 +99,16 @@ export function readNodeMarker(directory: string): NodeRuntimeMarker | null {
     platform: record.platform,
     arch: record.arch,
   };
+}
+
+export function readNodeMarker(directory: string): NodeRuntimeMarker | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path.join(directory, NODE_MARKER_FILE), 'utf8'));
+  } catch {
+    return null;
+  }
+  return parseNodeMarker(value);
 }
 
 export interface RuntimeMarker {
@@ -404,14 +408,8 @@ export function readStageManifest(stageRoot: string): StageManifest | null {
   };
 }
 
-/** Read and validate `<buildDir>/.hermit-runtime.json`; corrupt reads as null. */
-export function readRuntimeMarker(buildDir: string): RuntimeMarker | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(readFileSync(path.join(buildDir, RUNTIME_MARKER_FILE), 'utf8'));
-  } catch {
-    return null;
-  }
+/** Validate a parsed `<buildDir>/.hermit-runtime.json` value. */
+export function parseRuntimeMarker(value: unknown): RuntimeMarker | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (record.format !== RUNTIME_FORMAT) return null;
@@ -449,6 +447,17 @@ export function readRuntimeMarker(buildDir: string): RuntimeMarker | null {
     ...(typeof record.nodeKey === 'string' ? { nodeKey: record.nodeKey } : {}),
     ...(typeof record.nodeVersion === 'string' ? { nodeVersion: record.nodeVersion } : {}),
   };
+}
+
+/** Read and validate `<buildDir>/.hermit-runtime.json`; corrupt reads as null. */
+export function readRuntimeMarker(buildDir: string): RuntimeMarker | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path.join(buildDir, RUNTIME_MARKER_FILE), 'utf8'));
+  } catch {
+    return null;
+  }
+  return parseRuntimeMarker(value);
 }
 
 export function resolveStageManifest(

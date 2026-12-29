@@ -14,7 +14,7 @@
  * is tracked and killed on the way out; nothing touches the real state dir.
  */
 import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -351,6 +351,8 @@ async function scenarioSpawnedStop(): Promise<unknown> {
   const result = await server.stop({ confirm: true });
   await sleep(600);
   const aliveAfter = pid !== null ? isAlive(pid) : false;
+  const runtimeRoot = path.join(HERMIT_HOME, 'runtime');
+  const runtimeEntries = existsSync(runtimeRoot) ? readdirSync(runtimeRoot).filter((name) => name !== '.locks') : [];
   return {
     mode,
     port: PORT,
@@ -358,7 +360,7 @@ async function scenarioSpawnedStop(): Promise<unknown> {
     stopResult: result,
     modeAfter: server.mode,
     aliveAfter,
-    runtimeExists: existsSync(path.join(HERMIT_HOME, 'runtime')),
+    runtimeExists: runtimeEntries.length > 0,
     log: readDesktopLog(),
     marker: readJson(STOP_MARKER_FILE),
   };

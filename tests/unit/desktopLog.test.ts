@@ -169,6 +169,10 @@ test('event level mapping follows the gate semantics', () => {
   assert.equal(desktopEventLevel('service_start_failed'), 'warn');
   assert.equal(desktopEventLevel('service_handover_deferred'), 'info');
   assert.equal(desktopEventLevel('service_target_incompatible'), 'warn');
+  assert.equal(desktopEventLevel('runtime_gc_started'), 'info');
+  assert.equal(desktopEventLevel('runtime_gc_completed'), 'info');
+  assert.equal(desktopEventLevel('runtime_gc_skipped'), 'info');
+  assert.equal(desktopEventLevel('runtime_gc_entry_failed'), 'warn');
   assert.equal(desktopLogLevelFromEnv({}), 'info');
   assert.equal(desktopLogLevelFromEnv({ HERMIT_LOG_LEVEL: 'warn' }), 'warn');
   assert.equal(desktopLogLevelFromEnv({ HERMIT_LOG_LEVEL: 'desktop=debug' }), 'debug');
