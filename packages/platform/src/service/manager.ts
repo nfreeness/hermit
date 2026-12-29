@@ -1,13 +1,20 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { createHostFs, type HostFs } from '../fs.js';
 import type { HostPlatform } from '../identity.js';
 import { buildLaunchAgentPlist } from './launchAgent.js';
 import { buildSystemdUnit } from './systemdUnit.js';
-import { buildTaskSchedulerXml } from './taskScheduler.js';
+import {
+  buildTaskSchedulerXml,
+  buildWindowsServiceScript,
+  encodeTaskSchedulerXml,
+  escapePowerShellSingle,
+  windowsServiceScriptArguments,
+  windowsServiceScriptPath,
+} from './taskScheduler.js';
 
 /**
  * Service manager controller for the three host managers. Commands are built
@@ -231,10 +238,6 @@ function defaultRunner(command: ServiceCommand): Promise<ServiceCommandResult> {
   });
 }
 
-function escapePowerShellSingle(value: string): string {
-  return value.replace(/'/g, "''");
-}
-
 export function createServiceController(options: ServiceControllerOptions): ServiceController {
   const platform = options.platform;
   const kind = serviceKindFor(platform);
@@ -251,7 +254,7 @@ export function createServiceController(options: ServiceControllerOptions): Serv
   const systemdUserDir =
     options.systemdUserDir ??
     path.join(env.XDG_CONFIG_HOME?.trim() || path.join(homedir(), '.config'), 'systemd', 'user');
-  const taskXmlDir = options.taskXmlDir ?? path.join(homedir(), '.hermit-ai', 'tmp');
+  const taskXmlDir = options.taskXmlDir ?? path.join(home, 'tmp');
   const plistPath = path.join(launchAgentsDir, `${label}.plist`);
   const unitPath = path.join(systemdUserDir, label);
   const definitionPath = platform === 'darwin' ? plistPath : platform === 'linux' ? unitPath : null;
@@ -345,12 +348,15 @@ export function createServiceController(options: ServiceControllerOptions): Serv
         ...(common.env ? { env: common.env } : {}),
       });
     }
+    const scriptPath = windowsServiceScriptPath(home);
     return buildTaskSchedulerXml({
       description: common.description,
       ...(input.userId ? { userId: input.userId } : {}),
       nodePath: common.nodePath,
       entryPath: common.entryPath,
       workingDirectory: common.workingDirectory,
+      command: 'powershell.exe',
+      arguments: windowsServiceScriptArguments(scriptPath),
     });
   };
 
@@ -521,14 +527,42 @@ export function createServiceController(options: ServiceControllerOptions): Serv
       }
 
       const xml = buildDefinition(input);
+      const scriptPath = windowsServiceScriptPath(home);
+      const scriptContent = buildWindowsServiceScript({
+        nodePath: input.nodePath ?? defaultNodePath,
+        entryPath: input.entryPath ?? defaultEntryPath,
+        workingDirectory: input.workingDirectory ?? defaultWorkingDirectory,
+        ...(input.env ? { env: input.env } : {}),
+      });
+      const scriptExisted = existsSync(scriptPath);
+      let previousScript: Buffer | null = null;
+      if (scriptExisted) {
+        try {
+          previousScript = readFileSync(scriptPath);
+        } catch {
+          previousScript = null;
+        }
+      }
+      const restoreScript = (): void => {
+        try {
+          if (scriptExisted && previousScript) {
+            hostFs.atomicWriteFile(scriptPath, previousScript, { mode: 0o600 });
+          } else if (!scriptExisted) {
+            rmSync(scriptPath, { force: true });
+          }
+        } catch {
+          /* best effort script rollback */
+        }
+      };
       const tempFile = path.join(taskXmlDir, `hermit-service-${process.pid}-${randomBytes(4).toString('hex')}.xml`);
       try {
-        hostFs.atomicWriteFile(tempFile, xml, { mode: 0o600 });
+        hostFs.atomicWriteFile(scriptPath, scriptContent, { mode: 0o600 });
+        hostFs.atomicWriteFile(tempFile, encodeTaskSchedulerXml(xml), { mode: 0o600 });
         let create = await runner({ file: 'schtasks', args: ['/Create', '/TN', label, '/XML', tempFile, '/F'] });
         if (!create.ok && isMissingCommand(create)) {
           const script = [
             `Register-ScheduledTask -TaskName '${escapePowerShellSingle(label)}'`,
-            `-Xml (Get-Content -Raw -LiteralPath '${escapePowerShellSingle(tempFile)}')`,
+            `-Xml (Get-Content -Raw -Encoding Unicode -LiteralPath '${escapePowerShellSingle(tempFile)}')`,
             '-Force | Out-Null',
           ].join(' ');
           create = await runner({
@@ -537,6 +571,7 @@ export function createServiceController(options: ServiceControllerOptions): Serv
           });
         }
         if (!create.ok) {
+          restoreScript();
           return {
             ok: false,
             reason: mapFailureReason(create, 'command_failed'),
@@ -546,6 +581,9 @@ export function createServiceController(options: ServiceControllerOptions): Serv
           };
         }
         return { ok: true, status: await status() };
+      } catch (error) {
+        restoreScript();
+        throw error;
       } finally {
         try {
           rmSync(tempFile, { force: true });
@@ -611,15 +649,34 @@ export function createServiceController(options: ServiceControllerOptions): Serv
       return { ok: true, status: await status() };
     }
     const del = await runner({ file: 'schtasks', args: ['/Delete', '/TN', label, '/F'] });
-    if (del.ok) return { ok: true, status: await status() };
-    if (isMissingCommand(del)) {
-      return { ok: false, reason: 'no_schtasks', status: await status() };
+    if (!del.ok) {
+      if (isMissingCommand(del)) {
+        return { ok: false, reason: 'no_schtasks', status: await status() };
+      }
+      if (isAccessDenied(del)) {
+        return { ok: false, reason: 'access_denied', status: await status() };
+      }
+      if (!isNotFoundOutput(del)) {
+        return {
+          ok: false,
+          reason: 'command_failed',
+          stdout: del.stdout,
+          stderr: del.stderr,
+          status: await status(),
+        };
+      }
     }
-    if (isAccessDenied(del)) {
-      return { ok: false, reason: 'access_denied', status: await status() };
+    try {
+      rmSync(windowsServiceScriptPath(home), { force: true });
+    } catch (error) {
+      const failure = error as NodeJS.ErrnoException;
+      return {
+        ok: false,
+        reason: failure.code === 'EACCES' || failure.code === 'EPERM' ? 'access_denied' : 'remove_failed',
+        stderr: failure.message,
+      };
     }
-    if (isNotFoundOutput(del)) return { ok: true, status: await status() };
-    return { ok: false, reason: 'command_failed', stdout: del.stdout, stderr: del.stderr, status: await status() };
+    return { ok: true, status: await status() };
   };
 
   const start = async (): Promise<ServiceActionOutcome> => {

@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -7,7 +16,10 @@ import {
   buildLaunchAgentPlist,
   buildSystemdUnit,
   buildTaskSchedulerXml,
+  buildWindowsServiceScript,
   createServiceController,
+  decodeTaskSchedulerXml,
+  encodeTaskSchedulerXml,
   escapeSystemdEnvValue,
   parseLaunchAgentPlist,
   parseLaunchctlPrint,
@@ -18,6 +30,7 @@ import {
   serviceHomeSuffix,
   serviceLabel,
   systemdEnvironmentLine,
+  windowsServiceScriptPath,
   type ServiceCommand,
   type ServiceCommandResult,
   type ServiceRunner,
@@ -414,17 +427,21 @@ test('macOS install bootouts an existing loaded service before bootstrap and rep
   assert.equal(printOk, true);
 });
 
-test('Windows service install, status, start, stop and uninstall use schtasks and clean the temp XML', async () => {
+test('Windows service install writes a sync env launcher, UTF-16LE BOM XML and cleans temp/script on uninstall', async () => {
   const home = tempDir('win-home');
   const taskXmlDir = path.join(home, 'tmp');
   let deleted = false;
   let seenXml = '';
+  let seenXmlBytes: Buffer | null = null;
+  let seenXmlPath = '';
   const { runner, calls } = fakeRunner((command) => {
     const args = command.args.join(' ');
     if (command.file !== 'schtasks') throw new Error(`unexpected file ${command.file}`);
     if (args.startsWith('/Create ')) {
       const xmlPath = command.args[command.args.indexOf('/XML') + 1]!;
-      seenXml = readFileSync(xmlPath, 'utf8');
+      seenXmlPath = xmlPath;
+      seenXmlBytes = readFileSync(xmlPath);
+      seenXml = decodeTaskSchedulerXml(seenXmlBytes);
       deleted = false;
       return ok();
     }
@@ -451,24 +468,71 @@ test('Windows service install, status, start, stop and uninstall use schtasks an
   assert.equal(controller.kind, 'schtasks');
   assert.equal(controller.label, 'Hermit Server');
   assert.equal(controller.definitionPath, null);
+  const scriptPath = windowsServiceScriptPath(home);
+  assert.equal(scriptPath, path.join(home, 'runtime', 'bin', 'hermit-service.ps1'));
+  const env = {
+    HERMIT_SERVICE_MANAGED: '1',
+    HERMIT_STATE_DIR: 'C:\\Users\\测试 用户\\hermit home',
+    HERMIT_CONFIG_FILE: 'C:\\Users\\测试 用户\\hermit home\\config.json',
+    HERMIT_LOG_FILE: 'C:\\Users\\测试 用户\\hermit home\\logs\\server.log',
+    PORT: '8787',
+    HOST: '::',
+    HERMIT_OWNER: 'cli',
+    HERMIT_KEEP_AWAKE: '1',
+    PATH: 'C:\\Program Files\\nodejs;C:\\tools',
+    SPECIAL: "a'b $env:SECRET `n",
+  };
 
   const install = await controller.install({
-    nodePath: 'C:\\Program Files\\nodejs\\node.exe',
-    entryPath: 'C:\\Hermit\\server\\src\\index.ts',
-    workingDirectory: 'C:\\Hermit\\server',
+    nodePath: "C:\\Program Files\\O'Brien\\node.exe",
+    entryPath: 'C:\\Hermit 中文\\server\\src\\index.ts',
+    workingDirectory: 'C:\\Hermit 中文\\server',
     userId: 'DOMAIN\\user',
+    env,
   });
   assert.equal(install.ok, true, JSON.stringify(install));
   assert.equal(install.status?.state, 'installed_enabled');
   assert.equal(install.status?.running, true);
   assert.match(seenXml, /<Hidden>false<\/Hidden>/);
   assert.match(seenXml, /<LogonTrigger>/);
+  const xmlBytes = seenXmlBytes as Buffer | null;
+  assert.ok(xmlBytes && xmlBytes.length >= 2);
+  assert.equal(xmlBytes[0], 0xff);
+  assert.equal(xmlBytes[1], 0xfe);
+  assert.ok(seenXml.startsWith('<?xml version="1.0" encoding="UTF-16"?>'));
+  assert.equal(Buffer.compare(xmlBytes, encodeTaskSchedulerXml(seenXml)), 0);
+  assert.equal(path.dirname(seenXmlPath), path.join(home, 'tmp'));
+  assert.equal(existsSync(seenXmlPath), false, 'temp XML is cleaned after success');
+  assert.deepEqual(readdirSync(taskXmlDir), []);
   assert.deepEqual(
     calls.slice(0, 2).map((call) => call.file),
     ['schtasks', 'schtasks'],
   );
   assert.ok(calls[0]?.args.includes('/F'));
   assert.ok(calls[0]?.args.includes('/XML'));
+
+  assert.equal(existsSync(scriptPath), true);
+  assert.equal(statSync(scriptPath).mode & 0o777, 0o600);
+  const script = readFileSync(scriptPath, 'utf8');
+  for (const [key, value] of Object.entries(env)) {
+    const escaped = value.replace(/'/g, "''");
+    assert.ok(script.includes(`$env:${key} = '${escaped}'`), `missing env ${key}`);
+  }
+  assert.ok(
+    script.includes(
+      "& 'C:\\Program Files\\O''Brien\\node.exe' '--import' 'tsx' 'C:\\Hermit 中文\\server\\src\\index.ts'",
+    ),
+  );
+  assert.ok(script.includes("Set-Location -LiteralPath 'C:\\Hermit 中文\\server'"));
+  assert.ok(script.includes('if ($LASTEXITCODE -is [int]) { exit $LASTEXITCODE }'));
+  assert.equal(/Start-Process|Start-Job|Asynchronous|-WindowStyle/i.test(script), false);
+  assert.ok(script.includes('exit 1'));
+
+  const parsedXml = parseTaskSchedulerXml(seenXml);
+  assert.equal(parsedXml.command, 'powershell.exe');
+  assert.match(parsedXml.arguments ?? '', /-NoProfile -NonInteractive -ExecutionPolicy Bypass -File /);
+  assert.ok((parsedXml.arguments ?? '').includes(scriptPath));
+  assert.equal(parsedXml.workingDirectory, 'C:\\Hermit 中文\\server');
 
   const started = await controller.startService();
   assert.equal(started.ok, true);
@@ -481,11 +545,20 @@ test('Windows service install, status, start, stop and uninstall use schtasks an
   assert.equal(uninstalled.ok, true);
   assert.equal(uninstalled.status?.state, 'not_installed');
   assert.ok(calls.some((call) => call.args.join(' ') === '/Delete /TN Hermit Server /F'));
+  assert.equal(existsSync(scriptPath), false, 'uninstall removes the Windows launcher script');
+
+  const scriptUnit = buildWindowsServiceScript({
+    nodePath: 'C:\\node.exe',
+    entryPath: 'C:\\Hermit\\server\\src\\index.ts',
+    workingDirectory: 'C:\\Hermit\\server',
+    env: { B: '2', A: "1'2" },
+  });
+  assert.ok(scriptUnit.indexOf("$env:A = '1''2'") < scriptUnit.indexOf("$env:B = '2'"));
 });
 
-test('Windows service falls back to PowerShell registration and maps missing/access errors', async () => {
+test('Windows service falls back to PowerShell registration only when schtasks is missing and defaults XML to home/tmp', async () => {
   const home = tempDir('win-fallback');
-  const taskXmlDir = path.join(home, 'tmp');
+  let registeredScriptPath = '';
   const { runner, calls } = fakeRunner((command) => {
     if (command.file === 'schtasks') {
       const args = command.args.join(' ');
@@ -494,7 +567,14 @@ test('Windows service falls back to PowerShell registration and maps missing/acc
       return fail('unexpected schtasks');
     }
     if (command.file === 'powershell.exe') {
-      assert.match(command.args.join(' '), /Register-ScheduledTask/);
+      const joined = command.args.join(' ');
+      assert.match(joined, /Register-ScheduledTask/);
+      assert.ok(joined.includes('-Encoding Unicode'));
+      const match = joined.match(/-LiteralPath '([^']+)'/);
+      registeredScriptPath = match?.[1] ?? '';
+      assert.equal(path.dirname(registeredScriptPath), path.join(home, 'tmp'));
+      const xml = decodeTaskSchedulerXml(readFileSync(registeredScriptPath));
+      assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-16"?>'));
       return ok();
     }
     throw new Error(`unexpected file ${command.file}`);
@@ -503,7 +583,6 @@ test('Windows service falls back to PowerShell registration and maps missing/acc
     platform: 'win32',
     home,
     defaultHome: home,
-    taskXmlDir,
     runner,
     env: {},
   });
@@ -515,15 +594,19 @@ test('Windows service falls back to PowerShell registration and maps missing/acc
     nodePath: 'C:\\node.exe',
     entryPath: 'C:\\Hermit\\server\\src\\index.ts',
     workingDirectory: 'C:\\Hermit\\server',
+    env: { HERMIT_SERVICE_MANAGED: '1' },
   });
   assert.equal(install.ok, true, JSON.stringify(install));
   assert.ok(calls.some((call) => call.file === 'powershell.exe'));
+  assert.notEqual(registeredScriptPath, '');
+  assert.equal(existsSync(registeredScriptPath), false, 'temp XML is cleaned after PowerShell fallback');
+  assert.deepEqual(readdirSync(path.join(home, 'tmp')), []);
+  assert.equal(existsSync(windowsServiceScriptPath(home)), true);
 
   const denied = createServiceController({
     platform: 'win32',
     home,
     defaultHome: home,
-    taskXmlDir,
     runner: async () => fail('Access is denied'),
     env: {},
   });
@@ -629,16 +712,21 @@ test('launch agent directory can be isolated through the environment override', 
   assert.equal(controller.serviceFilePath(), path.join(override, 'dev.hermitai.server.plist'));
 });
 
-test('windows install removes the temporary task XML when registration fails', async () => {
+test('windows install removes the temporary task XML and script when registration is denied without PowerShell fallback', async () => {
   const home = tempDir('win-cleanup');
   const taskXmlDir = path.join(home, 'tmp');
   let tempPath = '';
+  let powershellCalled = false;
   const { runner } = fakeRunner((command) => {
-    if (command.args.includes('/Create')) {
-      tempPath = command.args[command.args.indexOf('/XML') + 1] ?? '';
+    if (command.file === 'powershell.exe') {
+      powershellCalled = true;
       return fail('Access is denied');
     }
-    if (command.file === 'powershell.exe') return fail('Access is denied');
+    if (command.args.includes('/Create')) {
+      tempPath = command.args[command.args.indexOf('/XML') + 1] ?? '';
+      assert.equal(readFileSync(tempPath)[0], 0xff);
+      return fail('ERROR: Access is denied.');
+    }
     return fail('Access is denied');
   });
   const controller = createServiceController({
@@ -653,9 +741,80 @@ test('windows install removes the temporary task XML when registration fails', a
     nodePath: 'C:\\node.exe',
     entryPath: 'C:\\Hermit\\server\\src\\index.ts',
     workingDirectory: 'C:\\Hermit\\server',
+    env: { HERMIT_SERVICE_MANAGED: '1' },
   });
   assert.equal(result.ok, false);
   assert.equal(result.reason, 'access_denied');
+  assert.equal(powershellCalled, false);
   assert.notEqual(tempPath, '');
   assert.equal(existsSync(tempPath), false);
+  assert.deepEqual(readdirSync(taskXmlDir), []);
+  assert.equal(existsSync(windowsServiceScriptPath(home)), false, 'failed install does not leave a launcher script');
+});
+
+test('windows install restores a previous launcher script when registration fails', async () => {
+  const home = tempDir('win-restore');
+  const scriptPath = windowsServiceScriptPath(home);
+  mkdirSync(path.dirname(scriptPath), { recursive: true });
+  writeFileSync(scriptPath, 'previous-script\n');
+  const { runner } = fakeRunner((command) => {
+    if (command.args.includes('/Create')) return fail('Access is denied.');
+    return fail('Access is denied.');
+  });
+  const controller = createServiceController({
+    platform: 'win32',
+    home,
+    defaultHome: home,
+    runner,
+    env: {},
+  });
+  const result = await controller.install({
+    nodePath: 'C:\\node.exe',
+    entryPath: 'C:\\Hermit\\server\\src\\index.ts',
+    env: { HERMIT_SERVICE_MANAGED: '1' },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'access_denied');
+  assert.equal(readFileSync(scriptPath, 'utf8'), 'previous-script\n');
+  assert.deepEqual(readdirSync(path.join(home, 'tmp')), []);
+});
+
+test('windows uninstall keeps access_denied distinct and still removes the launcher when the task is already gone', async () => {
+  const home = tempDir('win-uninstall');
+  const scriptPath = windowsServiceScriptPath(home);
+  mkdirSync(path.dirname(scriptPath), { recursive: true });
+  writeFileSync(scriptPath, 'script');
+  const denied = createServiceController({
+    platform: 'win32',
+    home,
+    defaultHome: home,
+    runner: async (command) => {
+      if (command.args.join(' ').startsWith('/Delete ')) return fail('Access is denied.');
+      return ok();
+    },
+    env: {},
+  });
+  const deniedResult = await denied.uninstall();
+  assert.equal(deniedResult.ok, false);
+  assert.equal(deniedResult.reason, 'access_denied');
+  assert.equal(existsSync(scriptPath), true);
+
+  // status checks /Query: report task not found. /Delete reports missing too.
+  const absent = createServiceController({
+    platform: 'win32',
+    home,
+    defaultHome: home,
+    runner: async (command) => {
+      const args = command.args.join(' ');
+      if (args.startsWith('/Query ') || args.startsWith('/Delete ')) {
+        return fail('ERROR: The system cannot find the file specified.');
+      }
+      return ok();
+    },
+    env: {},
+  });
+  const result = await absent.uninstall();
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(existsSync(scriptPath), false);
+  assert.equal(result.status?.state, 'not_installed');
 });
