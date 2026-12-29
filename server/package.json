@@ -2,7 +2,7 @@
   "name": "@hermit/server",
   "private": true,
   "type": "module",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "files": [
     "src",
     "scripts",
