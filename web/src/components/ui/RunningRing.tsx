@@ -113,7 +113,7 @@ function buildBeads(perimeter: number, minSide: number): BeadSpec[] {
 
   const targetAt = (lag: number): number => {
     const t = clamp((lag - headDiameter) / tailSpan, 0, 1);
-    return ((1 - t * 0.92) ** 1.5) * 0.92;
+    return (1 - t * 0.92) ** 1.5 * 0.92;
   };
 
   for (;;) {
@@ -150,7 +150,7 @@ function buildBeads(perimeter: number, minSide: number): BeadSpec[] {
     }
   }
 
-  const specs: BeadSpec[] = [...tail].reverse().map(bead => ({
+  const specs: BeadSpec[] = [...tail].reverse().map((bead) => ({
     lag: bead.tipLag - headRadius,
     diameter: bead.radius * 2,
     opacity: bead.opacity,
@@ -190,7 +190,9 @@ export function RunningRing({ className }: { className?: string }) {
     };
 
     const applyBead = (element: HTMLSpanElement, spec: BeadSpec): void => {
-      element.className = spec.head ? 'running-ring-bead running-ring-bead-head' : 'running-ring-bead running-ring-bead-tail';
+      element.className = spec.head
+        ? 'running-ring-bead running-ring-bead-head'
+        : 'running-ring-bead running-ring-bead-tail';
       const radius = spec.diameter / 2;
       element.style.width = `${spec.diameter.toFixed(2)}px`;
       element.style.height = `${spec.diameter.toFixed(2)}px`;
@@ -205,10 +207,10 @@ export function RunningRing({ className }: { className?: string }) {
       const next = buildTrack(rect.width, rect.height, radius);
       if (next === null) return;
       if (
-        current !== null
-        && Math.abs(next.width - current.width) < 0.05
-        && Math.abs(next.height - current.height) < 0.05
-        && Math.abs(next.radius - current.radius) < 0.05
+        current !== null &&
+        Math.abs(next.width - current.width) < 0.05 &&
+        Math.abs(next.height - current.height) < 0.05 &&
+        Math.abs(next.radius - current.radius) < 0.05
       ) {
         return;
       }
@@ -218,7 +220,7 @@ export function RunningRing({ className }: { className?: string }) {
       const headEntry = entries.at(-1);
       if (headEntry !== undefined && current !== null) {
         const elapsed = Number(headEntry.animation.currentTime ?? 0);
-        progress = ((elapsed % current.duration) + current.duration) % current.duration / current.duration;
+        progress = (((elapsed % current.duration) + current.duration) % current.duration) / current.duration;
       }
 
       for (const [index, spec] of specs.entries()) {
