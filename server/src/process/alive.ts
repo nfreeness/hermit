@@ -1,15 +1,5 @@
 /**
- * Whether a pid names a live process.
- *
- * `EPERM` means the process exists but belongs to another user, so the answer is
- * still yes; every other failure (ESRCH) means it is gone.
+ * Whether a pid names a live process (`EPERM` still means alive). The single
+ * platform implementation is shared with the rest of the repo.
  */
-export function processAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
-  }
-}
+export { isAlive as processAlive } from '@hermit/platform';

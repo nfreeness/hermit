@@ -126,8 +126,8 @@ interface SweepOptions {
  */
 function sameProcess(entry: ProcessEntry, record: ProcessRecord): boolean {
   const expected = executableOf(record.command);
-  if (expected && executableOf(entry.command) !== expected) return false;
-  const actual = parseLstart(entry.lstart);
+  if (expected && executableOf(entry.identity.command) !== expected) return false;
+  const actual = entry.identity.startedAtMs ?? parseLstart(entry.identity.startToken);
   const recorded = Date.parse(record.startedAt);
   if (Number.isNaN(actual) || Number.isNaN(recorded)) return false;
   return Math.abs(actual - recorded) <= START_SLACK_MS;

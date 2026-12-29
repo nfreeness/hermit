@@ -12,6 +12,7 @@ import { codexHome } from './rollout/io.js';
 import { CodedError, errorMessage } from '../coded-error.js';
 import { createLogger } from '../logging/index.js';
 import { createClaudeSpawner } from '../process/claude-spawn.js';
+import { signalTarget } from '../process/tree.js';
 import { asObject, asString } from '../json-guards.js';
 
 /**
@@ -216,7 +217,8 @@ function realSpawner(cwd: string, onExit: (info: CodexConnectionSpawnExit) => vo
     stderrTail: () => stderrTail(),
     kill: (signal) => {
       try {
-        child.kill(signal ?? 'SIGTERM');
+        if (pid) signalTarget(pid, signal ?? 'SIGTERM', null);
+        else child.kill(signal ?? 'SIGTERM');
       } catch {
         /* the process may already be gone */
       }

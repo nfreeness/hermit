@@ -90,7 +90,7 @@ test('instance lock is created atomically, rejects a live owner and releases onl
   const own = processIdentityOf(process.pid);
   assert.ok(own, 'ps should identify the test process');
   const mine = { pid: process.pid, bootId: 'boot-own', startedAt: '2026-12-20T00:00:00.000Z' };
-  const recorded = { ...mine, processStart: own.lstart };
+  const recorded = { ...mine, processStart: own.startToken };
   assert.equal(acquireInstanceLock(mine), true);
   assert.equal(existsSync(lockFile), true);
   assert.equal(statSync(lockFile).mode & 0o777, 0o600);
@@ -107,7 +107,7 @@ test('instance lock is created atomically, rejects a live owner and releases onl
     pid: process.pid,
     bootId: 'boot-other',
     startedAt: '2026-12-20T00:00:00.000Z',
-    processStart: own.lstart,
+    processStart: own.startToken,
   };
   writeFileSync(lockFile, `${JSON.stringify(foreign)}\n`);
   assert.equal(acquireInstanceLock(mine), false);
@@ -127,7 +127,7 @@ test('a stale lock (dead pid, recycled pid, legacy non-Hermit or malformed) is r
   const own = processIdentityOf(process.pid);
   assert.ok(own, 'ps should identify the test process');
   const mine = { pid: process.pid, bootId: 'boot-reclaim', startedAt: '2026-12-20T00:00:00.000Z' };
-  const recorded = { ...mine, processStart: own.lstart };
+  const recorded = { ...mine, processStart: own.startToken };
   const staleLocks: Array<Record<string, unknown>> = [
     // Dead pid.
     { pid: 999_999, bootId: 'boot-dead', startedAt: '2026-12-19T00:00:00.000Z' },
@@ -177,7 +177,7 @@ test('server.json carries bootId when the runtime provides one and stays compati
   assert.equal(claimed.bootId, 'boot-abc');
   assert.equal(claimed.pid, process.pid);
   const own = processIdentityOf(process.pid);
-  if (own) assert.equal(claimed.processStart, own.lstart);
+  if (own) assert.equal(claimed.processStart, own.startToken);
   releaseInstance();
   assert.equal(existsSync(serverFile), false);
 

@@ -120,6 +120,8 @@ export const DESKTOP_LOG_FILE = path.join(LOGS_DIR, 'desktop.log');
 export const LOG_CONFIG_FILE = path.join(LOGS_DIR, 'config.json');
 /** Marker of the running server boot; removed on a clean exit. */
 export const LAST_RUN_FILE = path.join(LOGS_DIR, 'last-run.json');
+/** Service-manager busy skip records; appended only when HERMIT_SERVICE_MANAGED=1, never rotated or read by diagnostics. */
+export const SERVICE_LOG_FILE = path.join(LOGS_DIR, 'service.log');
 export const INSTANCE_FILE = path.join(STATE_DIR, 'server.json');
 /** Exclusive ownership of `STATE_DIR` held from before boot commit until exit. */
 export const INSTANCE_LOCK_FILE = path.join(STATE_DIR, 'instance.lock');

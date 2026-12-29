@@ -1,6 +1,5 @@
 import './bootstrap.js';
 import { existsSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
-import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
@@ -55,7 +54,6 @@ import {
   savePreferences,
   withFileLock,
 } from './config.js';
-import { childProcessEnv } from './process/host-env.js';
 import { guardStdio } from './process/stdio.js';
 import {
   externalSessions,
@@ -136,13 +134,22 @@ import { clearSessionOriginWithLog, recordSessionOriginWithLog } from './state/s
 import { contentSecurityPolicy, inlineScriptHashes, securityHeaders, shellDelivery } from '@hermit/web-shell';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
-import { killGroupNow, collectGroups, snapshot, processIdentityOf, type ProcessSnapshot } from './process/tree.js';
+import {
+  host,
+  killGroupNow,
+  collectGroups,
+  snapshot,
+  processIdentityOf,
+  type ProcessSnapshot,
+} from './process/tree.js';
 import { audit, flushAudit } from './state/audit.js';
 import { LEGACY_DEVICE_ID, onDevicesChanged, removeDevice } from './state/devices.js';
 import { discardLegacyWsTickets } from './state/ws-tickets.js';
 import {
   assertNoLiveInstance,
   claimInstance,
+  exitInstanceBusy,
+  isServiceManaged,
   ownsInstanceLock,
   packageVersion,
   releaseInstance,
@@ -1307,34 +1314,17 @@ function startCodexWatcher(): void {
 
 /* --------------------------------- start --------------------------------- */
 
-let caffeinate: ChildProcess | null = null;
+let keepAwakeHandle: { stop(): void } | null = null;
 
-/**
- * `-w` ties the assertion to this pid so it disappears with the server;
- * `-i` blocks idle sleep and `-s` blocks system sleep while on power.
- */
+/** Host-specific sleep guard (caffeinate / systemd-inhibit / Windows power request). */
 function startKeepAwake(): void {
-  if (!KEEP_AWAKE || process.platform !== 'darwin') return;
-  try {
-    caffeinate = spawn('/usr/bin/caffeinate', ['-i', '-s', '-w', String(process.pid)], {
-      detached: true,
-      stdio: 'ignore',
-      env: childProcessEnv(),
-    });
-    caffeinate.unref();
-  } catch {
-    caffeinate = null;
-  }
+  if (!KEEP_AWAKE) return;
+  keepAwakeHandle = host.keepAwake(process.pid, { onWarn: (message) => console.warn(message) });
 }
 
 function stopKeepAwake(): void {
-  if (!caffeinate) return;
-  try {
-    caffeinate.kill();
-  } catch {
-    /* -w already released it */
-  }
-  caffeinate = null;
+  keepAwakeHandle?.stop();
+  keepAwakeHandle = null;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -1401,6 +1391,17 @@ async function hardExit(
     const table = await withTimeout(snapshot(), 600);
     if (!table) {
       console.warn('[process] 关机时读不到进程表，跳过兜底 SIGKILL');
+    } else if (host.platform === 'win32') {
+      // Windows has no groups/signals: each recorded tree is reaped with a
+      // fresh identity check before TerminateProcess. Keep the deadline bound.
+      const trees = recorded.map((target) =>
+        host.reapProcess(target.pid, target.pgid, {
+          graceMs: 0,
+          startedAt: target.startedAt,
+          table,
+        }),
+      );
+      await withTimeout(Promise.allSettled(trees), 1_000);
     } else {
       for (const [pgid, startedAt] of groups) killGroupNow(pgid, startedAt, table);
     }
@@ -1434,7 +1435,7 @@ function stopCounts(): { activeRuns: number; activeTasks: number; activeTerminal
 }
 
 function writeStopMarker(reason: StopMarkerReason): void {
-  const processStart = processIdentityOf(process.pid)?.lstart;
+  const processStart = processIdentityOf(process.pid)?.startToken;
   writeStopMarkerSafely(
     STOP_MARKER_FILE,
     {
@@ -1630,9 +1631,11 @@ const bootIdentity = { pid: process.pid, bootId: BOOT_ID, startedAt: runtime.sta
 await assertNoLiveInstance(bootIdentity);
 await sweepOrphans();
 if (!ownsInstanceLock(bootIdentity)) {
-  console.error('[hermit] 已有实例在运行（实例锁已不属于本进程）。同一个状态目录只能跑一个 server。');
-  releaseInstanceLock();
-  process.exit(75);
+  if (!isServiceManaged()) releaseInstanceLock();
+  exitInstanceBusy(
+    'instance_lock_not_owned',
+    '[hermit] 已有实例在运行（实例锁已不属于本进程）。同一个状态目录只能跑一个 server。',
+  );
 }
 // Read the previous run's marker and last log line before this boot writes
 // anything new, then commit: boot_unclean -> log_config_invalid -> new marker

@@ -126,8 +126,14 @@ test('lstart is parsed as UTC', () => {
 test('collectGroups reaches a descendant that leads its own group', () => {
   // A terminal's foreground job under job control: same ancestry, new pgid.
   const table: ProcessSnapshot = new Map([
-    [100, { pid: 100, ppid: 1, pgid: 100, lstart: 'Fri Oct 30 10:00:00 2026', command: '/bin/zsh' }],
-    [200, { pid: 200, ppid: 100, pgid: 200, lstart: 'Fri Oct 30 10:00:01 2026', command: 'sleep 30' }],
+    [
+      100,
+      { pid: 100, ppid: 1, groupId: 100, identity: { startToken: 'Fri Oct 30 10:00:00 2026', command: '/bin/zsh' } },
+    ],
+    [
+      200,
+      { pid: 200, ppid: 100, groupId: 200, identity: { startToken: 'Fri Oct 30 10:00:01 2026', command: 'sleep 30' } },
+    ],
   ]);
   const groups = collectGroups(table, [{ pid: 100, startedAt: Date.UTC(2026, 9, 30, 10, 0, 0) }]);
   assert.deepEqual(

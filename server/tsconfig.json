@@ -13,5 +13,12 @@
     "jsx": "react-jsx",
     "types": ["node"]
   },
-  "include": ["src", "scripts", "../packages/protocol/src", "../packages/export/src", "../packages/web-shell/src"]
+  "include": [
+    "src",
+    "scripts",
+    "../packages/platform/src",
+    "../packages/protocol/src",
+    "../packages/export/src",
+    "../packages/web-shell/src"
+  ]
 }

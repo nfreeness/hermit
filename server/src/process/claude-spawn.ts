@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
 import { childProcessEnv, isHostSessionEnv, launchWasInsideHostSession } from './host-env.js';
 import { add, removeById } from './registry.js';
-import { reapGroup } from './tree.js';
+import { reapGroup, signalTarget } from './tree.js';
 
 /**
  * Spawns the Claude Code CLI as a process-group leader and registers it.
@@ -85,18 +85,16 @@ function consumeStderr(child: ChildProcess): () => string {
   return () => tail;
 }
 
-/** Route kill() through the process group, falling back to the direct child. */
-function wrapGroupKill(child: ChildProcess, pid: number): void {
+/** Route kill() through the platform target rules, falling back to the direct child handle. */
+function wrapTargetKill(child: ChildProcess, pid: number, pgid: number | null): void {
   const original = child.kill.bind(child);
   child.kill = ((signal?: NodeJS.Signals | number) => {
+    const sig = signal ?? 'SIGTERM';
+    if (signalTarget(pid, sig, pgid)) return true;
     try {
-      return process.kill(-pid, signal ?? 'SIGTERM');
+      return original(sig as NodeJS.Signals);
     } catch {
-      try {
-        return original(signal as NodeJS.Signals | undefined);
-      } catch {
-        return false;
-      }
+      return false;
     }
   }) as ChildProcess['kill'];
 }
@@ -137,7 +135,9 @@ export function createClaudeSpawner(meta: SpawnMeta, observer: SpawnObserver = {
     });
 
     const stderrTail = consumeStderr(child);
-    if (killGroup) wrapGroupKill(child, pid);
+    // Group leaders (`pgid === pid`) go through `-pgid` on POSIX; non-group
+    // transports and Windows only ever signal the positive pid.
+    wrapTargetKill(child, pid, killGroup ? pid : null);
     if (observer.onSpawn) {
       try {
         observer.onSpawn({ pid, stderrTail });

@@ -728,7 +728,7 @@ function seedStateForGuard(dir: string, ownerPid: number, ownerPort: number): { 
       version: '0.2.0',
       buildId: 'build-live',
       startedAt: new Date().toISOString(),
-      ...(ownerStart ? { processStart: ownerStart.lstart } : {}),
+      ...(ownerStart ? { processStart: ownerStart.startToken } : {}),
       owner: 'cli',
       logFile: '',
     }),
@@ -789,6 +789,109 @@ test('a second instance rejected by the instance guard exits 75 without touching
     assert.equal(statSync(logFile).mtimeMs, logMtime);
     assert.deepEqual(readFileSync(markerFile), markerBefore);
     assert.deepEqual(readFileSync(logFile), logBefore);
+  } finally {
+    await fake.close();
+  }
+});
+
+function seedLockedGuardOwner(
+  dir: string,
+  ownerPid: number,
+  ownerPort: number,
+): { files: string[]; serviceLog: string } {
+  const { markerFile, logFile } = seedStateForGuard(dir, ownerPid, ownerPort);
+  const lockFile = path.join(dir, 'instance.lock');
+  const ownerStart = processIdentityOf(ownerPid);
+  writeFileSync(
+    lockFile,
+    `${JSON.stringify({
+      pid: ownerPid,
+      bootId: 'live-boot',
+      startedAt: new Date().toISOString(),
+      ...(ownerStart ? { processStart: ownerStart.startToken } : {}),
+    })}\n`,
+    { mode: 0o600 },
+  );
+  const serverLog = path.join(dir, 'logs', 'server.log');
+  writeFileSync(serverLog, '{"msg":"owner-log"}\n', { mode: 0o600 });
+  const stopMarker = path.join(dir, 'server.stop.json');
+  writeFileSync(
+    stopMarker,
+    `${JSON.stringify({
+      version: 1,
+      pid: ownerPid,
+      bootId: 'live-boot',
+      requestedAt: new Date().toISOString(),
+      reason: 'api',
+    })}\n`,
+    { mode: 0o600 },
+  );
+  return {
+    files: [path.join(dir, 'server.json'), lockFile, markerFile, logFile, serverLog, stopMarker],
+    serviceLog: path.join(dir, 'logs', 'service.log'),
+  };
+}
+
+test('B1: non-managed busy instance exits 75 and leaves every owner file byte-identical', {
+  timeout: 30_000,
+}, async () => {
+  const dir = tempDir('b1-busy');
+  const fake = await spawnFakeHermit(401, 0);
+  try {
+    const { files, serviceLog } = seedLockedGuardOwner(dir, fake.pid, fake.port);
+    const before = new Map(files.map((file) => [file, readFileSync(file)]));
+    let stderr = '';
+    const child = spawn(process.execPath, ['--import', 'tsx', serverEntry], {
+      cwd: serverRoot,
+      env: childEnv(dir, await freePort()),
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    const result = await waitExit(child);
+    stderr = result.stderr;
+    assert.equal(result.code, 75, stderr);
+    assert.match(stderr, /已有实例在运行/);
+    for (const [file, bytes] of before) {
+      assert.deepEqual(readFileSync(file), bytes, `${path.basename(file)} changed`);
+    }
+    assert.equal(existsSync(serviceLog), false, 'non-managed exits never write service.log');
+  } finally {
+    await fake.close();
+  }
+});
+
+test('B1: managed busy instance exits 0 with one JSON stderr line and service.log while owner files stay intact', {
+  timeout: 30_000,
+}, async () => {
+  const dir = tempDir('b1-managed-busy');
+  const fake = await spawnFakeHermit(401, 0);
+  try {
+    const { files, serviceLog } = seedLockedGuardOwner(dir, fake.pid, fake.port);
+    const before = new Map(files.map((file) => [file, readFileSync(file)]));
+    const env = childEnv(dir, await freePort());
+    env.HERMIT_SERVICE_MANAGED = '1';
+    const child = spawn(process.execPath, ['--import', 'tsx', serverEntry], {
+      cwd: serverRoot,
+      env,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    const result = await waitExit(child);
+    assert.equal(result.code, 0, result.stderr);
+    const lines = result.stderr.split('\n').filter((line) => line.trim().length > 0);
+    assert.equal(lines.length, 1, result.stderr);
+    const record = JSON.parse(lines[0]!) as { event: string; reason: string; ts: string; pid: number };
+    assert.equal(record.event, 'server_service_skipped_busy');
+    assert.equal(record.reason, 'instance_lock_live');
+    assert.equal(typeof record.ts, 'string');
+    assert.equal(typeof record.pid, 'number');
+    assert.equal(existsSync(serviceLog), true);
+    const serviceLines = readFileSync(serviceLog, 'utf8')
+      .split('\n')
+      .filter((line) => line.trim().length > 0);
+    assert.equal(serviceLines.length, 1);
+    assert.deepEqual(JSON.parse(serviceLines[0]!), record);
+    for (const [file, bytes] of before) {
+      assert.deepEqual(readFileSync(file), bytes, `${path.basename(file)} changed`);
+    }
   } finally {
     await fake.close();
   }

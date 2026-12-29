@@ -366,11 +366,6 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     reason: '启动、配置写锁/恢复、进程锁、watcher 或一次性清理路径；请求/广播主路径已读内存快照或异步结果',
     owner: '启动/写路径维护者（后续只单独评估异步锁与 watcher 读取）',
   },
-  'process/tree.ts': {
-    sinks: { execFileSync: 1 },
-    reason: '启动、配置写锁/恢复、进程锁、watcher 或一次性清理路径；请求/广播主路径已读内存快照或异步结果',
-    owner: '启动/写路径维护者（后续只单独评估异步锁与 watcher 读取）',
-  },
   'read-model/freshness.ts': {
     sinks: { closeSync: 1, openSync: 1, readSync: 1, statSync: 1 },
     reason: 'watcher 事件主线程同步增量 open/read/stat；不是请求/广播直达路径',
@@ -412,6 +407,7 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
   },
   'state/instance.ts': {
     sinks: {
+      appendFileSync: 1,
       closeSync: 1,
       existsSync: 1,
       linkSync: 2,
@@ -419,10 +415,16 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
       readFileSync: 3,
       renameSync: 1,
       unlinkSync: 4,
-      writeSync: 1,
+      writeSync: 2,
     },
-    reason: '启动、配置写锁/恢复、进程锁、watcher 或一次性清理路径；请求/广播主路径已读内存快照或异步结果',
+    reason:
+      '启动、配置写锁/恢复、进程锁、watcher、托管服务忙碌退出记录或一次性清理路径；请求/广播主路径已读内存快照或异步结果',
     owner: '启动/写路径维护者（后续只单独评估异步锁与 watcher 读取）',
+  },
+  'state/runtime-marker.ts': {
+    sinks: { readFileSync: 1 },
+    reason: '启动时读取一次运行时身份标记（<buildDir>/.hermit-runtime.json），不在请求热路径',
+    owner: '启动生命周期维护者',
   },
   'state/stop-marker.ts': {
     sinks: { closeSync: 1, mkdirSync: 1, openSync: 1, readFileSync: 1, renameSync: 1, unlinkSync: 2, writeSync: 1 },

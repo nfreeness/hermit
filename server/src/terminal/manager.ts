@@ -4,7 +4,7 @@ import type { IPty } from 'node-pty';
 import type { TermErrorCode, TerminalInfo } from '@hermit/protocol';
 import { childProcessEnv } from '../process/host-env.js';
 import { add, removeById } from '../process/registry.js';
-import { reapGroup, reapProcess } from '../process/tree.js';
+import { host, reapGroup, reapProcess } from '../process/tree.js';
 import { createLogger } from '../logging/index.js';
 import { OutputRing, TERMINAL_RING_BYTES, type OutputRingStats } from './output-ring.js';
 
@@ -213,11 +213,11 @@ export class TerminalManager {
     }
     const cols = clampSize(input.cols, 80);
     const rows = clampSize(input.rows, 24);
-    const shell = process.env.SHELL || '/bin/bash';
+    const shell = host.defaultShell();
     const log = createLogger({ terminalId: input.terminalId }, 'terminal');
     let term: IPty;
     try {
-      term = pty.spawn(shell, ['-l'], {
+      term = pty.spawn(shell.file, shell.args, {
         name: 'xterm-256color',
         cols,
         rows,
@@ -227,7 +227,7 @@ export class TerminalManager {
     } catch (error) {
       log.warn('terminal_start_failed', {
         cwd: input.cwd,
-        shell,
+        shell: shell.file,
         error: error instanceof Error ? error.message : String(error),
       });
       return {
@@ -266,10 +266,10 @@ export class TerminalManager {
       pid: term.pid,
       pgid: term.pid,
       terminalId: input.terminalId,
-      command: shell,
+      command: shell.file,
       startedAt: new Date(startedAt).toISOString(),
     });
-    log.info('terminal_started', { pid: term.pid, cwd: input.cwd, shell, deviceId: owner.deviceId });
+    log.info('terminal_started', { pid: term.pid, cwd: input.cwd, shell: shell.file, deviceId: owner.deviceId });
 
     term.onData((data) => {
       const current = this.terminals.get(input.terminalId);
