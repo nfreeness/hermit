@@ -269,7 +269,7 @@ test('parseLogLines and findMatchingAttach enforce the B4 serverPort field and e
   }
 });
 
-test('evaluateAttach waits for shell, health, unchanged server pid, identity and matching attach log', () => {
+test('evaluateAttach waits for shell, health, server continuity, identity and matching attach log', () => {
   const base = {
     shellRunning: true,
     health: { ok: true, status: 200, body: { app: 'hermit', pid: 123, buildId: 'desktop@0.2.2' } },
@@ -300,6 +300,27 @@ test('evaluateAttach waits for shell, health, unchanged server pid, identity and
     false,
   );
   assert.equal(evaluateAttach({ ...base, identityMatches: false }).done, false);
+
+  const spawnedAfterIdle = {
+    ...base,
+    health: { ok: true, status: 200, body: { app: 'hermit', pid: 124, buildId: 'desktop@0.2.3' } },
+    logLines: [
+      attachLine({}, { mode: 'spawned', serverPid: 124, appVersion: '0.2.3', serverBuildId: 'desktop@0.2.3' }),
+    ],
+    expectedVersion: '0.2.3',
+    beforeIdle: true,
+    identityMatches: false,
+  };
+  const restarted = evaluateAttach(spawnedAfterIdle);
+  assert.equal(restarted.done, true);
+  assert.equal(restarted.serverPid, 124);
+  assert.equal(restarted.buildId, 'desktop@0.2.3');
+  assert.ok(restarted.attach);
+  assert.equal(restarted.attach.data?.mode, 'spawned');
+  assert.equal(evaluateAttach({ ...spawnedAfterIdle, beforeIdle: false }).done, false);
+  assert.equal(evaluateAttach({ ...spawnedAfterIdle, beforeIdle: undefined }).done, false);
+  assert.equal(evaluateAttach({ ...spawnedAfterIdle, logLines: [attachLine()] }).done, false);
+
   assert.equal(evaluateAttach({ ...base, logLines: [] }).done, false);
   assert.equal(
     evaluateAttach({ ...base, logLines: [attachLine({}, { port: 8787, serverPort: undefined })] }).done,
@@ -338,6 +359,11 @@ test('rollback plans and exit codes map failure modes to 0/1/2', () => {
   assert.equal(shouldKeepBackup({ hadOld: true, hadServer: true }), true);
   assert.equal(shouldKeepBackup({ hadOld: true, hadServer: true, runtimeLauncher: 'electron' }), true);
   assert.equal(shouldKeepBackup({ hadOld: true, hadServer: true, runtimeLauncher: 'node' }), false);
+  assert.equal(shouldKeepBackup({ hadOld: true, hadServer: true, attachMode: 'spawned' }), false);
+  assert.equal(
+    shouldKeepBackup({ hadOld: true, hadServer: true, runtimeLauncher: 'electron', attachMode: 'spawned' }),
+    false,
+  );
   assert.equal(shouldKeepBackup({ hadOld: true, hadServer: false, runtimeLauncher: 'electron' }), false);
   assert.equal(shouldKeepBackup({ hadOld: false, hadServer: true, runtimeLauncher: 'electron' }), false);
 

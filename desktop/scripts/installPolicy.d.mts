@@ -88,7 +88,7 @@ export interface HealthSnapshot {
 export interface AttachEvaluation {
   done: boolean;
   reason?: string;
-  attach?: Record<string, unknown>;
+  attach?: { data?: Record<string, unknown>; [key: string]: unknown };
   serverPid?: number;
   buildId?: string | null;
 }
@@ -102,6 +102,7 @@ export function evaluateAttach(input: {
   expectedMode: string;
   beforeServerPid?: number | null;
   identityMatches?: boolean;
+  beforeIdle?: boolean;
 }): AttachEvaluation;
 
 export function planRollback(input: { hadOld: boolean; backupExists: boolean }): {
@@ -113,7 +114,12 @@ export function planRollback(input: { hadOld: boolean; backupExists: boolean }):
 };
 
 export function exitCodeForOutcome(outcome: string): number;
-export function shouldKeepBackup(input: { hadOld: boolean; hadServer: boolean; runtimeLauncher?: string }): boolean;
+export function shouldKeepBackup(input: {
+  hadOld: boolean;
+  hadServer: boolean;
+  runtimeLauncher?: string;
+  attachMode?: string;
+}): boolean;
 export function manualRollbackSteps(input: { appPath: string; backupPath: string; isolated?: boolean }): string[];
 
 export function dryRunLines(input: {

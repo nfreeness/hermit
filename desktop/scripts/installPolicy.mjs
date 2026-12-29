@@ -220,6 +220,11 @@ export function findMatchingAttach(logLines, { expectedVersion, expectedPort, se
  * new shell is running from the target path, health answers, the server pid
  * stayed the same (when there was one before) and the new desktop.log line
  * proves this app version attached to that server in the expected mode.
+ *
+ * A legacy shell exits gracefully only after stopping its own server. When the
+ * pre-install server had no active runs/tasks/terminals (`beforeIdle: true`),
+ * accept the new shell's spawned server instead of rolling back; busy servers
+ * still require the original pid so an interruption is never hidden.
  */
 export function evaluateAttach({
   shellRunning,
@@ -230,6 +235,7 @@ export function evaluateAttach({
   expectedMode,
   beforeServerPid = null,
   identityMatches,
+  beforeIdle = false,
 }) {
   if (!shellRunning) {
     return { done: false, reason: '新 App 壳进程尚未运行或命令行不指向目标 App' };
@@ -248,6 +254,26 @@ export function evaluateAttach({
   }
   if (beforeServerPid !== null && beforeServerPid !== undefined) {
     if (healthPid !== beforeServerPid) {
+      if (beforeIdle === true) {
+        const spawned = findMatchingAttach(logLines, {
+          expectedVersion,
+          expectedPort,
+          serverPid: healthPid,
+          expectedMode: 'spawned',
+        });
+        if (!spawned) {
+          return {
+            done: false,
+            reason: `server pid 已变化（${healthPid} != ${beforeServerPid}），等待新 server 的 spawned 附着`,
+          };
+        }
+        return {
+          done: true,
+          attach: spawned,
+          serverPid: healthPid,
+          buildId: typeof body.buildId === 'string' ? body.buildId : (spawned.data?.serverBuildId ?? null),
+        };
+      }
       return { done: false, reason: `server pid 已变化（${healthPid} != ${beforeServerPid}）` };
     }
     if (identityMatches === false) {
@@ -315,8 +341,9 @@ export function exitCodeForOutcome(outcome) {
  * Electron-launched servers (or legacy health without runtimeLauncher) still
  * execute the binary inside the old app bundle.
  */
-export function shouldKeepBackup({ hadOld, hadServer, runtimeLauncher }) {
+export function shouldKeepBackup({ hadOld, hadServer, runtimeLauncher, attachMode }) {
   if (!hadOld || !hadServer) return false;
+  if (attachMode === 'spawned') return false;
   return runtimeLauncher !== 'node';
 }
 
@@ -364,7 +391,7 @@ export function dryRunLines({
   lines.push(
     `  ${step++}. 启动新 App${
       isolated ? '（直接 spawn 并显式传递 HERMIT_DESKTOP_* 隔离环境变量）' : ''
-    }，等待并校验附着：desktop.log 的新 server_attach 需匹配 appVersion/serverPid/serverPort/mode，server pid 不变且健康`,
+    }，等待并校验附着：desktop.log 的新 server_attach 需匹配 appVersion/serverPid/serverPort/mode，server pid 不变且健康（安装前空闲时允许新 App 拉起新 server）`,
   );
   lines.push(`  ${step++}. 校验失败时结束新壳、恢复旧 App 并重启，退出码 1；回滚失败退出码 2`);
   if (force) lines.push('  --force：只跳过等待旧壳优雅退出，不代表中断会话或任务。');

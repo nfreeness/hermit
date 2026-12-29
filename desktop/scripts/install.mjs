@@ -436,6 +436,7 @@ async function waitForAttach({
   expectedMode,
   beforeServerPid,
   beforeIdentity,
+  beforeIdle,
   logState,
   launchedAt,
   timeoutMs = 25_000,
@@ -461,6 +462,7 @@ async function waitForAttach({
       expectedMode,
       beforeServerPid,
       identityMatches,
+      beforeIdle,
     });
     if (evaluation.done) {
       return { ok: true, ...evaluation, health: currentHealth.body };
@@ -591,6 +593,10 @@ const beforeServerPid =
 const beforeIdentity = beforeServerPid !== null ? processIdentityOf(beforeServerPid) : null;
 const beforeRecord = instanceRecord();
 const expectedMode = hadServer ? 'adopted' : 'spawned';
+const beforeActiveRuns = hadServer ? Number(beforeHealth.body?.activeRuns) || 0 : 0;
+const beforeActiveTasks = hadServer ? Number(beforeHealth.body?.activeTasks) || 0 : 0;
+const beforeActiveTerminals = hadServer ? Number(beforeHealth.body?.activeTerminals) || 0 : 0;
+const beforeIdle = hadServer && beforeActiveRuns === 0 && beforeActiveTasks === 0 && beforeActiveTerminals === 0;
 
 if (appPids.length === 0) {
   log('当前没有运行中的目标 Hermit 壳');
@@ -598,12 +604,9 @@ if (appPids.length === 0) {
   log(`发现运行中的 Hermit 壳（pid=${appPids.join(', ')}）；只退出壳，不会停掉 server`);
 }
 if (hadServer) {
-  const activeRuns = Number(beforeHealth.body?.activeRuns) || 0;
-  const activeTasks = Number(beforeHealth.body?.activeTasks) || 0;
-  const activeTerminals = Number(beforeHealth.body?.activeTerminals) || 0;
   log(
     `server 运行中（pid=${beforeServerPid ?? '?'} build=${beforeHealth.body?.buildId ?? '?'}` +
-      `；活跃会话 ${activeRuns}、任务 ${activeTasks}、终端 ${activeTerminals}），` +
+      `；活跃会话 ${beforeActiveRuns}、任务 ${beforeActiveTasks}、终端 ${beforeActiveTerminals}），` +
       '安装不会中断它们',
   );
 } else {
@@ -701,6 +704,7 @@ if (launchError || !expectedVersion) {
     expectedMode,
     beforeServerPid,
     beforeIdentity,
+    beforeIdle,
     logState,
     launchedAt,
     timeoutMs: 25_000,
@@ -716,13 +720,23 @@ if (!result.ok) {
 }
 
 const attachData = result.attach?.data ?? {};
+if (expectedMode === 'adopted' && attachData.mode === 'spawned') {
+  log(`安装前 server 空闲，旧壳退出时已结束旧 server；新 App 已自行拉起 server（pid=${result.serverPid}）`);
+}
 log(
   `附着校验通过：mode=${attachData.mode} appVersion=${attachData.appVersion} ` +
     `serverPid=${attachData.serverPid} serverPort=${attachData.serverPort} build=${result.buildId ?? '?'}`,
 );
 
 if (backup) {
-  if (shouldKeepBackup({ hadOld, hadServer, runtimeLauncher: beforeHealth.body?.runtimeLauncher })) {
+  if (
+    shouldKeepBackup({
+      hadOld,
+      hadServer,
+      runtimeLauncher: beforeHealth.body?.runtimeLauncher,
+      attachMode: attachData.mode,
+    })
+  ) {
     warn(`旧版本备份保留在 ${backup}（旧 server 仍以旧 App 二进制运行；确认旧 server 退出后可手工删除）`);
   } else {
     try {
