@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { processIdentityOf } from '@hermit/platform/identity';
+import { runRuntimeGc, runtimeGcGraceMs } from '@hermit/runtime/gc';
 import {
   alignRuntimeLinks,
   descriptorFromLayout,
@@ -245,6 +246,21 @@ async function upgradeRunning(u: UpgradeContext): Promise<CliOutcome> {
   return outcomeToResult(ctx, u, outcome, localServer);
 }
 
+async function runUpgradeCleanup(ctx: CliContext): Promise<void> {
+  try {
+    await runRuntimeGc({
+      paths: ctx.paths,
+      host: ctx.host,
+      trigger: 'upgrade',
+      graceMs: runtimeGcGraceMs(ctx.io.env),
+      now: ctx.io.now,
+      log: (msg, data) => ctx.log(msg, data),
+    });
+  } catch {
+    /* GC is best effort and never changes the switch outcome */
+  }
+}
+
 async function outcomeToResult(
   ctx: CliContext,
   u: UpgradeContext,
@@ -280,6 +296,7 @@ async function outcomeToResult(
       `服务进程：${outcome.oldPid ?? '?'} → ${pid ?? '?'}（launcher=${String(data.launcher)}）`,
       `访问地址：http://127.0.0.1:${ctx.paths.port}`,
     ];
+    await runUpgradeCleanup(ctx);
     return { ok: true, exitCode: CLI_EXIT.OK, lines, data, logFields: upgradeLogFields(data) };
   }
   if (outcome.outcome === 'rolled_back') {
@@ -299,6 +316,7 @@ async function outcomeToResult(
       ...(outcome.oldPid !== null && outcome.oldPid !== undefined ? { oldPid: outcome.oldPid } : {}),
       ...(outcome.newPid !== null && outcome.newPid !== undefined ? { newPid: outcome.newPid } : {}),
     });
+    await runUpgradeCleanup(ctx);
     throw new CliError(
       'upgrade_failed',
       `升级失败（${reason}），已自动回滚并恢复旧运行时（pid=${outcome.newPid ?? '?'}）`,

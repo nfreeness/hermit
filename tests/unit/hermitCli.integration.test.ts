@@ -521,7 +521,23 @@ test('install, installed wrappers, start/status/open/logs/stop/restart in spaces
     const commandEvents = events.filter((event) => event.msg === 'cli_command');
     for (const event of commandEvents) {
       for (const key of Object.keys(event.data ?? {})) {
-        assert.ok(['command', 'ok', 'reason', 'buildKey', 'pid'].includes(key), `unexpected cli_command key ${key}`);
+        assert.ok(
+          [
+            'command',
+            'ok',
+            'reason',
+            'buildKey',
+            'pid',
+            'removedBuilds',
+            'removedDeps',
+            'removedNodes',
+            'removedTemps',
+            'removedLocks',
+            'freedBytes',
+            'deferred',
+          ].includes(key),
+          `unexpected cli_command key ${key}`,
+        );
       }
       const serialized = JSON.stringify(event.data);
       assert.equal(serialized.includes(home), false);

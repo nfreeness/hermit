@@ -1,11 +1,19 @@
 import { CLI_USAGE, parseCliArgs, type ParsedCliArgs } from './args.js';
-import { createCliContext, defaultCliIO, type CliContext, type CliIO, type CliOutcome } from './context.js';
+import {
+  createCliContext,
+  defaultCliIO,
+  type CliContext,
+  type CliIO,
+  type CliLogFields,
+  type CliOutcome,
+} from './context.js';
+import { runCleanup } from './cleanup.js';
 import { CLI_EXIT, CliError } from './errors.js';
 import { runInstall } from './install.js';
 import { runRestart, runStart, runStatus, runStop } from './lifecycle.js';
 import { redactLogLine, runLogs } from './logs.js';
 import { runOpen } from './open.js';
-import { runCleanup, runService } from './service.js';
+import { runService } from './service.js';
 import { runUpgrade } from './upgrade.js';
 import { readTokenInMemory } from './runtimeState.js';
 
@@ -30,17 +38,37 @@ async function dispatch(ctx: CliContext): Promise<CliOutcome> {
     case 'service':
       return runService(ctx);
     case 'cleanup':
-      return runCleanup(ctx) as Promise<CliOutcome>;
+      return runCleanup(ctx);
     default:
       throw new CliError('usage', '未知命令', CLI_EXIT.USAGE, { reason: 'usage' });
   }
+}
+
+const CLI_COUNT_LOG_KEYS = [
+  'removedBuilds',
+  'removedDeps',
+  'removedNodes',
+  'removedTemps',
+  'removedLocks',
+  'freedBytes',
+  'deferred',
+] as const;
+
+function pickCliLogFields(source: Record<string, unknown>): CliLogFields {
+  const fields: CliLogFields = {};
+  if (typeof source.buildKey === 'string' && source.buildKey) fields.buildKey = source.buildKey;
+  if (typeof source.pid === 'number') fields.pid = source.pid;
+  for (const key of CLI_COUNT_LOG_KEYS) {
+    if (typeof source[key] === 'number') fields[key] = source[key] as number;
+  }
+  return fields;
 }
 
 function logCommand(
   ctx: CliContext,
   args: ParsedCliArgs,
   ok: boolean,
-  fields: { reason?: string; buildKey?: string; pid?: number },
+  fields: { reason?: string } & CliLogFields,
 ): void {
   if (args.command === 'logs' || args.command === 'help') return;
   ctx.log('cli_command', {
@@ -49,6 +77,13 @@ function logCommand(
     ...(fields.reason ? { reason: fields.reason } : {}),
     ...(fields.buildKey ? { buildKey: fields.buildKey } : {}),
     ...(typeof fields.pid === 'number' ? { pid: fields.pid } : {}),
+    ...(typeof fields.removedBuilds === 'number' ? { removedBuilds: fields.removedBuilds } : {}),
+    ...(typeof fields.removedDeps === 'number' ? { removedDeps: fields.removedDeps } : {}),
+    ...(typeof fields.removedNodes === 'number' ? { removedNodes: fields.removedNodes } : {}),
+    ...(typeof fields.removedTemps === 'number' ? { removedTemps: fields.removedTemps } : {}),
+    ...(typeof fields.removedLocks === 'number' ? { removedLocks: fields.removedLocks } : {}),
+    ...(typeof fields.freedBytes === 'number' ? { freedBytes: fields.freedBytes } : {}),
+    ...(typeof fields.deferred === 'number' ? { deferred: fields.deferred } : {}),
   });
 }
 
@@ -119,12 +154,9 @@ export async function runCli(argv: string[], ioOverrides: Partial<CliIO> = {}): 
       ctx.log('cli_error', { ok: false, reason: 'unexpected', command: args.rawCommand ?? args.command });
     }
     const details = cliError.details ?? {};
-    const detailBuildKey = typeof details.buildKey === 'string' ? details.buildKey : undefined;
-    const detailPid = typeof details.pid === 'number' ? details.pid : undefined;
     logCommand(ctx, args, false, {
       reason: cliError.reason ?? cliError.code,
-      ...(detailBuildKey ? { buildKey: detailBuildKey } : {}),
-      ...(detailPid !== undefined ? { pid: detailPid } : {}),
+      ...pickCliLogFields(details),
     });
     writeError(ctx.io, args, cliError, token);
     return cliError.exitCode;

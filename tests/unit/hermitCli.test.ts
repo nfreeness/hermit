@@ -9,6 +9,7 @@ import { defaultCliIO, type CliIO } from '../../server/src/cli/context.ts';
 import { redactLogLine } from '../../server/src/cli/logs.ts';
 import { runCli } from '../../server/src/cli/run.ts';
 import { readDesktopLog } from './fixtures/hermitCliFixture.ts';
+import { createGcFixture } from './fixtures/runtimeGcFixture.ts';
 
 function tempDir(prefix: string): string {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -116,40 +117,51 @@ test('runCli prints help and usage errors with stable exit codes', async () => {
   assert.ok(unknown.stderr.join('\n').includes('未知参数'));
 });
 
-test('cleanup remains unavailable (exit 65) without faking success and logs cli_command minimally', async () => {
-  const home = tempDir('hermit-cli-stub-');
+test('cleanup succeeds on an empty home and logs cli_command with counts only', async () => {
+  const fixture = createGcFixture();
   try {
+    const home = fixture.home;
     const tokenFile = path.join(home, 'token');
     mkdirSync(home, { recursive: true });
     const token = 'cli-stub-token-1234567890';
     writeFileSync(tokenFile, `${token}\n`);
+    fixture.setSnapshot(new Map());
 
-    const captured = captureIO({ env: {} });
+    const captured = captureIO({ env: {}, host: fixture.host });
     const code = await runCli(['--home', home, 'cleanup', '--json'], captured.io);
-    assert.equal(code, CLI_EXIT.UNSUPPORTED);
+    assert.equal(code, CLI_EXIT.OK, captured.stderr.join('\n'));
     const payload = JSON.parse(captured.stdout.join('\n')) as Record<string, unknown>;
-    assert.equal(payload.ok, false);
-    assert.equal(payload.code, 'cleanup_unsupported');
-    assert.equal(payload.reason, 'not_implemented');
+    assert.equal(payload.ok, true);
+    assert.equal(payload.command, 'cleanup');
+    assert.equal(payload.dryRun, false);
     assert.equal(captured.stderr.length, 0);
 
     const events = readDesktopLog(home).filter((event) => event.msg === 'cli_command');
     assert.ok(events.length >= 1);
     for (const event of events) {
       const data = event.data ?? {};
-      assert.deepEqual(Object.keys(data).sort(), ['command', 'ok', 'reason']);
-      assert.equal(data.ok, false);
+      assert.deepEqual(Object.keys(data).sort(), [
+        'command',
+        'deferred',
+        'freedBytes',
+        'ok',
+        'removedBuilds',
+        'removedDeps',
+        'removedLocks',
+        'removedNodes',
+        'removedTemps',
+      ]);
+      assert.equal(data.ok, true);
       assert.equal(typeof data.command, 'string');
       const serialized = JSON.stringify(data);
       assert.equal(serialized.includes(home), false);
       assert.equal(serialized.includes(token), false);
-      assert.equal(serialized.includes('install'), false);
     }
     const rawDesktopLog = readFileSync(path.join(home, 'logs', 'desktop.log'), 'utf8');
     assert.equal(rawDesktopLog.includes(token), false);
     assert.equal(rawDesktopLog.includes(home), false);
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    fixture.cleanup();
   }
 });
 

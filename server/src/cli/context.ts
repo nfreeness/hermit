@@ -44,7 +44,19 @@ export interface CliOutcome {
   lines?: string[];
   rawLines?: string[];
   error?: { code: string; reason?: string; message: string; details?: Record<string, unknown> };
-  logFields?: { buildKey?: string; pid?: number };
+  logFields?: CliLogFields;
+}
+
+export interface CliLogFields {
+  buildKey?: string;
+  pid?: number;
+  removedBuilds?: number;
+  removedDeps?: number;
+  removedNodes?: number;
+  removedTemps?: number;
+  removedLocks?: number;
+  freedBytes?: number;
+  deferred?: number;
 }
 
 function promptOnTerminal(question: string): Promise<boolean> {

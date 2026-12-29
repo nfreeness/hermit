@@ -190,7 +190,7 @@ export const CLI_USAGE = `[hermit] 用法：hermit <command> [options]
   open                         打印本机访问 URL 与令牌文件位置
   upgrade <archive|dir>        切换运行时（空闲直接切换；失败回滚）
   service install|uninstall|status   系统服务托管（登录自启 + 崩溃重启；默认不开启）
-  cleanup                      清理旧运行时（尚未启用）
+  cleanup [--dry-run]          清理不再使用的旧运行时（保留当前/待切换/最近使用与活进程引用）
 
 选项：
   --home <dir>                 数据目录（默认 ~/.hermit-ai）
@@ -200,7 +200,7 @@ export const CLI_USAGE = `[hermit] 用法：hermit <command> [options]
   --if-idle                    服务忙碌时跳过升级并成功退出
   --downgrade                  显式允许降级到较旧版本
   --lines <N>                  logs 行数（默认 100，最大 2000）
-  --dry-run                    （预留）只预览清理范围
+  --dry-run                    只预览清理范围，不修改磁盘
   --service                    安装运行时后同时开启系统服务托管
   -h, --help                   显示帮助
 

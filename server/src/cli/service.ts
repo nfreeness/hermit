@@ -416,9 +416,3 @@ export async function runService(ctx: CliContext): Promise<CliOutcome> {
   if (sub === 'status') return serviceStatus(ctx);
   throw new CliError('usage', '用法：hermit service install|uninstall|status', CLI_EXIT.USAGE, { reason: 'usage' });
 }
-
-export async function runCleanup(_ctx: CliContext): Promise<never> {
-  throw new CliError('cleanup_unsupported', '旧运行时清理尚未启用（cleanup 将在后续版本提供）', CLI_EXIT.UNSUPPORTED, {
-    reason: 'not_implemented',
-  });
-}
