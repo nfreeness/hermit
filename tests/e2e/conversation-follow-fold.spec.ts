@@ -369,11 +369,11 @@ test('inner reading: scrolling a capped group body up leaves both inner and main
     });
     await page.waitForTimeout(250);
 
-    // A new call joins the capped group; a new assistant message follows.
+    // A new call joins the capped group and reply prose streams in the same
+    // message. A later assistant_started would settle the still-running tools,
+    // which is the new-message residue path rather than an open process group.
     mock.send(blockStarted(runId, msg1, `${msg1}:18`, toolBlock('tool-inner-18', 'echo 18')));
-    const msg2 = `${fixture.id}-msg-inner-2`;
-    mock.send(assistantStarted(runId, msg2, turnId));
-    mock.send(blockStarted(runId, msg2, `${msg2}:0`, { kind: 'text', text: `新回答到了\n\n${'结果 '.repeat(100)}` }));
+    mock.send(blockStarted(runId, msg1, `${msg1}:19`, { kind: 'text', text: `新回答到了\n\n${'结果 '.repeat(100)}` }));
     await page.waitForTimeout(800);
 
     const innerAfter = await body.evaluate((node) => Math.round((node as HTMLElement).scrollTop));
