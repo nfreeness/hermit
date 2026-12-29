@@ -362,7 +362,7 @@ test('rollback stage without node stays Electron and old markers default to elec
 test('directStageLayout uses stage/node when it matches the host and falls back to Electron', () => {
   withTemp((dir) => {
     const nodeStage = path.join(dir, 'node-stage');
-    makeStage(nodeStage, { version: '1.2.3' });
+    makeStage(nodeStage, { version: '1.2.3', platform: process.platform, arch: process.arch });
     const layout = directStageLayout(path.join(nodeStage, 'server'), 'cli@0.0.0');
     assert.equal(layout.launcher, 'node');
     assert.equal(layout.nodeKey, nodeKeyFor(NODE_VERSION, process.platform, process.arch));
@@ -410,7 +410,7 @@ test('layoutIsComplete and layoutCompatible reject mismatched marker, directory 
     const backupMarker = readFileSync(path.join(nodeDir, NODE_MARKER_FILE));
     rmSync(path.join(nodeDir, NODE_MARKER_FILE));
     assert.equal(layoutIsComplete(layout), false);
-    assert.equal(layoutFromRuntimeDir(home, `runtime/${name}`), null);
+    assert.equal(layoutFromRuntimeDir(home, `runtime/${name}`, { platform: 'darwin', arch: 'arm64' }), null);
     writeFile(path.join(nodeDir, NODE_MARKER_FILE), backupMarker);
 
     // Wrong node platform in runtime marker.
@@ -433,9 +433,9 @@ test('layoutIsComplete and layoutCompatible reject mismatched marker, directory 
     writeFile(layoutMarkerPath, JSON.stringify({ ...layoutMarker, buildId: 'desktop@9.9.9' }));
     assert.equal(layoutIsComplete(layout), false);
     const descriptor = descriptorFromLayout(layout, home);
-    assert.equal(layoutFromDescriptor(home, descriptor), null);
+    assert.equal(layoutFromDescriptor(home, descriptor, { platform: 'darwin', arch: 'arm64' }), null);
     writeFile(layoutMarkerPath, JSON.stringify(layoutMarker));
-    assert.ok(layoutFromDescriptor(home, descriptor));
+    assert.ok(layoutFromDescriptor(home, descriptor, { platform: 'darwin', arch: 'arm64' }));
 
     // Descriptor platform/arch mismatch is rejected.
     assert.equal(layoutFromDescriptor(home, descriptor, { platform: 'linux', arch: 'arm64' }), null);
