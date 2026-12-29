@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -151,7 +151,7 @@ test('marker written by ensureRuntime is read identically by runtime manifest an
     assert.equal(server.runtimePlatform, runtimeMarker.platform);
     assert.equal(server.runtimeArch, runtimeMarker.arch);
     assert.equal(server.runtimeBuiltAt, runtimeMarker.builtAt);
-    assert.equal(server.runtimeLauncher, undefined);
+    assert.equal(server.runtimeLauncher, 'electron');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -177,13 +177,23 @@ test('readRuntimeMarker validates additive fields and layoutFromRuntimeDir carri
     assert.deepEqual(runtimeManifest.readRuntimeMarker(buildDir), base);
     const oldLayout = runtimeRuntime.layoutFromRuntimeDir(home, 'runtime/runtime-node-1234');
     assert.ok(oldLayout);
-    assert.equal('launcher' in oldLayout, false);
+    assert.equal(oldLayout.launcher, 'electron');
 
+    const nodeVersion = '26.13.0';
+    const nodeKey = `node-${nodeVersion}-darwin-arm64`;
+    const nodeDir = path.join(home, 'runtime', 'node', nodeKey);
+    mkdirSync(path.join(nodeDir, 'bin'), { recursive: true });
+    writeFileSync(path.join(nodeDir, 'bin', 'node'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]));
+    chmodSync(path.join(nodeDir, 'bin', 'node'), 0o755);
+    writeFileSync(
+      path.join(nodeDir, '.hermit-node.json'),
+      JSON.stringify({ format: 1, nodeKey, nodeVersion, platform: 'darwin', arch: 'arm64' }),
+    );
     const full = {
       ...base,
       launcher: 'node',
-      nodeKey: 'nodekey-12345678',
-      nodeVersion: 'v26.13.0',
+      nodeKey,
+      nodeVersion,
     };
     writeFile(markerPath, JSON.stringify(full));
     assert.deepEqual(runtimeManifest.readRuntimeMarker(buildDir), full);
@@ -192,6 +202,8 @@ test('readRuntimeMarker validates additive fields and layoutFromRuntimeDir carri
     assert.equal(nodeLayout?.buildId, 'desktop@1.2.3');
     assert.equal(nodeLayout?.platform, 'darwin');
     assert.equal(nodeLayout?.arch, 'arm64');
+    assert.equal(nodeLayout?.nodeKey, nodeKey);
+    assert.equal(nodeLayout?.nodeVersion, nodeVersion);
 
     const parsed = parseRuntimeMarker(full);
     const { depsKey: _depsKey, ...serverExpected } = full;
@@ -201,6 +213,11 @@ test('readRuntimeMarker validates additive fields and layoutFromRuntimeDir carri
     assert.equal(parseRuntimeMarker({ ...full, platform: 42 }), null);
     assert.equal(parseRuntimeMarker({ ...full, nodeKey: '' }), null);
     assert.equal(parseRuntimeMarker({ ...full, nodeVersion: [] }), null);
+    // Node fields belong to a node launcher only; a malformed marker is rejected.
+    assert.deepEqual(runtimeManifest.readRuntimeMarker(buildDir), full);
+    writeFile(markerPath, JSON.stringify({ ...full, launcher: 'electron' }));
+    assert.equal(runtimeManifest.readRuntimeMarker(buildDir), null);
+    writeFile(markerPath, JSON.stringify(full));
 
     const resolved = resolveServerRuntimeIdentity({
       entryPath: path.join(buildDir, 'server/src/index.ts'),
@@ -213,8 +230,8 @@ test('readRuntimeMarker validates additive fields and layoutFromRuntimeDir carri
       runtimePlatform: 'darwin',
       runtimeArch: 'arm64',
       runtimeLauncher: 'node',
-      runtimeNodeKey: 'nodekey-12345678',
-      runtimeNodeVersion: 'v26.13.0',
+      runtimeNodeKey: nodeKey,
+      runtimeNodeVersion: nodeVersion,
     });
 
     // Invalid optional field rejects the whole marker; both readers agree.

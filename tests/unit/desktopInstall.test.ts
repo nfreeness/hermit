@@ -336,8 +336,10 @@ test('rollback plans and exit codes map failure modes to 0/1/2', () => {
   assert.equal(exitCodeForOutcome('backup_missing'), 2);
 
   assert.equal(shouldKeepBackup({ hadOld: true, hadServer: true }), true);
-  assert.equal(shouldKeepBackup({ hadOld: true, hadServer: false }), false);
-  assert.equal(shouldKeepBackup({ hadOld: false, hadServer: true }), false);
+  assert.equal(shouldKeepBackup({ hadOld: true, hadServer: true, runtimeLauncher: 'electron' }), true);
+  assert.equal(shouldKeepBackup({ hadOld: true, hadServer: true, runtimeLauncher: 'node' }), false);
+  assert.equal(shouldKeepBackup({ hadOld: true, hadServer: false, runtimeLauncher: 'electron' }), false);
+  assert.equal(shouldKeepBackup({ hadOld: false, hadServer: true, runtimeLauncher: 'electron' }), false);
 
   const steps = manualRollbackSteps({
     appPath: '/tmp/iso/Hermit.app',

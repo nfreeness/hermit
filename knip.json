@@ -9,7 +9,8 @@
     },
     "server": {
       "entry": ["src/costs/indexer-worker.mjs", "src/costs/parse-worker.mjs", "src/claude/settings-probe.worker.mjs"],
-      "project": ["src/**/*.{ts,mjs}"]
+      "project": ["src/**/*.{ts,mjs}"],
+      "ignoreDependencies": ["@hermit/runtime"]
     },
     "web": {
       "entry": ["src/main.tsx", "src/state/sessionCacheWorker.ts", "vite.config.ts"],
@@ -40,5 +41,5 @@
   },
   "vite": false,
   "ignoreExportsUsedInFile": true,
-  "ignoreBinaries": ["lingui", "file", "dist", "xcodegen", "rg", "tsx"]
+  "ignoreBinaries": ["lingui", "dist", "xcodegen", "rg", "tsx"]
 }
