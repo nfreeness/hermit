@@ -46,7 +46,7 @@ pnpm perf:desktop-startup --check --mode ci --log ~/.hermit-ai/logs/desktop.log
 pnpm perf:desktop-memory --check --mode ci --log ~/.hermit-ai/logs/desktop.log
 pnpm perf:desktop-run --mode nightly --out tmp/perf-desktop-nightly.json
 pnpm perf:validate
-pnpm desktop:verify-lifecycle --app desktop/dist/mac-arm64/Hermit.app --out tmp/desktop-lifecycle-acceptance.json --artifacts artifacts/desktop-lifecycle  # 分离生命周期验收（A/B/C/D，假 CLI，隔离 home）
+pnpm desktop:verify-lifecycle --app desktop/dist/mac-arm64/Hermit.app --out tmp/desktop-lifecycle-acceptance.json --artifacts artifacts/desktop-lifecycle  # 分离生命周期验收（A–H，假 CLI，隔离 home；--scenarios 默认 A,B,C,D，可选 E,F,G,H / 单场景 / ALL；先用 pnpm desktop:dist:arm64:fast 构建）
 
 pnpm app:android          # Android App assembleDebug
 pnpm app:android:install  # 装到已连接的 adb 设备

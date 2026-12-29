@@ -174,6 +174,8 @@ pnpm desktop:install    # 把打好的 App 安全替换到 /Applications
 
 隔离验收不碰正式 `/Applications/Hermit.app` 与 `~/.hermit-ai`：设置 `HERMIT_DESKTOP_HOME`/`HERMIT_DESKTOP_PORT`/`HERMIT_DESKTOP_USER_DATA` 时必须用 `--app-path <临时目录>/Hermit.app`（或等价的 `HERMIT_DESKTOP_APP_PATH`）显式指定 `/Applications` 之外的目标，否则拒绝；隔离模式直接用 spawn 目标 App 可执行文件并传递隔离环境（不经 `open -a` 丢变量），且 `HERMIT_DESKTOP_HOME` 下的壳使用内存 keychain，不读写登录钥匙串；自动验收用 `pnpm desktop:verify-lifecycle`（见 [VERIFY.md](VERIFY.md)）。`desktop:install --help` 之外的输出、`--dry-run` 文案都说明保持 server 运行与备份/回滚规则。
 
+打包版的延迟运行时升级无需手工操作（开发壳与 `HERMIT_DESKTOP_STAGE_DIR` 直跑不启用）：新 App 首次附着旧 server 只登记待切换，空闲时自动切换；忙碌或存在风险时用托盘「立即切换到新版本…」确认（默认取消）。切换失败自动回滚并按 60s 起倍增至 15 分钟退避、3 次后暂停，托盘可「重试切换到新版本…」；回滚失败时错误框提供「启动服务」/「退出」，原因见 `logs/desktop.log` 的 `server_upgrade_rollback_failed`，恢复旧 runtime 或重开 App 后按 `fallback` 拉起。待切换时显式停止服务会保留 pending 且不自动拉起，重开 App 按 preferred 布局（未尝试的 pending target 优先，否则 fallback/active/own）启动并清 pending；旧 App 或回滚安装不会自动降级较新 server，只有托盘「降级到此版本…」经确认才切回。状态在 `runtime/upgrade.json`（不手工编辑）；切换中壳退出留下的陈旧 `runtime/upgrade.lock` 由下次启动按 owner 身份回收。
+
 有 Developer ID 证书时用 hardened runtime 签名并公证 app 与 dmg；没有证书则退回 ad-hoc。公证凭据优先读 `NOTARY_KEYCHAIN_PROFILE`（notarytool 钥匙串 profile），也支持 `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID`，或 `APPLE_API_KEY` / `APPLE_API_ISSUER` / `APPLE_API_KEY_PATH`；缺凭据时跳过公证（`--no-notarize` 可强制跳过）。
 
 日常验证用 `*:fast` 系列（底层是 `--no-notarize --no-dmg --no-zip`）：省掉两次 Apple 提交、dmg 和更新归档的生成，产物仍是 Developer ID 签名的 `Hermit.app`，`desktop:install` 直接装它。`desktop:dist:fast` 按本机架构构建，`desktop:dist:arm64:fast` / `desktop:dist:x64:fast` 指定架构，`desktop:dist:all:fast` 两个架构并行。fast 模式不产生 dmg、更新 zip、blockmap 或 `latest-mac.yml`，也不会更新已有的这些文件；发版用 `pnpm release`（§5），它会先完整构建，不能拿残留的更新产物发版。
