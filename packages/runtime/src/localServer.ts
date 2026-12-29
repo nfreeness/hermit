@@ -11,7 +11,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import path from 'node:path';
-import type { HostAdapter } from '@hermit/platform';
+import type { HostAdapter, ServiceController, ServiceStatus } from '@hermit/platform';
 import {
   clearStaleInstanceLock,
   isHermitServerCommand,
@@ -28,6 +28,7 @@ import { tr } from './localeCore.js';
 import { logDesktopEvent } from './log.js';
 import {
   alignRuntimeLinks,
+  type AlignRuntimeLinksResult,
   descriptorFromLayout,
   directStageLayout,
   ensureRuntimeAsync,
@@ -84,6 +85,8 @@ import {
  */
 const SHUTDOWN_HEADER = 'X-Hermit-Shutting-Down';
 const SERVER_STOP_CAPABILITY = 'server_stop';
+/** Service-managed processes are watched through the manager, so poll faster. */
+const SERVICE_WATCH_INTERVAL_MS = 2_000;
 
 interface InstanceFile extends RecordedOwner {
   app: string;
@@ -308,10 +311,18 @@ export interface LocalServerOptions {
   owner?: string;
   /** CLI rejects Electron-only runtime layouts with runtime_launcher_unavailable. */
   allowElectron?: boolean;
+  /**
+   * Optional OS service controller. When supplied and the controller reports
+   * `installed_enabled`, starts go through the manager (stable links +
+   * ensureStarted + health verification) instead of a detached child spawn.
+   */
+  service?: ServiceController;
 }
 
 export class LocalServer {
   mode: 'adopted' | 'spawned' | 'external' | 'stopped' | 'detached' | 'switching' = 'stopped';
+  /** Who owns supervision of the current server process. */
+  managedBy: 'shell' | 'service' = 'shell';
   private pid: number | null = null;
   private child: ChildProcess | null = null;
   private readonly options: LocalServerOptions;
@@ -359,6 +370,8 @@ export class LocalServer {
   private switchTimer: NodeJS.Timeout | null = null;
   private switchOldPid: number | null = null;
   private switchLogged = false;
+  /** Service manager status read during the current start pass. */
+  private lastServiceStatus: ServiceStatus | null = null;
 
   private readonly paths: HostPaths;
   private readonly host: HostAdapter;
@@ -513,17 +526,27 @@ export class LocalServer {
   }
 
   async start(): Promise<'adopted' | 'spawned' | 'external'> {
+    return this.startInternal({ allowServiceFallback: true, requireService: false });
+  }
+
+  private startInternal(options: {
+    allowServiceFallback: boolean;
+    requireService: boolean;
+  }): Promise<'adopted' | 'spawned' | 'external'> {
     if (this.starting) return this.starting;
     // An explicit start after detach or an explicit stop is a fresh user
     // intent: re-arm supervision and ignore any stale stop marker.
     this.detached = false;
     this.clearSwitchTimer();
-    // A second call while our own child is up must not fall through to the
-    // probe, which would "adopt" that child and stop trusting its exit event.
-    if (this.mode === 'spawned' && this.supervised && childRunning(this.child)) {
-      return 'spawned';
+    // A second call while our own server is up must not fall through to the
+    // probe, which would "adopt" it and stop trusting its exit event (or the
+    // service watch).
+    const ownAlive =
+      this.managedBy === 'service' ? this.pid !== null && this.host.isAlive(this.pid) : childRunning(this.child);
+    if (this.mode === 'spawned' && this.supervised && ownAlive) {
+      return Promise.resolve('spawned');
     }
-    this.starting = this.runStart().finally(() => {
+    this.starting = this.runStart(options.allowServiceFallback, options.requireService).finally(() => {
       this.starting = null;
     });
     return this.starting;
@@ -539,7 +562,7 @@ export class LocalServer {
     this.detached = false;
     this.clearSwitchTimer();
     this.explicitLayout = layout;
-    this.starting = this.runStart().finally(() => {
+    this.starting = this.runStart(false, false).finally(() => {
       this.explicitLayout = null;
       this.starting = null;
     });
@@ -549,6 +572,7 @@ export class LocalServer {
   /** Public view of the attached server for the upgrade coordinator. */
   identitySnapshot(): {
     mode: LocalServer['mode'];
+    managedBy: 'shell' | 'service';
     pid: number | null;
     port: number;
     bootId?: string;
@@ -558,6 +582,7 @@ export class LocalServer {
   } {
     return {
       mode: this.mode,
+      managedBy: this.managedBy,
       pid: this.pid,
       port: this.activePort,
       ...(this.adoptedRecord?.bootId ? { bootId: this.adoptedRecord.bootId } : {}),
@@ -623,6 +648,7 @@ export class LocalServer {
   private logAttach(mode: 'adopted' | 'spawned', pid: number, startedAtMs: number): void {
     this.log('server_attach', {
       mode,
+      managedBy: this.managedBy,
       serverPid: pid,
       ...(this.adoptedBuildId ? { serverBuildId: this.adoptedBuildId } : {}),
       ...(this.adoptedLauncher ? { runtimeLauncher: this.adoptedLauncher } : {}),
@@ -641,9 +667,9 @@ export class LocalServer {
     return layoutFromDescriptor(this.paths.home, descriptor);
   }
 
-  private alignLinksForLayout(layout: RuntimeLayout): void {
-    if (!layout.runtimeDir) return;
-    alignRuntimeLinks(layout, {
+  private alignLinksForLayout(layout: RuntimeLayout): AlignRuntimeLinksResult {
+    if (!layout.runtimeDir) return { updated: [], skipped: [], failed: [] };
+    return alignRuntimeLinks(layout, {
       platform: layout.platform,
       log: (msg, data) => this.log(msg, data),
     });
@@ -664,6 +690,15 @@ export class LocalServer {
       ...((decision.bootId ?? probe.bootId) ? { bootId: decision.bootId ?? probe.bootId } : {}),
     };
     this.mode = 'adopted';
+    const serviceStatus = this.lastServiceStatus;
+    const serviceManaged =
+      serviceStatus?.state === 'installed_enabled' &&
+      serviceStatus.managedRunning === true &&
+      (serviceStatus.pid === undefined || serviceStatus.pid === decision.pid);
+    this.managedBy = serviceManaged ? 'service' : 'shell';
+    if (serviceStatus?.state === 'installed_enabled' && !serviceManaged) {
+      this.log('service_handover_deferred', { reason: 'server_running' });
+    }
     this.unverifiableWarned = false;
     const adoptedLayout = this.layoutForPid(decision.pid);
     this.adoptedLauncher = adoptedLayout?.launcher ?? probe.runtimeLauncher ?? 'electron';
@@ -672,7 +707,7 @@ export class LocalServer {
     if (decision.owner === 'unverifiable') {
       this.log('server_identity_unverifiable', { serverPid: decision.pid, kept: true });
     }
-    this.startAdoptedWatch();
+    this.startAdoptedWatch(serviceManaged ? SERVICE_WATCH_INTERVAL_MS : undefined);
     this.logAttach('adopted', decision.pid, startedAtMs);
     return 'adopted';
   }
@@ -832,15 +867,21 @@ export class LocalServer {
     return gone ? 'stopped' : 'still_alive';
   }
 
-  private async runStart(): Promise<'adopted' | 'spawned' | 'external'> {
+  private async runStart(
+    allowServiceFallback: boolean,
+    requireService: boolean,
+  ): Promise<'adopted' | 'spawned' | 'external'> {
     for (let pass = 0; pass < 3; pass += 1) {
-      const result = await this.runStartOnce();
+      const result = await this.runStartOnce(allowServiceFallback, requireService);
       if (result !== 'retry') return result;
     }
     throw errorWithCode(new Error('server start retry exhausted'), 'instance_busy');
   }
 
-  private async runStartOnce(): Promise<'adopted' | 'spawned' | 'external' | 'retry'> {
+  private async runStartOnce(
+    allowServiceFallback: boolean,
+    requireService: boolean,
+  ): Promise<'adopted' | 'spawned' | 'external' | 'retry'> {
     if (this.options.dev) {
       this.mode = 'external';
       return 'external';
@@ -850,6 +891,8 @@ export class LocalServer {
     const startedAt = Date.now();
     this.unverifiableWarned = false;
     this.cleanupStaleStopMarker();
+    this.lastServiceStatus = await this.queryServiceStatus();
+    this.assertCurrent(generation);
 
     const instance = this.readInstance();
     const lock = this.readLock();
@@ -1033,6 +1076,25 @@ export class LocalServer {
       });
       throw errorWithCode(error instanceof Error ? error : new Error(String(error)), 'spawn_failed');
     }
+    this.assertCurrent(generation);
+    if (this.options.service && !this.paths.stageDirect) {
+      const serviceStatus = this.lastServiceStatus;
+      if (requireService && serviceStatus?.state !== 'installed_enabled') {
+        const reason = 'not_enabled';
+        this.log('service_start_failed', {
+          kind: serviceStatus?.kind ?? this.options.service.kind ?? 'unknown',
+          targetBuildKey: layout?.buildKey,
+          result: 'failed',
+          reason,
+          durationMs: 0,
+        });
+        throw errorWithCode(new Error(tr('service.startFailed', { reason })), 'service_start_failed');
+      }
+      if (serviceStatus?.state === 'installed_enabled' && layout) {
+        const outcome = await this.startViaService(layout, serviceStatus, generation, startedAt, allowServiceFallback);
+        if (outcome === 'started') return 'spawned';
+      }
+    }
     let spawnedLayout: RuntimeLayout | null = null;
     try {
       spawnedLayout = await this.spawnServer(layout);
@@ -1135,6 +1197,172 @@ export class LocalServer {
     this.armStableTimer();
     this.logAttach('spawned', spawnedPid, startedAt);
     return 'spawned';
+  }
+
+  private async queryServiceStatus(): Promise<ServiceStatus | null> {
+    const service = this.options.service;
+    if (!service || this.paths.stageDirect) return null;
+    try {
+      const status = await service.status();
+      if (status.state === 'unavailable') {
+        this.log('service_status_unavailable', {
+          kind: status.kind ?? service.kind ?? 'unknown',
+          reason: status.reason ?? 'unavailable',
+        });
+      }
+      return status;
+    } catch {
+      this.log('service_status_unavailable', { kind: service.kind ?? 'unknown', reason: 'exception' });
+      return null;
+    }
+  }
+
+  private serviceHealthMatches(layout: RuntimeLayout, health: ServerHealth): boolean {
+    if (health.runtimeBuildKey !== layout.buildKey) return false;
+    if (health.runtimeLauncher !== layout.launcher) return false;
+    if (health.runtimePlatform !== layout.platform) return false;
+    if (health.runtimeArch !== layout.arch) return false;
+    if (layout.buildId && health.buildId !== layout.buildId) return false;
+    return true;
+  }
+
+  private async waitServiceHealth(
+    layout: RuntimeLayout,
+    generation: number,
+    startedAtMs: number,
+  ): Promise<{ ok: true; pid: number; health: ServerHealth } | { ok: false; reason: string }> {
+    const deadline = startedAtMs + STARTUP_GRACE_MS;
+    let lastReason = 'start_timeout';
+    for (;;) {
+      this.assertCurrent(generation);
+      const probe = await this.probeInfo(this.paths.port);
+      if (probe.result === 'hermit') {
+        const health = await this.fetchHealthOn(this.paths.port);
+        if (health && typeof health.pid === 'number' && health.pid > 0) {
+          if (!this.serviceHealthMatches(layout, health)) {
+            lastReason = 'runtime_mismatch';
+          } else if (!this.host.isAlive(health.pid)) {
+            lastReason = 'pid_exited';
+          } else {
+            const identity = this.host.identityOf(health.pid);
+            const descriptor =
+              identity && isHermitServer(health.pid, this.host) === true
+                ? serverDescriptorFromProcess(this.paths.home, identity.command)
+                : null;
+            if (descriptor && descriptor.buildKey === layout.buildKey) {
+              return { ok: true, pid: health.pid, health };
+            }
+            lastReason = 'identity_mismatch';
+          }
+        }
+      }
+      if (Date.now() >= deadline) return { ok: false, reason: lastReason };
+      await sleep(WAIT_POLL_MS);
+      this.assertCurrent(generation);
+    }
+  }
+
+  private serviceStartFailed(
+    kind: string,
+    targetBuildKey: string | undefined,
+    reason: string,
+    durationMs: number,
+    allowFallback: boolean,
+  ): 'fallback' {
+    this.log('service_start_failed', {
+      kind,
+      ...(targetBuildKey ? { targetBuildKey } : {}),
+      result: 'failed',
+      reason,
+      durationMs,
+    });
+    if (allowFallback) {
+      this.note(`service start failed (${reason}); falling back to detached spawn`);
+      return 'fallback';
+    }
+    throw errorWithCode(new Error(tr('service.startFailed', { reason })), 'service_start_failed');
+  }
+
+  /**
+   * Start through the OS service manager: update stable links, ask the
+   * manager to start the unit (idempotent), then wait until the listener is a
+   * live Hermit process whose runtime marker matches the target layout.
+   */
+  private async startViaService(
+    layout: RuntimeLayout,
+    status: ServiceStatus,
+    generation: number,
+    startedAt: number,
+    allowFallback: boolean,
+  ): Promise<'started' | 'fallback'> {
+    const service = this.options.service;
+    if (!service) return 'fallback';
+    const kind = status.kind ?? service.kind ?? 'unknown';
+    const targetBuildKey = layout.buildKey;
+    if (layout.launcher !== 'node') {
+      this.log('service_target_incompatible', { launcher: layout.launcher, activeBuildKey: targetBuildKey });
+      if (this.options.allowElectron === false) {
+        throw errorWithCode(new Error(tr('service.targetIncompatible')), 'service_target_incompatible');
+      }
+      return 'fallback';
+    }
+    const begin = Date.now();
+    if (!layout.runtimeDir || !layoutIsComplete(layout) || !layout.nodeBinary || !existsSync(layout.nodeBinary)) {
+      return this.serviceStartFailed(kind, targetBuildKey, 'target_invalid', Date.now() - begin, allowFallback);
+    }
+    const links = this.alignLinksForLayout(layout);
+    if (links.failed.length > 0) {
+      return this.serviceStartFailed(kind, targetBuildKey, 'link_failed', Date.now() - begin, allowFallback);
+    }
+    this.log('service_start_requested', { kind, targetBuildKey });
+    let outcome: { ok: boolean; reason?: string };
+    try {
+      outcome = await service.ensureStarted();
+    } catch {
+      outcome = { ok: false, reason: 'exception' };
+    }
+    if (!outcome.ok) {
+      return this.serviceStartFailed(
+        kind,
+        targetBuildKey,
+        outcome.reason ?? 'command_failed',
+        Date.now() - begin,
+        allowFallback,
+      );
+    }
+    const ready = await this.waitServiceHealth(layout, generation, startedAt);
+    if (!ready.ok) {
+      return this.serviceStartFailed(kind, targetBuildKey, ready.reason, Date.now() - begin, allowFallback);
+    }
+    if (this.detached) throw new Error('server start cancelled');
+    this.assertCurrent(generation);
+    const instanceAfter = this.readInstance();
+    const identity = this.host.identityOf(ready.pid);
+    const processStart = identity?.startToken ?? instanceAfter?.processStart;
+    this.pid = ready.pid;
+    this.child = null;
+    this.spawnedStart = null;
+    this.adoptedRecord = {
+      pid: ready.pid,
+      ...(processStart ? { processStart } : {}),
+      ...(instanceAfter?.startedAt ? { startedAt: instanceAfter.startedAt } : {}),
+      ...((ready.health.bootId ?? instanceAfter?.bootId)
+        ? { bootId: ready.health.bootId ?? instanceAfter?.bootId }
+        : {}),
+    };
+    this.activePort = this.paths.port;
+    this.adoptedBuildId = layout.buildId || ready.health.buildId || null;
+    this.adoptedLauncher = layout.launcher;
+    this.adoptedNodeVersion = layout.nodeVersion ?? null;
+    this.mode = 'spawned';
+    this.managedBy = 'service';
+    this.supervised = true;
+    this.stopping = false;
+    this.unverifiableWarned = false;
+    this.startAdoptedWatch(SERVICE_WATCH_INTERVAL_MS);
+    this.armStableTimer();
+    this.logAttach('spawned', ready.pid, startedAt);
+    return 'started';
   }
 
   private async getOwnLayout(): Promise<RuntimeLayout> {
@@ -1291,6 +1519,7 @@ export class LocalServer {
     }
     child.unref();
     if (!child.pid) throw errorWithCode(new Error(tr('start.spawnFailed')), 'spawn_failed');
+    this.managedBy = 'shell';
     this.child = child;
     this.pid = child.pid;
     this.adoptedRecord = { pid: child.pid };
@@ -1359,6 +1588,7 @@ export class LocalServer {
     this.adoptedRecord = null;
     this.child = null;
     this.mode = 'stopped';
+    this.managedBy = 'shell';
     if (marker) {
       this.log('server_intentional_stop_detected', {
         serverPid: marker.pid,
@@ -1402,7 +1632,7 @@ export class LocalServer {
       // the budget is spent here, not in `recover()`'s catch. Say so instead
       // of logging "scheduling restart" and going quiet.
       this.pendingRestart = false;
-      const error = new Error(tr('start.gaveUp'));
+      const error = new Error(tr(this.managedBy === 'service' ? 'start.gaveUpService' : 'start.gaveUp'));
       this.note('restart budget exhausted; giving up');
       this.log('server_recovery_gave_up', { attempts: this.attempts, reason: 'budget_exhausted' });
       this.notifyGaveUp(error);
@@ -1425,8 +1655,9 @@ export class LocalServer {
       this.pendingRestart = true;
       return;
     }
+    const serviceManaged = this.managedBy === 'service';
     try {
-      await this.start();
+      await this.startInternal({ allowServiceFallback: false, requireService: serviceManaged });
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
       this.note(`restart attempt ${this.attempts} failed: ${failure.message}`);
@@ -1436,7 +1667,7 @@ export class LocalServer {
       }
       if (this.attempts >= MAX_RESTART_ATTEMPTS) {
         this.log('server_recovery_gave_up', { attempts: this.attempts, reason: 'start_failed' });
-        this.notifyGaveUp(failure);
+        this.notifyGaveUp(this.managedBy === 'service' ? new Error(tr('start.gaveUpService')) : failure);
         return;
       }
       this.scheduleRestart();
@@ -1482,7 +1713,8 @@ export class LocalServer {
   }
 
   private checkAdopted(): void {
-    if (this.mode !== 'adopted' || this.pid === null || this.adoptedRecord === null) return;
+    const watchingService = this.mode === 'spawned' && this.managedBy === 'service';
+    if ((this.mode !== 'adopted' && !watchingService) || this.pid === null || this.adoptedRecord === null) return;
     const record = this.adoptedRecord;
     const pid = record.pid;
     const status = this.recordedStatus(record, { requireHermitCommand: true });
@@ -1519,8 +1751,17 @@ export class LocalServer {
       this.enterStopped(marker);
       return;
     }
-    this.note(`adopted server pid=${pid} is gone; scheduling restart`);
-    this.log('server_lost', { serverPid: pid, mode: 'adopted', reason: 'identity_stale' });
+    this.note(
+      watchingService
+        ? `service-managed server pid=${pid} is gone; scheduling recovery through the service manager`
+        : `adopted server pid=${pid} is gone; scheduling restart`,
+    );
+    this.log('server_lost', {
+      serverPid: pid,
+      mode: watchingService ? 'spawned' : 'adopted',
+      reason: watchingService ? 'exit' : 'identity_stale',
+      ...(watchingService ? { managedBy: 'service' } : {}),
+    });
     this.scheduleRestart();
   }
 
@@ -1546,6 +1787,7 @@ export class LocalServer {
     this.child = null;
     this.pid = null;
     this.adoptedRecord = null;
+    this.managedBy = 'shell';
     this.mode = 'switching';
     if (this.switchOldPid !== oldPid) this.switchLogged = false;
     this.switchOldPid = oldPid;
@@ -1863,6 +2105,7 @@ export class LocalServer {
     this.child = null;
     this.pid = null;
     this.adoptedRecord = null;
+    this.managedBy = 'shell';
     this.mode = 'stopped';
     const latest = this.readInstance();
     if (
@@ -1882,6 +2125,7 @@ export class LocalServer {
   private restoreAfterFailedStop(
     prev: {
       mode: LocalServer['mode'];
+      managedBy: 'shell' | 'service';
       supervised: boolean;
       child: ChildProcess | null;
       pid: number | null;
@@ -1898,6 +2142,7 @@ export class LocalServer {
       this.mode !== 'stopped'
     ) {
       this.mode = prev.mode;
+      this.managedBy = prev.managedBy;
       this.supervised = prev.supervised;
       this.child = prev.child;
       this.pid = prev.pid;
@@ -1905,6 +2150,9 @@ export class LocalServer {
       this.activePort = prev.port;
       this.stopping = false;
       if (prev.mode === 'adopted') this.startAdoptedWatch();
+      else if (prev.mode === 'spawned' && prev.managedBy === 'service') {
+        this.startAdoptedWatch(SERVICE_WATCH_INTERVAL_MS);
+      }
     } else {
       this.stopping = false;
     }
@@ -1930,6 +2178,7 @@ export class LocalServer {
     const waitMs = options.waitMs ?? STOP_WAIT_MS;
     const prev = {
       mode: this.mode,
+      managedBy: this.managedBy,
       supervised: this.supervised,
       child: this.child,
       pid: this.pid,
@@ -2279,6 +2528,7 @@ export class LocalServer {
     this.child = null;
     this.pid = null;
     this.adoptedRecord = null;
+    this.managedBy = 'shell';
     this.mode = previousMode === 'stopped' ? 'stopped' : 'detached';
     this.log('server_detached', {
       mode: previousMode,

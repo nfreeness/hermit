@@ -33,6 +33,9 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'tray.switchingServer': '正在切换本地服务…',
     'tray.downgradeToThisApp': '降级到此版本…',
     'tray.quit': '退出 Hermit',
+    'tray.enableService': '开机时启动并保持本地服务运行…',
+    'tray.disableService': '关闭系统服务托管并停止本地服务…',
+    'tray.enableServicePending': '正在处理系统服务…',
     'tray.pending': 'Hermit · {{count}} 待处理',
     'menu.file': '文件',
     'menu.view': '显示',
@@ -149,6 +152,45 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
       '找不到开发界面（{{uiDir}}）。请先运行 pnpm build 生成 web/dist。\n\n日志：{{log}}',
     'dialog.uiBundleInvalidDevDetail':
       '开发界面（{{uiDir}}）不完整或无法读取（{{reason}}）。请重新运行 pnpm build。\n\n日志：{{log}}',
+    'dialog.serviceEnableTitle': '开机时启动并保持本地服务运行？',
+    'dialog.serviceEnableBody':
+      '开启后，登录系统时会自动启动本地服务，服务崩溃时由系统自动重启；关闭所有窗口后仍会继续运行。',
+    'dialog.serviceEnableDetail': '当前运行中的本地服务不会被中断，下次启动或切换版本后由系统服务托管。',
+    'dialog.serviceEnableButton': '开启系统服务',
+    'dialog.serviceDisableTitle': '关闭系统服务托管并停止本地服务？',
+    'dialog.serviceDisableBody': '{{sessions}}、{{tasks}}、{{terminals}}正在运行。',
+    'dialog.serviceDisableUnknownBody': '无法读取当前运行状态，可能有会话、任务或终端在运行。',
+    'dialog.serviceDisableDetail': '关闭后，本地服务不会随系统登录启动，也不会自动重启，并会立即停止。',
+    'dialog.serviceDisableDetachedDetail': '当前本地服务不是由系统服务启动的；关闭托管不会停止它。',
+    'dialog.serviceDisableButton': '关闭并停止',
+    'dialog.serviceInstalled': '系统服务已开启',
+    'dialog.serviceInstalledDetail':
+      '登录时会自动启动本地服务；现在可由系统服务托管运行。打开 Hermit 或在终端运行 hermit start 可立即启动。',
+    'dialog.serviceUninstalled': '系统服务已关闭，本地服务已停止',
+    'dialog.serviceUninstalledDetail': '登录时不会再自动启动本地服务。打开 Hermit 或运行 hermit start 可手动启动。',
+    'dialog.serviceInstallFailedTitle': '无法开启系统服务',
+    'dialog.serviceInstallFailedBody': '{{reason}}\n\n日志：{{log}}',
+    'dialog.serviceUninstallFailedTitle': '无法关闭系统服务',
+    'dialog.serviceUninstallFailedBody': '{{reason}}\n\n日志：{{log}}',
+    'dialog.serviceStartFailed':
+      '系统服务没有启动本地服务：{{reason}}。请检查系统服务状态（hermit service status）或日志：{{log}}',
+    'dialog.serviceTargetIncompatible':
+      '当前运行时版本无法由系统服务托管（仅支持 Node 运行时）；已改用桌面应用直接启动。',
+    'dialog.serviceUnavailable': '当前系统不支持或无法访问用户级服务管理：{{reason}}',
+    'dialog.serviceBusyDetail':
+      '仍有任务在运行，未停止本地服务。请稍后重试，或在终端运行 hermit service uninstall --force。',
+    'dialog.serviceReasonAccessDenied': '没有权限修改系统服务（access_denied）',
+    'dialog.serviceReasonNoSystemd': '当前系统没有可用的用户级 systemd（no_systemd）',
+    'dialog.serviceReasonNoLaunchd': '当前系统无法访问 launchd（no_launchd）',
+    'dialog.serviceReasonNoSchtasks': '当前系统无法访问任务计划程序（no_schtasks）',
+    'dialog.serviceReasonCommandFailed': '服务管理命令执行失败（command_failed）',
+    'dialog.serviceReasonWriteFailed': '无法写入服务配置文件（write_failed）',
+    'dialog.serviceReasonNotInstalled': '系统服务尚未安装（not_installed）',
+    'dialog.serviceReasonTimeout': '等待系统服务响应超时（timeout）',
+    'dialog.serviceReasonUnsupported': '当前平台不支持系统服务托管（unsupported）',
+    'dialog.serviceReasonUnknown': '系统服务操作失败（{{reason}}）',
+    'dialog.upgradeReasonServiceStartFailed': '无法通过系统服务启动新版本服务',
+    'dialog.upgradeReasonServiceTargetIncompatible': '系统服务无法运行当前运行时版本',
     'start.portInfoFailed': '无法读取端口 {{port}} 的占用信息',
     'start.tokenMismatch':
       '运行中的 Hermit（pid={{pid}}）不认 ~/.hermit-ai/token。请先停止它再启动 Hermit，或检查 token 文件是否被替换。',
@@ -162,6 +204,10 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'start.noUsableRuntime': '上次尝试的新版本服务启动失败，旧版本运行时也不可用',
     'start.spawnFailed': '无法启动 Hermit 服务',
     'start.gaveUp': 'Hermit 服务重启后仍未稳定运行',
+    'start.gaveUpService':
+      '系统服务多次尝试后仍未能恢复本地服务。请检查系统服务状态（hermit service status）与系统日志。',
+    'service.startFailed': '无法通过系统服务启动本地服务：{{reason}}，请检查系统服务状态（hermit service status）',
+    'service.targetIncompatible': '当前运行时无法由系统服务托管（仅支持 Node 运行时），请改用桌面应用启动',
     'start.tokenMissing': 'Hermit 服务启动后仍未生成 ~/.hermit-ai/token',
     'start.notReady': 'Hermit 服务在 {{seconds}}s 内没有就绪。查看日志：{{log}}',
     'start.drainTimeout': '端口 {{port}} 上的 Hermit 正在关闭，等待超时。请稍后重试。',
@@ -190,6 +236,9 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'tray.switchingServer': 'Switching local service…',
     'tray.downgradeToThisApp': 'Downgrade to This Version…',
     'tray.quit': 'Quit Hermit',
+    'tray.enableService': 'Start Local Service at Login and Keep It Running…',
+    'tray.disableService': 'Turn Off System Service Management and Stop Local Service…',
+    'tray.enableServicePending': 'Updating system service…',
     'tray.pending': 'Hermit · {{count}} pending',
     'menu.file': 'File',
     'menu.view': 'View',
@@ -319,6 +368,51 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
       'Could not find the development UI ({{uiDir}}). Run pnpm build to generate web/dist first.\n\nLog: {{log}}',
     'dialog.uiBundleInvalidDevDetail':
       'The development UI ({{uiDir}}) is incomplete or unreadable ({{reason}}). Run pnpm build again.\n\nLog: {{log}}',
+    'dialog.serviceEnableTitle': 'Start the local service at login and keep it running?',
+    'dialog.serviceEnableBody':
+      'When enabled, the local service starts automatically at login and restarts on failure; it keeps running after all windows are closed.',
+    'dialog.serviceEnableDetail':
+      'The currently running local service is not interrupted; system service management takes over on the next start or version switch.',
+    'dialog.serviceEnableButton': 'Enable System Service',
+    'dialog.serviceDisableTitle': 'Turn off system service management and stop the local service?',
+    'dialog.serviceDisableBody': '{{sessions}}, {{tasks}}, and {{terminals}} are running.',
+    'dialog.serviceDisableUnknownBody':
+      'Could not read current activity; sessions, tasks, or terminals may still be running.',
+    'dialog.serviceDisableDetail':
+      'When disabled, the local service no longer starts at login or restarts automatically, and it stops immediately.',
+    'dialog.serviceDisableDetachedDetail':
+      'The running local service was not started by the system service; turning off management will not stop it.',
+    'dialog.serviceDisableButton': 'Turn Off and Stop',
+    'dialog.serviceInstalled': 'System service enabled',
+    'dialog.serviceInstalledDetail':
+      'The local service starts automatically at login and is now managed by the system service. Open Hermit or run hermit start in a terminal to start it now.',
+    'dialog.serviceUninstalled': 'System service disabled and local service stopped',
+    'dialog.serviceUninstalledDetail':
+      'The local service will no longer start at login. Open Hermit or run hermit start to start it manually.',
+    'dialog.serviceInstallFailedTitle': "Couldn't enable the system service",
+    'dialog.serviceInstallFailedBody': '{{reason}}\n\nLog: {{log}}',
+    'dialog.serviceUninstallFailedTitle': "Couldn't disable the system service",
+    'dialog.serviceUninstallFailedBody': '{{reason}}\n\nLog: {{log}}',
+    'dialog.serviceStartFailed':
+      'The system service did not start the local service: {{reason}}. Check the service status (hermit service status) or the log: {{log}}',
+    'dialog.serviceTargetIncompatible':
+      'The current runtime cannot be managed by the system service (Node runtime only); the desktop app starts it directly instead.',
+    'dialog.serviceUnavailable':
+      'This system does not support or cannot access user-level service management: {{reason}}',
+    'dialog.serviceBusyDetail':
+      'Tasks are still running, so the local service was not stopped. Try again later or run hermit service uninstall --force in a terminal.',
+    'dialog.serviceReasonAccessDenied': 'Permission to change the system service was denied (access_denied)',
+    'dialog.serviceReasonNoSystemd': 'User-level systemd is not available on this system (no_systemd)',
+    'dialog.serviceReasonNoLaunchd': 'launchd is not reachable on this system (no_launchd)',
+    'dialog.serviceReasonNoSchtasks': 'Task Scheduler is not reachable on this system (no_schtasks)',
+    'dialog.serviceReasonCommandFailed': 'The service management command failed (command_failed)',
+    'dialog.serviceReasonWriteFailed': 'Could not write the service configuration file (write_failed)',
+    'dialog.serviceReasonNotInstalled': 'The system service is not installed (not_installed)',
+    'dialog.serviceReasonTimeout': 'Timed out waiting for the system service to respond (timeout)',
+    'dialog.serviceReasonUnsupported': 'This platform does not support system service management (unsupported)',
+    'dialog.serviceReasonUnknown': 'The system service operation failed ({{reason}})',
+    'dialog.upgradeReasonServiceStartFailed': 'Could not start the new service through the system service',
+    'dialog.upgradeReasonServiceTargetIncompatible': 'The system service cannot run this runtime version',
     'start.portInfoFailed': 'Could not read what is using port {{port}}',
     'start.tokenMismatch':
       'The running Hermit (pid={{pid}}) does not recognize ~/.hermit-ai/token. Stop it before starting Hermit, or check whether the token file was replaced.',
@@ -333,6 +427,12 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'start.noUsableRuntime': 'The newly attempted server version failed to start and no previous runtime is available',
     'start.spawnFailed': 'Could not start the Hermit service',
     'start.gaveUp': 'The Hermit service did not become stable after restarting',
+    'start.gaveUpService':
+      'The system service did not bring the local service back after repeated attempts. Check the service status (hermit service status) and system logs.',
+    'service.startFailed':
+      'Could not start the local service through the system service: {{reason}}. Check the service status (hermit service status).',
+    'service.targetIncompatible':
+      'The current runtime cannot be managed by the system service (Node runtime only); start it from the desktop app instead.',
     'start.tokenMissing': 'The Hermit service did not create ~/.hermit-ai/token',
     'start.notReady': 'The Hermit service was not ready after {{seconds}}s. Check the log: {{log}}',
     'start.drainTimeout': 'The Hermit on port {{port}} is still shutting down. Try again shortly.',
@@ -362,6 +462,9 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'tray.switchingServer': '正在切換本機服務…',
     'tray.downgradeToThisApp': '降級到此版本…',
     'tray.quit': '結束 Hermit',
+    'tray.enableService': '開機時啟動並保持本機服務執行…',
+    'tray.disableService': '關閉系統服務託管並停止本機服務…',
+    'tray.enableServicePending': '正在處理系統服務…',
     'tray.pending': 'Hermit · {{count}} 待處理',
     'menu.file': '檔案',
     'menu.view': '顯示',
@@ -479,6 +582,45 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
       '找不到開發介面（{{uiDir}}）。請先執行 pnpm build 產生 web/dist。\n\n日誌：{{log}}',
     'dialog.uiBundleInvalidDevDetail':
       '開發介面（{{uiDir}}）不完整或無法讀取（{{reason}}）。請重新執行 pnpm build。\n\n日誌：{{log}}',
+    'dialog.serviceEnableTitle': '開機時啟動並保持本機服務執行？',
+    'dialog.serviceEnableBody':
+      '開啟後，登入系統時會自動啟動本機服務，服務崩潰時由系統自動重啟；關閉所有視窗後仍會繼續執行。',
+    'dialog.serviceEnableDetail': '目前執行中的本機服務不會被中斷，下次啟動或切換版本後由系統服務託管。',
+    'dialog.serviceEnableButton': '開啟系統服務',
+    'dialog.serviceDisableTitle': '關閉系統服務託管並停止本機服務？',
+    'dialog.serviceDisableBody': '{{sessions}}、{{tasks}}、{{terminals}}正在執行。',
+    'dialog.serviceDisableUnknownBody': '無法讀取目前執行狀態，可能有工作階段、任務或終端正在執行。',
+    'dialog.serviceDisableDetail': '關閉後，本機服務不會隨系統登入啟動，也不會自動重啟，並會立即停止。',
+    'dialog.serviceDisableDetachedDetail': '目前本機服務不是由系統服務啟動的；關閉託管不會停止它。',
+    'dialog.serviceDisableButton': '關閉並停止',
+    'dialog.serviceInstalled': '系統服務已開啟',
+    'dialog.serviceInstalledDetail':
+      '登入時會自動啟動本機服務；現在可由系統服務託管執行。開啟 Hermit 或在終端執行 hermit start 可立即啟動。',
+    'dialog.serviceUninstalled': '系統服務已關閉，本機服務已停止',
+    'dialog.serviceUninstalledDetail': '登入時不會再自動啟動本機服務。開啟 Hermit 或執行 hermit start 可手動啟動。',
+    'dialog.serviceInstallFailedTitle': '無法開啟系統服務',
+    'dialog.serviceInstallFailedBody': '{{reason}}\n\n日誌：{{log}}',
+    'dialog.serviceUninstallFailedTitle': '無法關閉系統服務',
+    'dialog.serviceUninstallFailedBody': '{{reason}}\n\n日誌：{{log}}',
+    'dialog.serviceStartFailed':
+      '系統服務沒有啟動本機服務：{{reason}}。請檢查系統服務狀態（hermit service status）或日誌：{{log}}',
+    'dialog.serviceTargetIncompatible':
+      '目前執行階段版本無法由系統服務託管（僅支援 Node 執行階段）；已改用桌面應用直接啟動。',
+    'dialog.serviceUnavailable': '目前系統不支援或無法存取使用者層級服務管理：{{reason}}',
+    'dialog.serviceBusyDetail':
+      '仍有任務在執行，未停止本機服務。請稍後重試，或在終端執行 hermit service uninstall --force。',
+    'dialog.serviceReasonAccessDenied': '沒有權限修改系統服務（access_denied）',
+    'dialog.serviceReasonNoSystemd': '目前系統沒有可用的使用者層級 systemd（no_systemd）',
+    'dialog.serviceReasonNoLaunchd': '目前系統無法存取 launchd（no_launchd）',
+    'dialog.serviceReasonNoSchtasks': '目前系統無法存取工作排程器（no_schtasks）',
+    'dialog.serviceReasonCommandFailed': '服務管理命令執行失敗（command_failed）',
+    'dialog.serviceReasonWriteFailed': '無法寫入服務設定檔（write_failed）',
+    'dialog.serviceReasonNotInstalled': '系統服務尚未安裝（not_installed）',
+    'dialog.serviceReasonTimeout': '等待系統服務回應逾時（timeout）',
+    'dialog.serviceReasonUnsupported': '目前平台不支援系統服務託管（unsupported）',
+    'dialog.serviceReasonUnknown': '系統服務操作失敗（{{reason}}）',
+    'dialog.upgradeReasonServiceStartFailed': '無法透過系統服務啟動新版本服務',
+    'dialog.upgradeReasonServiceTargetIncompatible': '系統服務無法執行目前執行階段版本',
     'start.portInfoFailed': '無法讀取連接埠 {{port}} 的佔用資訊',
     'start.tokenMismatch':
       '執行中的 Hermit（pid={{pid}}）不認得 ~/.hermit-ai/token。請先結束它再啟動 Hermit，或檢查 token 檔案是否被替換。',
@@ -492,6 +634,10 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'start.noUsableRuntime': '上次嘗試的新版本服務啟動失敗，舊版本執行階段也不可用',
     'start.spawnFailed': '無法啟動 Hermit 服務',
     'start.gaveUp': 'Hermit 服務重新啟動後仍未穩定執行',
+    'start.gaveUpService':
+      '系統服務多次嘗試後仍未能恢復本機服務。請檢查系統服務狀態（hermit service status）與系統日誌。',
+    'service.startFailed': '無法透過系統服務啟動本機服務：{{reason}}，請檢查系統服務狀態（hermit service status）',
+    'service.targetIncompatible': '目前執行階段無法由系統服務託管（僅支援 Node 執行階段），請改用桌面應用啟動',
     'start.tokenMissing': 'Hermit 服務啟動後仍未產生 ~/.hermit-ai/token',
     'start.notReady': 'Hermit 服務在 {{seconds}}s 內沒有就緒。請查看日誌：{{log}}',
     'start.drainTimeout': '連接埠 {{port}} 上的 Hermit 正在關閉，等待逾時。請稍後再試。',

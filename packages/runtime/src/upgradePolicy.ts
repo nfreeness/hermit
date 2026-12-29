@@ -557,6 +557,8 @@ export type UpgradeFailureReason =
   | 'signal_failed'
   | 'stop_unsupported'
   | 'spawn_failed'
+  | 'service_start_failed'
+  | 'service_target_incompatible'
   | 'exited'
   | 'not_ready'
   | 'wrong_instance'
@@ -609,6 +611,8 @@ export function classifyStopResult(result: {
 
 const START_FAILURE_CODES: ReadonlySet<string> = new Set([
   'spawn_failed',
+  'service_start_failed',
+  'service_target_incompatible',
   'exited',
   'not_ready',
   'wrong_instance',

@@ -87,7 +87,11 @@ export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLo
     msg === 'server_upgrade_failed' ||
     msg === 'server_upgrade_rolled_back' ||
     msg === 'server_upgrade_lock_recovered' ||
-    msg === 'server_upgrade_state_invalid'
+    msg === 'server_upgrade_state_invalid' ||
+    msg === 'service_install_failed' ||
+    msg === 'service_uninstall_failed' ||
+    msg === 'service_start_failed' ||
+    msg === 'service_target_incompatible'
   ) {
     return 'warn';
   }
