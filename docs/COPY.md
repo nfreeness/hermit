@@ -371,7 +371,7 @@ CLI 接受 `manual` 作为 `default` 的别名；Hermit 内部值仍用 `default
 - 日期、时间、相对时间、数字、金额一律走 `Intl` 并传 `getLocale()`，不要写死 `zh-CN`。
 - 不拼接句子片段：量词、单复数、标点都放进同一条消息，英文复数用 ICU plural。计数标签按动词整句翻译（如 `运行 {count} 条命令` → `Ran {count, plural, one {# command} other {# commands}}`），不要拼“动词 + 数 + 量词”。
 - 英文用 sentence case 和英文标点；zh-TW 用「」和全角标点，称呼用“你”，术语独立（工作階段、專案、檔案、伺服器、外掛/插件按现有表），不做简繁机械转换。
-- 原生壳文案在 `desktop/electron/locale.ts`：托盘、应用菜单、原生对话框。渲染进程启动时通过 `hermit:set-locale` 同步，切换语言后重建菜单；新增原生文案必须同时补三种语言。
+- 原生壳文案在 `desktop/electron/locale.ts`（转出 `desktop/electron/localeCore.ts`，实际词条在 `@hermit/runtime/localeCore`）：托盘、应用菜单、原生对话框（含系统服务开关的确认框、通知与错误提示，三语同步）。渲染进程启动时通过 `hermit:set-locale` 同步，切换语言后重建菜单；新增原生文案必须同时补三种语言。
 - 服务端返回的用户可见错误带稳定 `code`（`packages/protocol` 的 `ServerErrorCode`），由 `web/src/i18n/server-errors.ts` 翻译；服务端的中文 `error`/`message` 只作回退，日志、旧客户端和前端不认识的 code 继续显示原文。新增这类错误时同时补 code、前端文案和三种语言的 catalog，不要把中文句子直接展示给英文界面。
 - 错误码表是 `Record<ServerErrorCode, …>` / `Record<TermErrorCode, …>` / `Record<NoticeCode, …>`，新增 code 不补翻译会编译失败。翻译必须写成 thunk（`case: () => t\`…\``），让 `t` 在渲染时按当前语言求值。
 - 服务端原文里有动态内容时（解析错误、文件系统错误、CLI subtype），用 `detail` 字段单独传，前端按需拼进译句；不要把动态内容塞进固定译文的 code，否则英文界面会丢掉诊断信息。当前带 detail 的 code：`settings_file_unparseable`、`settings_write_failed`、`settings_restore_failed`、`queue_start_failed`、`side_question_failed`、`execution_failed`、`compact_failed`、`run_crashed`。
