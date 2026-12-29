@@ -113,7 +113,7 @@ export function planRollback(input: { hadOld: boolean; backupExists: boolean }):
 };
 
 export function exitCodeForOutcome(outcome: string): number;
-export function shouldKeepBackup(input: { hadOld: boolean; hadServer: boolean }): boolean;
+export function shouldKeepBackup(input: { hadOld: boolean; hadServer: boolean; runtimeLauncher?: string }): boolean;
 export function manualRollbackSteps(input: { appPath: string; backupPath: string; isolated?: boolean }): string[];
 
 export function dryRunLines(input: {

@@ -308,9 +308,16 @@ export function exitCodeForOutcome(outcome) {
   return EXIT_CODES.failed;
 }
 
-/** Keep the old bundle while an adopted server still runs its old binary. */
-export function shouldKeepBackup({ hadOld, hadServer }) {
-  return Boolean(hadOld && hadServer);
+/**
+ * Keep the old bundle while an adopted server still runs its old binary.
+ * A Node-launched server lives in `<home>/runtime` and keeps running from
+ * there after the app bundle is replaced, so the old bundle is not needed;
+ * Electron-launched servers (or legacy health without runtimeLauncher) still
+ * execute the binary inside the old app bundle.
+ */
+export function shouldKeepBackup({ hadOld, hadServer, runtimeLauncher }) {
+  if (!hadOld || !hadServer) return false;
+  return runtimeLauncher !== 'node';
 }
 
 export function manualRollbackSteps({ appPath, backupPath, isolated = false }) {

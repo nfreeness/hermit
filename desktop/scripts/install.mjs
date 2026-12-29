@@ -722,7 +722,7 @@ log(
 );
 
 if (backup) {
-  if (shouldKeepBackup({ hadOld, hadServer })) {
+  if (shouldKeepBackup({ hadOld, hadServer, runtimeLauncher: beforeHealth.body?.runtimeLauncher })) {
     warn(`旧版本备份保留在 ${backup}（旧 server 仍以旧 App 二进制运行；确认旧 server 退出后可手工删除）`);
   } else {
     try {
