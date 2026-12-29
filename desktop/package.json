@@ -27,7 +27,7 @@
     "@hermit/runtime": "workspace:*",
     "@hermit/web-shell": "workspace:*",
     "@types/node": "^24.19.5",
-    "electron": "45.8.1",
+    "electron": "45.8.2",
     "electron-builder": "26.18.0",
     "electron-updater": "^6.8.11",
     "esbuild": "^0.28.0",

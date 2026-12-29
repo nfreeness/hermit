@@ -20,10 +20,10 @@
   },
   "dependencies": {
     "@hermit/protocol": "workspace:*",
-    "@lingui/core": "^6.12.0",
+    "@lingui/core": "^6.13.0",
     "diff": "^9.0.0",
     "lowlight": "^3.3.0",
-    "lucide-react": "^1.76.0",
+    "lucide-react": "^1.96.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "^10.1.0",
@@ -32,13 +32,13 @@
   },
   "devDependencies": {
     "@babel/core": "^7.29.7",
-    "@lingui/babel-plugin-lingui-macro": "^6.12.0",
-    "@lingui/cli": "^6.12.0",
-    "@lingui/format-po": "^6.12.0",
+    "@lingui/babel-plugin-lingui-macro": "^6.13.0",
+    "@lingui/cli": "^6.13.0",
+    "@lingui/format-po": "^6.13.0",
     "@types/node": "^24.19.5",
-    "@types/react": "^19.0.7",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.3",
-    "style-dictionary": "^5.8.0",
+    "style-dictionary": "^5.8.1",
     "typescript": "^5.7.3"
   }
 }
