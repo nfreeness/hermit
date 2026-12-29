@@ -47,7 +47,14 @@ import {
   stopFailureText,
   stoppedDialogChoice,
   switchConfirmDetail,
+  serviceDisableDialogSpec,
+  serviceEnableDialogSpec,
+  serviceFailureDetail,
+  serviceReasonText,
+  serviceStartFailureDetail,
+  serviceUnavailableText,
   trayServerItems,
+  trayServiceItem,
   upgradeFailureText,
 } from '../../desktop/electron/shellPolicy.ts';
 
@@ -438,7 +445,47 @@ test('new lifecycle copy exists in all three desktop locales', () => {
       'dialog.upgradeReasonRollbackExited',
       'dialog.upgradeReasonRollbackWrongInstance',
       'dialog.upgradeReasonRollbackRuntimeMismatch',
+      'dialog.upgradeReasonServiceStartFailed',
+      'dialog.upgradeReasonServiceTargetIncompatible',
       'dialog.upgradeReasonUnknown',
+      'tray.enableService',
+      'tray.disableService',
+      'tray.enableServicePending',
+      'dialog.serviceEnableTitle',
+      'dialog.serviceEnableBody',
+      'dialog.serviceEnableDetail',
+      'dialog.serviceEnableButton',
+      'dialog.serviceDisableTitle',
+      'dialog.serviceDisableBody',
+      'dialog.serviceDisableUnknownBody',
+      'dialog.serviceDisableDetail',
+      'dialog.serviceDisableDetachedDetail',
+      'dialog.serviceDisableButton',
+      'dialog.serviceInstalled',
+      'dialog.serviceInstalledDetail',
+      'dialog.serviceUninstalled',
+      'dialog.serviceUninstalledDetail',
+      'dialog.serviceInstallFailedTitle',
+      'dialog.serviceInstallFailedBody',
+      'dialog.serviceUninstallFailedTitle',
+      'dialog.serviceUninstallFailedBody',
+      'dialog.serviceStartFailed',
+      'dialog.serviceTargetIncompatible',
+      'dialog.serviceUnavailable',
+      'dialog.serviceBusyDetail',
+      'dialog.serviceReasonAccessDenied',
+      'dialog.serviceReasonNoSystemd',
+      'dialog.serviceReasonNoLaunchd',
+      'dialog.serviceReasonNoSchtasks',
+      'dialog.serviceReasonCommandFailed',
+      'dialog.serviceReasonWriteFailed',
+      'dialog.serviceReasonNotInstalled',
+      'dialog.serviceReasonTimeout',
+      'dialog.serviceReasonUnsupported',
+      'dialog.serviceReasonUnknown',
+      'start.gaveUpService',
+      'service.startFailed',
+      'service.targetIncompatible',
       'count.terminals.one',
       'count.terminals.other',
     ]) {
@@ -637,4 +684,155 @@ test('stop confirmation copy lists sessions, tasks and terminals and names the i
   setDesktopLocale('zh-CN');
   assert.match(stopConfirmDetail({ activeRuns: 1, activeTasks: 2, activeTerminals: 3 }), /终端/);
   assert.match(devQuitConfirmDetail({ activeRuns: 1, activeTasks: 2 }), /退出会停止/);
+});
+
+/* ---------------------------- system service tray --------------------------- */
+
+test('tray service item appears only in packaged non-dev shells and derives from manager state', () => {
+  assert.equal(trayServiceItem({ dev: true, packaged: true, state: 'installed_enabled', pending: false }), null);
+  assert.equal(trayServiceItem({ dev: false, packaged: false, state: 'installed_enabled', pending: false }), null);
+  assert.deepEqual(trayServiceItem({ dev: false, packaged: true, state: 'unknown', pending: false }), {
+    kind: 'enable_service',
+    enabled: true,
+  });
+  assert.deepEqual(trayServiceItem({ dev: false, packaged: true, state: 'checking', pending: false }), {
+    kind: 'enable_service',
+    enabled: false,
+  });
+  for (const state of ['unsupported', 'not_installed', 'installed_disabled', 'unavailable'] as const) {
+    assert.deepEqual(
+      trayServiceItem({ dev: false, packaged: true, state, pending: false }),
+      { kind: 'enable_service', enabled: true },
+      state,
+    );
+  }
+  assert.deepEqual(trayServiceItem({ dev: false, packaged: true, state: 'installed_enabled', pending: false }), {
+    kind: 'disable_service',
+    enabled: true,
+  });
+  assert.deepEqual(trayServiceItem({ dev: false, packaged: true, state: 'installed_enabled', pending: true }), {
+    kind: 'service_pending',
+    enabled: false,
+  });
+  assert.deepEqual(trayServiceItem({ dev: false, packaged: true, state: 'not_installed', pending: true }), {
+    kind: 'service_pending',
+    enabled: false,
+  });
+  // The service item never duplicates a server item kind.
+  for (const locale of ['zh-CN', 'en', 'zh-TW'] as const) {
+    setDesktopLocale(locale);
+    for (const kind of ['enable_service', 'disable_service', 'service_pending'] as const) {
+      const service = trayServiceItem({
+        dev: false,
+        packaged: true,
+        state: 'not_installed',
+        pending: kind === 'service_pending',
+      });
+      assert.ok(service);
+      assert.notEqual(
+        tr(
+          `tray.${kind === 'enable_service' ? 'enableService' : kind === 'disable_service' ? 'disableService' : 'enableServicePending'}`,
+        ),
+        '',
+      );
+    }
+    const serverKinds = trayServerItems({
+      dev: false,
+      stopped: false,
+      stopping: false,
+      switching: false,
+      pendingState: null,
+    }).map((item) => item.kind);
+    assert.equal(serverKinds.includes('enable_service' as never), false);
+    assert.equal(serverKinds.includes('disable_service' as never), false);
+    assert.equal(serverKinds.includes('service_pending' as never), false);
+  }
+  setDesktopLocale('zh-CN');
+});
+
+test('service enable/disable dialogs list activity, cancel by default and explain impact', () => {
+  for (const locale of ['zh-CN', 'en', 'zh-TW'] as const) {
+    setDesktopLocale(locale);
+    const enableRunning = serviceEnableDialogSpec({ serverRunning: true, serviceManaged: false });
+    assert.equal(enableRunning.defaultId, 0);
+    assert.equal(enableRunning.cancelId, 0);
+    assert.equal(enableRunning.confirmIndex, 1);
+    assert.notEqual(enableRunning.message, '');
+    assert.ok(enableRunning.detail.includes(tr('dialog.serviceEnableDetail')));
+    const enableIdle = serviceEnableDialogSpec({ serverRunning: true, serviceManaged: true });
+    assert.equal(enableIdle.detail.includes(tr('dialog.serviceEnableDetail')), false);
+
+    const busy = serviceDisableDialogSpec({
+      serviceManaged: true,
+      serverRunning: true,
+      counts: { activeRuns: 2, activeTasks: 1, activeTerminals: 3 },
+    });
+    assert.equal(busy.defaultId, 0);
+    assert.equal(busy.cancelId, 0);
+    assert.equal(busy.confirmIndex, 1);
+    assert.match(busy.detail, /2/);
+    assert.match(busy.detail, /1/);
+    assert.match(busy.detail, /3/);
+    assert.ok(busy.detail.includes(tr('dialog.serviceDisableDetail')));
+    const unknownCounts = serviceDisableDialogSpec({
+      serviceManaged: true,
+      serverRunning: true,
+      counts: null,
+    });
+    assert.ok(unknownCounts.detail.includes(tr('dialog.serviceDisableUnknownBody')));
+    const idle = serviceDisableDialogSpec({
+      serviceManaged: true,
+      serverRunning: true,
+      counts: { activeRuns: 0, activeTasks: 0, activeTerminals: 0 },
+    });
+    assert.equal(
+      idle.detail.includes(tr('dialog.serviceDisableBody', { sessions: '', tasks: '', terminals: '' })),
+      false,
+    );
+    assert.ok(idle.detail.includes(tr('dialog.serviceDisableDetail')));
+    const detached = serviceDisableDialogSpec({
+      serviceManaged: false,
+      serverRunning: true,
+      counts: { activeRuns: 2, activeTasks: 0, activeTerminals: 0 },
+    });
+    assert.ok(detached.detail.includes(tr('dialog.serviceDisableDetachedDetail')));
+    assert.equal(
+      detached.detail.includes(tr('dialog.serviceDisableBody', { sessions: '', tasks: '', terminals: '' })),
+      false,
+    );
+
+    for (const reason of [
+      'access_denied',
+      'no_systemd',
+      'no_launchd',
+      'no_schtasks',
+      'command_failed',
+      'write_failed',
+      'not_installed',
+      'timeout',
+      'unsupported',
+    ]) {
+      const text = serviceReasonText(reason);
+      assert.notEqual(text, reason, `${locale}:${reason}`);
+      assert.equal(/undefined|NaN/.test(text), false, `${locale}:${reason}`);
+    }
+    assert.notEqual(serviceReasonText('mystery_failure'), 'mystery_failure');
+    assert.ok(serviceFailureDetail('access_denied', '/tmp/desktop.log').includes('/tmp/desktop.log'));
+    assert.ok(serviceStartFailureDetail('timeout', '/tmp/desktop.log').includes('/tmp/desktop.log'));
+    assert.ok(serviceUnavailableText('no_systemd').length > 0);
+    assert.notEqual(upgradeFailureText('service_start_failed'), upgradeFailureText('not_a_real_reason'));
+    assert.notEqual(upgradeFailureText('service_target_incompatible'), upgradeFailureText('not_a_real_reason'));
+  }
+  setDesktopLocale('zh-CN');
+  // Chinese copy must not fall back to untranslated English sentences.
+  for (const text of [
+    serviceEnableDialogSpec({ serverRunning: true, serviceManaged: false }).message,
+    serviceDisableDialogSpec({ serviceManaged: true, serverRunning: true, counts: null }).detail,
+    serviceUnavailableText('no_systemd'),
+    upgradeFailureText('service_start_failed'),
+    upgradeFailureText('service_target_incompatible'),
+  ]) {
+    assert.match(text, /[\u4e00-\u9fff]/, text);
+    assert.equal(/undefined|NaN/.test(text), false);
+  }
 });

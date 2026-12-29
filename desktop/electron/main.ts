@@ -11,7 +11,7 @@ import {
   session,
   shell,
 } from 'electron';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   CrashLoopGuard,
@@ -23,9 +23,18 @@ import {
   shouldReloadAfterCrash,
 } from './crashRecovery.js';
 import { installDockIcon } from './dock-icon.js';
-import { LocalServer, type ServerHealth } from './localServer.js';
+import { LocalServer, desktopHost, type ServerHealth } from './localServer.js';
 import { ServerUpgradeCoordinator } from './serverUpgrade.js';
-import { ensureRuntimeAsync, resolveStageManifest, type RuntimeLayout } from './runtime.js';
+import {
+  alignRuntimeLinks,
+  ensureRuntimeAsync,
+  layoutFromRuntimeDir,
+  layoutIsComplete,
+  nodeBinaryPath,
+  resolveStageManifest,
+  runtimeDirForBuildDir,
+  type RuntimeLayout,
+} from './runtime.js';
 import {
   abortDesktopSession,
   beginDesktopSession,
@@ -55,9 +64,13 @@ import {
   normalizeCounts,
   packagedQuitReason,
   restartConfirmDetail,
+  serviceDisableDialogSpec,
+  serviceEnableDialogSpec,
+  serviceFailureDetail,
   stopConfirmDetail,
   stopFailureText,
   stoppedDialogChoice,
+  trayServiceItem,
   upgradeFailureText,
 } from './shellPolicy.js';
 import {
@@ -308,6 +321,7 @@ const server = new LocalServer({
       refreshTray();
       void reloadAfterRecovery();
       void upgradeCoordinator.observeAttached();
+      void refreshServiceStatus();
     },
     onGaveUp: (error, attempts) => void reportServerGaveUp(error, attempts),
     // Another shell (or our own API stop) stopped the service explicitly:
@@ -327,10 +341,12 @@ const upgradeCoordinator = new ServerUpgradeCoordinator({
   onUpgraded: () => {
     refreshTray();
     void reloadAfterRecovery();
+    void refreshServiceStatus();
   },
   onRolledBack: (info) => {
     refreshTray();
     void reloadAfterRecovery();
+    void refreshServiceStatus();
     showSwitchRolledBack(info);
   },
   onRollbackFailed: (info) => {
@@ -1421,6 +1437,7 @@ async function startLocalService(): Promise<boolean> {
     await server.start();
     await upgradeCoordinator.observeAttached();
     await reloadAllWindows();
+    void refreshServiceStatus();
     return true;
   } catch (error) {
     await dialog.showMessageBox({
@@ -1528,6 +1545,287 @@ async function stopLocalService(): Promise<void> {
     });
   } finally {
     stoppingService = false;
+    refreshTray();
+  }
+}
+
+type ServiceUiState =
+  | 'unknown'
+  | 'checking'
+  | 'unsupported'
+  | 'not_installed'
+  | 'installed_disabled'
+  | 'installed_enabled'
+  | 'unavailable';
+
+let serviceUiState: ServiceUiState = 'unknown';
+let servicePending = false;
+
+function serviceAvailable(): boolean {
+  return !isDev && app.isPackaged;
+}
+
+async function readServiceStatus() {
+  try {
+    const status = await desktopHost.service.status();
+    serviceUiState = status.state;
+    return status;
+  } catch {
+    serviceUiState = 'unavailable';
+    return null;
+  }
+}
+
+async function refreshServiceStatus(): Promise<void> {
+  if (!serviceAvailable()) return;
+  await readServiceStatus();
+  refreshTray();
+}
+
+function showServiceNotice(title: string, body: string): void {
+  const shown = showUpgradeNotification(title, body, focusPrimaryWindow);
+  if (shown) return;
+  void dialog
+    .showMessageBox({
+      type: 'info',
+      message: title,
+      detail: body,
+      buttons: [tr('dialog.ok')],
+    })
+    .catch(() => undefined);
+}
+
+function currentRuntimeLayout(): RuntimeLayout | null {
+  try {
+    const resolved = realpathSync(path.join(HERMIT_HOME, 'runtime', 'current'));
+    const runtimeDir = runtimeDirForBuildDir(HERMIT_HOME, resolved);
+    if (!runtimeDir) return null;
+    return layoutFromRuntimeDir(HERMIT_HOME, runtimeDir, { platform: process.platform, arch: process.arch });
+  } catch {
+    return null;
+  }
+}
+
+function desktopServiceDefinition() {
+  return {
+    nodePath: path.join(HERMIT_HOME, 'runtime', 'node', 'current', nodeBinaryPath(process.platform)),
+    entryPath: path.join(HERMIT_HOME, 'runtime', 'current', 'server', 'src', 'index.ts'),
+    workingDirectory: path.join(HERMIT_HOME, 'runtime', 'current', 'server'),
+    logsDir: LOG_DIR,
+    env: {
+      PATH: loginShellPath(),
+      PORT: String(PORT),
+      HOST: '::',
+      HERMIT_STATE_DIR: HERMIT_HOME,
+      HERMIT_CONFIG_FILE: path.join(HERMIT_HOME, 'config.json'),
+      HERMIT_OWNER: 'cli',
+      HERMIT_KEEP_AWAKE: '1',
+      HERMIT_SERVICE_MANAGED: '1',
+      HERMIT_LOG_FILE: LOG_FILE,
+    },
+    description: 'Hermit Local Server',
+  };
+}
+
+async function enableSystemService(): Promise<void> {
+  if (!serviceAvailable() || servicePending) return;
+  servicePending = true;
+  refreshTray();
+  try {
+    const status = await readServiceStatus();
+    const kind = status?.kind ?? desktopHost.service.kind ?? 'unknown';
+    const label = status?.label || desktopHost.service.label;
+    logDesktopEvent('service_install_requested', undefined, { kind, label });
+    if (!status || status.state === 'unsupported' || status.state === 'unavailable') {
+      const reason = status?.reason ?? status?.state ?? 'status_failed';
+      logDesktopEvent('service_install_failed', undefined, { kind, label, reason });
+      await dialog.showMessageBox({
+        type: 'warning',
+        message: tr('dialog.serviceInstallFailedTitle'),
+        detail: serviceFailureDetail(reason, DESKTOP_LOG_FILE),
+        buttons: [tr('dialog.ok')],
+      });
+      return;
+    }
+    const health = await server.health().catch(() => null);
+    const serverRunning = !!health;
+    if (status.state === 'installed_enabled') {
+      logDesktopEvent('service_installed', undefined, { kind, label });
+      if (serverRunning && status.managedRunning !== true) {
+        logDesktopEvent('service_handover_deferred', undefined, { reason: 'server_running' });
+      }
+      showServiceNotice(tr('dialog.serviceInstalled'), tr('dialog.serviceInstalledDetail'));
+      return;
+    }
+    const serviceManaged = server.managedBy === 'service' && server.mode === 'spawned';
+    const spec = serviceEnableDialogSpec({ serverRunning, serviceManaged });
+    const { response } = await dialog.showMessageBox({
+      type: 'question',
+      message: spec.message,
+      detail: spec.detail,
+      buttons: [...spec.buttons],
+      defaultId: spec.defaultId,
+      cancelId: spec.cancelId,
+    });
+    if (response !== spec.confirmIndex) return;
+    let layout = currentRuntimeLayout();
+    if (!layout || !layoutIsComplete(layout)) {
+      try {
+        layout = await ensureOwnRuntimeForShell();
+      } catch (error) {
+        logDesktopEvent('service_install_failed', undefined, { kind, label, reason: 'runtime_incomplete' });
+        await dialog.showMessageBox({
+          type: 'error',
+          message: tr('dialog.serviceInstallFailedTitle'),
+          detail: `${errorMessage(error)}\n\n${serviceFailureDetail('runtime_incomplete', DESKTOP_LOG_FILE)}`,
+          buttons: [tr('dialog.ok')],
+        });
+        return;
+      }
+    }
+    if (layout.launcher !== 'node') {
+      logDesktopEvent('service_target_incompatible', undefined, {
+        launcher: layout.launcher,
+        activeBuildKey: layout.buildKey,
+      });
+      await dialog.showMessageBox({
+        type: 'info',
+        message: tr('dialog.serviceInstallFailedTitle'),
+        detail: tr('dialog.serviceTargetIncompatible'),
+        buttons: [tr('dialog.ok')],
+      });
+      return;
+    }
+    const links = alignRuntimeLinks(layout, {
+      platform: layout.platform,
+      log: (msg, data) => logDesktopEvent(msg, undefined, data),
+    });
+    if (links.failed.length > 0) {
+      logDesktopEvent('service_install_failed', undefined, { kind, label, reason: 'link_failed' });
+      await dialog.showMessageBox({
+        type: 'error',
+        message: tr('dialog.serviceInstallFailedTitle'),
+        detail: serviceFailureDetail('link_failed', DESKTOP_LOG_FILE),
+        buttons: [tr('dialog.ok')],
+      });
+      return;
+    }
+    const result = await desktopHost.service.install(desktopServiceDefinition());
+    if (!result.ok) {
+      const reason = result.reason ?? 'command_failed';
+      logDesktopEvent('service_install_failed', undefined, { kind, label, reason });
+      await dialog.showMessageBox({
+        type: 'error',
+        message: tr('dialog.serviceInstallFailedTitle'),
+        detail: serviceFailureDetail(reason, DESKTOP_LOG_FILE),
+        buttons: [tr('dialog.ok')],
+      });
+      return;
+    }
+    const next = result.status ?? { state: 'installed_enabled' as const, kind: status.kind, label };
+    serviceUiState = next.state;
+    logDesktopEvent('service_installed', undefined, { kind, label });
+    if (next.state === 'installed_enabled' && serverRunning && next.managedRunning !== true) {
+      logDesktopEvent('service_handover_deferred', undefined, { reason: 'server_running' });
+    }
+    showServiceNotice(tr('dialog.serviceInstalled'), tr('dialog.serviceInstalledDetail'));
+    if (server.stopped) void startLocalService();
+  } finally {
+    servicePending = false;
+    refreshTray();
+  }
+}
+
+async function disableSystemService(): Promise<void> {
+  if (!serviceAvailable() || servicePending) return;
+  servicePending = true;
+  refreshTray();
+  try {
+    const status = await readServiceStatus();
+    const kind = status?.kind ?? desktopHost.service.kind ?? 'unknown';
+    const label = status?.label || desktopHost.service.label;
+    logDesktopEvent('service_uninstall_requested', undefined, { kind, label });
+    if (!status || status.state === 'unsupported' || status.state === 'unavailable') {
+      const reason = status?.reason ?? status?.state ?? 'status_failed';
+      logDesktopEvent('service_uninstall_failed', undefined, { kind, label, reason });
+      await dialog.showMessageBox({
+        type: 'warning',
+        message: tr('dialog.serviceUninstallFailedTitle'),
+        detail: serviceFailureDetail(reason, DESKTOP_LOG_FILE),
+        buttons: [tr('dialog.ok')],
+      });
+      return;
+    }
+    if (status.state === 'not_installed') {
+      logDesktopEvent('service_uninstalled', undefined, { kind, label, result: 'not_installed' });
+      showServiceNotice(tr('dialog.serviceUninstalled'), tr('dialog.serviceUninstalledDetail'));
+      return;
+    }
+    const health = await server.health().catch(() => null);
+    const serverRunning = !!health;
+    const serviceManaged =
+      status.managedRunning === true || (server.mode === 'spawned' && server.managedBy === 'service');
+    const initialSpec = serviceDisableDialogSpec({ serviceManaged, serverRunning, counts: health });
+    const initial = await dialog.showMessageBox({
+      type: 'warning',
+      message: initialSpec.message,
+      detail: initialSpec.detail,
+      buttons: [...initialSpec.buttons],
+      defaultId: initialSpec.defaultId,
+      cancelId: initialSpec.cancelId,
+    });
+    if (initial.response !== initialSpec.confirmIndex) return;
+    let stoppedServer = false;
+    if (serviceManaged) {
+      let result = await server.stop({ confirm: false });
+      if (!result.ok && result.reason === 'busy') {
+        const hasCounts =
+          result.activeRuns !== undefined || result.activeTasks !== undefined || result.activeTerminals !== undefined;
+        const counts = hasCounts ? normalizeCounts(result) : health;
+        const spec = serviceDisableDialogSpec({ serviceManaged: true, serverRunning: true, counts });
+        const { response } = await dialog.showMessageBox({
+          type: 'warning',
+          message: spec.message,
+          detail: spec.detail,
+          buttons: [...spec.buttons],
+          defaultId: spec.defaultId,
+          cancelId: spec.cancelId,
+        });
+        if (response !== spec.confirmIndex) return;
+        result = await server.stop({ confirm: true });
+      }
+      if (!result.ok && result.reason !== 'external') {
+        const reason = result.reason ?? 'stop_failed';
+        logDesktopEvent('service_uninstall_failed', undefined, { kind, label, reason });
+        await dialog.showMessageBox({
+          type: 'error',
+          message: tr('dialog.serviceUninstallFailedTitle'),
+          detail: serviceFailureDetail(reason, DESKTOP_LOG_FILE),
+          buttons: [tr('dialog.ok')],
+        });
+        return;
+      }
+      stoppedServer = result.ok && (result.method ?? 'none') !== 'none';
+    }
+    const result = await desktopHost.service.uninstall();
+    if (!result.ok) {
+      const reason = result.reason ?? 'command_failed';
+      logDesktopEvent('service_uninstall_failed', undefined, { kind, label, reason });
+      await dialog.showMessageBox({
+        type: 'error',
+        message: tr('dialog.serviceUninstallFailedTitle'),
+        detail: serviceFailureDetail(reason, DESKTOP_LOG_FILE),
+        buttons: [tr('dialog.ok')],
+      });
+      return;
+    }
+    const next = result.status ?? { state: 'not_installed' as const, kind: status.kind, label };
+    serviceUiState = next.state;
+    logDesktopEvent('service_uninstalled', undefined, { kind, label, ...(stoppedServer ? { stopped: true } : {}) });
+    showServiceNotice(tr('dialog.serviceUninstalled'), tr('dialog.serviceUninstalledDetail'));
+    if (stoppedServer) handleServerStopped();
+  } finally {
+    servicePending = false;
     refreshTray();
   }
 }
@@ -2911,11 +3209,21 @@ if (!gotLock) {
         stopService: () => void stopLocalService(),
         serverStopped: () => server.stopped,
         stoppingService: () => stoppingService,
+        trayServiceItem: () =>
+          trayServiceItem({
+            dev: isDev,
+            packaged: app.isPackaged,
+            state: serviceUiState,
+            pending: servicePending,
+          }),
+        enableSystemService: () => void enableSystemService(),
+        disableSystemService: () => void disableSystemService(),
         quit: quitApp,
         port: TRAY_PORT,
       },
       isDev,
     );
+    void refreshServiceStatus();
 
     // Start at login unless the user turned it off in the tray menu. The dev
     // shell is `electron .`, not an installed app: registering it would add

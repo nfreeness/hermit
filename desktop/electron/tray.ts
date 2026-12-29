@@ -1,7 +1,7 @@
 import { app, Menu, nativeImage, Tray } from 'electron';
 import path from 'node:path';
 import { tr } from './locale';
-import { trayServerItems, type TrayServerItemKind } from './shellPolicy';
+import { trayServerItems, type TrayServerItemKind, type TrayServiceItemKind } from './shellPolicy';
 
 export interface TrayUpgradeState {
   switching: boolean;
@@ -24,6 +24,9 @@ export interface TrayActions {
   stopService?: () => void;
   serverStopped?: () => boolean;
   stoppingService?: () => boolean;
+  trayServiceItem?: () => { kind: TrayServiceItemKind; enabled: boolean } | null;
+  enableSystemService?: () => void;
+  disableSystemService?: () => void;
   quit: () => void;
   port: number;
 }
@@ -37,6 +40,12 @@ const SERVER_ITEM_LABELS: Record<TrayServerItemKind, string> = {
   retry_switch: 'tray.retrySwitchServer',
   switching: 'tray.switchingServer',
   downgrade: 'tray.downgradeToThisApp',
+};
+
+const SERVICE_ITEM_LABELS: Record<TrayServiceItemKind, string> = {
+  enable_service: 'tray.enableService',
+  disable_service: 'tray.disableService',
+  service_pending: 'tray.enableServicePending',
 };
 
 function trayIcon(isDev: boolean): Electron.NativeImage {
@@ -72,6 +81,21 @@ function serverMenuItems(actions: TrayActions, isDev: boolean): Electron.MenuIte
   }));
 }
 
+function serviceMenuItems(actions: TrayActions): Electron.MenuItemConstructorOptions[] {
+  const item = actions.trayServiceItem?.();
+  if (!item) return [];
+  return [
+    {
+      label: tr(SERVICE_ITEM_LABELS[item.kind]),
+      enabled: item.enabled,
+      click: () => {
+        if (item.kind === 'enable_service') actions.enableSystemService?.();
+        else if (item.kind === 'disable_service') actions.disableSystemService?.();
+      },
+    },
+  ];
+}
+
 function buildTrayMenu(actions: TrayActions, isDev: boolean): Menu {
   const settings = app.getLoginItemSettings();
   return Menu.buildFromTemplate([
@@ -90,6 +114,7 @@ function buildTrayMenu(actions: TrayActions, isDev: boolean): Menu {
     },
     { type: 'separator' },
     ...serverMenuItems(actions, isDev),
+    ...serviceMenuItems(actions),
     { label: tr('tray.quit'), click: () => actions.quit() },
   ]);
 }

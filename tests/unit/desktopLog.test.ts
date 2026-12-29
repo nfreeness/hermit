@@ -158,6 +158,17 @@ test('event level mapping follows the gate semantics', () => {
   assert.equal(desktopEventLevel('server_stop_requested'), 'info');
   assert.equal(desktopEventLevel('server_detached'), 'info');
   assert.equal(desktopEventLevel('server_recovered'), 'info');
+  assert.equal(desktopEventLevel('service_status_unavailable'), 'info');
+  assert.equal(desktopEventLevel('service_install_requested'), 'info');
+  assert.equal(desktopEventLevel('service_installed'), 'info');
+  assert.equal(desktopEventLevel('service_install_failed'), 'warn');
+  assert.equal(desktopEventLevel('service_uninstall_requested'), 'info');
+  assert.equal(desktopEventLevel('service_uninstalled'), 'info');
+  assert.equal(desktopEventLevel('service_uninstall_failed'), 'warn');
+  assert.equal(desktopEventLevel('service_start_requested'), 'info');
+  assert.equal(desktopEventLevel('service_start_failed'), 'warn');
+  assert.equal(desktopEventLevel('service_handover_deferred'), 'info');
+  assert.equal(desktopEventLevel('service_target_incompatible'), 'warn');
   assert.equal(desktopLogLevelFromEnv({}), 'info');
   assert.equal(desktopLogLevelFromEnv({ HERMIT_LOG_LEVEL: 'warn' }), 'warn');
   assert.equal(desktopLogLevelFromEnv({ HERMIT_LOG_LEVEL: 'desktop=debug' }), 'debug');

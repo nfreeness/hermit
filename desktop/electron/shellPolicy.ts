@@ -13,6 +13,38 @@ export interface ActivityCounts {
   activeTerminals?: number | null;
 }
 
+export type TrayServiceItemKind = 'enable_service' | 'disable_service' | 'service_pending';
+
+export interface TrayServiceItem {
+  kind: TrayServiceItemKind;
+  enabled: boolean;
+}
+
+export interface TrayServiceInput {
+  dev: boolean;
+  packaged: boolean;
+  state:
+    | 'unknown'
+    | 'checking'
+    | 'unsupported'
+    | 'not_installed'
+    | 'installed_disabled'
+    | 'installed_enabled'
+    | 'unavailable';
+  pending: boolean;
+}
+
+/**
+ * The single system-service tray item. Only packaged non-dev shells show it;
+ * it is hidden in development and in demo/dev flows.
+ */
+export function trayServiceItem(input: TrayServiceInput): TrayServiceItem | null {
+  if (input.dev || !input.packaged) return null;
+  if (input.pending) return { kind: 'service_pending', enabled: false };
+  if (input.state === 'installed_enabled') return { kind: 'disable_service', enabled: true };
+  return { kind: 'enable_service', enabled: input.state !== 'checking' };
+}
+
 export type TrayServerItemKind =
   | 'restart'
   | 'stop'
@@ -193,6 +225,94 @@ export function trayServerItems(input: TrayServerInput): TrayServerItem[] {
   return items;
 }
 
+const SERVICE_REASON_KEYS: Record<string, string> = {
+  access_denied: 'dialog.serviceReasonAccessDenied',
+  no_systemd: 'dialog.serviceReasonNoSystemd',
+  no_launchd: 'dialog.serviceReasonNoLaunchd',
+  no_schtasks: 'dialog.serviceReasonNoSchtasks',
+  command_failed: 'dialog.serviceReasonCommandFailed',
+  write_failed: 'dialog.serviceReasonWriteFailed',
+  not_installed: 'dialog.serviceReasonNotInstalled',
+  timeout: 'dialog.serviceReasonTimeout',
+  probe_timeout: 'dialog.serviceReasonTimeout',
+  unsupported: 'dialog.serviceReasonUnsupported',
+};
+
+export function serviceReasonText(reason: string | undefined): string {
+  if (reason && Object.hasOwn(SERVICE_REASON_KEYS, reason)) {
+    return tr(SERVICE_REASON_KEYS[reason]!);
+  }
+  return tr('dialog.serviceReasonUnknown', { reason: reason ?? 'unknown' });
+}
+
+export function serviceFailureDetail(reason: string | undefined, log: string): string {
+  return tr('dialog.serviceInstallFailedBody', { reason: serviceReasonText(reason), log });
+}
+
+export function serviceStartFailureDetail(reason: string | undefined, log: string): string {
+  return tr('dialog.serviceStartFailed', { reason: serviceReasonText(reason), log });
+}
+
+export function serviceUnavailableText(reason: string | undefined): string {
+  return tr('dialog.serviceUnavailable', { reason: serviceReasonText(reason) });
+}
+
+export interface ServiceDialogSpec {
+  message: string;
+  detail: string;
+  buttons: [string, string];
+  defaultId: 0;
+  cancelId: 0;
+  confirmIndex: 1;
+}
+
+/** Confirmation before enabling system service management. */
+export function serviceEnableDialogSpec(input: { serverRunning: boolean; serviceManaged: boolean }): ServiceDialogSpec {
+  const lines = [tr('dialog.serviceEnableBody')];
+  if (input.serverRunning && !input.serviceManaged) lines.push(tr('dialog.serviceEnableDetail'));
+  return {
+    message: tr('dialog.serviceEnableTitle'),
+    detail: lines.join('\n\n'),
+    buttons: [tr('dialog.cancel'), tr('dialog.serviceEnableButton')],
+    defaultId: 0,
+    cancelId: 0,
+    confirmIndex: 1,
+  };
+}
+
+/**
+ * Confirmation before disabling system service management. A manager-run
+ * server is stopped first (busy work is listed with counts and cancels by
+ * default); a detached server is left alone and only the unit is removed.
+ */
+export function serviceDisableDialogSpec(input: {
+  serviceManaged: boolean;
+  serverRunning: boolean;
+  counts: ActivityCounts | null | undefined;
+}): ServiceDialogSpec {
+  const lines: string[] = [];
+  if (!input.serviceManaged) {
+    lines.push(input.serverRunning ? tr('dialog.serviceDisableDetachedDetail') : tr('dialog.serviceDisableDetail'));
+  } else if (input.serverRunning) {
+    if (input.counts === null || input.counts === undefined) {
+      lines.push(tr('dialog.serviceDisableUnknownBody'));
+    } else if (hasActiveWork(input.counts)) {
+      lines.push(tr('dialog.serviceDisableBody', countValues(input.counts)));
+    }
+    lines.push(tr('dialog.serviceDisableDetail'));
+  } else {
+    lines.push(tr('dialog.serviceDisableDetail'));
+  }
+  return {
+    message: tr('dialog.serviceDisableTitle'),
+    detail: lines.join('\n\n'),
+    buttons: [tr('dialog.cancel'), tr('dialog.serviceDisableButton')],
+    defaultId: 0,
+    cancelId: 0,
+    confirmIndex: 1,
+  };
+}
+
 export function stoppedDialogChoice(response: number): 'start' | 'quit' {
   return response === 0 ? 'start' : 'quit';
 }
@@ -233,6 +353,8 @@ const UPGRADE_REASON_KEYS: Record<UpgradeFailureReason, string> = {
   signal_failed: 'dialog.upgradeReasonSignalFailed',
   stop_unsupported: 'dialog.upgradeReasonStopUnsupported',
   spawn_failed: 'dialog.upgradeReasonSpawnFailed',
+  service_start_failed: 'dialog.upgradeReasonServiceStartFailed',
+  service_target_incompatible: 'dialog.upgradeReasonServiceTargetIncompatible',
   exited: 'dialog.upgradeReasonExited',
   not_ready: 'dialog.upgradeReasonNotReady',
   wrong_instance: 'dialog.upgradeReasonWrongInstance',
