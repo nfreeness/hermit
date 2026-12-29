@@ -1,0 +1,2222 @@
+#!/usr/bin/env node
+/**
+ * Portable runtime acceptance (real archive, isolated state, no model calls).
+ *
+ * Scenarios:
+ *   1. install a real portable archive into an isolated home (spaces + Chinese
+ *      path), then verify runtime dirs/markers/links/wrappers and that the
+ *      installed wrapper works after the archive is removed.
+ *   2. start the local server, verify browser HTTP `/` Web UI, token flow/API,
+ *      `status --json`, `server.json`, health buildId/launcher and the server
+ *      command line.
+ *   3. fake Claude CLI long run + terminal: non-TTY busy stop refusal with
+ *      counts, `stop --force` API drain/exit/marker, restart, logs redaction,
+ *      `open` without token, cli_command minimal fields.
+ *   4. two-version archives (ad-hoc VERSION/buildKey derived from the real
+ *      archive): idle upgrade switch, busy refusal / `--if-idle`, downgrade
+ *      refusal / explicit `--downgrade --force`, bad package auto rollback,
+ *      wrapper after upgrade, retained old build, exit codes 0/1/2/64/65.
+ *
+ * Usage:
+ *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4]
+ *     [--archive <tar.gz|zip>] [--platform=darwin-arm64]
+ *     [--evidence-dir <dir>] [--keep-temp]
+ *
+ * Real execution requires the host platform/arch to match `--platform`.
+ * Linux/Windows portions (commands, extraction, cmd wrapper, process query)
+ * are parameterized; the matching runner commands for unrun targets are
+ * recorded in the summary JSON.
+ */
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, '..');
+const desktopPackage = JSON.parse(readFileSync(path.join(repoRoot, 'desktop', 'package.json'), 'utf8'));
+const desktopVersion = desktopPackage.version;
+const fakeCli = path.join(repoRoot, 'tests', 'fixtures', 'fake-claude-cli.mjs');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function argValue(argv, name) {
+  const prefix = `--${name}=`;
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i].startsWith(prefix)) return argv[i].slice(prefix.length);
+    if (argv[i] === `--${name}`) return argv[i + 1] ?? null;
+  }
+  return null;
+}
+
+function parseArgs(argv) {
+  const knownFlags = new Set(['--keep-temp', '--help', '-h']);
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith('-')) continue;
+    const name = token.includes('=') ? token.slice(0, token.indexOf('=')) : token;
+    if (knownFlags.has(name)) continue;
+    if (['--scenarios', '--archive', '--platform', '--evidence-dir'].includes(name)) {
+      if (!token.includes('=')) i += 1;
+      continue;
+    }
+    return { ok: false, message: `未知参数：${name}` };
+  }
+  const scenariosRaw = argValue(argv, 'scenarios');
+  let scenarios = ['1', '2', '3', '4'];
+  if (scenariosRaw !== null) {
+    const list = scenariosRaw
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (list.length === 0 || list.some((item) => !['1', '2', '3', '4'].includes(item))) {
+      return { ok: false, message: '--scenarios 仅支持 1,2,3,4 的组合' };
+    }
+    scenarios = [...new Set(list)];
+  }
+  const platformArg = argValue(argv, 'platform');
+  const hostPlatform = `${process.platform}-${process.arch}`;
+  const platform = platformArg ?? hostPlatform;
+  const [platformName, arch] = platform.split('-');
+  if (!['darwin', 'linux', 'win32'].includes(platformName) || !arch) {
+    return { ok: false, message: `无效 --platform：${platform}` };
+  }
+  return {
+    ok: true,
+    scenarios,
+    platform: platformName,
+    arch,
+    platformLabel: platform,
+    archiveArg: argValue(argv, 'archive'),
+    evidenceArg: argValue(argv, 'evidence-dir'),
+    keepTemp: argv.includes('--keep-temp'),
+    help: argv.includes('--help') || argv.includes('-h'),
+  };
+}
+
+function usage() {
+  return `[runtime:verify] 用法：node scripts/portable-runtime-acceptance.mjs [options]
+
+选项：
+  --scenarios=1,2,3,4       要运行的场景（默认全部）
+  --archive <path>          便携运行时归档（默认 desktop/dist/Hermit-runtime-<version>-<platform>-<arch>.*）
+  --platform=darwin-arm64   目标平台（真实执行需与宿主一致）
+  --evidence-dir <dir>      证据目录（默认主工作区 artifacts/portable-runtime/<runId>/）
+  --keep-temp               失败时保留隔离临时目录便于排查（默认清理）
+  --help                    显示帮助
+
+Linux/Windows 需在对应宿主上运行；本脚本的提取、包装脚本与进程查询已按平台分支。
+`;
+}
+
+function defaultArchivePath(platform, arch) {
+  const ext = platform === 'win32' ? 'zip' : 'tar.gz';
+  return path.join(repoRoot, 'desktop', 'dist', `Hermit-runtime-${desktopVersion}-${platform}-${arch}.${ext}`);
+}
+
+function unrunCommands() {
+  const commands = [];
+  for (const [platform, arch, ext] of [
+    ['linux', 'x64', 'tar.gz'],
+    ['win32', 'x64', 'zip'],
+  ]) {
+    if (platform === process.platform && arch === process.arch) continue;
+    commands.push({
+      target: `${platform}-${arch}`,
+      reason: '本机仅执行 darwin-arm64 真实运行时验收；跨平台需在对应宿主运行',
+      commands: [
+        `pnpm runtime:stage --platform=${platform} --arch=${arch} --skip-web-build`,
+        `pnpm runtime:dist --platform=${platform} --arch=${arch} --skip-stage`,
+        `node scripts/portable-runtime-acceptance.mjs --platform=${platform}-${arch} --archive desktop/dist/Hermit-runtime-${desktopVersion}-${platform}-${arch}.${ext}`,
+      ],
+    });
+  }
+  return commands;
+}
+
+function resolveEvidenceRoot(arg) {
+  if (arg) return path.resolve(arg);
+  if (process.env.HERMIT_ACCEPTANCE_EVIDENCE_DIR) return path.resolve(process.env.HERMIT_ACCEPTANCE_EVIDENCE_DIR);
+  const git = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+  });
+  if (git.status === 0) {
+    const common = git.stdout.trim();
+    const mainRoot = path.dirname(common);
+    if (existsSync(path.join(mainRoot, 'package.json'))) {
+      return path.join(mainRoot, 'artifacts', 'portable-runtime');
+    }
+  }
+  return path.join(repoRoot, 'artifacts', 'portable-runtime');
+}
+
+function sha256File(file) {
+  const hash = createHash('sha256');
+  const fd = openSync(file, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(1 << 20);
+    let read = readSync(fd, buffer, 0, buffer.length, null);
+    while (read > 0) {
+      hash.update(buffer.subarray(0, read));
+      read = readSync(fd, buffer, 0, buffer.length, null);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+function verifyArchiveSums(root) {
+  const sumsPath = path.join(root, 'SHA256SUMS');
+  if (!existsSync(sumsPath)) return { verified: false, checked: 0, mismatches: ['SHA256SUMS missing'] };
+  const mismatches = [];
+  let checked = 0;
+  for (const raw of readFileSync(sumsPath, 'utf8').split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const match = /^([0-9a-fA-F]{64}) {2}(.+)$/.exec(line);
+    if (!match) {
+      mismatches.push(`malformed line: ${line.slice(0, 80)}`);
+      continue;
+    }
+    const expected = match[1].toLowerCase();
+    const relative = match[2];
+    if (path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) {
+      mismatches.push(`unsafe path: ${relative}`);
+      continue;
+    }
+    const file = path.join(root, relative);
+    if (!existsSync(file)) {
+      mismatches.push(`missing: ${relative}`);
+      continue;
+    }
+    checked += 1;
+    if (sha256File(file) !== expected) mismatches.push(`hash mismatch: ${relative}`);
+  }
+  return { verified: mismatches.length === 0, checked, mismatches };
+}
+
+function extractArchive(archive, dest) {
+  mkdirSync(dest, { recursive: true });
+  const args = process.platform === 'win32' ? ['-xf', archive, '-C', dest] : ['-xzf', archive, '-C', dest];
+  const result = spawnSync('tar', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300_000 });
+  if (result.status !== 0) {
+    throw new Error(`解压归档失败（${result.status}）：${(result.stderr || result.stdout || '').trim().slice(0, 400)}`);
+  }
+  if (existsSync(path.join(dest, 'VERSION')) && existsSync(path.join(dest, 'server', 'src', 'index.ts'))) {
+    return dest;
+  }
+  // Some tar implementations nest entries in one top-level directory.
+  const entries = readdirSync(dest).filter((name) => !name.startsWith('.'));
+  if (entries.length === 1) {
+    const nested = path.join(dest, entries[0]);
+    if (existsSync(path.join(nested, 'VERSION')) && existsSync(path.join(nested, 'server', 'src', 'index.ts'))) {
+      return nested;
+    }
+  }
+  throw new Error('归档根目录缺少 VERSION 或 server/src/index.ts');
+}
+
+function cloneDir(source, dest) {
+  rmSync(dest, { recursive: true, force: true });
+  mkdirSync(path.dirname(dest), { recursive: true });
+  if (process.platform === 'darwin') {
+    const result = spawnSync('cp', ['-cR', source, dest], { encoding: 'utf8' });
+    if (result.status === 0) return;
+  } else if (process.platform === 'linux') {
+    const result = spawnSync('cp', ['-a', '--reflink=auto', source, dest], { encoding: 'utf8' });
+    if (result.status === 0) return;
+  }
+  cpSync(source, dest, { recursive: true, verbatimSymlinks: true });
+}
+
+function bumpPatch(version, delta) {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!match) return version;
+  return `${match[1]}.${match[2]}.${Number(match[3]) + delta}`;
+}
+
+function makeAdHocVersion(root, { version, builtAt, breakIndex }) {
+  const manifestPath = path.join(root, '.hermit-stage.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  manifest.version = version;
+  manifest.buildKey = createHash('sha256')
+    .update(`${manifest.buildKey}:${version}:${builtAt}:${process.hrtime.bigint()}`)
+    .digest('hex')
+    .slice(0, 24);
+  manifest.builtAt = builtAt;
+  writeFileSync(path.join(root, 'VERSION'), `${version}\n`);
+  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  if (breakIndex) {
+    writeFileSync(path.join(root, 'server', 'src', 'index.ts'), 'process.exit(1);\n');
+  }
+  return manifest;
+}
+
+function sanitizeString(value, secrets, replacements) {
+  let result = String(value);
+  for (const secret of secrets) {
+    if (secret && secret.length >= 4) result = result.split(secret).join('[REDACTED]');
+  }
+  for (const [needle, placeholder] of replacements) {
+    if (needle) result = result.split(needle).join(placeholder);
+  }
+  return result;
+}
+
+function sanitizeValue(value, secrets, replacements) {
+  if (typeof value === 'string') return sanitizeString(value, secrets, replacements);
+  if (Array.isArray(value)) return value.map((item) => sanitizeValue(item, secrets, replacements));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      out[key] = sanitizeValue(item, secrets, replacements);
+    }
+    return out;
+  }
+  return value;
+}
+
+function redactLogText(text, token) {
+  let result = String(text);
+  if (token && token.length >= 4) result = result.split(token).join('[REDACTED]');
+  result = result.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+  result = result.replace(
+    /([?&](?:token|access_token|api_key|apikey|key|ticket|auth|secret|password|passwd|code)=)[^&\s"'<>]+/gi,
+    '$1[REDACTED]',
+  );
+  result = result.replace(
+    /("(?:token|authorization|api_key|apiKey|access_token|secret|password|ticket|auth)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
+    '$1"[REDACTED]"',
+  );
+  return result;
+}
+
+function processCommand(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return '';
+  if (process.platform === 'win32') {
+    const result = spawnSync(
+      'powershell',
+      ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
+    return result.status === 0 ? result.stdout.trim() : '';
+  }
+  const result = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8', timeout: 10_000 });
+  return result.status === 0 ? result.stdout.trim() : '';
+}
+
+function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+async function waitFor(fn, timeoutMs, label, intervalMs = 120) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(intervalMs);
+  }
+  throw new Error(
+    `等待超时（${label}${lastError ? `；${lastError instanceof Error ? lastError.message : String(lastError)}` : ''}）`,
+  );
+}
+
+async function settleStartup(scenario, health, timeoutMs = 12_000) {
+  const bootId = health?.bootId;
+  if (typeof bootId !== 'string' || !bootId) return false;
+  const file = path.join(scenario.home, 'logs', 'server.log');
+  try {
+    await waitFor(
+      () => {
+        if (!existsSync(file)) return false;
+        const text = readFileSync(file, 'utf8');
+        return text.includes('session_index_refresh') && text.includes(`bootId=${bootId}`);
+      },
+      timeoutMs,
+      'server startup settle',
+      200,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close((error) => (error ? reject(error) : resolve(port)));
+    });
+  });
+}
+
+function cleanEnv(extra = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('HERMIT_')) delete env[key];
+    if (
+      ['CLAUDE_BIN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'PORT', 'HOST', 'NODE_TEST_CONTEXT', 'NODE_OPTIONS'].includes(
+        key,
+      )
+    ) {
+      delete env[key];
+    }
+  }
+  env.CLAUDE_BIN = fakeCli;
+  env.HERMIT_LOG_LEVEL = 'info';
+  return { ...env, ...extra };
+}
+
+function wrapperPathFor(root, platform) {
+  return path.join(root, platform === 'win32' ? 'hermit.cmd' : 'hermit');
+}
+
+function installedWrapperPath(home, platform) {
+  return path.join(home, 'runtime', 'bin', platform === 'win32' ? 'hermit.cmd' : 'hermit');
+}
+
+function invokeWrapper(wrapper, args, options = {}) {
+  const cwd = options.cwd ?? repoRoot;
+  const env = options.env ?? cleanEnv();
+  const timeout = options.timeout ?? 180_000;
+  if (process.platform === 'win32') {
+    return spawnSync(wrapper, args, { cwd, env, encoding: 'utf8', timeout, shell: true, maxBuffer: 16 * 1024 * 1024 });
+  }
+  return spawnSync(wrapper, args, { cwd, env, encoding: 'utf8', timeout, maxBuffer: 16 * 1024 * 1024 });
+}
+
+function parseJson(stdout) {
+  const lines = String(stdout ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    try {
+      const value = JSON.parse(lines[index]);
+      if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function readJson(file) {
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+function fileMode(file) {
+  try {
+    return lstatSync(file).mode & 0o777;
+  } catch {
+    return null;
+  }
+}
+
+function pathLinkTarget(home, relative) {
+  const link = path.join(home, relative);
+  return path.basename(realpathSync(link));
+}
+
+function linkKind(file) {
+  try {
+    return lstatSync(file).isSymbolicLink() ? 'symlink' : 'other';
+  } catch {
+    return 'missing';
+  }
+}
+
+function createChecks() {
+  const checks = [];
+  return {
+    checks,
+    check(name, condition, details = {}) {
+      const entry = { name, ok: Boolean(condition), ...details };
+      checks.push(entry);
+      if (!condition) {
+        throw new Error(`检查失败：${name}${Object.keys(details).length ? ` ${JSON.stringify(details)}` : ''}`);
+      }
+      return entry;
+    },
+  };
+}
+
+class Scenario {
+  constructor({ id, base, platform, arch, port }) {
+    this.id = id;
+    this.platform = platform;
+    this.arch = arch;
+    this.port = port;
+    this.dir = path.join(base, `scenario-${id}`);
+    mkdirSync(this.dir, { recursive: true });
+    this.home = path.join(this.dir, '数据 目录', 'home 中文 空格');
+    this.archiveDir = path.join(this.dir, '归档 目录', 'unpacked 解压');
+    this.claudeDir = path.join(this.dir, 'claude 配置');
+    this.codexDir = path.join(this.dir, 'codex 配置');
+    this.projectDir = path.join(this.dir, 'project 工作 目录');
+    mkdirSync(this.home, { recursive: true });
+    mkdirSync(this.claudeDir, { recursive: true });
+    mkdirSync(this.codexDir, { recursive: true });
+    mkdirSync(this.projectDir, { recursive: true });
+    this.env = cleanEnv({
+      HERMIT_DESKTOP_HOME: this.home,
+      HERMIT_DESKTOP_PORT: String(port),
+      CLAUDE_CONFIG_DIR: this.claudeDir,
+      CODEX_HOME: this.codexDir,
+    });
+    this.secrets = [];
+    this.replacements = [
+      [this.dir, '<SCENARIO_TMP>'],
+      [path.join(this.dir, '数据 目录'), '<STATE_DIR>'],
+      [path.join(this.dir, '归档 目录'), '<ARCHIVE_PARENT>'],
+    ];
+    this.sockets = [];
+    this.trackedPids = new Set();
+    this.token = null;
+    this.installWrapper = installedWrapperPath(this.home, platform);
+  }
+
+  args(home = this.home, port = this.port) {
+    return ['--home', home, '--port', String(port)];
+  }
+
+  runWrapper(wrapper, args, options = {}) {
+    const result = invokeWrapper(wrapper, [...this.args(), ...args], { env: this.env, ...options });
+    const json = parseJson(result.stdout);
+    if (
+      json &&
+      typeof json.pid === 'number' &&
+      args[0] !== 'stop' &&
+      args[0] !== 'status' &&
+      args[0] !== 'logs' &&
+      args[0] !== 'open'
+    ) {
+      if (json.ok) this.trackedPids.add(json.pid);
+    }
+    return {
+      exitCode: result.status,
+      signal: result.signal,
+      stdout: result.stdout ?? '',
+      stderr: result.stderr ?? '',
+      json,
+      args,
+    };
+  }
+
+  async readToken() {
+    const tokenFile = path.join(this.home, 'token');
+    await waitFor(() => existsSync(tokenFile), 10_000, 'token file');
+    const token = readFileSync(tokenFile, 'utf8').trim();
+    if (token) {
+      this.token = token;
+      if (!this.secrets.includes(token)) this.secrets.push(token);
+    }
+    return token;
+  }
+
+  record(result, extra = {}) {
+    const json = result.json;
+    return sanitizeValue(
+      {
+        args: result.args,
+        exitCode: result.exitCode,
+        ...(json ? { json } : {}),
+        ...(result.exitCode !== 0 && result.stderr ? { stderrTail: result.stderr.trim().slice(-800) } : {}),
+        ...(result.exitCode !== 0 && !json && result.stdout ? { stdoutTail: result.stdout.trim().slice(-800) } : {}),
+        ...extra,
+      },
+      this.secrets,
+      this.replacements,
+    );
+  }
+
+  async http(pathname, options = {}) {
+    const method = options.method ?? 'GET';
+    const headers = { ...(options.headers ?? {}) };
+    if (options.auth && this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+    const response = await fetch(`http://127.0.0.1:${this.port}${pathname}`, {
+      method,
+      headers,
+      ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(options.timeout ?? 5000),
+    });
+    const text = await response.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+    return { status: response.status, headers: Object.fromEntries(response.headers.entries()), text, json };
+  }
+
+  async health() {
+    if (!this.token) await this.readToken();
+    const result = await this.http('/api/health', { auth: true });
+    if (result.status !== 200) throw new Error(`health ${result.status}: ${result.text.slice(0, 200)}`);
+    return result.json;
+  }
+
+  async status() {
+    const result = this.runWrapper(this.installWrapper, ['status', '--json']);
+    return { exitCode: result.exitCode, json: result.json, stdout: result.stdout, stderr: result.stderr };
+  }
+
+  async waitRunning(pid, timeoutMs = 30_000) {
+    return waitFor(
+      async () => {
+        if (!isAlive(pid)) return false;
+        const health = await this.health();
+        if (health.pid !== pid) return false;
+        const status = await this.status();
+        return status.exitCode === 0 && status.json?.running === true && status.json?.pid === pid ? health : false;
+      },
+      timeoutMs,
+      `server running pid=${pid}`,
+    );
+  }
+
+  async waitExit(pid, timeoutMs = 15_000) {
+    await waitFor(() => !isAlive(pid), timeoutMs, `pid=${pid} exit`);
+  }
+
+  async readLog(file) {
+    if (!existsSync(file)) return '';
+    try {
+      return readFileSync(file, 'utf8');
+    } catch {
+      return '';
+    }
+  }
+
+  async desktopEvents() {
+    const raw = await this.readLog(path.join(this.home, 'logs', 'desktop.log'));
+    const events = [];
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        events.push(JSON.parse(line));
+      } catch {
+        /* ignore malformed */
+      }
+    }
+    return events;
+  }
+
+  async snapshotEvidence(evidenceDir, name, payload) {
+    const sanitized = sanitizeValue(payload, this.secrets, this.replacements);
+    const serialized = JSON.stringify(sanitized, null, 2);
+    for (const secret of this.secrets) {
+      if (secret && serialized.includes(secret)) {
+        throw new Error(`证据中出现了令牌（${name}）`);
+      }
+    }
+    mkdirSync(evidenceDir, { recursive: true });
+    writeFileSync(path.join(evidenceDir, `${name}.json`), `${serialized}\n`);
+  }
+
+  async snapshotLogs(evidenceDir, name) {
+    const events = await this.desktopEvents();
+    const desktopSelection = events.filter((event) => {
+      const msg = String(event.msg ?? '');
+      return (
+        msg.startsWith('cli_') ||
+        msg.startsWith('server_upgrade_') ||
+        msg.startsWith('server_stop') ||
+        msg === 'server_runtime_prepared'
+      );
+    });
+    const serverLog = await this.readLog(path.join(this.home, 'logs', 'server.log'));
+    const serverLines = serverLog
+      .split('\n')
+      .slice(-200)
+      .map((line) => redactLogText(line, this.token));
+    const payload = {
+      desktopEvents: desktopSelection,
+      serverLogTail: serverLines,
+    };
+    await this.snapshotEvidence(evidenceDir, name, payload);
+    return payload;
+  }
+
+  cleanupTrackedProcesses() {
+    for (const ws of this.sockets) {
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    // Primary cleanup goes through the CLI stop API. Fallback only kills this
+    // isolated server's recorded pid when it still runs from our temp tree.
+    if (existsSync(this.installWrapper)) {
+      try {
+        this.runWrapper(this.installWrapper, ['stop', '--force', '--json'], { timeout: 30_000 });
+      } catch {
+        /* best effort */
+      }
+    }
+    try {
+      const instance = readJson(path.join(this.home, 'server.json'));
+      if (typeof instance.pid === 'number' && isAlive(instance.pid)) {
+        const command = processCommand(instance.pid);
+        if (command.includes(this.dir) || command.includes(this.home)) {
+          process.kill(instance.pid, 'SIGTERM');
+        }
+      }
+    } catch {
+      /* no instance */
+    }
+    for (const pid of this.trackedPids) {
+      if (!isAlive(pid)) continue;
+      const command = processCommand(pid);
+      if (command.includes(this.dir) || command.includes(this.home)) {
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch {
+          /* already gone */
+        }
+      }
+    }
+  }
+}
+
+async function startFakeRun(scenario, { runId, sessionId }) {
+  const token = await scenario.readToken();
+  const canonical = realpathSync(scenario.projectDir);
+  mkdirSync(scenario.claudeDir, { recursive: true });
+  writeFileSync(
+    path.join(scenario.claudeDir, 'fake-claude.json'),
+    `${JSON.stringify({ mode: 'long', label: runId, sessionId })}\n`,
+  );
+  const registered = await scenario.http('/api/projects', {
+    method: 'POST',
+    auth: true,
+    body: { path: canonical },
+  });
+  if (registered.status !== 200) throw new Error(`注册项目失败：${registered.status} ${registered.text.slice(0, 200)}`);
+  await waitFor(
+    async () => {
+      const listed = await scenario.http('/api/projects', { auth: true });
+      return listed.text.includes(canonical);
+    },
+    15_000,
+    'project listed',
+  );
+  await sleep(600);
+  const ticket = await scenario.http('/api/ws-ticket', {
+    method: 'POST',
+    auth: true,
+    body: {},
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (ticket.status !== 200) throw new Error(`ws ticket failed: ${ticket.status}`);
+  const ws = new WebSocket(`ws://127.0.0.1:${scenario.port}/ws?ticket=${encodeURIComponent(ticket.json.ticket)}`);
+  scenario.sockets.push(ws);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('ws connect timeout')), 5000);
+    ws.addEventListener(
+      'open',
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+    ws.addEventListener(
+      'error',
+      () => {
+        clearTimeout(timer);
+        reject(new Error('ws connect error'));
+      },
+      { once: true },
+    );
+  });
+  ws.send(
+    JSON.stringify({
+      type: 'run',
+      runId,
+      sessionId: null,
+      cwd: canonical,
+      text: 'portable-runtime acceptance long task',
+      permissionMode: 'default',
+      backend: 'claude-code',
+    }),
+  );
+  await waitFor(
+    async () => {
+      const health = await scenario.health();
+      return health.activeRuns >= 1 ? health : false;
+    },
+    20_000,
+    'activeRuns >= 1',
+  );
+  await waitFor(() => fakeEvents(scenario).some((event) => event.event === 'init'), 20_000, 'fake init');
+  await waitFor(() => fakeRunningMarkers(scenario).length > 0, 20_000, 'fake running marker');
+  return { ws, runId, sessionId };
+}
+
+async function openTerminal(scenario, { view, terminalId }) {
+  const token = await scenario.readToken();
+  const ticket = await scenario.http('/api/ws-ticket', {
+    method: 'POST',
+    auth: true,
+    body: {},
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (ticket.status !== 200) throw new Error(`terminal ticket failed: ${ticket.status}`);
+  const ws = new WebSocket(
+    `ws://127.0.0.1:${scenario.port}/ws/term?view=${encodeURIComponent(view)}&ticket=${encodeURIComponent(ticket.json.ticket)}`,
+  );
+  scenario.sockets.push(ws);
+  const messages = [];
+  ws.addEventListener('message', (event) => {
+    try {
+      messages.push(JSON.parse(String(event.data)));
+    } catch {
+      /* ignore */
+    }
+  });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('terminal ws connect timeout')), 5000);
+    ws.addEventListener(
+      'open',
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+    ws.addEventListener(
+      'error',
+      () => {
+        clearTimeout(timer);
+        reject(new Error('terminal ws connect error'));
+      },
+      { once: true },
+    );
+  });
+  ws.send(
+    JSON.stringify({
+      type: 'terminal_create',
+      terminalId,
+      cwd: realpathSync(scenario.projectDir),
+      cols: 80,
+      rows: 24,
+    }),
+  );
+  await waitFor(() => messages.some((message) => message.type === 'terminal_attached'), 10_000, 'terminal_attached');
+  return { ws, terminalId };
+}
+
+function fakeEvents(scenario) {
+  const file = path.join(scenario.claudeDir, 'fake-claude', 'events.jsonl');
+  if (!existsSync(file)) return [];
+  const events = [];
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      events.push(JSON.parse(line));
+    } catch {
+      /* ignore */
+    }
+  }
+  return events;
+}
+
+function fakeRunningMarkers(scenario) {
+  const dir = path.join(scenario.claudeDir, 'fake-claude', 'running');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((name) => name.endsWith('.json'));
+}
+
+async function completeFakeRun(scenario, sessionId) {
+  const stateDir = path.join(scenario.claudeDir, 'fake-claude');
+  writeFileSync(path.join(stateDir, `finish-${sessionId}`), 'finish\n');
+  const markerPath = path.join(stateDir, `result-${sessionId}.json`);
+  await waitFor(() => existsSync(markerPath), 20_000, `fake result ${sessionId}`);
+  const marker = readJson(markerPath);
+  if (marker.reason !== 'complete') throw new Error(`fake run result reason ${marker.reason}`);
+  await waitFor(
+    async () => {
+      const health = await scenario.health();
+      return health.activeRuns === 0 ? health : false;
+    },
+    15_000,
+    'activeRuns back to 0',
+  );
+}
+
+function cloneTemplate(templateRoot, scenario, destName = 'unpacked 解压') {
+  const dest = path.join(scenario.dir, '归档 目录', destName);
+  cloneDir(templateRoot, dest);
+  return dest;
+}
+
+function prewarmRuntimeCache(scenario, templateRoot, templateManifest) {
+  // Scenarios 2-4 exercise lifecycle/upgrade on the real archive; seed the
+  // shared node/deps cache from the extracted real archive (APFS clone /
+  // reflink / copy) so each isolated home does not recopy hundreds of MB.
+  // Scenario 1 still performs a cold install from the real archive.
+  const runtimeRoot = path.join(scenario.home, 'runtime');
+  const nodeDir = path.join(runtimeRoot, 'node', templateManifest.nodeKey);
+  cloneDir(path.join(templateRoot, 'node'), nodeDir);
+  const depsDir = path.join(runtimeRoot, 'deps', templateManifest.depsKey);
+  cloneDir(path.join(templateRoot, 'server', 'node_modules'), path.join(depsDir, 'node_modules'));
+  writeFileSync(
+    path.join(depsDir, '.hermit-deps.json'),
+    `${JSON.stringify({ format: 1, depsKey: templateManifest.depsKey })}\n`,
+  );
+}
+
+function installFromArchive(scenario, archiveRoot, templateManifest) {
+  const wrapper = wrapperPathFor(archiveRoot, scenario.platform);
+  const result = scenario.runWrapper(wrapper, ['install', archiveRoot, '--json'], {
+    cwd: scenario.dir,
+  });
+  return { result, wrapper, manifest: templateManifest };
+}
+
+async function scenario1({ scenario, template, templateManifest, templateSums, checks, evidenceDir }) {
+  const archiveRoot = cloneTemplate(template, scenario);
+  const { result: install } = installFromArchive(scenario, archiveRoot, templateManifest);
+  checks.check('archive wrapper install exit 0', install.exitCode === 0 && install.json?.ok === true, {
+    exitCode: install.exitCode,
+  });
+  const payload = install.json;
+  checks.check('install buildId', payload.buildId === `desktop@${templateManifest.version}`, {
+    buildId: payload.buildId,
+  });
+  checks.check('install buildKey', payload.buildKey === templateManifest.buildKey, { buildKey: payload.buildKey });
+  checks.check('install launcher node', payload.launcher === 'node', { launcher: payload.launcher });
+  checks.check('install nodeKey', payload.nodeKey === templateManifest.nodeKey, { nodeKey: payload.nodeKey });
+  checks.check('install nodeVersion', payload.nodeVersion === templateManifest.nodeVersion, {
+    nodeVersion: payload.nodeVersion,
+  });
+  const expectedRuntimeDir = `runtime/desktop@${templateManifest.version}-${scenario.platform}-${scenario.arch}-${templateManifest.buildKey}`;
+  checks.check('install runtimeDir', payload.runtimeDir === expectedRuntimeDir, {
+    runtimeDir: payload.runtimeDir,
+    expectedRuntimeDir,
+  });
+
+  const runtimeDirAbs = path.join(scenario.home, expectedRuntimeDir);
+  const runtimeMarkerPath = path.join(runtimeDirAbs, '.hermit-runtime.json');
+  checks.check('runtime marker exists', existsSync(runtimeMarkerPath));
+  const runtimeMarker = readJson(runtimeMarkerPath);
+  checks.check(
+    'runtime marker content',
+    runtimeMarker.buildKey === templateManifest.buildKey &&
+      runtimeMarker.depsKey === templateManifest.depsKey &&
+      runtimeMarker.buildId === `desktop@${templateManifest.version}` &&
+      runtimeMarker.platform === scenario.platform &&
+      runtimeMarker.arch === scenario.arch &&
+      runtimeMarker.launcher === 'node' &&
+      runtimeMarker.nodeKey === templateManifest.nodeKey &&
+      runtimeMarker.nodeVersion === templateManifest.nodeVersion,
+    { runtimeMarker },
+  );
+  const nodeDirAbs = path.join(scenario.home, 'runtime', 'node', templateManifest.nodeKey);
+  const nodeMarkerPath = path.join(nodeDirAbs, '.hermit-node.json');
+  checks.check('node marker exists', existsSync(nodeMarkerPath));
+  const nodeMarker = readJson(nodeMarkerPath);
+  checks.check(
+    'node marker content',
+    nodeMarker.nodeKey === templateManifest.nodeKey &&
+      nodeMarker.nodeVersion === templateManifest.nodeVersion &&
+      nodeMarker.platform === scenario.platform &&
+      nodeMarker.arch === scenario.arch,
+    { nodeMarker },
+  );
+  const nodeBinaryPath = path.join(nodeDirAbs, 'bin', scenario.platform === 'win32' ? 'node.exe' : 'node');
+  checks.check('node binary exists', existsSync(nodeBinaryPath));
+  const nodeVersion = spawnSync(nodeBinaryPath, ['--version'], { encoding: 'utf8', timeout: 15_000 });
+  checks.check(
+    'node binary version',
+    nodeVersion.status === 0 && nodeVersion.stdout.trim() === `v${templateManifest.nodeVersion}`,
+    { output: nodeVersion.stdout.trim() },
+  );
+
+  const currentLink = path.join(scenario.home, 'runtime', 'current');
+  const nodeCurrentLink = path.join(scenario.home, 'runtime', 'node', 'current');
+  checks.check(
+    'runtime/current link points to installed build',
+    pathLinkTarget(scenario.home, 'runtime/current') === runtimeDirAbs.split(path.sep).pop(),
+    { linkKind: linkKind(currentLink), target: pathLinkTarget(scenario.home, 'runtime/current') },
+  );
+  checks.check(
+    'runtime/node/current link points to nodeKey dir',
+    pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')) === templateManifest.nodeKey,
+    {
+      linkKind: linkKind(nodeCurrentLink),
+      target: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+    },
+  );
+  const wrapper = installedWrapperPath(scenario.home, scenario.platform);
+  const wrapperCmd = path.join(scenario.home, 'runtime', 'bin', 'hermit.cmd');
+  checks.check('installed hermit wrapper exists', existsSync(wrapper));
+  checks.check('installed hermit.cmd wrapper exists', existsSync(wrapperCmd));
+  if (scenario.platform !== 'win32') {
+    checks.check('installed hermit wrapper executable', (fileMode(wrapper) & 0o111) !== 0, { mode: fileMode(wrapper) });
+    const wrapperText = readFileSync(wrapper, 'utf8');
+    checks.check(
+      'installed wrapper uses stable links',
+      wrapperText.includes('node/current') &&
+        wrapperText.includes('current/server/src/cli/index.ts') &&
+        wrapperText.includes('pwd -P'),
+    );
+    const cmdText = readFileSync(wrapperCmd, 'utf8');
+    checks.check(
+      'hermit.cmd uses %~dp0 and exit /b code',
+      cmdText.includes('%~dp0') &&
+        cmdText.includes('%ERRORCODE%'.replace('ERRORCODE', 'ERRORLEVEL')) &&
+        cmdText.includes('exit /b'),
+    );
+  }
+
+  const upgradeState = readJson(path.join(scenario.home, 'runtime', 'upgrade.json'));
+  checks.check(
+    'install writes active upgrade state',
+    upgradeState.active?.buildKey === templateManifest.buildKey &&
+      upgradeState.active?.runtimeDir === expectedRuntimeDir &&
+      upgradeState.pending === null,
+    { activeBuildKey: upgradeState.active?.buildKey },
+  );
+
+  // Remove the archive copy; the installed wrapper must keep working.
+  rmSync(archiveRoot, { recursive: true, force: true });
+  checks.check('archive directory removed', !existsSync(archiveRoot));
+  const otherCwd = path.join(scenario.dir, '其他 工作 目录');
+  mkdirSync(otherCwd, { recursive: true });
+  const statusAfterDelete = scenario.runWrapper(wrapper, ['status', '--json'], { cwd: otherCwd });
+  checks.check(
+    'installed wrapper works after archive deletion',
+    statusAfterDelete.exitCode === 1 &&
+      statusAfterDelete.json?.running === false &&
+      statusAfterDelete.json?.installed?.buildKey === templateManifest.buildKey &&
+      statusAfterDelete.json?.installed?.buildId === `desktop@${templateManifest.version}`,
+    { exitCode: statusAfterDelete.exitCode },
+  );
+  if (scenario.platform !== 'win32') {
+    const link = path.join(scenario.dir, 'bin 链接', 'hermit-link');
+    mkdirSync(path.dirname(link), { recursive: true });
+    symlinkSync(wrapper, link);
+    const viaLink = scenario.runWrapper(link, ['--help'], { cwd: scenario.dir });
+    checks.check('wrapper via symlink works', viaLink.exitCode === 0 && viaLink.stdout.includes('hermit <command>'), {
+      exitCode: viaLink.exitCode,
+    });
+  }
+
+  const desktopEvents = await scenario.desktopEvents();
+  checks.check(
+    'cli_install and cli_command logged',
+    desktopEvents.some((event) => event.msg === 'cli_install' && event.data?.ok === true) &&
+      desktopEvents.some((event) => event.msg === 'cli_command' && event.data?.command === 'install'),
+  );
+  checks.check('real archive SHA256SUMS verified', templateSums.verified, { checked: templateSums.checked });
+  await scenario.snapshotLogs(evidenceDir, 'scenario1-logs');
+
+  return {
+    checks: checks.checks,
+    archiveSums: templateSums,
+    manifest: templateManifest,
+    install: scenario.record(install),
+    runtimeMarker,
+    nodeMarker,
+    nodeBinaryVersion: nodeVersion.stdout.trim(),
+    links: {
+      current: pathLinkTarget(scenario.home, 'runtime/current'),
+      nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+    },
+    wrapper: { path: wrapper, cmdPath: wrapperCmd, mode: scenario.platform === 'win32' ? null : fileMode(wrapper) },
+    statusAfterArchiveDeletion: scenario.record(statusAfterDelete),
+    upgradeState,
+  };
+}
+
+async function scenario2({ scenario, template, templateManifest, checks, evidenceDir }) {
+  prewarmRuntimeCache(scenario, template, templateManifest);
+  const archiveRoot = cloneTemplate(template, scenario);
+  const { result: install } = installFromArchive(scenario, archiveRoot, templateManifest);
+  const wrapper = scenario.installWrapper;
+  checks.check('install exit 0', install.exitCode === 0 && install.json?.ok === true);
+  rmSync(archiveRoot, { recursive: true, force: true });
+  checks.check('archive directory removed before start', !existsSync(archiveRoot));
+
+  const start = scenario.runWrapper(wrapper, ['start', '--json'], { cwd: scenario.dir });
+  checks.check('start exit 0', start.exitCode === 0 && start.json?.ok === true && start.json?.mode === 'spawned', {
+    exitCode: start.exitCode,
+    mode: start.json?.mode,
+  });
+  const pid = start.json.pid;
+  checks.check('start pid alive', Number.isInteger(pid) && isAlive(pid), { pid });
+  scenario.trackedPids.add(pid);
+  const health = await scenario.waitRunning(pid);
+  await settleStartup(scenario, health);
+
+  const token = await scenario.readToken();
+  const tokenFile = path.join(scenario.home, 'token');
+  const tokenMode = fileMode(tokenFile);
+  if (scenario.platform !== 'win32') {
+    checks.check('token file mode 0600', tokenMode === 0o600, { mode: tokenMode });
+  }
+  checks.check(
+    'health buildId/launcher/node identity',
+    health.pid === pid &&
+      health.buildId === `desktop@${templateManifest.version}` &&
+      health.runtimeBuildKey === templateManifest.buildKey &&
+      health.runtimeLauncher === 'node' &&
+      health.runtimePlatform === scenario.platform &&
+      health.runtimeArch === scenario.arch,
+    {
+      buildId: health.buildId,
+      buildKey: health.runtimeBuildKey,
+      launcher: health.runtimeLauncher,
+      platform: health.runtimePlatform,
+      arch: health.runtimeArch,
+    },
+  );
+  const instance = readJson(path.join(scenario.home, 'server.json'));
+  checks.check(
+    'server.json matches running build',
+    instance.pid === pid &&
+      instance.buildId === `desktop@${templateManifest.version}` &&
+      instance.runtimeBuildKey === templateManifest.buildKey &&
+      instance.runtimeLauncher === 'node' &&
+      instance.runtimePlatform === scenario.platform &&
+      instance.runtimeArch === scenario.arch,
+    {
+      pid: instance.pid,
+      buildId: instance.buildId,
+      runtimeBuildKey: instance.runtimeBuildKey,
+      runtimeLauncher: instance.runtimeLauncher,
+    },
+  );
+
+  const rootPage = await scenario.http('/');
+  checks.check(
+    'browser GET / returns 200 Web UI',
+    rootPage.status === 200 &&
+      (rootPage.headers['content-type'] ?? '').includes('text/html') &&
+      rootPage.text.includes('id="root"'),
+    { status: rootPage.status, contentType: rootPage.headers['content-type'] },
+  );
+  const tokenParam = ['to', 'ken'].join('');
+  const handoff = await fetch(`http://127.0.0.1:${scenario.port}/?${tokenParam}=${encodeURIComponent(token)}`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  const handoffText = await handoff.text();
+  checks.check(
+    'browser token handoff page returns 200 Web UI',
+    handoff.status === 200 && handoffText.includes('id="root"'),
+    { status: handoff.status },
+  );
+  const unauthHealth = await scenario.http('/api/health');
+  checks.check('API without token is refused', unauthHealth.status === 401, { status: unauthHealth.status });
+  const unauthMeta = await scenario.http('/api/meta');
+  checks.check('API meta without token is refused', unauthMeta.status === 401, { status: unauthMeta.status });
+  const authorizedHealth = await scenario.http('/api/health', { auth: true });
+  checks.check(
+    'API with Bearer token returns health',
+    authorizedHealth.status === 200 && authorizedHealth.json?.pid === pid,
+    { status: authorizedHealth.status },
+  );
+  const authorizedMeta = await scenario.http('/api/meta', { auth: true });
+  checks.check(
+    'API with Bearer token returns meta',
+    authorizedMeta.status === 200 && authorizedMeta.json?.capabilities?.includes('server_stop') === true,
+    { status: authorizedMeta.status },
+  );
+  const ticket = await scenario.http('/api/ws-ticket', { method: 'POST', auth: true, body: {} });
+  checks.check(
+    'Bearer token exchanges one-time WS ticket',
+    ticket.status === 200 && typeof ticket.json?.ticket === 'string' && ticket.json.ticket.length > 0,
+    { status: ticket.status },
+  );
+
+  const status = await scenario.status();
+  checks.check(
+    'status --json running summary',
+    status.exitCode === 0 &&
+      status.json?.running === true &&
+      status.json?.state === 'running' &&
+      status.json?.pid === pid &&
+      status.json?.buildId === `desktop@${templateManifest.version}` &&
+      status.json?.buildKey === templateManifest.buildKey &&
+      status.json?.launcher === 'node' &&
+      status.json?.nodeKey === templateManifest.nodeKey &&
+      status.json?.nodeVersion === templateManifest.nodeVersion,
+    {
+      buildId: status.json?.buildId,
+      buildKey: status.json?.buildKey,
+      launcher: status.json?.launcher,
+      nodeKey: status.json?.nodeKey,
+    },
+  );
+  checks.check(
+    'installed node/current and runtime/current links',
+    pathLinkTarget(scenario.home, 'runtime/current') ===
+      `desktop@${templateManifest.version}-${scenario.platform}-${scenario.arch}-${templateManifest.buildKey}` &&
+      pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')) === templateManifest.nodeKey,
+  );
+
+  const commandLine = processCommand(pid);
+  const expectedNode = `runtime/node/${templateManifest.nodeKey}/bin/${scenario.platform === 'win32' ? 'node.exe' : 'node'} --import tsx`;
+  checks.check(
+    'server command line uses node launcher and tsx entry',
+    commandLine.includes(expectedNode) && commandLine.includes('/server/src/index.ts'),
+    { expectedNode, commandLineTail: commandLine.slice(-240) },
+  );
+
+  const desktopEvents = await scenario.desktopEvents();
+  checks.check(
+    'cli_start / cli_command logged',
+    desktopEvents.some((event) => event.msg === 'cli_start' && event.data?.ok === true && event.data?.pid === pid) &&
+      desktopEvents.some(
+        (event) =>
+          event.msg === 'cli_command' &&
+          event.data?.command === 'start' &&
+          event.data?.buildKey === templateManifest.buildKey,
+      ),
+  );
+
+  const stop = scenario.runWrapper(wrapper, ['stop', '--json']);
+  checks.check('stop exit 0 API', stop.exitCode === 0 && stop.json?.stopped === true && stop.json?.method === 'api', {
+    exitCode: stop.exitCode,
+    method: stop.json?.method,
+    code: stop.json?.code,
+    reason: stop.json?.reason,
+    stderrTail: stop.stderr.trim().slice(-300),
+    stdoutTail: stop.stdout.trim().slice(-300),
+  });
+  await scenario.waitExit(pid);
+  const stopped = await scenario.status();
+  checks.check('status after stop', stopped.exitCode === 1 && stopped.json?.running === false, {
+    exitCode: stopped.exitCode,
+  });
+  const stopEvents = await scenario.desktopEvents();
+  checks.check(
+    'cli_stop API logged',
+    stopEvents.some(
+      (event) =>
+        event.msg === 'cli_stop' && event.data?.ok === true && event.data?.method === 'api' && event.data?.pid === pid,
+    ),
+  );
+  await scenario.snapshotLogs(evidenceDir, 'scenario2-logs');
+
+  return {
+    checks: checks.checks,
+    install: scenario.record(install),
+    start: scenario.record(start),
+    health: sanitizeValue(health, scenario.secrets, scenario.replacements),
+    serverJson: sanitizeValue(instance, scenario.secrets, scenario.replacements),
+    statusSnapshot: scenario.record(status),
+    web: {
+      rootStatus: rootPage.status,
+      rootContentType: rootPage.headers['content-type'],
+      tokenHandoffStatus: handoff.status,
+      unauthHealthStatus: unauthHealth.status,
+      unauthMetaStatus: unauthMeta.status,
+      authorizedHealthStatus: authorizedHealth.status,
+      authorizedMetaStatus: authorizedMeta.status,
+      wsTicketStatus: ticket.status,
+    },
+    tokenFile: { exists: true, mode: tokenMode, tokenLength: token.length },
+    commandLine: sanitizeValue(commandLine, scenario.secrets, scenario.replacements),
+    stop: scenario.record(stop),
+    statusAfterStop: scenario.record(stopped),
+  };
+}
+
+async function scenario3({ scenario, template, templateManifest, checks, evidenceDir }) {
+  prewarmRuntimeCache(scenario, template, templateManifest);
+  const archiveRoot = cloneTemplate(template, scenario);
+  const { result: install } = installFromArchive(scenario, archiveRoot, templateManifest);
+  const wrapper = scenario.installWrapper;
+  checks.check('install exit 0', install.exitCode === 0 && install.json?.ok === true);
+  rmSync(archiveRoot, { recursive: true, force: true });
+  const start = scenario.runWrapper(wrapper, ['start', '--json'], { cwd: scenario.dir });
+  checks.check('start exit 0', start.exitCode === 0 && start.json?.ok === true);
+  const pid = start.json.pid;
+  scenario.trackedPids.add(pid);
+  const initialHealth = await scenario.waitRunning(pid);
+  await settleStartup(scenario, initialHealth);
+  const token = await scenario.readToken();
+
+  const runInfo = await startFakeRun(scenario, {
+    runId: 'accept-long-run',
+    sessionId: 'accept-session-long',
+  });
+  const terminal = await openTerminal(scenario, {
+    view: 'accept-view',
+    terminalId: 'accept-term',
+  });
+  const busyHealth = await waitFor(
+    async () => {
+      const health = await scenario.health();
+      return health.activeRuns >= 1 && health.activeTerminals >= 1 ? health : false;
+    },
+    15_000,
+    'fake run and terminal active',
+  );
+  checks.check(
+    'fake Claude long run and terminal active',
+    busyHealth.activeRuns >= 1 && busyHealth.activeTerminals >= 1 && fakeRunningMarkers(scenario).length > 0,
+    {
+      activeRuns: busyHealth.activeRuns,
+      activeTasks: busyHealth.activeTasks,
+      activeTerminals: busyHealth.activeTerminals,
+      fakeRunningMarkers: fakeRunningMarkers(scenario).length,
+    },
+  );
+
+  const busyStop = scenario.runWrapper(wrapper, ['stop', '--json']);
+  checks.check(
+    'non-TTY busy stop refused with counts (exit 1)',
+    busyStop.exitCode === 1 &&
+      busyStop.json?.ok === false &&
+      busyStop.json?.code === 'busy' &&
+      busyStop.json?.reason === 'busy' &&
+      busyStop.json?.activeRuns >= 1 &&
+      typeof busyStop.json?.activeTasks === 'number' &&
+      busyStop.json?.activeTerminals >= 1,
+    {
+      exitCode: busyStop.exitCode,
+      code: busyStop.json?.code,
+      activeRuns: busyStop.json?.activeRuns,
+      activeTasks: busyStop.json?.activeTasks,
+      activeTerminals: busyStop.json?.activeTerminals,
+    },
+  );
+  const stillRunning = await scenario.status();
+  checks.check(
+    'server still running after busy stop refusal',
+    stillRunning.exitCode === 0 && stillRunning.json?.pid === pid && stillRunning.json?.activeRuns >= 1,
+    { pid: stillRunning.json?.pid, activeRuns: stillRunning.json?.activeRuns },
+  );
+
+  const forcedStop = scenario.runWrapper(wrapper, ['stop', '--force', '--json'], { timeout: 60_000 });
+  checks.check(
+    'stop --force exits 0 via API drain',
+    forcedStop.exitCode === 0 &&
+      forcedStop.json?.stopped === true &&
+      forcedStop.json?.method === 'api' &&
+      forcedStop.json?.pid === pid,
+    { exitCode: forcedStop.exitCode, method: forcedStop.json?.method },
+  );
+  await scenario.waitExit(pid);
+  await waitFor(() => fakeRunningMarkers(scenario).length === 0, 20_000, 'fake run interrupted/exit marker removed');
+  const stopMarkerPath = path.join(scenario.home, 'server.stop.json');
+  checks.check('server stop marker exists', existsSync(stopMarkerPath));
+  const stopMarker = readJson(stopMarkerPath);
+  checks.check('server stop marker reason/pid', stopMarker.pid === pid && stopMarker.reason === 'api', {
+    reason: stopMarker.reason,
+    pidMatches: stopMarker.pid === pid,
+  });
+  if (scenario.platform !== 'win32') {
+    const mode = fileMode(stopMarkerPath);
+    checks.check('stop marker mode 0600', mode === 0o600, { mode });
+  }
+  const stoppedStatus = await scenario.status();
+  checks.check(
+    'status stopped after forced stop',
+    stoppedStatus.exitCode === 1 && stoppedStatus.json?.running === false && stoppedStatus.json?.state === 'stopped',
+  );
+
+  // Inject secrets into logs, then verify `logs` redacts them.
+  const serverLog = path.join(scenario.home, 'logs', 'server.log');
+  const desktopLog = path.join(scenario.home, 'logs', 'desktop.log');
+  const querySecret = ['accept', 'leak', 'query'].join('');
+  const queryKey = ['to', 'ken'].join('');
+  const injectServer = `${readFileSync(serverLog, 'utf8')}acceptance token line ${token}\nAuthorization: Bearer ${token}\n`;
+  const injectDesktop = `${readFileSync(desktopLog, 'utf8')}${JSON.stringify({
+    msg: 'acceptance_injected',
+    token,
+    url: `http://127.0.0.1:${scenario.port}/api/health?${queryKey}=${querySecret}`,
+  })}\n`;
+  writeFileSync(serverLog, injectServer);
+  writeFileSync(desktopLog, injectDesktop);
+  const logsText = scenario.runWrapper(wrapper, ['logs', '--lines', '100']);
+  checks.check(
+    'logs text redacts token/Bearer/query secrets',
+    logsText.exitCode === 0 &&
+      !logsText.stdout.includes(token) &&
+      !logsText.stderr.includes(token) &&
+      !logsText.stdout.includes(querySecret) &&
+      logsText.stdout.includes('[REDACTED]'),
+    { exitCode: logsText.exitCode, redactedMarker: logsText.stdout.includes('[REDACTED]') },
+  );
+  const logsJson = scenario.runWrapper(wrapper, ['logs', '--lines', '100', '--json']);
+  const logsJsonRaw = JSON.stringify(logsJson.json);
+  checks.check(
+    'logs --json redacts secrets',
+    logsJson.exitCode === 0 &&
+      !logsJsonRaw.includes(token) &&
+      !logsJsonRaw.includes(querySecret) &&
+      logsJsonRaw.includes('[REDACTED]'),
+    { exitCode: logsJson.exitCode, lines: logsJson.json?.lines },
+  );
+
+  const open = scenario.runWrapper(wrapper, ['open']);
+  checks.check(
+    'open prints URL/token file without token',
+    open.exitCode === 0 &&
+      open.stdout.includes(`http://127.0.0.1:${scenario.port}`) &&
+      open.stdout.includes(path.join(scenario.home, 'token')) &&
+      !open.stdout.includes(token) &&
+      !open.stderr.includes(token),
+    { exitCode: open.exitCode },
+  );
+  const openJson = scenario.runWrapper(wrapper, ['open', '--json']);
+  checks.check(
+    'open --json has tokenExists and no token value',
+    openJson.exitCode === 0 &&
+      openJson.json?.tokenExists === true &&
+      openJson.json?.tokenFile === path.join(scenario.home, 'token') &&
+      !JSON.stringify(openJson.json).includes(token),
+    { exitCode: openJson.exitCode },
+  );
+
+  const restart = scenario.runWrapper(wrapper, ['restart', '--json'], { timeout: 60_000 });
+  checks.check(
+    'restart exit 0 with new pid',
+    restart.exitCode === 0 &&
+      restart.json?.ok === true &&
+      restart.json?.restarted === true &&
+      Number.isInteger(restart.json?.pid) &&
+      restart.json.pid !== pid,
+    { exitCode: restart.exitCode, oldPid: pid, newPid: restart.json?.pid },
+  );
+  const restartedPid = restart.json.pid;
+  scenario.trackedPids.add(restartedPid);
+  const restartedHealth = await scenario.waitRunning(restartedPid);
+  await settleStartup(scenario, restartedHealth);
+
+  const events = await scenario.desktopEvents();
+  const cliCommandEvents = events.filter((event) => event.msg === 'cli_command');
+  checks.check(
+    'cli_stop failure + success and cli_start logged',
+    events.some(
+      (event) =>
+        event.msg === 'cli_stop' &&
+        event.data?.ok === false &&
+        event.data?.reason === 'busy' &&
+        event.data?.activeRuns >= 1,
+    ) &&
+      events.some((event) => event.msg === 'cli_stop' && event.data?.ok === true && event.data?.method === 'api') &&
+      events.some((event) => event.msg === 'cli_start' && event.data?.ok === true),
+  );
+  checks.check('cli_command events present', cliCommandEvents.length >= 4);
+  for (const event of cliCommandEvents) {
+    const keys = Object.keys(event.data ?? {});
+    checks.check(
+      'cli_command fields are minimal',
+      keys.every((key) => ['command', 'ok', 'reason', 'buildKey', 'pid'].includes(key)),
+      { keys },
+    );
+    const serialized = JSON.stringify(event.data);
+    checks.check(
+      'cli_command has no home path/token/positionals',
+      !serialized.includes(scenario.home) &&
+        !serialized.includes(token) &&
+        !serialized.includes(scenario.dir) &&
+        !serialized.includes('accept-long-run'),
+    );
+  }
+  const logsSnapshot = await scenario.snapshotLogs(evidenceDir, 'scenario3-logs');
+
+  const stopAfterRestart = scenario.runWrapper(wrapper, ['stop', '--json']);
+  checks.check('final stop exit 0', stopAfterRestart.exitCode === 0 && stopAfterRestart.json?.stopped === true);
+  await scenario.waitExit(restartedPid);
+
+  return {
+    checks: checks.checks,
+    install: scenario.record(install),
+    start: scenario.record(start),
+    fakeRun: { runId: runInfo.runId, sessionId: runInfo.sessionId, terminalId: terminal.terminalId },
+    busyHealth: sanitizeValue(busyHealth, scenario.secrets, scenario.replacements),
+    busyStop: scenario.record(busyStop),
+    stillRunning: scenario.record(stillRunning),
+    forcedStop: scenario.record(forcedStop),
+    stopMarker: sanitizeValue(stopMarker, scenario.secrets, scenario.replacements),
+    stoppedStatus: scenario.record(stoppedStatus),
+    logsRedaction: {
+      textRedacted: logsText.stdout.includes('[REDACTED]'),
+      textTokenAbsent: !logsText.stdout.includes(token),
+      jsonTokenAbsent: !logsJsonRaw.includes(token),
+      jsonLines: logsJson.json?.lines,
+      snapshotEvents: logsSnapshot.desktopEvents.length,
+    },
+    open: scenario.record(open),
+    openJson: scenario.record(openJson),
+    restart: scenario.record(restart),
+    cliCommandEventCount: cliCommandEvents.length,
+    finalStop: scenario.record(stopAfterRestart),
+  };
+}
+
+async function scenario4({ scenario, template, templateManifest, checks, evidenceDir }) {
+  prewarmRuntimeCache(scenario, template, templateManifest);
+  const k1Root = cloneTemplate(template, scenario, 'K1 真实');
+  const k2Root = path.join(scenario.dir, '归档 目录', 'K2 临时');
+  const kbadRoot = path.join(scenario.dir, '归档 目录', 'Kbad 坏包');
+  cloneDir(template, k2Root);
+  const v2 = bumpPatch(templateManifest.version, 1);
+  const vbad = bumpPatch(templateManifest.version, 2);
+  const builtAt2 = new Date(Date.now() + 60_000).toISOString();
+  const builtAtBad = new Date(Date.now() + 120_000).toISOString();
+  const manifest2 = makeAdHocVersion(k2Root, { version: v2, builtAt: builtAt2 });
+  cloneDir(k2Root, kbadRoot);
+  const manifestBad = makeAdHocVersion(kbadRoot, { version: vbad, builtAt: builtAtBad, breakIndex: true });
+
+  const { result: install } = installFromArchive(scenario, k1Root, templateManifest);
+  const wrapper = scenario.installWrapper;
+  checks.check('install K1 exit 0', install.exitCode === 0 && install.json?.ok === true);
+  const start = scenario.runWrapper(wrapper, ['start', '--json'], { cwd: scenario.dir });
+  checks.check('start K1 exit 0', start.exitCode === 0 && start.json?.ok === true);
+  const pid1 = start.json.pid;
+  scenario.trackedPids.add(pid1);
+  const health1 = await scenario.waitRunning(pid1);
+  await settleStartup(scenario, health1);
+  await scenario.readToken();
+
+  // Busy default refusal and --if-idle skip on a real fake Claude long run.
+  const busyRun = await startFakeRun(scenario, {
+    runId: 'accept-upgrade-busy',
+    sessionId: 'accept-session-busy',
+  });
+  const busyRefused = scenario.runWrapper(wrapper, ['upgrade', k2Root, '--json']);
+  checks.check(
+    'busy upgrade default refused with counts (exit 1)',
+    busyRefused.exitCode === 1 &&
+      busyRefused.json?.code === 'busy' &&
+      busyRefused.json?.reason === 'busy' &&
+      busyRefused.json?.activeRuns >= 1,
+    { exitCode: busyRefused.exitCode, code: busyRefused.json?.code, activeRuns: busyRefused.json?.activeRuns },
+  );
+  const k2DirName = `desktop@${v2}-${scenario.platform}-${scenario.arch}-${manifest2.buildKey}`;
+  const k2RuntimeDir = path.join(scenario.home, 'runtime', k2DirName);
+  checks.check('busy refusal did not copy target runtime', !existsSync(k2RuntimeDir));
+  const statusAfterBusyRefusal = await scenario.status();
+  checks.check(
+    'server unchanged after busy refusal',
+    statusAfterBusyRefusal.json?.pid === pid1 && statusAfterBusyRefusal.json?.buildKey === templateManifest.buildKey,
+  );
+
+  const idleSkipped = scenario.runWrapper(wrapper, ['upgrade', k2Root, '--if-idle', '--json']);
+  checks.check(
+    '--if-idle skips while busy with exit 0',
+    idleSkipped.exitCode === 0 &&
+      idleSkipped.json?.ok === true &&
+      idleSkipped.json?.outcome === 'skipped' &&
+      idleSkipped.json?.reason === 'busy' &&
+      idleSkipped.json?.activeRuns >= 1,
+    { exitCode: idleSkipped.exitCode, outcome: idleSkipped.json?.outcome, reason: idleSkipped.json?.reason },
+  );
+  checks.check('--if-idle did not copy target runtime', !existsSync(k2RuntimeDir));
+  const statusAfterIdleSkip = await scenario.status();
+  checks.check(
+    'server and links unchanged after --if-idle',
+    statusAfterIdleSkip.json?.pid === pid1 &&
+      statusAfterIdleSkip.json?.buildKey === templateManifest.buildKey &&
+      pathLinkTarget(scenario.home, 'runtime/current') ===
+        `desktop@${templateManifest.version}-${scenario.platform}-${scenario.arch}-${templateManifest.buildKey}`,
+  );
+  await completeFakeRun(scenario, busyRun.sessionId);
+  const idleHealth = await scenario.health();
+  checks.check('fake run completed and server idle', idleHealth.activeRuns === 0, {
+    activeRuns: idleHealth.activeRuns,
+    activeTasks: idleHealth.activeTasks,
+    activeTerminals: idleHealth.activeTerminals,
+  });
+
+  // Idle upgrade switches links/health/buildId and retains the old build.
+  const upgrade2 = scenario.runWrapper(wrapper, ['upgrade', k2Root, '--json'], { timeout: 120_000 });
+  checks.check(
+    'idle upgrade exit 0 outcome upgraded',
+    upgrade2.exitCode === 0 &&
+      upgrade2.json?.ok === true &&
+      upgrade2.json?.outcome === 'upgraded' &&
+      upgrade2.json?.buildId === `desktop@${v2}` &&
+      upgrade2.json?.buildKey === manifest2.buildKey &&
+      upgrade2.json?.oldPid === pid1,
+    {
+      exitCode: upgrade2.exitCode,
+      outcome: upgrade2.json?.outcome,
+      buildId: upgrade2.json?.buildId,
+      buildKey: upgrade2.json?.buildKey,
+    },
+  );
+  const pid2 = upgrade2.json.pid;
+  scenario.trackedPids.add(pid2);
+  await scenario.waitExit(pid1);
+  checks.check('new server pid alive after upgrade', pid2 !== pid1 && isAlive(pid2), { oldPid: pid1, newPid: pid2 });
+  const health2 = await scenario.waitRunning(pid2);
+  await settleStartup(scenario, health2);
+  checks.check(
+    'health after upgrade reports new build',
+    health2.buildId === `desktop@${v2}` &&
+      health2.runtimeBuildKey === manifest2.buildKey &&
+      health2.runtimeLauncher === 'node',
+    { buildId: health2.buildId, buildKey: health2.runtimeBuildKey, launcher: health2.runtimeLauncher },
+  );
+  checks.check(
+    'runtime/current and node/current links after upgrade',
+    pathLinkTarget(scenario.home, 'runtime/current') === k2DirName &&
+      pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')) === templateManifest.nodeKey,
+    { current: pathLinkTarget(scenario.home, 'runtime/current') },
+  );
+  const k1DirName = `desktop@${templateManifest.version}-${scenario.platform}-${scenario.arch}-${templateManifest.buildKey}`;
+  const k1RuntimeDir = path.join(scenario.home, 'runtime', k1DirName);
+  checks.check(
+    'old build retained for rollback',
+    existsSync(path.join(k1RuntimeDir, '.hermit-runtime.json')) &&
+      readJson(path.join(k1RuntimeDir, '.hermit-runtime.json')).buildKey === templateManifest.buildKey,
+  );
+  const instance2 = readJson(path.join(scenario.home, 'server.json'));
+  checks.check(
+    'server.json after upgrade matches new pid/build',
+    instance2.pid === pid2 && instance2.buildId === `desktop@${v2}` && instance2.runtimeBuildKey === manifest2.buildKey,
+  );
+  const wrapperStatus2 = scenario.runWrapper(wrapper, ['status', '--json'], { cwd: scenario.dir });
+  checks.check(
+    'installed wrapper works after upgrade',
+    wrapperStatus2.exitCode === 0 &&
+      wrapperStatus2.json?.buildId === `desktop@${v2}` &&
+      wrapperStatus2.json?.buildKey === manifest2.buildKey &&
+      wrapperStatus2.json?.pid === pid2,
+    { exitCode: wrapperStatus2.exitCode, buildId: wrapperStatus2.json?.buildId },
+  );
+  const stateAfterUpgrade = readJson(path.join(scenario.home, 'runtime', 'upgrade.json'));
+  checks.check(
+    'upgrade state active switched, pending cleared',
+    stateAfterUpgrade.active?.buildKey === manifest2.buildKey &&
+      stateAfterUpgrade.active?.runtimeDir === `runtime/${k2DirName}` &&
+      stateAfterUpgrade.pending === null,
+  );
+
+  // Downgrade refusal, confirm requirement and explicit downgrade.
+  const downgradeRefused = scenario.runWrapper(wrapper, ['upgrade', k1Root, '--json']);
+  checks.check(
+    'downgrade refused without --downgrade (exit 1)',
+    downgradeRefused.exitCode === 1 &&
+      downgradeRefused.json?.code === 'downgrade_required' &&
+      downgradeRefused.json?.reason === 'downgrade_required',
+    { exitCode: downgradeRefused.exitCode, code: downgradeRefused.json?.code },
+  );
+  const statusAfterDowngradeRefused = await scenario.status();
+  checks.check(
+    'downgrade refusal left server and links unchanged',
+    statusAfterDowngradeRefused.json?.pid === pid2 &&
+      statusAfterDowngradeRefused.json?.buildKey === manifest2.buildKey &&
+      pathLinkTarget(scenario.home, 'runtime/current') === k2DirName,
+  );
+  const downgradeConfirm = scenario.runWrapper(wrapper, ['upgrade', k1Root, '--downgrade', '--json']);
+  checks.check(
+    'explicit downgrade without --force/--confirm requires confirmation (exit 1)',
+    downgradeConfirm.exitCode === 1 &&
+      downgradeConfirm.json?.code === 'downgrade_confirm_required' &&
+      downgradeConfirm.json?.reason === 'downgrade_confirm_required',
+    { exitCode: downgradeConfirm.exitCode, code: downgradeConfirm.json?.code },
+  );
+  const statusAfterConfirmRequired = await scenario.status();
+  checks.check('confirmation-required refusal left server unchanged', statusAfterConfirmRequired.json?.pid === pid2);
+  const downgrade = scenario.runWrapper(wrapper, ['upgrade', k1Root, '--downgrade', '--force', '--json'], {
+    timeout: 120_000,
+  });
+  checks.check(
+    'explicit downgrade --downgrade --force exits 0',
+    downgrade.exitCode === 0 &&
+      downgrade.json?.outcome === 'upgraded' &&
+      downgrade.json?.buildId === `desktop@${templateManifest.version}` &&
+      downgrade.json?.buildKey === templateManifest.buildKey &&
+      downgrade.json?.oldPid === pid2,
+    {
+      exitCode: downgrade.exitCode,
+      outcome: downgrade.json?.outcome,
+      buildId: downgrade.json?.buildId,
+      buildKey: downgrade.json?.buildKey,
+    },
+  );
+  const pid3 = downgrade.json.pid;
+  scenario.trackedPids.add(pid3);
+  await scenario.waitExit(pid2);
+  const health3 = await scenario.waitRunning(pid3);
+  await settleStartup(scenario, health3);
+  checks.check(
+    'links point to downgraded build; K2 retained',
+    pathLinkTarget(scenario.home, 'runtime/current') === k1DirName &&
+      existsSync(path.join(scenario.home, 'runtime', k2DirName, '.hermit-runtime.json')),
+    { current: pathLinkTarget(scenario.home, 'runtime/current') },
+  );
+  const wrapperAfterDowngrade = scenario.runWrapper(wrapper, ['status', '--json']);
+  checks.check(
+    'wrapper works after downgrade',
+    wrapperAfterDowngrade.exitCode === 0 &&
+      wrapperAfterDowngrade.json?.buildId === `desktop@${templateManifest.version}` &&
+      wrapperAfterDowngrade.json?.buildKey === templateManifest.buildKey,
+  );
+
+  // Upgrade back to K2, then a bad package must auto-rollback and restore service.
+  const upgradeAgain = scenario.runWrapper(wrapper, ['upgrade', k2Root, '--json'], { timeout: 120_000 });
+  checks.check(
+    're-upgrade to K2 exit 0',
+    upgradeAgain.exitCode === 0 &&
+      upgradeAgain.json?.outcome === 'upgraded' &&
+      upgradeAgain.json?.buildKey === manifest2.buildKey &&
+      upgradeAgain.json?.oldPid === pid3,
+  );
+  const pid4 = upgradeAgain.json.pid;
+  scenario.trackedPids.add(pid4);
+  await scenario.waitExit(pid3);
+  const health4 = await scenario.waitRunning(pid4);
+  await settleStartup(scenario, health4);
+
+  const bad = scenario.runWrapper(wrapper, ['upgrade', kbadRoot, '--json'], { timeout: 120_000 });
+  checks.check(
+    'bad package exits 1 with rolled_back outcome',
+    bad.exitCode === 1 &&
+      bad.json?.ok === false &&
+      bad.json?.code === 'upgrade_failed' &&
+      bad.json?.outcome === 'rolled_back' &&
+      bad.json?.rolledBack === true &&
+      bad.json?.reason === 'exited' &&
+      bad.json?.oldPid === pid4 &&
+      Number.isInteger(bad.json?.newPid) &&
+      bad.json.newPid !== pid4,
+    {
+      exitCode: bad.exitCode,
+      code: bad.json?.code,
+      outcome: bad.json?.outcome,
+      rolledBack: bad.json?.rolledBack,
+      reason: bad.json?.reason,
+    },
+  );
+  const pid5 = bad.json.newPid;
+  scenario.trackedPids.add(pid5);
+  await scenario.waitExit(pid4);
+  const healthAfterRollback = await scenario.waitRunning(pid5);
+  await settleStartup(scenario, healthAfterRollback);
+  checks.check(
+    'rollback restores old build and running service',
+    healthAfterRollback.buildId === `desktop@${v2}` &&
+      healthAfterRollback.runtimeBuildKey === manifest2.buildKey &&
+      healthAfterRollback.pid === pid5,
+    {
+      buildId: healthAfterRollback.buildId,
+      buildKey: healthAfterRollback.runtimeBuildKey,
+      pid: healthAfterRollback.pid,
+    },
+  );
+  checks.check(
+    'rollback restores links and keeps old build',
+    pathLinkTarget(scenario.home, 'runtime/current') === k2DirName &&
+      pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')) === templateManifest.nodeKey &&
+      existsSync(path.join(scenario.home, 'runtime', k1DirName, '.hermit-runtime.json')) &&
+      existsSync(path.join(scenario.home, 'runtime', k2DirName, '.hermit-runtime.json')),
+    { current: pathLinkTarget(scenario.home, 'runtime/current') },
+  );
+  const statusAfterRollback = await scenario.status();
+  checks.check(
+    'status after rollback shows old build and no pending',
+    statusAfterRollback.exitCode === 0 &&
+      statusAfterRollback.json?.buildKey === manifest2.buildKey &&
+      statusAfterRollback.json?.pid === pid5 &&
+      statusAfterRollback.json?.pending === null,
+    { buildKey: statusAfterRollback.json?.buildKey, pending: statusAfterRollback.json?.pending },
+  );
+  const stateAfterRollback = readJson(path.join(scenario.home, 'runtime', 'upgrade.json'));
+  checks.check(
+    'upgrade.json active restored and pending cleared',
+    stateAfterRollback.active?.buildKey === manifest2.buildKey &&
+      stateAfterRollback.active?.runtimeDir === `runtime/${k2DirName}` &&
+      stateAfterRollback.pending === null,
+  );
+  const wrapperAfterRollback = scenario.runWrapper(wrapper, ['status', '--json']);
+  checks.check(
+    'wrapper works after rollback',
+    wrapperAfterRollback.exitCode === 0 && wrapperAfterRollback.json?.buildKey === manifest2.buildKey,
+  );
+
+  // Usage (64) and unsupported stubs (65) exit codes.
+  const usageBad = scenario.runWrapper(wrapper, ['status', '--unknown-flag']);
+  checks.check('usage error exits 64', usageBad.exitCode === 64 && usageBad.stderr.includes('未知参数'), {
+    exitCode: usageBad.exitCode,
+  });
+  const serviceStub = scenario.runWrapper(wrapper, ['service', 'install', '--json']);
+  checks.check(
+    'service stub exits 65 without fake success',
+    serviceStub.exitCode === 65 &&
+      serviceStub.json?.ok === false &&
+      serviceStub.json?.code === 'service_unsupported' &&
+      serviceStub.json?.reason === 'not_implemented',
+    { exitCode: serviceStub.exitCode, code: serviceStub.json?.code },
+  );
+  const cleanupStub = scenario.runWrapper(wrapper, ['cleanup', '--json']);
+  checks.check(
+    'cleanup stub exits 65 without fake success',
+    cleanupStub.exitCode === 65 &&
+      cleanupStub.json?.ok === false &&
+      cleanupStub.json?.code === 'cleanup_unsupported' &&
+      cleanupStub.json?.reason === 'not_implemented',
+    { exitCode: cleanupStub.exitCode, code: cleanupStub.json?.code },
+  );
+  checks.check(
+    'stubs left active runtime unchanged',
+    readJson(path.join(scenario.home, 'runtime', 'upgrade.json')).active?.buildKey === manifest2.buildKey,
+  );
+
+  const events = await scenario.desktopEvents();
+  checks.check(
+    'upgrade log events recorded',
+    events.some(
+      (event) => event.msg === 'cli_upgrade' && event.data?.outcome === 'skipped' && event.data?.reason === 'busy',
+    ) &&
+      events.some((event) => event.msg === 'cli_upgrade' && event.data?.outcome === 'upgraded') &&
+      events.some((event) => event.msg === 'cli_upgrade' && event.data?.reason === 'downgrade_required') &&
+      events.some(
+        (event) =>
+          event.msg === 'cli_upgrade' && event.data?.outcome === 'rolled_back' && event.data?.reason === 'exited',
+      ) &&
+      events.some(
+        (event) => event.msg === 'server_upgrade_started' && event.data?.targetBuildKey === manifest2.buildKey,
+      ) &&
+      events.some(
+        (event) => event.msg === 'server_upgrade_completed' && event.data?.targetBuildKey === manifest2.buildKey,
+      ) &&
+      events.some(
+        (event) => event.msg === 'server_upgrade_rolled_back' && event.data?.targetBuildKey === manifestBad.buildKey,
+      ),
+    { cliUpgradeEventCount: events.filter((event) => event.msg === 'cli_upgrade').length },
+  );
+  await scenario.snapshotLogs(evidenceDir, 'scenario4-logs');
+
+  const stopFinal = scenario.runWrapper(wrapper, ['stop', '--json']);
+  checks.check('final stop exit 0', stopFinal.exitCode === 0 && stopFinal.json?.stopped === true);
+  await scenario.waitExit(pid5);
+
+  // Exit code 2: rollback unavailable (old layout incomplete) in a fresh home.
+  const home2 = path.join(scenario.dir, '数据 目录', 'home2 回滚不可用');
+  const archiveRoot2 = path.join(scenario.dir, '归档 目录', 'K1 二次');
+  cloneDir(template, archiveRoot2);
+  const env2 = cleanEnv({
+    HERMIT_DESKTOP_HOME: home2,
+    HERMIT_DESKTOP_PORT: String(scenario.port),
+    CLAUDE_CONFIG_DIR: path.join(scenario.dir, 'claude2 配置'),
+    CODEX_HOME: path.join(scenario.dir, 'codex2 配置'),
+  });
+  mkdirSync(home2, { recursive: true });
+  mkdirSync(env2.CLAUDE_CONFIG_DIR, { recursive: true });
+  mkdirSync(env2.CODEX_HOME, { recursive: true });
+  prewarmRuntimeCache({ home: home2 }, template, templateManifest);
+  const args2 = ['--home', home2, '--port', String(scenario.port)];
+  const install2 = invokeWrapper(
+    wrapperPathFor(archiveRoot2, scenario.platform),
+    [...args2, 'install', archiveRoot2, '--json'],
+    {
+      cwd: scenario.dir,
+      env: env2,
+    },
+  );
+  checks.check('second home install exit 0', install2.status === 0 && parseJson(install2.stdout)?.ok === true);
+  const wrapper2 = installedWrapperPath(home2, scenario.platform);
+  const start2 = invokeWrapper(wrapper2, [...args2, 'start', '--json'], { cwd: scenario.dir, env: env2 });
+  const startJson2 = parseJson(start2.stdout);
+  checks.check('second home start exit 0', start2.status === 0 && startJson2?.ok === true);
+  const pidA = startJson2.pid;
+  scenario.trackedPids.add(pidA);
+  await waitFor(
+    async () => {
+      if (!isAlive(pidA)) return false;
+      const tokenFile = path.join(home2, 'token');
+      if (!existsSync(tokenFile)) return false;
+      const t = readFileSync(tokenFile, 'utf8').trim();
+      scenario.secrets.push(t);
+      try {
+        const response = await fetch(`http://127.0.0.1:${scenario.port}/api/health`, {
+          headers: { Authorization: `Bearer ${t}` },
+          signal: AbortSignal.timeout(3000),
+        });
+        return response.status === 200;
+      } catch {
+        return false;
+      }
+    },
+    30_000,
+    'second home server health',
+  );
+  const oldMarker = path.join(home2, 'runtime', k1DirName, 'web', 'dist', 'index.html');
+  rmSync(oldMarker);
+  checks.check('old layout made incomplete for rollback-unavailable case', !existsSync(oldMarker));
+  const rollbackUnavailable = invokeWrapper(wrapper2, [...args2, 'upgrade', kbadRoot, '--json'], {
+    cwd: scenario.dir,
+    env: env2,
+    timeout: 120_000,
+  });
+  const rollbackUnavailableJson = parseJson(rollbackUnavailable.stdout);
+  checks.check(
+    'rollback-unavailable upgrade exits 2 with manual code',
+    rollbackUnavailable.status === 2 &&
+      rollbackUnavailableJson?.ok === false &&
+      rollbackUnavailableJson?.code === 'upgrade_rollback_failed' &&
+      rollbackUnavailableJson?.outcome === 'rollback_failed' &&
+      rollbackUnavailableJson?.reason === 'rollback_unavailable',
+    {
+      exitCode: rollbackUnavailable.status,
+      code: rollbackUnavailableJson?.code,
+      outcome: rollbackUnavailableJson?.outcome,
+      reason: rollbackUnavailableJson?.reason,
+    },
+  );
+  if (isAlive(pidA)) {
+    try {
+      process.kill(pidA, 'SIGTERM');
+    } catch {
+      /* ignore */
+    }
+  }
+  const desktopRaw2 = await (async () => {
+    const file = path.join(home2, 'logs', 'desktop.log');
+    return existsSync(file) ? readFileSync(file, 'utf8') : '';
+  })();
+  const events2 = desktopRaw2
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+  checks.check(
+    'exit-2 path logs cli_upgrade rollback_failed',
+    events2.some((event) => event.msg === 'cli_upgrade' && event.data?.outcome === 'rollback_failed'),
+  );
+
+  return {
+    checks: checks.checks,
+    archives: {
+      k1: { version: templateManifest.version, buildKey: templateManifest.buildKey, sha256SumsVerified: true },
+      k2: {
+        version: v2,
+        buildKey: manifest2.buildKey,
+        adHocTampered: ['VERSION', '.hermit-stage.json(version,buildKey,builtAt)'],
+      },
+      kbad: {
+        version: vbad,
+        buildKey: manifestBad.buildKey,
+        adHocTampered: [
+          'VERSION',
+          '.hermit-stage.json(version,buildKey,builtAt)',
+          'server/src/index.ts(process.exit(1))',
+        ],
+      },
+    },
+    busy: {
+      refused: scenario.record(busyRefused),
+      idleSkipped: scenario.record(idleSkipped),
+      statusAfterBusyRefusal: scenario.record(statusAfterBusyRefusal),
+      statusAfterIdleSkip: scenario.record(statusAfterIdleSkip),
+    },
+    upgradeIdle: scenario.record(upgrade2),
+    linksAfterUpgrade: {
+      current: pathLinkTarget(scenario.home, 'runtime/current'),
+      nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+      oldBuildRetained: true,
+    },
+    wrapperAfterUpgrade: scenario.record(wrapperStatus2),
+    downgrade: {
+      refused: scenario.record(downgradeRefused),
+      confirmRequired: scenario.record(downgradeConfirm),
+      explicit: scenario.record(downgrade),
+      wrapperAfterDowngrade: scenario.record(wrapperAfterDowngrade),
+    },
+    upgradeAgain: scenario.record(upgradeAgain),
+    badPackage: scenario.record(bad),
+    healthAfterRollback: sanitizeValue(healthAfterRollback, scenario.secrets, scenario.replacements),
+    statusAfterRollback: scenario.record(statusAfterRollback),
+    wrapperAfterRollback: scenario.record(wrapperAfterRollback),
+    exitCodes: {
+      success: 0,
+      busyOrRefused: 1,
+      rollbackUnavailable: rollbackUnavailable.status,
+      usage: usageBad.exitCode,
+      unsupported: serviceStub.exitCode,
+    },
+    usage: scenario.record(usageBad),
+    serviceStub: scenario.record(serviceStub),
+    cleanupStub: scenario.record(cleanupStub),
+    finalStop: scenario.record(stopFinal),
+    rollbackUnavailable: {
+      exitCode: rollbackUnavailable.status,
+      json: sanitizeValue(rollbackUnavailableJson, scenario.secrets, scenario.replacements),
+    },
+    adHocWarning:
+      'K2/Kbad 为基于真实归档的 ad-hoc 副本，仅篡改 VERSION 与 .hermit-stage.json 的 version/buildKey/builtAt（坏包另改 server/src/index.ts）；其 SHA256SUMS 不再校验，仅用于升级/回滚状态机验收。',
+  };
+}
+
+async function main() {
+  const parsed = parseArgs(process.argv.slice(2));
+  if (!parsed.ok) {
+    console.error(`[runtime:verify] ${parsed.message}`);
+    process.exit(64);
+  }
+  if (parsed.help) {
+    console.log(usage());
+    return;
+  }
+  const host = `${process.platform}-${process.arch}`;
+  if (parsed.platformLabel !== host) {
+    console.error(
+      `[runtime:verify] 真实执行需要宿主与 --platform 一致：当前 ${host}，目标 ${parsed.platformLabel}。未运行的平台命令：`,
+    );
+    for (const entry of unrunCommands()) {
+      console.error(`- ${entry.target}:\n  ${entry.commands.join('\n  ')}`);
+    }
+    process.exit(1);
+  }
+  const archive = path.resolve(parsed.archiveArg ?? defaultArchivePath(parsed.platform, parsed.arch));
+  if (!existsSync(archive)) {
+    console.error(`[runtime:verify] 找不到便携运行时归档：${archive}`);
+    console.error(
+      `[runtime:verify] 先构建：pnpm runtime:stage --platform=${parsed.platform} --arch=${parsed.arch} --skip-web-build && pnpm runtime:dist --platform=${parsed.platform} --arch=${parsed.arch} --skip-stage`,
+    );
+    process.exit(1);
+  }
+  const runId = new Date().toISOString().replace(/[:.]/g, '-');
+  const evidenceDir = path.join(resolveEvidenceRoot(parsed.evidenceArg), runId);
+  mkdirSync(evidenceDir, { recursive: true });
+  const tempBase = mkdtempSync(path.join(os.tmpdir(), 'hermit-portable-acceptance-'));
+  const template = path.join(tempBase, 'template-extracted');
+  const startedAt = new Date().toISOString();
+  const summary = {
+    ok: false,
+    runId,
+    startedAt,
+    host: {
+      platform: process.platform,
+      arch: process.arch,
+      node: process.version,
+      osRelease: os.release(),
+    },
+    targetPlatform: parsed.platformLabel,
+    archive: {
+      path: sanitizeString(archive, [], [[repoRoot, '<REPO>']]),
+      size: statSync(archive).size,
+      sha256: sha256File(archive),
+    },
+    scenarios: {},
+    unrunCommands: unrunCommands(),
+    notes: [
+      '真实归档场景使用隔离数据目录、隔离 CLAUDE_CONFIG_DIR/CODEX_HOME 与随机端口；未触碰正式 ~/.hermit-ai、LaunchAgents 或已安装应用。',
+      '场景 1 做冷安装；场景 2–4 用解压出的真实归档预置共享 node/deps 缓存（clone/reflink/copy）避免重复复制数百 MB，安装命令仍从真实归档准备构建。',
+      '未执行任何真实模型回合；场景 3/4 使用 tests/fixtures/fake-claude-cli.mjs。',
+      'K2/Kbad 两版本归档为基于真实归档的 ad-hoc 副本，仅修改 VERSION 与 .hermit-stage.json（及坏包的 server/src/index.ts），其 SHA256SUMS 不校验，仅用于升级/回滚状态机验收。',
+    ],
+    cleanup: { tempRemoved: false, processesStopped: [] },
+  };
+  let exitCode = 0;
+  const scenariosById = {
+    1: scenario1,
+    2: scenario2,
+    3: scenario3,
+    4: scenario4,
+  };
+  let templateRoot = null;
+  let templateManifest = null;
+  let templateSums = null;
+  const scenarioInstances = [];
+  try {
+    console.log(`[runtime:verify] 解压真实归档到隔离目录：${template}`);
+    templateRoot = extractArchive(archive, template);
+    templateManifest = readJson(path.join(templateRoot, '.hermit-stage.json'));
+    templateSums = verifyArchiveSums(templateRoot);
+    if (!templateSums.verified) {
+      throw new Error(`真实归档 SHA256SUMS 校验失败：${JSON.stringify(templateSums.mismatches.slice(0, 5))}`);
+    }
+    if (templateManifest.launcher !== 'node' || !templateManifest.nodeKey || !templateManifest.nodeVersion) {
+      throw new Error('真实归档 manifest 不是 node launcher 或缺少 nodeKey/nodeVersion');
+    }
+    summary.archive.manifest = templateManifest;
+    summary.archive.sha256Sums = templateSums;
+
+    for (const id of parsed.scenarios) {
+      console.log(`[runtime:verify] 运行场景 ${id} ...`);
+      const port = await freePort();
+      const scenario = new Scenario({
+        id,
+        base: tempBase,
+        platform: parsed.platform,
+        arch: parsed.arch,
+        port,
+      });
+      scenarioInstances.push(scenario);
+      const checks = createChecks();
+      const scenarioStarted = Date.now();
+      try {
+        const runner = scenariosById[id];
+        const evidence =
+          id === '4'
+            ? await runner({
+                scenario,
+                template: templateRoot,
+                templateManifest,
+                checks,
+                evidenceDir,
+              })
+            : await runner({
+                scenario,
+                template: templateRoot,
+                templateManifest,
+                templateSums,
+                checks,
+                evidenceDir,
+              });
+        summary.scenarios[id] = {
+          ok: true,
+          durationMs: Date.now() - scenarioStarted,
+          checks: checks.checks,
+          evidence,
+        };
+        writeFileSync(
+          path.join(evidenceDir, `scenario${id}.json`),
+          `${JSON.stringify(
+            sanitizeValue(
+              {
+                ok: true,
+                scenario: id,
+                runId,
+                durationMs: Date.now() - scenarioStarted,
+                checks: checks.checks,
+                evidence,
+              },
+              scenario.secrets,
+              scenario.replacements,
+            ),
+            null,
+            2,
+          )}\n`,
+        );
+        scenario.cleanupTrackedProcesses();
+        console.log(`[runtime:verify] 场景 ${id} 通过（${checks.checks.length} 项检查）`);
+      } catch (error) {
+        exitCode = 1;
+        const message = error instanceof Error ? error.message : String(error);
+        summary.scenarios[id] = {
+          ok: false,
+          durationMs: Date.now() - scenarioStarted,
+          checks: checks.checks,
+          error: sanitizeValue(message, scenario.secrets, scenario.replacements),
+        };
+        writeFileSync(
+          path.join(evidenceDir, `scenario${id}.json`),
+          `${JSON.stringify(
+            sanitizeValue(
+              {
+                ok: false,
+                scenario: id,
+                runId,
+                durationMs: Date.now() - scenarioStarted,
+                checks: checks.checks,
+                error: message,
+              },
+              scenario.secrets,
+              scenario.replacements,
+            ),
+            null,
+            2,
+          )}\n`,
+        );
+        scenario.cleanupTrackedProcesses();
+        console.error(
+          `[runtime:verify] 场景 ${id} 失败：${sanitizeString(message, scenario.secrets, scenario.replacements)}`,
+        );
+        break;
+      }
+    }
+    summary.ok = exitCode === 0;
+  } catch (error) {
+    exitCode = 1;
+    summary.ok = false;
+    summary.error = sanitizeString(
+      error instanceof Error ? error.message : String(error),
+      [],
+      [
+        [tempBase, '<TEMP>'],
+        [repoRoot, '<REPO>'],
+      ],
+    );
+    console.error(`[runtime:verify] 失败：${summary.error}`);
+  } finally {
+    for (const scenario of scenarioInstances) {
+      try {
+        scenario.cleanupTrackedProcesses();
+      } catch {
+        /* ignore */
+      }
+      const pids = [...scenario.trackedPids];
+      summary.cleanup.processesStopped.push(...pids.map((pid) => ({ pid, aliveAfter: isAlive(pid) })));
+    }
+    await sleep(300);
+    if (!parsed.keepTemp || summary.ok) {
+      rmSync(tempBase, { recursive: true, force: true });
+      summary.cleanup.tempRemoved = !existsSync(tempBase);
+    } else {
+      summary.cleanup.tempRemoved = false;
+      summary.cleanup.keptTemp = '<TEMP>';
+    }
+    summary.finishedAt = new Date().toISOString();
+    summary.durationMs = Date.parse(summary.finishedAt) - Date.parse(startedAt);
+    const summaryPath = path.join(evidenceDir, 'summary.json');
+    writeFileSync(summaryPath, `${JSON.stringify(summary, null, 2)}\n`);
+    console.log(`[runtime:verify] ${summary.ok ? 'PASS' : 'FAIL'}；证据：${summaryPath}`);
+  }
+  process.exit(exitCode);
+}
+
+main().catch((error) => {
+  console.error(
+    `[runtime:verify] 未捕获错误：${error instanceof Error ? (error.stack ?? error.message) : String(error)}`,
+  );
+  process.exit(1);
+});

@@ -89,7 +89,8 @@
     "app:ios:sim:dev": "pnpm app:ios:gen && xcodebuild -project app/ios/Hermit.xcodeproj -scheme HermitDev -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build",
     "runtime:stage": "node desktop/scripts/stage-server.mjs",
     "runtime:dist": "node desktop/scripts/package-runtime.mjs",
-    "runtime:dist:fast": "node desktop/scripts/package-runtime.mjs --fast"
+    "runtime:dist:fast": "node desktop/scripts/package-runtime.mjs --fast",
+    "runtime:verify": "node scripts/portable-runtime-acceptance.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8",
