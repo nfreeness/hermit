@@ -1,0 +1,20 @@
+{
+  "name": "@hermit/platform",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./identity": "./src/identity.ts",
+    "./fs": "./src/fs.ts",
+    "./process": "./src/process.ts",
+    "./host": "./src/host.ts",
+    "./service/launchAgent": "./src/service/launchAgent.ts",
+    "./service/systemdUnit": "./src/service/systemdUnit.ts",
+    "./service/taskScheduler": "./src/service/taskScheduler.ts",
+    "./service/manager": "./src/service/manager.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

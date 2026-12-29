@@ -38,6 +38,9 @@ importers:
 
   desktop:
     devDependencies:
+      '@hermit/platform':
+        specifier: workspace:*
+        version: link:../packages/platform
       '@hermit/web-shell':
         specifier: workspace:*
         version: link:../packages/web-shell
@@ -121,6 +124,8 @@ importers:
         specifier: ^5.7.3
         version: 5.9.3
 
+  packages/platform: {}
+
   packages/protocol: {}
 
   packages/web-shell: {}
@@ -133,6 +138,9 @@ importers:
       '@hermit/export':
         specifier: workspace:*
         version: link:../packages/export
+      '@hermit/platform':
+        specifier: workspace:*
+        version: link:../packages/platform
       '@hermit/protocol':
         specifier: workspace:*
         version: link:../packages/protocol

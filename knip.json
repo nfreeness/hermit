@@ -20,6 +20,9 @@
       "project": ["electron/**/*.ts", "scripts/**/*.mjs"],
       "ignoreDependencies": ["electron-builder"]
     },
+    "packages/platform": {
+      "project": ["src/**/*.ts"]
+    },
     "packages/protocol": {
       "project": ["src/**/*.ts"]
     },
