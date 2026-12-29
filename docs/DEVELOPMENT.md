@@ -27,6 +27,7 @@ pnpm -C packages/export build:assets  # 重新生成导出包文案/catalog/CSS 
 pnpm -C packages/export check:assets  # 校验导出包生成物存在且与源一致
 pnpm audit:css          # 同 check:css，只报告不失败
 pnpm format             # 自动格式化
+pnpm runtime:verify     # 真实便携归档隔离验收（1-4；可 --scenarios=1,2 或 --archive <tar.gz|zip>）
 pnpm dev                # 检查依赖后启动 server :8788 + vite :5173 + 桌面窗口
 pnpm dev --takeover     # 先停掉本仓库残留的 dev 环境再启动（hmdev 默认带上）
 pnpm dev --slot 2       # worktree 端口撞槽时换一套端口（状态仍属于该 worktree）

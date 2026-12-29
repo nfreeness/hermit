@@ -30,6 +30,7 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 - 生成配对码、列出设备、轮换本机令牌要求「本机 + 本机令牌」，防止已泄漏的设备钥匙给自己铸造继任者；解除设备配对允许主人解除任意设备，已配对设备只能解除自己。
 - **停止本地服务**（`POST /api/server/stop`）只接受本机来源 + 本机 `Authorization: Bearer` header 的主人令牌，不接受 `?token=`、设备令牌、公网/非回环 `Host`、远端 `X-Forwarded-For` 或不允许的来源/`Origin`。未过 `/api` 全局门时按既有中间件返回 401/403/503，不写路由审计；过门但不是本机 owner header 时由路由返回 403 `local_owner_required` 并写审计 `server.stop_rejected`。忙碌且未带 `confirm:true` 返回 409 `server_busy` 与活跃计数；排空期间经全局门返回 503 `server_draining`。通过后才能触发优雅停止，响应带 `pid` 与 `bootId`。
 - 公网入口开启时，配对码附带 128 位一次性 secret（二维码的 `k`）；缺 secret 返回 `pair_secret_required`，secret 错误不消耗 6 位码的尝试次数。这样公网上的人无法靠猜十次把主人的码作废。
+- **Electron-free CLI 不新增认证面或 socket**：`server/src/cli/*` 复用现有本地 server HTTP/API 与 `server_stop` 本机 owner 规则，只从 `<home>/token` 在内存读取令牌（不发往 argv、不写 stdout/stderr/日志/证据；`open` 仅打印 URL 与 token 文件路径，`logs` 输出替换令牌/Bearer/敏感 query/JSON 为 `[REDACTED]`）。`token`/`server.stop.json` 维持 0600，归档解压目录按不可信输入校验相对路径且 `SHA256SUMS` 逐项校验；`service`/`cleanup` 占位命令退出 65，不写系统服务或删除用户数据。
 - 设备列表分「在线 / 后台 / 最近在线」，来源按可信度分三级：Tailscale 对端名与系统 > 来源地址 > User-Agent 声称的平台与浏览器。
 
 ## 4. Origin / Host
@@ -67,7 +68,7 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 - 安全事件追加写入 `<STATE_DIR>/audit.log`（0600）：令牌轮换、设备配对/改名/撤销、配对失败、被拒绝的来源、远程连接建立与断开、显式停止服务（`server.stop_requested` / `server.stop_rejected`，记 actor、活跃计数、来源地址与原因，不含 token 或正文）。
 - 写满 2MB 后转存为 `audit.log.1`，只保留一代。
 - 未鉴权的配对失败按来源每分钟最多记一条，避免刷爆日志。
-- 日志不打印 token。
+- 日志不打印 token。CLI 另写 `cli_command`（仅 `command`/`ok`/可选 `reason`/`buildKey`/`pid`，不含参数、位置参数、令牌、home 绝对路径或消息正文）、`cli_install`/`cli_start`/`cli_stop`/`cli_upgrade`（含失败/拒绝的稳定原因、构建标识、pid 与活跃计数，不含令牌/正文/绝对路径）及 `cli_error`（仅类别）；`logs`/`--help`/用法错误不写 `cli_command`。
 
 ## 8. 客户端
 
