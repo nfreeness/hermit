@@ -970,7 +970,13 @@ export class LocalServer {
     // touched, a draining one is waited out, and a free port is spawned.
     for (;;) {
       this.assertCurrent(generation);
-      const probe = await this.probeInfo(PORT);
+      let probe = await this.probeInfo(PORT);
+      if (probe.result === 'down') {
+        // Cold start can abort the first loopback probe while runtime
+        // preparation blocks the main thread; confirm once so a live
+        // listener is never mistaken for a free port and spawned over.
+        probe = await this.probeInfo(PORT);
+      }
       this.assertCurrent(generation);
       const decision = decideUnclaimedPort({
         probe: probe.result,
