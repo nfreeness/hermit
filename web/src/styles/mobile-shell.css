@@ -446,6 +446,13 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Running work circles the count badge itself with the shared 1px ring
+   primitive (controls.css), just outside the badge's background halo. */
+.mobile-head-badge-ring {
+  inset: -3px;
+  border-radius: var(--radius-pill);
+}
+
 .mobile-head-btn:active {
   background: var(--surface-hover);
 }

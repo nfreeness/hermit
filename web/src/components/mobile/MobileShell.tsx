@@ -20,6 +20,7 @@ import {
   SettingsIcon,
 } from '../Icons';
 import { isOverlayOpen } from '../../utils/overlayBack';
+import { RunningRing } from '../ui/RunningRing';
 import { t } from '@lingui/core/macro';
 import { i18n } from '../../i18n/core';
 
@@ -667,6 +668,7 @@ export function MobileChatHeader({
             {runningTasks > 0 && (
               <span className="mobile-head-badge" aria-hidden="true">
                 {runningTasks > 99 ? '99+' : runningTasks}
+                <RunningRing className="mobile-head-badge-ring" />
               </span>
             )}
           </button>

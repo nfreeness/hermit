@@ -5,6 +5,7 @@ import { HistoryControls } from './HistoryControls';
 import { Kbd } from '../ui/Kbd';
 import { useShortcutLabel } from '../../shortcuts/useShortcut';
 import { Tip } from '../ui/Tooltip';
+import { RunningRing } from '../ui/RunningRing';
 import { TipGroup, TipItem } from '../ui/TooltipGroup';
 import {
   EllipsisIcon,
@@ -293,6 +294,7 @@ export function WorkspaceHeader({
           >
             <SquareActivityIcon size={13} className="task-pill-icon" />
             <span>{runningTasks}</span>
+            <RunningRing className="task-pill-ring" />
           </button>
         </Tip>
       )}

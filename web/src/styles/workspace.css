@@ -212,49 +212,11 @@
   flex: 0 0 auto;
 }
 
-/* A running-colored arc travels around the button's own border: the icon
-   stays a calm label mark while motion lives on the edge, so it cannot fight
-   the title's weight or the header's other icons. */
-@property --task-ring-angle {
-  syntax: '<angle>';
-  inherits: false;
-  initial-value: 0deg;
-}
-
-.task-pill::before {
-  content: '';
-  position: absolute;
+/* The traveling running-colored arc shares the control ring primitive with the
+   phone badge; it sits over the button's own hairline border. */
+.task-pill-ring {
   inset: calc(var(--line-width) * -1);
-  padding: var(--line-width);
   border-radius: var(--radius-control);
-  background: conic-gradient(
-    from var(--task-ring-angle),
-    transparent 0deg 225deg,
-    color-mix(in srgb, var(--status-running) 45%, transparent) 315deg,
-    var(--status-running) 360deg
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  mask-composite: exclude;
-  animation: task-ring 1.6s linear infinite;
-  pointer-events: none;
-}
-
-@keyframes task-ring {
-  to {
-    --task-ring-angle: 360deg;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .task-pill::before {
-    animation: none;
-  }
 }
 
 @keyframes pulse-warn {
