@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import {
   nodeBinaryPath,
@@ -184,9 +185,155 @@ export function readVersionFile(root: string): string | null {
   }
 }
 
+const ARCHIVE_SUMS_FILE = 'SHA256SUMS';
+const SHA256_LINE_PATTERN = /^([0-9a-fA-F]{64}) {2}(.+)$/;
+
+function archiveIntegrityError(reason: string): CliError {
+  return new CliError(
+    'archive_integrity_failed',
+    `归档完整性校验失败（${reason}）；请重新下载或解压完整归档`,
+    CLI_EXIT.FAILED,
+    { reason },
+  );
+}
+
+function fsErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' ? code : undefined;
+}
+
+function validateSumsRelativePath(relative: string): void {
+  if (
+    relative.length === 0 ||
+    relative === ARCHIVE_SUMS_FILE ||
+    relative.startsWith('/') ||
+    relative.includes('\\') ||
+    relative.includes('\0') ||
+    relative.includes('\r') ||
+    relative.includes('\n') ||
+    relative.includes(':')
+  ) {
+    throw archiveIntegrityError('path_unsafe');
+  }
+  const segments = relative.split('/');
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..') throw archiveIntegrityError('path_unsafe');
+  }
+}
+
+function verifySumsEntry(root: string, relative: string, expectedSha256: string): void {
+  const segments = relative.split('/');
+  let current = root;
+  for (let index = 0; index < segments.length; index += 1) {
+    current = path.join(current, segments[index] as string);
+    let stats;
+    try {
+      stats = lstatSync(current);
+    } catch (error) {
+      throw archiveIntegrityError(fsErrorCode(error) === 'ENOENT' ? 'file_missing' : 'file_missing');
+    }
+    if (stats.isSymbolicLink()) throw archiveIntegrityError('symlink_escape');
+    if (index < segments.length - 1) {
+      if (!stats.isDirectory()) throw archiveIntegrityError('file_missing');
+    } else if (!stats.isFile()) {
+      throw archiveIntegrityError('not_regular_file');
+    }
+  }
+  let content: Buffer;
+  try {
+    content = readFileSync(current);
+  } catch {
+    throw archiveIntegrityError('file_unreadable');
+  }
+  const actual = createHash('sha256').update(content).digest('hex');
+  if (actual !== expectedSha256) throw archiveIntegrityError('checksum_mismatch');
+}
+
+function walkArchiveTree(root: string, relativeDir: string, listed: Set<string>): void {
+  const directory = relativeDir ? path.join(root, relativeDir) : root;
+  let names: string[];
+  try {
+    names = readdirSync(directory);
+  } catch {
+    throw archiveIntegrityError('file_unreadable');
+  }
+  names.sort();
+  for (const name of names) {
+    const relative = relativeDir ? `${relativeDir}/${name}` : name;
+    if (!relativeDir && name === ARCHIVE_SUMS_FILE) continue;
+    const full = path.join(directory, name);
+    let stats;
+    try {
+      stats = lstatSync(full);
+    } catch {
+      throw archiveIntegrityError('file_missing');
+    }
+    if (stats.isSymbolicLink()) continue;
+    if (stats.isDirectory()) {
+      walkArchiveTree(root, relative, listed);
+    } else if (stats.isFile()) {
+      if (!listed.has(relative)) throw archiveIntegrityError('unlisted_file');
+    } else {
+      throw archiveIntegrityError('unsupported_entry');
+    }
+  }
+}
+
+/**
+ * Verify an extracted archive against its generated SHA256SUMS. Only regular
+ * files are checksummed (symlinks/directories follow the archive generator's
+ * semantics); any listed path that traverses or resolves to a symlink is
+ * rejected, and every regular file other than root SHA256SUMS must be listed.
+ */
+export function verifyArchiveIntegrity(root: string): void {
+  const sumsPath = path.join(root, ARCHIVE_SUMS_FILE);
+  let sumsStats;
+  try {
+    sumsStats = lstatSync(sumsPath);
+  } catch (error) {
+    if (fsErrorCode(error) === 'ENOENT') throw archiveIntegrityError('sums_missing');
+    throw archiveIntegrityError('sums_invalid');
+  }
+  if (sumsStats.isSymbolicLink()) throw archiveIntegrityError('symlink_escape');
+  if (!sumsStats.isFile()) throw archiveIntegrityError('sums_invalid');
+  let buffer: Buffer;
+  try {
+    buffer = readFileSync(sumsPath);
+  } catch {
+    throw archiveIntegrityError('sums_invalid');
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    throw archiveIntegrityError('sums_invalid');
+  }
+  if (text.includes('\0') || text.includes('\r')) throw archiveIntegrityError('sums_invalid');
+  const rawLines = text.split('\n');
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  if (rawLines.length === 0) throw archiveIntegrityError('sums_invalid');
+  const entries = new Map<string, string>();
+  for (const line of rawLines) {
+    if (line.length === 0) throw archiveIntegrityError('sums_invalid');
+    const match = SHA256_LINE_PATTERN.exec(line);
+    if (!match) throw archiveIntegrityError('sums_invalid');
+    const expected = (match[1] as string).toLowerCase();
+    const relative = match[2] as string;
+    validateSumsRelativePath(relative);
+    if (entries.has(relative)) throw archiveIntegrityError('duplicate_entry');
+    entries.set(relative, expected);
+  }
+  for (const [relative, expected] of entries) {
+    verifySumsEntry(root, relative, expected);
+  }
+  walkArchiveTree(root, '', new Set(entries.keys()));
+}
+
 /**
  * Validate a stage directory (extracted archive or stage root) as a CLI
- * upgrade/install source: manifest, VERSION agreement, Node launcher fields.
+ * upgrade/install source: archive integrity, manifest, VERSION agreement,
+ * Node launcher fields.
  */
 export function resolveArchiveSource(
   input: string | undefined,
@@ -215,6 +362,7 @@ export function resolveArchiveSource(
     }
     throw new CliError('archive_invalid', '归档目录不存在', CLI_EXIT.FAILED, { reason: 'archive_missing' });
   }
+  verifyArchiveIntegrity(root);
   if (!existsSync(path.join(root, 'server', 'src', 'index.ts'))) {
     throw new CliError('archive_invalid', '归档缺少 server/src/index.ts', CLI_EXIT.FAILED, {
       reason: 'server_missing',

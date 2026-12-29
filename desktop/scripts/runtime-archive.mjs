@@ -179,7 +179,7 @@ export function buildTarGz(entries) {
       chunks.push(paxHeaderFor(records, paxCounter));
     }
     const headerName = longName ? path.basename(name.replace(/\/$/, '')).slice(0, 100) || 'entry' : name;
-    const headerLink = longLink ? '' : linkName;
+    const headerLink = linkName;
     chunks.push(
       tarHeader({
         name: headerName,

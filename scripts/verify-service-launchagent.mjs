@@ -24,6 +24,7 @@ import { createHash } from 'node:crypto';
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -114,6 +115,27 @@ function sha256File(file) {
   return createHash('sha256').update(readFileSync(file)).digest('hex');
 }
 
+function writeStageSums(root) {
+  const lines = [];
+  const walk = (dir, relativeDir) => {
+    for (const name of readdirSync(dir).sort()) {
+      const relative = relativeDir ? `${relativeDir}/${name}` : name;
+      if (!relativeDir && name === 'SHA256SUMS') continue;
+      const full = path.join(dir, name);
+      const stats = lstatSync(full);
+      if (stats.isSymbolicLink()) continue;
+      if (stats.isDirectory()) {
+        walk(full, relative);
+      } else if (stats.isFile()) {
+        lines.push(`${sha256File(full)}  ${relative}`);
+      }
+    }
+  };
+  walk(root, '');
+  lines.sort();
+  writeFileSync(path.join(root, 'SHA256SUMS'), `${lines.join('\n')}\n`);
+}
+
 function isAlive(pid) {
   if (typeof pid !== 'number' || pid <= 0) return false;
   try {
@@ -178,6 +200,7 @@ function buildStage(root) {
     builtAt: new Date().toISOString(),
   });
   writeFileSync(path.join(root, '.hermit-stage.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  writeStageSums(root);
   return manifest;
 }
 

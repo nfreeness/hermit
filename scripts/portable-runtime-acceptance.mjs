@@ -208,33 +208,120 @@ function sha256File(file) {
   return hash.digest('hex');
 }
 
+function writeSumsFile(root) {
+  const lines = [];
+  const walk = (dir, relativeDir) => {
+    const names = readdirSync(dir).sort();
+    for (const name of names) {
+      const relative = relativeDir ? `${relativeDir}/${name}` : name;
+      if (!relativeDir && name === 'SHA256SUMS') continue;
+      const full = path.join(dir, name);
+      const stats = lstatSync(full);
+      if (stats.isSymbolicLink()) continue;
+      if (stats.isDirectory()) {
+        walk(full, relative);
+      } else if (stats.isFile()) {
+        lines.push(`${sha256File(full)}  ${relative}`);
+      }
+    }
+  };
+  walk(root, '');
+  lines.sort();
+  writeFileSync(path.join(root, 'SHA256SUMS'), `${lines.join('\n')}\n`);
+}
+
 function verifyArchiveSums(root) {
   const sumsPath = path.join(root, 'SHA256SUMS');
   if (!existsSync(sumsPath)) return { verified: false, checked: 0, mismatches: ['SHA256SUMS missing'] };
   const mismatches = [];
+  const listed = new Set();
   let checked = 0;
   for (const raw of readFileSync(sumsPath, 'utf8').split('\n')) {
-    const line = raw.trim();
-    if (!line) continue;
-    const match = /^([0-9a-fA-F]{64}) {2}(.+)$/.exec(line);
+    if (!raw) continue;
+    if (raw.includes('\r')) {
+      mismatches.push('malformed line ending');
+      continue;
+    }
+    const match = /^([0-9a-fA-F]{64}) {2}(.+)$/.exec(raw);
     if (!match) {
-      mismatches.push(`malformed line: ${line.slice(0, 80)}`);
+      mismatches.push(`malformed line: ${raw.slice(0, 80)}`);
       continue;
     }
     const expected = match[1].toLowerCase();
     const relative = match[2];
-    if (path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) {
+    const segments = relative.split('/');
+    if (
+      relative.startsWith('/') ||
+      relative.includes('\\') ||
+      relative.includes('\0') ||
+      relative.includes(':') ||
+      segments.some((segment) => segment === '' || segment === '.' || segment === '..') ||
+      relative === 'SHA256SUMS' ||
+      listed.has(relative)
+    ) {
       mismatches.push(`unsafe path: ${relative}`);
       continue;
     }
-    const file = path.join(root, relative);
-    if (!existsSync(file)) {
+    listed.add(relative);
+    let current = root;
+    let unsafe = false;
+    let missing = false;
+    for (let index = 0; index < segments.length; index += 1) {
+      current = path.join(current, segments[index]);
+      let stats;
+      try {
+        stats = lstatSync(current);
+      } catch {
+        missing = true;
+        break;
+      }
+      if (stats.isSymbolicLink()) {
+        unsafe = true;
+        break;
+      }
+      if (index < segments.length - 1) {
+        if (!stats.isDirectory()) {
+          missing = true;
+          break;
+        }
+      } else if (!stats.isFile()) {
+        unsafe = true;
+      }
+    }
+    if (unsafe) {
+      mismatches.push(`unsafe path: ${relative}`);
+      continue;
+    }
+    if (missing) {
       mismatches.push(`missing: ${relative}`);
       continue;
     }
     checked += 1;
-    if (sha256File(file) !== expected) mismatches.push(`hash mismatch: ${relative}`);
+    if (sha256File(current) !== expected) mismatches.push(`hash mismatch: ${relative}`);
   }
+  const walk = (dir, relativeDir) => {
+    for (const name of readdirSync(dir).sort()) {
+      const relative = relativeDir ? `${relativeDir}/${name}` : name;
+      if (!relativeDir && name === 'SHA256SUMS') continue;
+      const full = path.join(dir, name);
+      let stats;
+      try {
+        stats = lstatSync(full);
+      } catch {
+        mismatches.push(`unreadable entry: ${relative}`);
+        continue;
+      }
+      if (stats.isSymbolicLink()) continue;
+      if (stats.isDirectory()) {
+        walk(full, relative);
+      } else if (stats.isFile()) {
+        if (!listed.has(relative)) mismatches.push(`unlisted file: ${relative}`);
+      } else {
+        mismatches.push(`unsupported entry: ${relative}`);
+      }
+    }
+  };
+  walk(root, '');
   return { verified: mismatches.length === 0, checked, mismatches };
 }
 
@@ -292,6 +379,7 @@ function makeAdHocVersion(root, { version, builtAt, breakIndex }) {
   if (breakIndex) {
     writeFileSync(path.join(root, 'server', 'src', 'index.ts'), 'process.exit(1);\n');
   }
+  writeSumsFile(root);
   return manifest;
 }
 
@@ -2200,7 +2288,7 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
       json: sanitizeValue(rollbackUnavailableJson, scenario.secrets, scenario.replacements),
     },
     adHocWarning:
-      'K2/Kbad 为基于真实归档的 ad-hoc 副本，仅篡改 VERSION 与 .hermit-stage.json 的 version/buildKey/builtAt（坏包另改 server/src/index.ts）；其 SHA256SUMS 不再校验，仅用于升级/回滚状态机验收。',
+      'K2/Kbad 为基于真实归档的 ad-hoc 副本，仅篡改 VERSION 与 .hermit-stage.json 的 version/buildKey/builtAt（坏包另改 server/src/index.ts），并同步重算 SHA256SUMS；两者通过安装完整性校验，Kbad 仍因启动失败触发回滚。',
   };
 }
 
@@ -2761,6 +2849,166 @@ async function scenario5({ scenario, template, templateManifest, checks, evidenc
     { exitCode: snapshotUnavailable.exitCode, json: snapshotUnavailable.json },
   );
 
+  // A stable-link server process is protected through server.json's
+  // runtimeBuildKey mapping even after runtime/current already points at B.
+  const legacyDeps = 'depsLegacy01';
+  writeSyntheticDeps(scenario, legacyDeps, oldDate);
+  const legacyNode = writeSyntheticNode(scenario, '18.0.0', oldDate);
+  const legacyBuildKey = 'legacyt01';
+  const legacyBuild = writeSyntheticBuild(scenario, {
+    buildId: 'desktop@8.0.0',
+    buildKey: legacyBuildKey,
+    depsKey: legacyDeps,
+    nodeKey: legacyNode.key,
+    nodeVersion: '18.0.0',
+    date: oldDate,
+  });
+  const stableChild = spawn(
+    process.execPath,
+    ['-e', 'setInterval(() => {}, 1000)', path.join(runtimeRoot, 'current', 'server', 'src', 'index.ts')],
+    { stdio: 'ignore' },
+  );
+  scenario.trackedPids.add(stableChild.pid);
+  await sleep(250);
+  const serverJsonPath = path.join(scenario.home, 'server.json');
+  const originalServerJson = readFileSync(serverJsonPath);
+  let legacyCleanup;
+  try {
+    const instance = JSON.parse(originalServerJson.toString('utf8'));
+    writeFileSync(
+      serverJsonPath,
+      `${JSON.stringify({
+        ...instance,
+        pid: stableChild.pid,
+        runtimeBuildKey: legacyBuildKey,
+        runtimePlatform: scenario.platform,
+        runtimeArch: scenario.arch,
+        runtimeLauncher: 'node',
+      })}\n`,
+      { mode: 0o600 },
+    );
+    legacyCleanup = scenario.runWrapper(wrapper, ['cleanup', '--json'], { env: gcEnv });
+  } finally {
+    writeFileSync(serverJsonPath, originalServerJson, { mode: 0o600 });
+    stableChild.kill('SIGTERM');
+  }
+  const legacyEntries = legacyCleanup?.json?.entries ?? [];
+  const legacyBuildEntry = legacyEntries.find((entry) => entry.name === legacyBuild.name);
+  const legacyDepsEntry = legacyEntries.find((entry) => entry.name === `deps/${legacyDeps}`);
+  const legacyNodeEntry = legacyEntries.find((entry) => entry.name === `node/${legacyNode.key}`);
+  const legacyDepsProtected =
+    (legacyDepsEntry?.action === 'protected' && legacyDepsEntry?.reasons.includes('referenced')) ||
+    (legacyDepsEntry?.action === 'skipped' && legacyDepsEntry?.reasons.includes('unverified_present'));
+  const legacyNodeProtected =
+    (legacyNodeEntry?.action === 'protected' && legacyNodeEntry?.reasons.includes('referenced')) ||
+    (legacyNodeEntry?.action === 'skipped' && legacyNodeEntry?.reasons.includes('unverified_present'));
+  checks.check(
+    'GC protects the old build and node/deps mapped from server.json runtimeBuildKey for a stable-link process',
+    legacyCleanup?.exitCode === 0 &&
+      legacyCleanup?.json?.ok === true &&
+      legacyBuildEntry?.action === 'protected' &&
+      legacyBuildEntry?.reasons.includes('runtime_instance_running') &&
+      legacyDepsProtected &&
+      legacyNodeProtected &&
+      existsSync(legacyBuild.dir) &&
+      existsSync(path.join(runtimeRoot, 'deps', legacyDeps)) &&
+      existsSync(legacyNode.dir) &&
+      !legacyCleanup?.json?.removed?.builds?.includes(legacyBuild.name) &&
+      !legacyCleanup?.json?.removed?.deps?.includes(`deps/${legacyDeps}`) &&
+      !legacyCleanup?.json?.removed?.nodes?.includes(`node/${legacyNode.key}`) &&
+      pathLinkTarget(scenario.home, 'runtime/current') === activeName &&
+      existsSync(path.join(runtimeRoot, activeName)),
+    {
+      exitCode: legacyCleanup?.exitCode,
+      build: legacyBuildEntry,
+      deps: legacyDepsEntry,
+      node: legacyNodeEntry,
+    },
+  );
+
+  // Running server + mismatched local token: CLI cannot verify identity, so
+  // install/upgrade refuse before touching upgrade.json, links or server.json.
+  const tokenPath = path.join(scenario.home, 'token');
+  const originalTokenBytes = readFileSync(tokenPath);
+  const stateBeforeUnauthorized = {
+    upgrade: readFileSync(path.join(runtimeRoot, 'upgrade.json'), 'utf8'),
+    serverJson: readFileSync(serverJsonPath, 'utf8'),
+    current: pathLinkTarget(scenario.home, 'runtime/current'),
+    nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+    runtime: JSON.stringify(snapshotRuntimeShallow(scenario.home)),
+  };
+  let unauthorizedInstall;
+  let unauthorizedUpgrade;
+  try {
+    writeFileSync(tokenPath, 'wrong-token-for-acceptance\n', { mode: 0o600 });
+    unauthorizedInstall = scenario.runWrapper(wrapper, ['install', archiveRoot, '--json'], { cwd: scenario.dir });
+    unauthorizedUpgrade = scenario.runWrapper(wrapper, ['upgrade', archiveRoot, '--json'], { cwd: scenario.dir });
+  } finally {
+    writeFileSync(tokenPath, originalTokenBytes, { mode: 0o600 });
+  }
+  const stateAfterUnauthorized = {
+    upgrade: readFileSync(path.join(runtimeRoot, 'upgrade.json'), 'utf8'),
+    serverJson: readFileSync(serverJsonPath, 'utf8'),
+    current: pathLinkTarget(scenario.home, 'runtime/current'),
+    nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+    runtime: JSON.stringify(snapshotRuntimeShallow(scenario.home)),
+  };
+  const statusAfterUnauthorized = scenario.runWrapper(wrapper, ['status', '--json'], { cwd: scenario.dir });
+  checks.check(
+    'unauthorized install/upgrade reject with identity_unverified, leave state unchanged and keep the old server running',
+    unauthorizedInstall?.exitCode === 1 &&
+      unauthorizedInstall?.json?.ok === false &&
+      unauthorizedInstall?.json?.code === 'server_running' &&
+      unauthorizedInstall?.json?.reason === 'identity_unverified' &&
+      unauthorizedUpgrade?.exitCode === 1 &&
+      unauthorizedUpgrade?.json?.ok === false &&
+      unauthorizedUpgrade?.json?.code === 'server_running' &&
+      unauthorizedUpgrade?.json?.reason === 'identity_unverified' &&
+      JSON.stringify(stateAfterUnauthorized) === JSON.stringify(stateBeforeUnauthorized) &&
+      isAlive(serverPid) &&
+      statusAfterUnauthorized.exitCode === 0 &&
+      statusAfterUnauthorized.json?.running === true &&
+      statusAfterUnauthorized.json?.pid === serverPid &&
+      statusAfterUnauthorized.json?.buildKey === templateManifest.buildKey,
+    {
+      install: { exitCode: unauthorizedInstall?.exitCode, json: unauthorizedInstall?.json },
+      upgrade: { exitCode: unauthorizedUpgrade?.exitCode, json: unauthorizedUpgrade?.json },
+      stateChanged: JSON.stringify(stateAfterUnauthorized) !== JSON.stringify(stateBeforeUnauthorized),
+    },
+  );
+
+  // Archive integrity is enforced by install/upgrade before any state write.
+  const tamperedRoot = path.join(scenario.dir, '归档 目录', 'S5 篡改');
+  cloneDir(archiveRoot, tamperedRoot);
+  writeFileSync(
+    path.join(tamperedRoot, 'server', 'src', 'index.ts'),
+    `${readFileSync(path.join(tamperedRoot, 'server', 'src', 'index.ts'), 'utf8')}// tampered\n`,
+  );
+  const stateBeforeIntegrity = JSON.stringify(snapshotRuntimeShallow(scenario.home));
+  const tamperedInstall = scenario.runWrapper(wrapper, ['install', tamperedRoot, '--json'], { cwd: scenario.dir });
+  const stateAfterIntegrity = JSON.stringify(snapshotRuntimeShallow(scenario.home));
+  checks.check(
+    'tampered archive fails SHA256SUMS check with exit 1 and leaves runtime state unchanged',
+    tamperedInstall.exitCode === 1 &&
+      tamperedInstall.json?.ok === false &&
+      tamperedInstall.json?.code === 'archive_integrity_failed' &&
+      tamperedInstall.json?.reason === 'checksum_mismatch' &&
+      stateAfterIntegrity === stateBeforeIntegrity,
+    { exitCode: tamperedInstall.exitCode, json: tamperedInstall.json },
+  );
+  rmSync(path.join(tamperedRoot, 'SHA256SUMS'), { force: true });
+  const missingSumsInstall = scenario.runWrapper(wrapper, ['install', tamperedRoot, '--json'], { cwd: scenario.dir });
+  checks.check(
+    'archive without SHA256SUMS fails with sums_missing and leaves runtime state unchanged',
+    missingSumsInstall.exitCode === 1 &&
+      missingSumsInstall.json?.ok === false &&
+      missingSumsInstall.json?.code === 'archive_integrity_failed' &&
+      missingSumsInstall.json?.reason === 'sums_missing' &&
+      JSON.stringify(snapshotRuntimeShallow(scenario.home)) === stateBeforeIntegrity,
+    { exitCode: missingSumsInstall.exitCode, json: missingSumsInstall.json },
+  );
+  rmSync(tamperedRoot, { recursive: true, force: true });
+
   // Outside explicit home/stage stays untouched.
   const outsideFile = path.join(scenario.dir, 'outside-keep.txt');
   writeFileSync(outsideFile, 'keep\n');
@@ -3032,7 +3280,7 @@ async function main() {
       '场景 4/6 的系统服务检查默认使用隔离目录里的假 launchctl 与 HERMIT_SERVICE_LAUNCH_AGENTS_DIR，不调用真实 launchd，也不读写 ~/Library/LaunchAgents；真实 macOS LaunchAgent 隔离验收用 `pnpm runtime:verify --real-service`（场景 6 追加）或 `pnpm runtime:verify-service --real-service` 单独执行。',
       '场景 1 做冷安装；场景 2–4 用解压出的真实归档预置共享 node/deps 缓存（clone/reflink/copy）避免重复复制数百 MB，安装命令仍从真实归档准备构建。',
       '未执行任何真实模型回合；场景 3/4 使用 tests/fixtures/fake-claude-cli.mjs。',
-      'K2/Kbad 两版本归档为基于真实归档的 ad-hoc 副本，仅修改 VERSION 与 .hermit-stage.json（及坏包的 server/src/index.ts），其 SHA256SUMS 不校验，仅用于升级/回滚状态机验收。',
+      'K2/Kbad 两版本归档为基于真实归档的 ad-hoc 副本，仅修改 VERSION 与 .hermit-stage.json（及坏包的 server/src/index.ts）并同步重算 SHA256SUMS；安装端逐项校验通过，Kbad 由于启动失败触发回滚。',
     ],
     cleanup: { tempRemoved: false, processesStopped: [] },
   };

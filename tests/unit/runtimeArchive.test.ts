@@ -4,9 +4,11 @@ import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -181,6 +183,10 @@ test('tar.gz archive extracts with executable bits and working ./hermit wrapper'
   try {
     const stageRoot = path.join(dir, 'stage');
     makeStage(stageRoot);
+    const longLinkName = `server/${'深'.repeat(8)}/${'a'.repeat(80)}/link`;
+    mkdirSync(path.dirname(path.join(stageRoot, longLinkName)), { recursive: true });
+    const longLinkTarget = `../../${'target-segment/'.repeat(10)}leaf`;
+    symlinkSync(longLinkTarget, path.join(stageRoot, longLinkName));
     const outputDir = path.join(dir, 'dist');
     const logs: string[] = [];
     const result = writeRuntimeArchive({
@@ -210,6 +216,9 @@ test('tar.gz archive extracts with executable bits and working ./hermit wrapper'
       assert.equal(readFileSync(path.join(extractRoot, 'VERSION'), 'utf8'), '1.2.3\n');
       assert.equal(statSync(path.join(extractRoot, 'hermit')).mode & 0o111, 0o111);
       assert.ok(realpathSync(path.join(extractRoot, 'node/bin/node')));
+      const extractedLongLink = path.join(extractRoot, longLinkName);
+      assert.equal(lstatSync(extractedLongLink).isSymbolicLink(), true);
+      assert.equal(readlinkSync(extractedLongLink), longLinkTarget);
       const ran = spawnSync(path.join(extractRoot, 'hermit'), ['归档参数', 'two words'], {
         cwd: extractRoot,
         encoding: 'utf8',

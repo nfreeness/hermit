@@ -362,6 +362,37 @@ function linkTarget(home: string, link: string): string {
   return path.basename(realpathSync(path.join(home, 'runtime', link)));
 }
 
+function readLinkOrNull(target: string): string | null {
+  try {
+    return realpathSync(target);
+  } catch {
+    return null;
+  }
+}
+
+function listDirOrEmpty(dir: string): string[] {
+  try {
+    return readdirSync(dir).sort();
+  } catch {
+    return [];
+  }
+}
+
+function runtimeStateSnapshot(home: string): Record<string, unknown> {
+  const runtimeRoot = path.join(home, 'runtime');
+  const upgradePath = path.join(runtimeRoot, 'upgrade.json');
+  const serverPath = path.join(home, 'server.json');
+  return {
+    upgrade: existsSync(upgradePath) ? readFileSync(upgradePath, 'utf8') : null,
+    server: existsSync(serverPath) ? readFileSync(serverPath, 'utf8') : null,
+    current: readLinkOrNull(path.join(runtimeRoot, 'current')),
+    nodeCurrent: readLinkOrNull(path.join(runtimeRoot, 'node', 'current')),
+    runtime: listDirOrEmpty(runtimeRoot),
+    node: listDirOrEmpty(path.join(runtimeRoot, 'node')),
+    deps: listDirOrEmpty(path.join(runtimeRoot, 'deps')),
+  };
+}
+
 function runtimeDirName(buildId: string, buildKey: string): string {
   return `${buildId}-${process.platform}-${process.arch}-${buildKey}`;
 }
@@ -848,6 +879,180 @@ test('logs redact secrets in real server/desktop logs and cli_command stays mini
       assert.equal(data.includes(token), false);
       assert.equal(data.includes(stageK1.root), false);
     }
+  } finally {
+    safeStop(home, port);
+  }
+});
+
+test('install and upgrade reject an unauthorized running server without changing state and keep the old process', async () => {
+  const { home } = makeHome('unauthorized');
+  const port = await freePort();
+  try {
+    const install = run(home, port, ['install', stageK1.root, '--json']);
+    assert.equal(install.status, 0, `${install.stdout}\n${install.stderr}`);
+    const start = run(home, port, ['start', '--json']);
+    assert.equal(start.status, 0, `${start.stdout}\n${start.stderr}`);
+    const pid = start.json!.pid as number;
+    assert.ok(isAlive(pid));
+    await fetchHealth(port, readToken(home));
+
+    const before = runtimeStateSnapshot(home);
+    const tokenFile = path.join(home, 'token');
+    const originalToken = readFileSync(tokenFile, 'utf8');
+    let unauthorizedInstall: CliRunResult;
+    let unauthorizedUpgrade: CliRunResult;
+    try {
+      writeFileSync(tokenFile, 'wrong-token-for-cli-test\n');
+      unauthorizedInstall = run(home, port, ['install', stageK2.root, '--json']);
+      unauthorizedUpgrade = run(home, port, ['upgrade', stageK2.root, '--json']);
+    } finally {
+      writeFileSync(tokenFile, originalToken);
+    }
+    assert.equal(unauthorizedInstall.status, 1, unauthorizedInstall.stdout);
+    assert.equal(unauthorizedInstall.json?.ok, false);
+    assert.equal(unauthorizedInstall.json?.code, 'server_running');
+    assert.equal(unauthorizedInstall.json?.reason, 'identity_unverified');
+    assert.equal(unauthorizedUpgrade.status, 1, unauthorizedUpgrade.stdout);
+    assert.equal(unauthorizedUpgrade.json?.ok, false);
+    assert.equal(unauthorizedUpgrade.json?.code, 'server_running');
+    assert.equal(unauthorizedUpgrade.json?.reason, 'identity_unverified');
+    assert.deepEqual(runtimeStateSnapshot(home), before);
+    assert.ok(isAlive(pid), 'old server process still alive');
+    const health = await fetchHealth(port, readToken(home));
+    assert.equal(health.pid, pid);
+    assert.equal(health.runtimeBuildKey, stageK1.manifest.buildKey);
+    const status = statusOf(home, port);
+    assert.equal(status.running, true);
+    assert.equal(status.pid, pid);
+    assert.equal(status.buildKey, stageK1.manifest.buildKey);
+    const events = readDesktopLog(home);
+    assert.ok(
+      events.some(
+        (event) =>
+          event.msg === 'cli_install' && event.data?.ok === false && event.data?.reason === 'identity_unverified',
+      ),
+    );
+    assert.ok(events.some((event) => event.msg === 'cli_upgrade' && event.data?.reason === 'identity_unverified'));
+  } finally {
+    safeStop(home, port);
+  }
+});
+
+test('install and upgrade enforce SHA256SUMS and reject tampered, unsafe or incomplete archives without state changes', async () => {
+  const { root, home } = makeHome('integrity');
+  const port = await freePort();
+  try {
+    const install = run(home, port, ['install', stageK1.root, '--json']);
+    assert.equal(install.status, 0, `${install.stdout}\n${install.stderr}`);
+    const before = runtimeStateSnapshot(home);
+    const variantsRoot = path.join(root, '归档 变体');
+    mkdirSync(variantsRoot, { recursive: true });
+
+    const validRoot = path.join(variantsRoot, 'valid');
+    cloneStage(stageK2.root, validRoot, () => {});
+    const validDryInstall = run(home, port, ['install', validRoot, '--dry-run', '--json']);
+    assert.equal(validDryInstall.status, 0, `${validDryInstall.stdout}\n${validDryInstall.stderr}`);
+    assert.equal(validDryInstall.json?.ok, true);
+    assert.deepEqual(runtimeStateSnapshot(home), before);
+
+    const outsideFile = path.join(root, 'outside-secret.txt');
+    writeFileSync(outsideFile, 'outside\n');
+    const outsideDir = path.join(root, 'outside-dir');
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(path.join(outsideDir, 'index.ts'), '// outside\n');
+
+    const appendSums = (target: string, line: string): void => {
+      const sumsPath = path.join(target, 'SHA256SUMS');
+      writeFileSync(sumsPath, `${readFileSync(sumsPath, 'utf8')}${line}\n`);
+    };
+    const cases: Array<{ label: string; reason: string; mutate: (target: string) => void }> = [
+      {
+        label: 'checksum-mismatch',
+        reason: 'checksum_mismatch',
+        mutate: (target) => {
+          const file = path.join(target, 'server', 'runtime-build-note.txt');
+          writeFileSync(file, `${readFileSync(file, 'utf8')}tampered\n`);
+        },
+      },
+      {
+        label: 'sums-missing',
+        reason: 'sums_missing',
+        mutate: (target) => rmSync(path.join(target, 'SHA256SUMS')),
+      },
+      {
+        label: 'sums-invalid',
+        reason: 'sums_invalid',
+        mutate: (target) => writeFileSync(path.join(target, 'SHA256SUMS'), 'not-a-valid-sums-file\n'),
+      },
+      {
+        label: 'path-traversal',
+        reason: 'path_unsafe',
+        mutate: (target) => appendSums(target, `${'0'.repeat(64)}  ../escape.txt`),
+      },
+      {
+        label: 'absolute-path',
+        reason: 'path_unsafe',
+        mutate: (target) => appendSums(target, `${'0'.repeat(64)}  /etc/passwd`),
+      },
+      {
+        label: 'backslash-path',
+        reason: 'path_unsafe',
+        mutate: (target) => appendSums(target, `${'0'.repeat(64)}  ..\\escape.txt`),
+      },
+      {
+        label: 'symlink-leaf-escape',
+        reason: 'symlink_escape',
+        mutate: (target) => {
+          const file = path.join(target, 'server', 'src', 'index.ts');
+          rmSync(file);
+          symlinkSync(outsideFile, file);
+        },
+      },
+      {
+        label: 'symlink-parent-escape',
+        reason: 'symlink_escape',
+        mutate: (target) => {
+          const dir = path.join(target, 'server', 'src');
+          rmSync(dir, { recursive: true, force: true });
+          symlinkSync(outsideDir, dir, 'dir');
+        },
+      },
+      {
+        label: 'unlisted-file',
+        reason: 'unlisted_file',
+        mutate: (target) => writeFileSync(path.join(target, 'server', 'extra-unlisted.txt'), 'extra\n'),
+      },
+      {
+        label: 'missing-listed-file',
+        reason: 'file_missing',
+        mutate: (target) => rmSync(path.join(target, 'web', 'dist', 'index.html')),
+      },
+    ];
+
+    for (const item of cases) {
+      const target = path.join(variantsRoot, item.label);
+      cloneStage(stageK2.root, target, () => {});
+      item.mutate(target);
+      for (const command of ['install', 'upgrade'] as const) {
+        const result = run(home, port, [command, target, '--json']);
+        assert.equal(result.status, 1, `${item.label} ${command}: ${result.stdout}\n${result.stderr}`);
+        assert.equal(result.json?.ok, false, `${item.label} ${command}`);
+        assert.equal(result.json?.code, 'archive_integrity_failed', `${item.label} ${command}`);
+        assert.equal(result.json?.reason, item.reason, `${item.label} ${command}`);
+        const message = String(result.json?.message ?? '');
+        assert.equal(message.includes(home), false, `${item.label} message leaks home`);
+        assert.equal(message.includes(target), false, `${item.label} message leaks archive path`);
+        assert.deepEqual(runtimeStateSnapshot(home), before, `${item.label} ${command} changed state`);
+      }
+    }
+    const events = readDesktopLog(home);
+    assert.ok(
+      events.some(
+        (event) =>
+          event.msg === 'cli_install' && event.data?.ok === false && event.data?.reason === 'checksum_mismatch',
+      ),
+    );
+    assert.ok(events.some((event) => event.msg === 'cli_upgrade' && event.data?.reason === 'checksum_mismatch'));
   } finally {
     safeStop(home, port);
   }

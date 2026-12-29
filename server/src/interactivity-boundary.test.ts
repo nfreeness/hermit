@@ -90,8 +90,9 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     owner: 'CLI / 便携运行时维护者',
   },
   'cli/runtimeState.ts': {
-    sinks: { existsSync: 4, readFileSync: 3, realpathSync: 1, statSync: 1 },
-    reason: 'Electron-free CLI 一次性命令进程：读取隔离 home 的运行时/升级状态与归档 manifest，不在 server 热路径',
+    sinks: { existsSync: 4, lstatSync: 3, readFileSync: 5, readdirSync: 1, realpathSync: 1, statSync: 1 },
+    reason:
+      'Electron-free CLI 一次性命令进程：读取隔离 home 的运行时/升级状态、归档 manifest 与 SHA256SUMS 树校验，不在 server 热路径',
     owner: 'CLI / 便携运行时维护者',
   },
   'cli/upgrade.ts': {

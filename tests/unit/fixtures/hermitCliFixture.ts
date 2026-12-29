@@ -5,7 +5,18 @@
  * downloads or model calls happen.
  */
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nodeKeyFor, stageManifest, type StageManifest } from '../../../packages/runtime/src/manifest.ts';
@@ -27,6 +38,30 @@ export interface StageOptions {
   webHtml?: string;
   indexSource?: string;
   extraNote?: string;
+}
+
+/** Regenerate SHA256SUMS exactly like the runtime archive generator (files only, sorted). */
+export function writeStageSums(root: string): void {
+  const lines: string[] = [];
+  const walk = (dir: string, relativeDir: string): void => {
+    const names = readdirSync(dir).sort();
+    for (const name of names) {
+      const relative = relativeDir ? `${relativeDir}/${name}` : name;
+      if (!relativeDir && name === 'SHA256SUMS') continue;
+      const full = path.join(dir, name);
+      const stats = lstatSync(full);
+      if (stats.isSymbolicLink()) continue;
+      if (stats.isDirectory()) {
+        walk(full, relative);
+      } else if (stats.isFile()) {
+        const sha256 = createHash('sha256').update(readFileSync(full)).digest('hex');
+        lines.push(`${sha256}  ${relative}`);
+      }
+    }
+  };
+  walk(root, '');
+  lines.sort();
+  writeFileSync(path.join(root, 'SHA256SUMS'), `${lines.join('\n')}\n`);
 }
 
 export function buildStage(options: StageOptions): { manifest: StageManifest; root: string } {
@@ -66,6 +101,7 @@ export function buildStage(options: StageOptions): { manifest: StageManifest; ro
     ...(options.builtAt ? { builtAt: options.builtAt } : {}),
   });
   writeFileSync(path.join(root, '.hermit-stage.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  writeStageSums(root);
   return { manifest, root };
 }
 
@@ -73,6 +109,7 @@ export function cloneStage(sourceRoot: string, targetRoot: string, mutate: (root
   rmSync(targetRoot, { recursive: true, force: true });
   cpSync(sourceRoot, targetRoot, { recursive: true, verbatimSymlinks: true });
   mutate(targetRoot);
+  writeStageSums(targetRoot);
 }
 
 export function refreshStageManifest(root: string, options: { version: string; builtAt?: string }): StageManifest {
@@ -85,6 +122,7 @@ export function refreshStageManifest(root: string, options: { version: string; b
     ...(options.builtAt ? { builtAt: options.builtAt } : {}),
   });
   writeFileSync(path.join(root, '.hermit-stage.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  writeStageSums(root);
   return manifest;
 }
 

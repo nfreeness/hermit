@@ -8,7 +8,7 @@ import { CLI_EXIT } from '../../server/src/cli/errors.ts';
 import { defaultCliIO, type CliIO } from '../../server/src/cli/context.ts';
 import { redactLogLine } from '../../server/src/cli/logs.ts';
 import { runCli } from '../../server/src/cli/run.ts';
-import { readDesktopLog } from './fixtures/hermitCliFixture.ts';
+import { readDesktopLog, writeStageSums } from './fixtures/hermitCliFixture.ts';
 import { createGcFixture } from './fixtures/runtimeGcFixture.ts';
 
 function tempDir(prefix: string): string {
@@ -296,6 +296,7 @@ test('install rejects legacy Electron-only stages with exit 65 and logs cli_inst
         builtAt: '2026-09-01T00:00:00.000Z',
       }),
     );
+    writeStageSums(stage);
     mkdirSync(home, { recursive: true });
     const captured = captureIO({ env: {} });
     const code = await runCli(['--home', home, 'install', stage, '--json'], captured.io);
