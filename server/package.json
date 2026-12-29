@@ -29,6 +29,7 @@
     "@hermit/export": "workspace:*",
     "@hermit/platform": "workspace:*",
     "@hermit/protocol": "workspace:*",
+    "@hermit/runtime": "workspace:*",
     "@hermit/web-shell": "workspace:*",
     "compression": "^1.8.2",
     "express": "^4.21.2",

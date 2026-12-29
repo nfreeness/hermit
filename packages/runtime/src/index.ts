@@ -7,3 +7,5 @@ export * from './restartPolicy.js';
 export * from './stopMarker.js';
 export * from './updatePolicy.js';
 export * from './upgradePolicy.js';
+export * from './wrapper.js';
+export * from './binaryFormat.js';

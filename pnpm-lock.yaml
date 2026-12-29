@@ -153,6 +153,9 @@ importers:
       '@hermit/protocol':
         specifier: workspace:*
         version: link:../packages/protocol
+      '@hermit/runtime':
+        specifier: workspace:*
+        version: link:../packages/runtime
       '@hermit/web-shell':
         specifier: workspace:*
         version: link:../packages/web-shell

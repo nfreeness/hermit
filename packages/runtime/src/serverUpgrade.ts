@@ -14,6 +14,7 @@ import { logDesktopEvent, type DesktopLogData } from './log.js';
 import { processIdentityOf } from '@hermit/platform/identity';
 import { readServerStopMarker } from './stopMarker.js';
 import {
+  alignRuntimeLinks,
   descriptorFromLayout,
   layoutFromDescriptor,
   layoutIsComplete,
@@ -995,6 +996,8 @@ export class ServerUpgradeCoordinator {
       // Step 6: start the target layout.
       let newPid: number | null = null;
       try {
+        // Stable links follow the selected target while we hold the upgrade lock.
+        alignRuntimeLinks(targetLayout, { platform: targetLayout.platform, log: (msg, data) => this.log(msg, data) });
         const mode = await this.options.localServer.startWithLayout(targetLayout);
         if (mode === 'external') {
           this.log('server_upgrade_deferred', { reason: 'external', activePid: freshSummary.pid });

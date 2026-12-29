@@ -36,9 +36,15 @@ import path from 'node:path';
 export const STAGE_MANIFEST_FILE = '.hermit-stage.json';
 export const RUNTIME_MARKER_FILE = '.hermit-runtime.json';
 export const DEPS_MARKER_FILE = '.hermit-deps.json';
+export const NODE_MARKER_FILE = '.hermit-node.json';
 export const RUNTIME_FORMAT = 1;
 
 const KEY_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+const NODE_KEY_PATTERN = /^node-[A-Za-z0-9._-]+$/;
+const NODE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
+/** Archive-root files that are wrappers/metadata, never part of the runtime build. */
+export const RUNTIME_ARCHIVE_ROOT_FILES = ['hermit', 'hermit.cmd', 'VERSION', 'SHA256SUMS'] as const;
+const ARCHIVE_ROOT_EXCLUDE = new Set<string>(RUNTIME_ARCHIVE_ROOT_FILES);
 
 export type RuntimeLauncher = 'electron' | 'node';
 
@@ -48,6 +54,57 @@ export interface StageManifest {
   buildKey: string;
   /** ISO stage build time; not part of the content hash (format stays 1). */
   builtAt?: string;
+  /** Version from desktop/package.json (the single version identity source). */
+  version?: string;
+  /** Present when the stage bundles a Node runtime (`node/`). */
+  launcher?: RuntimeLauncher;
+  nodeKey?: string;
+  nodeVersion?: string;
+}
+
+/** `<stage>/node/.hermit-node.json` or `<home>/runtime/node/<nodeKey>/.hermit-node.json`. */
+export interface NodeRuntimeMarker {
+  format: 1;
+  nodeKey: string;
+  nodeVersion: string;
+  platform: string;
+  arch: string;
+}
+
+/**
+ * Deterministic shared-runtime key. The same formula is used by stage
+ * packaging, `.hermit-stage.json`/manifest validation, runtime copying and GC.
+ */
+export function nodeKeyFor(nodeVersion: string, platform: string, arch: string): string {
+  return `node-${nodeVersion}-${platform}-${arch}`;
+}
+
+/** Binary path relative to a Node runtime directory. */
+export function nodeBinaryPath(platform: string): string {
+  return platform === 'win32' ? 'node.exe' : 'bin/node';
+}
+
+export function readNodeMarker(directory: string): NodeRuntimeMarker | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path.join(directory, NODE_MARKER_FILE), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.format !== RUNTIME_FORMAT) return null;
+  if (typeof record.nodeKey !== 'string' || !NODE_KEY_PATTERN.test(record.nodeKey)) return null;
+  if (typeof record.nodeVersion !== 'string' || !NODE_VERSION_PATTERN.test(record.nodeVersion)) return null;
+  if (record.platform !== 'darwin' && record.platform !== 'linux' && record.platform !== 'win32') return null;
+  if (record.arch !== 'arm64' && record.arch !== 'x64') return null;
+  return {
+    format: RUNTIME_FORMAT,
+    nodeKey: record.nodeKey,
+    nodeVersion: record.nodeVersion,
+    platform: record.platform,
+    arch: record.arch,
+  };
 }
 
 export interface RuntimeMarker {
@@ -161,21 +218,65 @@ export function stageManifest(options: {
   targetPlatform: string;
   targetArch: string;
   builtAt?: string;
+  version?: string;
+  launcher?: RuntimeLauncher;
+  nodeKey?: string;
+  nodeVersion?: string;
 }): StageManifest {
-  const { stageRoot, targetPlatform, targetArch, builtAt } = options;
+  const { stageRoot, targetPlatform, targetArch, builtAt, version } = options;
+  const marker = readNodeMarker(path.join(stageRoot, 'node'));
+  if (marker && (marker.platform !== targetPlatform || marker.arch !== targetArch)) {
+    throw new Error(
+      `node marker 与目标平台不一致: ${marker.platform}-${marker.arch} / ${targetPlatform}-${targetArch}`,
+    );
+  }
+  const nodeKey = options.nodeKey ?? marker?.nodeKey;
+  const nodeVersion = options.nodeVersion ?? marker?.nodeVersion;
+  if (nodeKey && !NODE_KEY_PATTERN.test(nodeKey)) {
+    throw new Error(`无效的 nodeKey: ${nodeKey}`);
+  }
+  if (nodeVersion && !NODE_VERSION_PATTERN.test(nodeVersion)) {
+    throw new Error(`无效的 nodeVersion: ${nodeVersion}`);
+  }
+  if (nodeKey && (!nodeVersion || !nodeKey.startsWith(`node-${nodeVersion}-`))) {
+    throw new Error(`nodeKey 与 nodeVersion 不一致: ${nodeKey} / ${nodeVersion ?? ''}`);
+  }
+  if (options.launcher === 'node' && !nodeKey) {
+    throw new Error('launcher=node 需要 nodeKey');
+  }
   const depsHash = createHash('sha256');
   depsHash.update(`${targetPlatform}-${targetArch}\0`);
   hashTreeContent(depsHash, path.join(stageRoot, 'server', 'node_modules'));
   const depsKey = depsHash.digest('hex').slice(0, 24);
   const buildHash = createHash('sha256');
-  buildHash.update(`${targetPlatform}-${targetArch}\0${depsKey}\0`);
-  hashTreeContent(buildHash, stageRoot, {
-    exclude: new Set(['server/node_modules', STAGE_MANIFEST_FILE, RUNTIME_MARKER_FILE]),
-  });
+  buildHash.update(
+    nodeKey
+      ? `${targetPlatform}-${targetArch}\0${depsKey}\0${nodeKey}\0`
+      : `${targetPlatform}-${targetArch}\0${depsKey}\0`,
+  );
+  const exclude = new Set(['server/node_modules', STAGE_MANIFEST_FILE, RUNTIME_MARKER_FILE]);
+  if (nodeKey) {
+    // The Node runtime is content-addressed by nodeKey (version/platform/arch):
+    // hashing the binary itself would be slow and platform-dependent.
+    exclude.add('node');
+    for (const name of ARCHIVE_ROOT_EXCLUDE) exclude.add(name);
+  }
+  hashTreeContent(buildHash, stageRoot, { exclude });
   const buildKey = buildHash.digest('hex').slice(0, 24);
   const timestamp =
     typeof builtAt === 'string' && builtAt.length > 0 && !Number.isNaN(Date.parse(builtAt)) ? builtAt : undefined;
-  return timestamp ? { format: 1, depsKey, buildKey, builtAt: timestamp } : { format: 1, depsKey, buildKey };
+  return {
+    format: 1,
+    depsKey,
+    buildKey,
+    ...(timestamp ? { builtAt: timestamp } : {}),
+    ...(typeof version === 'string' && version.length > 0 ? { version } : {}),
+    ...(nodeKey
+      ? { launcher: 'node' as const, nodeKey, ...(nodeVersion ? { nodeVersion } : {}) }
+      : options.launcher
+        ? { launcher: options.launcher }
+        : {}),
+  };
 }
 
 function shortDigest(hash: Hash): string {
@@ -229,11 +330,14 @@ function hashFileTree(hash: Hash, root: string, options: { exclude: ReadonlySet<
 }
 
 function fallbackManifest(stageRoot: string, platform: string, arch: string): StageManifest {
+  const marker = readNodeMarker(path.join(stageRoot, 'node'));
+  const exclude = new Set(['server/node_modules', STAGE_MANIFEST_FILE, RUNTIME_MARKER_FILE]);
+  if (marker) {
+    exclude.add('node');
+    for (const name of ARCHIVE_ROOT_EXCLUDE) exclude.add(name);
+  }
   const buildHash = createHash('sha256');
-  hashFileTree(buildHash, stageRoot, {
-    exclude: new Set(['server/node_modules', STAGE_MANIFEST_FILE, RUNTIME_MARKER_FILE]),
-    content: true,
-  });
+  hashFileTree(buildHash, stageRoot, { exclude, content: true });
   const depsHash = createHash('sha256');
   hashFileTree(depsHash, path.join(stageRoot, 'server', 'node_modules'), {
     exclude: new Set(),
@@ -241,9 +345,16 @@ function fallbackManifest(stageRoot: string, platform: string, arch: string): St
   });
   const depsKey = shortDigest(createHash('sha256').update(`${platform}-${arch}\0`).update(depsHash.digest('hex')));
   const buildKey = shortDigest(
-    createHash('sha256').update(`${platform}-${arch}\0${depsKey}\0`).update(buildHash.digest('hex')),
+    createHash('sha256')
+      .update(marker ? `${platform}-${arch}\0${depsKey}\0${marker.nodeKey}\0` : `${platform}-${arch}\0${depsKey}\0`)
+      .update(buildHash.digest('hex')),
   );
-  return { format: RUNTIME_FORMAT, depsKey, buildKey };
+  return {
+    format: RUNTIME_FORMAT,
+    depsKey,
+    buildKey,
+    ...(marker ? { launcher: 'node' as const, nodeKey: marker.nodeKey, nodeVersion: marker.nodeVersion } : {}),
+  };
 }
 
 function validTimestamp(value: unknown): string | undefined {
@@ -267,11 +378,29 @@ export function readStageManifest(stageRoot: string): StageManifest | null {
   if (typeof record.depsKey !== 'string' || !KEY_PATTERN.test(record.depsKey)) return null;
   if (typeof record.buildKey !== 'string' || !KEY_PATTERN.test(record.buildKey)) return null;
   const builtAt = validTimestamp(record.builtAt);
+  let version: string | undefined;
+  if (record.version !== undefined) {
+    if (typeof record.version !== 'string' || !NODE_VERSION_PATTERN.test(record.version)) return null;
+    version = record.version;
+  }
+  const hasNode = record.launcher !== undefined || record.nodeKey !== undefined || record.nodeVersion !== undefined;
+  let nodeKey: string | undefined;
+  let nodeVersion: string | undefined;
+  if (hasNode) {
+    if (record.launcher !== 'node') return null;
+    if (typeof record.nodeKey !== 'string' || !NODE_KEY_PATTERN.test(record.nodeKey)) return null;
+    if (typeof record.nodeVersion !== 'string' || !NODE_VERSION_PATTERN.test(record.nodeVersion)) return null;
+    if (!record.nodeKey.startsWith(`node-${record.nodeVersion}-`)) return null;
+    nodeKey = record.nodeKey;
+    nodeVersion = record.nodeVersion;
+  }
   return {
     format: RUNTIME_FORMAT,
     depsKey: record.depsKey,
     buildKey: record.buildKey,
     ...(builtAt ? { builtAt } : {}),
+    ...(version ? { version } : {}),
+    ...(nodeKey ? { launcher: 'node' as const, nodeKey, nodeVersion: nodeVersion as string } : {}),
   };
 }
 
@@ -293,8 +422,21 @@ export function readRuntimeMarker(buildDir: string): RuntimeMarker | null {
   if (record.arch !== undefined && !nonEmptyString(record.arch)) return null;
   if (record.builtAt !== undefined && validTimestamp(record.builtAt) === undefined) return null;
   if (record.launcher !== undefined && record.launcher !== 'electron' && record.launcher !== 'node') return null;
-  if (record.nodeKey !== undefined && !nonEmptyString(record.nodeKey)) return null;
-  if (record.nodeVersion !== undefined && !nonEmptyString(record.nodeVersion)) return null;
+  if (record.nodeKey !== undefined && (typeof record.nodeKey !== 'string' || !NODE_KEY_PATTERN.test(record.nodeKey))) {
+    return null;
+  }
+  if (
+    record.nodeVersion !== undefined &&
+    (typeof record.nodeVersion !== 'string' || !NODE_VERSION_PATTERN.test(record.nodeVersion))
+  ) {
+    return null;
+  }
+  if (record.launcher === 'node') {
+    if (typeof record.nodeKey !== 'string' || typeof record.nodeVersion !== 'string') return null;
+    if (!record.nodeKey.startsWith(`node-${record.nodeVersion}-`)) return null;
+  } else if (record.nodeKey !== undefined || record.nodeVersion !== undefined) {
+    return null;
+  }
   return {
     format: RUNTIME_FORMAT,
     buildKey: record.buildKey,

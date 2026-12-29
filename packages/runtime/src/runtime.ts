@@ -10,6 +10,8 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
+  rmdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -19,28 +21,41 @@ import {
   writeSync,
 } from 'node:fs';
 import path from 'node:path';
+import { binaryMatchesFormat } from './binaryFormat.js';
 import type { RuntimeDescriptor } from './upgradePolicy.js';
 import {
   DEPS_MARKER_FILE,
+  NODE_MARKER_FILE,
+  RUNTIME_ARCHIVE_ROOT_FILES,
   RUNTIME_FORMAT,
   RUNTIME_MARKER_FILE,
   STAGE_MANIFEST_FILE,
+  nodeBinaryPath,
+  nodeKeyFor,
+  readNodeMarker,
   readRuntimeMarker,
+  readStageManifest,
   resolveStageManifest,
+  type NodeRuntimeMarker,
   type RuntimeLauncher,
   type StageManifest,
 } from './manifest.js';
 
 export {
   DEPS_MARKER_FILE,
+  NODE_MARKER_FILE,
+  RUNTIME_ARCHIVE_ROOT_FILES,
   RUNTIME_FORMAT,
   RUNTIME_MARKER_FILE,
   STAGE_MANIFEST_FILE,
+  nodeBinaryPath,
+  nodeKeyFor,
+  readNodeMarker,
   readRuntimeMarker,
   readStageManifest,
   resolveStageManifest,
 } from './manifest.js';
-export type { RuntimeLauncher, RuntimeMarker, StageManifest } from './manifest.js';
+export type { NodeRuntimeMarker, RuntimeLauncher, RuntimeMarker, StageManifest } from './manifest.js';
 
 /**
  * The server runtime ships inside the app bundle, but the running server must
@@ -72,8 +87,12 @@ export interface RuntimeLayout {
   builtAt?: string;
   platform: string;
   arch: string;
-  /** Launch strategy recorded in the marker; absent means legacy Electron. */
-  launcher?: RuntimeLauncher;
+  /** Launch strategy; legacy markers without a launcher mean Electron. */
+  launcher: RuntimeLauncher;
+  /** Absolute path to the bundled Node binary for node layouts. */
+  nodeBinary?: string;
+  nodeKey?: string;
+  nodeVersion?: string;
   /** Relative to home: `runtime/<name>`; absent for an explicit stage override. */
   runtimeDir?: string;
 }
@@ -240,6 +259,49 @@ function writeMarker(file: string, value: unknown): void {
   writeFileSync(file, `${JSON.stringify(value)}\n`, { mode: 0o600 });
 }
 
+function runtimeError(code: string, message: string): Error {
+  const error = new Error(message);
+  (error as Error & { code?: string }).code = code;
+  return error;
+}
+
+function nodeDirectoryForBinary(binary: string, platform: string): string {
+  return platform === 'win32' ? path.dirname(binary) : path.dirname(path.dirname(binary));
+}
+
+/** Validate `<nodeDir>` against its marker, binary and target platform/arch. */
+function validateNodeDirectory(
+  nodeDir: string,
+  expected: { nodeKey: string; nodeVersion: string; platform: string; arch: string },
+  options: { requireExecutable?: boolean; requireFormat?: boolean } = {},
+): NodeRuntimeMarker | null {
+  const marker = readNodeMarker(nodeDir);
+  if (!marker) return null;
+  if (marker.nodeKey !== expected.nodeKey) return null;
+  if (marker.nodeVersion !== expected.nodeVersion) return null;
+  if (marker.platform !== expected.platform || marker.arch !== expected.arch) return null;
+  if (marker.nodeKey !== nodeKeyFor(marker.nodeVersion, marker.platform, marker.arch)) return null;
+  const binary = path.join(nodeDir, nodeBinaryPath(expected.platform));
+  if (!existsSync(binary)) return null;
+  if (options.requireExecutable !== false && expected.platform !== 'win32') {
+    try {
+      if ((statSync(binary).mode & 0o111) === 0) return null;
+    } catch {
+      return null;
+    }
+  }
+  if (options.requireFormat !== false && !binaryMatchesFormat(binary, expected.platform, expected.arch)) {
+    return null;
+  }
+  return marker;
+}
+
+function nodeDirectoryForLayout(layout: RuntimeLayout): string | null {
+  if (layout.runtimeDir && layout.nodeKey) return path.join(layout.root, 'node', layout.nodeKey);
+  if (layout.nodeBinary) return nodeDirectoryForBinary(layout.nodeBinary, layout.platform);
+  return null;
+}
+
 function isDirectoryReady(directory: string, marker: string, expected: (value: unknown) => boolean): boolean {
   try {
     const value = JSON.parse(readFileSync(path.join(directory, marker), 'utf8'));
@@ -379,16 +441,31 @@ function acquireDirectoryLockSync(
   }
 }
 
-async function acquireDirectoryLockAsync(
+/**
+ * Async lock acquisition runs its synchronous copy work before yielding:
+ * never hold the on-disk lock across an `await`, otherwise a synchronous
+ * `ensureRuntime` call in the same process would block the event loop while
+ * waiting for a lock held by an async continuation.
+ * Returns false when the same-process wait ended because `ready()` became true.
+ */
+async function withDirectoryLockAsync(
   runtimeRoot: string,
   key: string,
-  options: { ready?: () => boolean } = {},
-): Promise<{ file: string; nonce: string } | null> {
+  ready: () => boolean,
+  work: () => void,
+): Promise<boolean> {
   const deadline = Date.now() + RUNTIME_LOCK_WAIT_MS;
   while (true) {
     const lock = tryAcquireDirectoryLock(runtimeRoot, key);
-    if (lock) return lock;
-    if (options.ready?.()) return null;
+    if (lock) {
+      try {
+        if (!ready()) work();
+      } finally {
+        releaseDirectoryLock(lock);
+      }
+      return true;
+    }
+    if (ready()) return false;
     if (Date.now() >= deadline) throw new Error(`runtime lock busy: ${key}`);
     await sleepAsync(RUNTIME_LOCK_POLL_MS);
   }
@@ -456,14 +533,148 @@ async function ensureDepsAsync(
   const depsDir = path.join(runtimeRoot, 'deps', depsKey);
   const ready = depsReadyFn(depsDir, depsKey);
   if (ready()) return depsDir;
-  const lock = await acquireDirectoryLockAsync(runtimeRoot, `deps-${depsKey}`, { ready });
-  if (!lock) return depsDir;
+  await withDirectoryLockAsync(runtimeRoot, `deps-${depsKey}`, ready, () => {
+    copyDeps(stageRoot, depsDir, depsKey, platform);
+  });
+  return depsDir;
+}
+
+function nodeReadyFn(
+  nodeDir: string,
+  nodeKey: string,
+  nodeVersion: string,
+  platform: string,
+  arch: string,
+): () => boolean {
+  return () => validateNodeDirectory(nodeDir, { nodeKey, nodeVersion, platform, arch }) !== null;
+}
+
+interface StageNode {
+  dir: string;
+  marker: NodeRuntimeMarker;
+}
+
+function readStageNode(stageRoot: string, platform: string, arch: string): StageNode | null {
+  const dir = path.join(stageRoot, 'node');
+  if (!existsSync(dir)) return null;
+  const marker = readNodeMarker(dir);
+  if (!marker) {
+    throw runtimeError('runtime_node_incompatible', `stage node marker invalid: ${NODE_MARKER_FILE}`);
+  }
+  if (marker.platform !== platform || marker.arch !== arch) {
+    throw runtimeError(
+      'runtime_node_incompatible',
+      `stage node target mismatch: expected ${platform}-${arch}, got ${marker.platform}-${marker.arch}`,
+    );
+  }
+  if (marker.nodeKey !== nodeKeyFor(marker.nodeVersion, marker.platform, marker.arch)) {
+    throw runtimeError('runtime_node_incompatible', `stage nodeKey mismatch: ${marker.nodeKey}`);
+  }
+  const binary = path.join(dir, nodeBinaryPath(platform));
+  if (!existsSync(binary)) {
+    throw runtimeError('runtime_node_missing', `stage node binary missing: ${nodeBinaryPath(platform)}`);
+  }
+  if (platform !== 'win32' && (statSync(binary).mode & 0o111) === 0) {
+    throw runtimeError('runtime_node_incompatible', 'stage node binary is not executable');
+  }
+  if (!binaryMatchesFormat(binary, platform, arch)) {
+    throw runtimeError('runtime_node_incompatible', `stage node binary format mismatch: ${platform}-${arch}`);
+  }
+  return { dir, marker };
+}
+
+function copyNodeRuntime(
+  stageDir: string,
+  nodeDir: string,
+  nodeKey: string,
+  nodeVersion: string,
+  platform: string,
+  arch: string,
+): void {
+  const ready = nodeReadyFn(nodeDir, nodeKey, nodeVersion, platform, arch);
+  const tempDir = tempSibling(nodeDir);
   try {
-    if (!ready()) copyDeps(stageRoot, depsDir, depsKey, platform);
+    rmSync(tempDir, { recursive: true, force: true });
+    mkdirSync(tempDir, { recursive: true });
+    copyTree(stageDir, tempDir, { platform, finalRoot: nodeDir });
+    if (!readyAfterRename(tempDir, platform, arch, nodeKey, nodeVersion)) {
+      throw runtimeError('runtime_node_incompatible', `copied node runtime invalid: ${nodeKey}`);
+    }
+    publishDirectory(tempDir, nodeDir, ready);
+  } catch (error) {
+    rmSync(tempDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function readyAfterRename(
+  tempDir: string,
+  platform: string,
+  arch: string,
+  nodeKey: string,
+  nodeVersion: string,
+): boolean {
+  // Copy the marker's links are directory-relative for the final root; the
+  // node tree has plain files only, so validating at the temp path is enough.
+  return validateNodeDirectory(tempDir, { nodeKey, nodeVersion, platform, arch }) !== null;
+}
+
+function ensureNode(
+  runtimeRoot: string,
+  stageRoot: string,
+  expected: { nodeKey: string; nodeVersion: string; platform: string; arch: string },
+): string {
+  const nodeDir = path.join(runtimeRoot, 'node', expected.nodeKey);
+  if (existsSync(nodeDir)) {
+    if (nodeReadyFn(nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch)()) {
+      return nodeDir;
+    }
+    throw runtimeError('runtime_node_incompatible', `existing node runtime invalid: ${expected.nodeKey}`);
+  }
+  const ready = nodeReadyFn(nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch);
+  const lock = acquireDirectoryLockSync(runtimeRoot, `node-${expected.nodeKey}`, { ready });
+  if (!lock) return nodeDir;
+  try {
+    if (!ready()) {
+      if (existsSync(nodeDir)) {
+        throw runtimeError('runtime_node_incompatible', `existing node runtime invalid: ${expected.nodeKey}`);
+      }
+      const stageNode = readStageNode(stageRoot, expected.platform, expected.arch);
+      if (!stageNode || stageNode.marker.nodeKey !== expected.nodeKey) {
+        throw runtimeError('runtime_node_missing', `stage node missing: ${expected.nodeKey}`);
+      }
+      copyNodeRuntime(stageNode.dir, nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch);
+    }
   } finally {
     releaseDirectoryLock(lock);
   }
-  return depsDir;
+  return nodeDir;
+}
+
+async function ensureNodeAsync(
+  runtimeRoot: string,
+  stageRoot: string,
+  expected: { nodeKey: string; nodeVersion: string; platform: string; arch: string },
+): Promise<string> {
+  const nodeDir = path.join(runtimeRoot, 'node', expected.nodeKey);
+  if (existsSync(nodeDir)) {
+    if (nodeReadyFn(nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch)()) {
+      return nodeDir;
+    }
+    throw runtimeError('runtime_node_incompatible', `existing node runtime invalid: ${expected.nodeKey}`);
+  }
+  const ready = nodeReadyFn(nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch);
+  await withDirectoryLockAsync(runtimeRoot, `node-${expected.nodeKey}`, ready, () => {
+    if (existsSync(nodeDir)) {
+      throw runtimeError('runtime_node_incompatible', `existing node runtime invalid: ${expected.nodeKey}`);
+    }
+    const stageNode = readStageNode(stageRoot, expected.platform, expected.arch);
+    if (!stageNode || stageNode.marker.nodeKey !== expected.nodeKey) {
+      throw runtimeError('runtime_node_missing', `stage node missing: ${expected.nodeKey}`);
+    }
+    copyNodeRuntime(stageNode.dir, nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch);
+  });
+  return nodeDir;
 }
 
 /**
@@ -505,6 +716,8 @@ export interface EnsureRuntimeOptions {
   buildId: string;
   platform?: string;
   arch?: string;
+  /** Optional structured/log sink for stable link updates. */
+  log?: (msg: string, data?: Record<string, string | number | boolean | null | undefined>) => void;
 }
 
 interface PreparedBuild {
@@ -517,15 +730,34 @@ interface PreparedBuild {
   buildDir: string;
   manifest: StageManifest;
   buildId: string;
+  launcher: RuntimeLauncher;
+  nodeDir?: string;
 }
 
-function buildReadyFn(buildDir: string, manifest: StageManifest): () => boolean {
+function effectiveBuildId(optionsBuildId: string, manifest: StageManifest): string {
+  // B4: the stage build version is the single version identity source.
+  return manifest.version ? `desktop@${manifest.version}` : optionsBuildId;
+}
+
+function buildReadyFn(prepared: PreparedBuild): () => boolean {
+  const { buildDir, manifest, launcher, nodeDir, platform, arch } = prepared;
+  const nodeReady =
+    launcher === 'node' && nodeDir && manifest.nodeKey && manifest.nodeVersion
+      ? nodeReadyFn(nodeDir, manifest.nodeKey, manifest.nodeVersion, platform, arch)
+      : null;
   return (): boolean => {
     const marker = readRuntimeMarker(buildDir);
+    if (!marker || marker.buildKey !== manifest.buildKey || marker.depsKey !== manifest.depsKey) return false;
+    if ((marker.launcher ?? 'electron') !== launcher) return false;
+    if (marker.platform && marker.platform !== platform) return false;
+    if (marker.arch && marker.arch !== arch) return false;
+    if (marker.buildId && marker.buildId !== prepared.buildId) return false;
+    if (launcher === 'node') {
+      if (marker.nodeKey !== manifest.nodeKey || marker.nodeVersion !== manifest.nodeVersion) return false;
+      if (!nodeReady || !nodeReady()) return false;
+      if (!nodeDir) return false;
+    }
     return (
-      marker !== null &&
-      marker.buildKey === manifest.buildKey &&
-      marker.depsKey === manifest.depsKey &&
       existsSync(path.join(buildDir, 'server', 'src', 'index.ts')) &&
       existsSync(path.join(buildDir, 'server', 'node_modules')) &&
       existsSync(path.join(buildDir, 'web', 'dist', 'index.html'))
@@ -533,15 +765,23 @@ function buildReadyFn(buildDir: string, manifest: StageManifest): () => boolean 
   };
 }
 
-function copyBuild(prepared: PreparedBuild): void {
-  const { stageRoot, depsDir, buildDir, manifest, buildId, platform, arch } = prepared;
-  const ready = buildReadyFn(buildDir, manifest);
+function copyBuild(prepared: PreparedBuild, manifest: StageManifest): void {
+  const { stageRoot, depsDir, buildDir, buildId, platform, arch, launcher } = prepared;
+  const ready = buildReadyFn(prepared);
   const tempDir = tempSibling(buildDir);
   try {
     rmSync(tempDir, { recursive: true, force: true });
     mkdirSync(tempDir, { recursive: true });
+    // B3: archive root wrappers/VERSION and manifest never enter the build copy.
+    const exclude = new Set<string>([
+      'server/node_modules',
+      STAGE_MANIFEST_FILE,
+      RUNTIME_MARKER_FILE,
+      'node',
+      ...RUNTIME_ARCHIVE_ROOT_FILES,
+    ]);
     copyTree(stageRoot, tempDir, {
-      exclude: new Set(['server/node_modules', STAGE_MANIFEST_FILE]),
+      exclude,
       platform,
       finalRoot: buildDir,
     });
@@ -556,6 +796,10 @@ function copyBuild(prepared: PreparedBuild): void {
       platform,
       arch,
       ...(manifest.builtAt ? { builtAt: manifest.builtAt } : {}),
+      launcher,
+      ...(launcher === 'node' && manifest.nodeKey && manifest.nodeVersion
+        ? { nodeKey: manifest.nodeKey, nodeVersion: manifest.nodeVersion }
+        : {}),
     });
     publishDirectory(tempDir, buildDir, ready);
   } catch (error) {
@@ -565,7 +809,7 @@ function copyBuild(prepared: PreparedBuild): void {
 }
 
 function layoutFromPrepared(prepared: PreparedBuild): RuntimeLayout {
-  const { runtimeRoot, buildDir, manifest, buildId, platform, arch, name } = prepared;
+  const { runtimeRoot, buildDir, manifest, buildId, platform, arch, name, launcher, nodeDir } = prepared;
   const marker = readRuntimeMarker(buildDir);
   return {
     root: runtimeRoot,
@@ -579,7 +823,14 @@ function layoutFromPrepared(prepared: PreparedBuild): RuntimeLayout {
     ...(marker?.builtAt ? { builtAt: marker.builtAt } : {}),
     platform,
     arch,
-    ...(marker?.launcher ? { launcher: marker.launcher } : {}),
+    launcher,
+    ...(launcher === 'node' && nodeDir && manifest.nodeKey && manifest.nodeVersion
+      ? {
+          nodeBinary: path.join(nodeDir, nodeBinaryPath(platform)),
+          nodeKey: manifest.nodeKey,
+          nodeVersion: manifest.nodeVersion,
+        }
+      : {}),
     runtimeDir: `runtime/${name}`,
   };
 }
@@ -589,20 +840,26 @@ function prepareContext(
   platform: string,
   arch: string,
   manifest: StageManifest,
-  depsDir: string,
+  depsDir: string | null,
 ): PreparedBuild {
   const runtimeRoot = path.join(options.home, 'runtime');
-  const name = `${safeName(options.buildId)}-${platform}-${arch}-${manifest.buildKey}`;
+  const buildId = effectiveBuildId(options.buildId, manifest);
+  const name = `${safeName(buildId)}-${platform}-${arch}-${manifest.buildKey}`;
+  const launcher: RuntimeLauncher = manifest.launcher === 'node' ? 'node' : 'electron';
+  const nodeDir =
+    launcher === 'node' && manifest.nodeKey ? path.join(runtimeRoot, 'node', manifest.nodeKey) : undefined;
   return {
     platform,
     arch,
     stageRoot: options.stageRoot,
     runtimeRoot,
-    depsDir,
+    depsDir: depsDir ?? '',
     name,
     buildDir: path.join(runtimeRoot, name),
     manifest,
-    buildId: options.buildId,
+    buildId,
+    launcher,
+    ...(nodeDir ? { nodeDir } : {}),
   };
 }
 
@@ -613,25 +870,66 @@ function validateStage(options: EnsureRuntimeOptions): void {
   }
 }
 
+function ensureNodeForManifest(
+  runtimeRoot: string,
+  stageRoot: string,
+  manifest: StageManifest,
+  platform: string,
+  arch: string,
+): string | undefined {
+  if (manifest.launcher !== 'node') return undefined;
+  if (!manifest.nodeKey || !manifest.nodeVersion) {
+    throw runtimeError('runtime_node_missing', 'node launcher manifest missing nodeKey/nodeVersion');
+  }
+  return ensureNode(runtimeRoot, stageRoot, {
+    nodeKey: manifest.nodeKey,
+    nodeVersion: manifest.nodeVersion,
+    platform,
+    arch,
+  });
+}
+
+async function ensureNodeForManifestAsync(
+  runtimeRoot: string,
+  stageRoot: string,
+  manifest: StageManifest,
+  platform: string,
+  arch: string,
+): Promise<string | undefined> {
+  if (manifest.launcher !== 'node') return undefined;
+  if (!manifest.nodeKey || !manifest.nodeVersion) {
+    throw runtimeError('runtime_node_missing', 'node launcher manifest missing nodeKey/nodeVersion');
+  }
+  return ensureNodeAsync(runtimeRoot, stageRoot, {
+    nodeKey: manifest.nodeKey,
+    nodeVersion: manifest.nodeVersion,
+    platform,
+    arch,
+  });
+}
+
 export function ensureRuntime(options: EnsureRuntimeOptions): RuntimeLayout {
   const platform = options.platform ?? process.platform;
   const arch = options.arch ?? process.arch;
   validateStage(options);
   const manifest = resolveStageManifest(options.stageRoot, platform, arch);
   const runtimeRoot = path.join(options.home, 'runtime');
+  ensureNodeForManifest(runtimeRoot, options.stageRoot, manifest, platform, arch);
   const depsDir = ensureDeps(runtimeRoot, options.stageRoot, manifest.depsKey, platform);
   const prepared = prepareContext(options, platform, arch, manifest, depsDir);
-  const ready = buildReadyFn(prepared.buildDir, manifest);
+  const ready = buildReadyFn(prepared);
   while (!ready()) {
     const lock = acquireDirectoryLockSync(runtimeRoot, `build-${prepared.name}`, { ready });
     if (!lock) break;
     try {
-      if (!ready()) copyBuild(prepared);
+      if (!ready()) copyBuild(prepared, manifest);
     } finally {
       releaseDirectoryLock(lock);
     }
   }
-  return layoutFromPrepared(prepared);
+  const layout = layoutFromPrepared(prepared);
+  alignRuntimeLinks(layout, { platform, log: options.log });
+  return layout;
 }
 
 /**
@@ -644,25 +942,57 @@ export async function ensureRuntimeAsync(options: EnsureRuntimeOptions): Promise
   validateStage(options);
   const manifest = resolveStageManifest(options.stageRoot, platform, arch);
   const runtimeRoot = path.join(options.home, 'runtime');
+  await ensureNodeForManifestAsync(runtimeRoot, options.stageRoot, manifest, platform, arch);
   const depsDir = await ensureDepsAsync(runtimeRoot, options.stageRoot, manifest.depsKey, platform);
   const prepared = prepareContext(options, platform, arch, manifest, depsDir);
-  const ready = buildReadyFn(prepared.buildDir, manifest);
+  const ready = buildReadyFn(prepared);
   while (!ready()) {
-    const lock = await acquireDirectoryLockAsync(runtimeRoot, `build-${prepared.name}`, { ready });
-    if (!lock) break;
-    try {
-      if (!ready()) copyBuild(prepared);
-    } finally {
-      releaseDirectoryLock(lock);
-    }
+    const acquired = await withDirectoryLockAsync(runtimeRoot, `build-${prepared.name}`, ready, () => {
+      if (!ready()) copyBuild(prepared, manifest);
+    });
+    if (!acquired) break;
   }
-  return layoutFromPrepared(prepared);
+  const layout = layoutFromPrepared(prepared);
+  alignRuntimeLinks(layout, { platform, log: options.log });
+  return layout;
 }
 
 /** An explicit stage override (dev/acceptance) runs in place, as before. */
 export function directStageLayout(stageServerDir: string, buildId: string): RuntimeLayout {
   const buildDir = path.dirname(stageServerDir);
   const marker = readRuntimeMarker(buildDir);
+  const stageManifest = readStageManifest(buildDir);
+  const platform = process.platform;
+  const arch = process.arch;
+  const nodeDir = path.join(buildDir, 'node');
+  const nodeMarker = readNodeMarker(nodeDir);
+  let nodeFields: Pick<RuntimeLayout, 'launcher' | 'nodeBinary' | 'nodeKey' | 'nodeVersion'> = {
+    launcher: 'electron',
+  };
+  if (
+    nodeMarker &&
+    nodeMarker.platform === platform &&
+    nodeMarker.arch === arch &&
+    nodeMarker.nodeKey === nodeKeyFor(nodeMarker.nodeVersion, platform, arch)
+  ) {
+    const binary = path.join(nodeDir, nodeBinaryPath(platform));
+    try {
+      if (
+        existsSync(binary) &&
+        (platform === 'win32' || (statSync(binary).mode & 0o111) !== 0) &&
+        binaryMatchesFormat(binary, platform, arch)
+      ) {
+        nodeFields = {
+          launcher: 'node',
+          nodeBinary: binary,
+          nodeKey: nodeMarker.nodeKey,
+          nodeVersion: nodeMarker.nodeVersion,
+        };
+      }
+    } catch {
+      /* fall back to Electron */
+    }
+  }
   return {
     root: buildDir,
     buildDir,
@@ -671,11 +1001,11 @@ export function directStageLayout(stageServerDir: string, buildId: string): Runt
     entry: path.join(stageServerDir, 'src', 'index.ts'),
     buildKey: buildId,
     depsKey: '',
-    buildId: marker?.buildId ?? buildId,
+    buildId: stageManifest?.version ? `desktop@${stageManifest.version}` : (marker?.buildId ?? buildId),
     ...(marker?.builtAt ? { builtAt: marker.builtAt } : {}),
-    platform: process.platform,
-    arch: process.arch,
-    ...(marker?.launcher ? { launcher: marker.launcher } : {}),
+    platform,
+    arch,
+    ...nodeFields,
   };
 }
 
@@ -724,6 +1054,26 @@ export function layoutFromRuntimeDir(
   ) {
     return null;
   }
+  const platform = marker.platform ?? options.platform ?? process.platform;
+  const arch = marker.arch ?? options.arch ?? process.arch;
+  const launcher: RuntimeLauncher = marker.launcher ?? 'electron';
+  let nodeBinary: string | undefined;
+  let nodeKey: string | undefined;
+  let nodeVersion: string | undefined;
+  if (launcher === 'node') {
+    if (!marker.nodeKey || !marker.nodeVersion) return null;
+    const nodeDir = path.join(runtimeRoot, 'node', marker.nodeKey);
+    const valid = validateNodeDirectory(nodeDir, {
+      nodeKey: marker.nodeKey,
+      nodeVersion: marker.nodeVersion,
+      platform,
+      arch,
+    });
+    if (!valid) return null;
+    nodeKey = marker.nodeKey;
+    nodeVersion = marker.nodeVersion;
+    nodeBinary = path.join(nodeDir, nodeBinaryPath(platform));
+  }
   return {
     root: runtimeRoot,
     buildDir,
@@ -734,24 +1084,85 @@ export function layoutFromRuntimeDir(
     depsKey: marker.depsKey,
     buildId: marker.buildId ?? '',
     ...(marker.builtAt ? { builtAt: marker.builtAt } : {}),
-    platform: marker.platform ?? options.platform ?? process.platform,
-    arch: marker.arch ?? options.arch ?? process.arch,
-    ...(marker.launcher ? { launcher: marker.launcher } : {}),
+    platform,
+    arch,
+    launcher,
+    ...(nodeBinary ? { nodeBinary, nodeKey, nodeVersion } : {}),
     runtimeDir,
   };
 }
 
-/** Structural completeness check for a runtime layout (marker + entry + deps + web). */
+function expectedRuntimeDirectoryName(layout: RuntimeLayout): string | null {
+  if (!layout.runtimeDir || !layout.buildId) return null;
+  return `${safeName(layout.buildId)}-${layout.platform}-${layout.arch}-${layout.buildKey}`;
+}
+
+/** Structural completeness check for a runtime layout (marker + entry + deps + web + node). */
 export function layoutIsComplete(layout: RuntimeLayout): boolean {
   const marker = readRuntimeMarker(layout.buildDir);
-  return (
-    marker !== null &&
-    marker.buildKey === layout.buildKey &&
-    marker.depsKey === layout.depsKey &&
-    existsSync(layout.entry) &&
-    existsSync(path.join(layout.serverDir, 'node_modules')) &&
-    existsSync(path.join(layout.webDir, 'index.html'))
-  );
+  if (!marker) return false;
+  if (marker.buildKey !== layout.buildKey || marker.depsKey !== layout.depsKey) return false;
+  if (marker.launcher !== undefined && marker.launcher !== layout.launcher) return false;
+  if (marker.launcher === undefined && layout.launcher !== 'electron') return false;
+  if (marker.platform !== undefined && marker.platform !== layout.platform) return false;
+  if (marker.arch !== undefined && marker.arch !== layout.arch) return false;
+  if (marker.buildId !== undefined && marker.buildId !== layout.buildId) return false;
+  if (marker.buildId === undefined && layout.buildId !== '') return false;
+  const expectedName = expectedRuntimeDirectoryName(layout);
+  if (layout.runtimeDir) {
+    const parsed = parseRuntimeDir(layout.runtimeDir);
+    if (!parsed || path.basename(layout.buildDir) !== parsed) return false;
+    if (expectedName && parsed !== expectedName) return false;
+  }
+  if (
+    !existsSync(layout.entry) ||
+    !existsSync(path.join(layout.serverDir, 'node_modules')) ||
+    !existsSync(path.join(layout.webDir, 'index.html'))
+  ) {
+    return false;
+  }
+  if (layout.launcher === 'node') {
+    if (!layout.nodeKey || !layout.nodeVersion) return false;
+    if (marker.nodeKey !== layout.nodeKey || marker.nodeVersion !== layout.nodeVersion) return false;
+    if (layout.nodeKey !== nodeKeyFor(layout.nodeVersion, layout.platform, layout.arch)) return false;
+    const nodeDir = nodeDirectoryForLayout(layout);
+    if (!nodeDir) return false;
+    const nodeMarker = validateNodeDirectory(nodeDir, {
+      nodeKey: layout.nodeKey,
+      nodeVersion: layout.nodeVersion,
+      platform: layout.platform,
+      arch: layout.arch,
+    });
+    if (!nodeMarker) return false;
+    if (
+      layout.nodeBinary &&
+      path.resolve(layout.nodeBinary) !== path.resolve(path.join(nodeDir, nodeBinaryPath(layout.platform)))
+    ) {
+      return false;
+    }
+  } else if (layout.nodeKey !== undefined || layout.nodeVersion !== undefined) {
+    return false;
+  }
+  return true;
+}
+
+/** Whether a complete layout can run on the requested platform/arch. */
+export function layoutCompatible(layout: RuntimeLayout, platform: string, arch: string): boolean {
+  if (layout.platform !== platform || layout.arch !== arch) return false;
+  if (!layoutIsComplete(layout)) return false;
+  if (layout.launcher === 'node') {
+    const nodeDir = nodeDirectoryForLayout(layout);
+    if (!nodeDir || !layout.nodeKey || !layout.nodeVersion) return false;
+    return (
+      validateNodeDirectory(nodeDir, {
+        nodeKey: layout.nodeKey,
+        nodeVersion: layout.nodeVersion,
+        platform,
+        arch,
+      }) !== null
+    );
+  }
+  return true;
 }
 
 export function descriptorFromLayout(layout: RuntimeLayout, home?: string): RuntimeDescriptor {
@@ -773,51 +1184,376 @@ export function descriptorFromLayout(layout: RuntimeLayout, home?: string): Runt
   };
 }
 
-/** Resolve a descriptor's relative runtimeDir to a complete layout, or null. */
+/** Resolve a descriptor's relative runtimeDir to a complete, compatible layout, or null. */
 export function layoutFromDescriptor(
   home: string,
   descriptor: RuntimeDescriptor,
   options: { platform?: string; arch?: string } = {},
 ): RuntimeLayout | null {
   if (!descriptor.runtimeDir) return null;
-  const layout = layoutFromRuntimeDir(home, descriptor.runtimeDir, options);
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  if (descriptor.platform && descriptor.platform !== platform) return null;
+  if (descriptor.arch && descriptor.arch !== arch) return null;
+  const layout = layoutFromRuntimeDir(home, descriptor.runtimeDir, { platform, arch });
   if (!layout) return null;
   if (descriptor.buildKey && layout.buildKey !== descriptor.buildKey) return null;
   if (descriptor.depsKey && layout.depsKey !== descriptor.depsKey) return null;
   if (descriptor.buildId && layout.buildId && layout.buildId !== descriptor.buildId) return null;
+  if (!layoutCompatible(layout, platform, arch)) return null;
   return layout;
+}
+
+export interface LaunchHost {
+  /** Base environment; defaults to process.env. */
+  env?: NodeJS.ProcessEnv;
+  envPath: string;
+  port: number;
+  stateDir: string;
+  configFile: string;
+  logFile: string;
+  buildId: string;
+  owner?: string;
+  keepAwake?: boolean;
+  host?: string;
+  /** Electron executable for electron layouts (tests); defaults to process.execPath. */
+  execPath?: string;
+  platform?: string;
+  /** false (CLI) rejects Electron-only layouts with runtime_launcher_unavailable. */
+  allowElectron?: boolean;
+}
+
+export interface LaunchCommand {
+  executable: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  cwd: string;
+  detached: boolean;
+  windowsHide: boolean;
+}
+
+const SCRUBBED_SERVER_ENV = [
+  'HERMIT_TOKEN',
+  'HERMIT_STATE_DIR',
+  'HERMIT_CONFIG_FILE',
+  'HERMIT_ALLOWED_ORIGINS',
+  'HERMIT_HTTPS_ORIGIN',
+  'HERMIT_REMOTE',
+  'HERMIT_OWNER',
+  'HERMIT_BUILD_ID',
+  'HERMIT_RUNTIME_BUILD_KEY',
+  'HERMIT_RUNTIME_BUILT_AT',
+  'HERMIT_RUNTIME_LAUNCHER',
+  'HERMIT_KEEP_AWAKE',
+  'HERMIT_LOG_FILE',
+  'HERMIT_LOG_LEVEL',
+  'PORT',
+  'HOST',
+] as const;
+
+/** Build the server spawn command for a layout (Node or legacy Electron). */
+export function launchCommand(layout: RuntimeLayout, host: LaunchHost): LaunchCommand {
+  const platform = host.platform ?? layout.platform;
+  const launcher = layout.launcher ?? 'electron';
+  const env: NodeJS.ProcessEnv = { ...(host.env ?? process.env) };
+  for (const key of SCRUBBED_SERVER_ENV) delete env[key];
+  let executable: string;
+  let args: string[];
+  if (launcher === 'node') {
+    if (!layout.nodeBinary || !existsSync(layout.nodeBinary)) {
+      throw runtimeError('runtime_node_missing', `node binary missing for layout: ${layout.nodeKey ?? ''}`);
+    }
+    executable = layout.nodeBinary;
+    args = ['--import', 'tsx', layout.entry];
+    delete env.ELECTRON_RUN_AS_NODE;
+  } else {
+    if (host.allowElectron === false || host.owner === 'cli') {
+      throw runtimeError(
+        'runtime_launcher_unavailable',
+        'Electron launcher is unavailable for this runtime; a Node runtime is required',
+      );
+    }
+    executable = host.execPath ?? process.execPath;
+    args = ['--import', 'tsx', layout.entry];
+    env.ELECTRON_RUN_AS_NODE = '1';
+  }
+  Object.assign(env, {
+    PATH: host.envPath,
+    PORT: String(host.port),
+    HOST: host.host ?? '::',
+    HERMIT_STATE_DIR: host.stateDir,
+    HERMIT_CONFIG_FILE: host.configFile,
+    HERMIT_OWNER: host.owner ?? 'desktop',
+    HERMIT_KEEP_AWAKE: host.keepAwake === false ? '0' : '1',
+    HERMIT_BUILD_ID: layout.buildId || host.buildId,
+    HERMIT_LOG_FILE: host.logFile,
+  });
+  if (layout.runtimeDir) {
+    env.HERMIT_RUNTIME_BUILD_KEY = layout.buildKey;
+    if (layout.builtAt) env.HERMIT_RUNTIME_BUILT_AT = layout.builtAt;
+  }
+  return {
+    executable,
+    args,
+    env,
+    cwd: layout.serverDir,
+    detached: true,
+    windowsHide: platform === 'win32',
+  };
+}
+
+export interface RuntimeLinkUpdateFailure {
+  link: 'current' | 'node-current';
+  target: string;
+  reason: string;
+}
+
+export interface AlignRuntimeLinksResult {
+  updated: Array<'current' | 'node-current'>;
+  skipped: Array<'current' | 'node-current'>;
+  failed: RuntimeLinkUpdateFailure[];
+}
+
+export interface AlignRuntimeLinksOptions {
+  platform?: string;
+  log?: (msg: string, data?: Record<string, string | number | boolean | null | undefined>) => void;
+  /** Retry attempts for Windows junction replacement. */
+  retries?: number;
+  retryDelayMs?: number;
+  /** Test hooks. */
+  createLink?: typeof symlinkSync;
+  rename?: typeof renameSync;
+  remove?: (target: string) => void;
+  sleep?: (ms: number) => void;
+}
+
+function sameLinkTarget(linkPath: string, targetPath: string): boolean {
+  try {
+    return realpathSync(linkPath) === realpathSync(targetPath);
+  } catch {
+    return false;
+  }
+}
+
+function removeLinkEntry(linkPath: string, platform: string, remove?: (target: string) => void): void {
+  if (remove) {
+    remove(linkPath);
+    return;
+  }
+  try {
+    if (platform === 'win32') {
+      // Junction/symlink directory: rmdir removes the link itself, never the target.
+      try {
+        rmdirSync(linkPath);
+      } catch {
+        unlinkSync(linkPath);
+      }
+    } else {
+      unlinkSync(linkPath);
+    }
+  } catch {
+    /* absent */
+  }
+}
+
+function linkErrorReason(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && code.length > 0 ? code : 'link_failed';
+}
+
+function updateStableLink(
+  linkPath: string,
+  targetPath: string,
+  linkKind: 'current' | 'node-current',
+  options: AlignRuntimeLinksOptions,
+): { status: 'updated' | 'skipped' | 'failed'; reason?: string } {
+  const platform = options.platform ?? process.platform;
+  const createLink = options.createLink ?? symlinkSync;
+  const rename = options.rename ?? renameSync;
+  const sleep = options.sleep ?? sleepSync;
+  const retries = Math.max(1, options.retries ?? 3);
+  const retryDelayMs = options.retryDelayMs ?? 50;
+  if (sameLinkTarget(linkPath, targetPath)) return { status: 'skipped' };
+  const tempPath = path.join(
+    path.dirname(linkPath),
+    `.${path.basename(linkPath)}.tmp-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  const linkTarget = platform === 'win32' ? targetPath : path.relative(path.dirname(linkPath), targetPath);
+  const makeTemp = (): void => {
+    removeLinkEntry(tempPath, platform, options.remove);
+    if (platform === 'win32') {
+      createLink(targetPath, tempPath, 'junction');
+    } else {
+      createLink(linkTarget, tempPath, 'dir');
+    }
+  };
+  let lastReason = 'link_failed';
+  try {
+    // Windows replacement must build the new junction in the same directory
+    // before touching the old one; POSIX rename atomically replaces a symlink.
+    for (let attempt = 0; attempt < retries; attempt += 1) {
+      try {
+        mkdirSync(path.dirname(linkPath), { recursive: true });
+        makeTemp();
+        if (platform === 'win32') {
+          if (existsSync(linkPath)) {
+            const backupPath = `${tempPath}.old`;
+            removeLinkEntry(backupPath, platform, options.remove);
+            rename(linkPath, backupPath);
+            try {
+              rename(tempPath, linkPath);
+              removeLinkEntry(backupPath, platform, options.remove);
+            } catch (error) {
+              // Restore the previous link; it stays authoritative on failure.
+              try {
+                rename(backupPath, linkPath);
+              } catch {
+                /* best effort restore */
+              }
+              throw error;
+            }
+          } else {
+            rename(tempPath, linkPath);
+          }
+        } else {
+          rename(tempPath, linkPath);
+        }
+        lastReason = '';
+        break;
+      } catch (error) {
+        lastReason = linkErrorReason(error);
+        removeLinkEntry(tempPath, platform, options.remove);
+        if (attempt + 1 < retries) sleep(retryDelayMs);
+      }
+    }
+  } catch (error) {
+    lastReason = linkErrorReason(error);
+    removeLinkEntry(tempPath, platform, options.remove);
+  }
+  if (!lastReason) {
+    options.log?.('runtime_link_updated', {
+      link: linkKind,
+      target: path.basename(targetPath),
+    });
+    return { status: 'updated' };
+  }
+  if (sameLinkTarget(linkPath, targetPath)) return { status: 'skipped' };
+  options.log?.('runtime_link_update_failed', { link: linkKind, reason: lastReason });
+  return { status: 'failed', reason: lastReason };
+}
+
+/**
+ * Align `runtime/current` and `runtime/node/current` to a layout. Failures
+ * keep the previous link and are reported/logged instead of throwing.
+ */
+export function alignRuntimeLinks(
+  layout: RuntimeLayout,
+  options: AlignRuntimeLinksOptions = {},
+): AlignRuntimeLinksResult {
+  const result: AlignRuntimeLinksResult = { updated: [], skipped: [], failed: [] };
+  const runtimeRoot = layout.root;
+  const currentLink = path.join(runtimeRoot, 'current');
+  const current = updateStableLink(currentLink, layout.buildDir, 'current', options);
+  if (current.status === 'updated') result.updated.push('current');
+  else if (current.status === 'skipped') result.skipped.push('current');
+  else
+    result.failed.push({
+      link: 'current',
+      target: path.basename(layout.buildDir),
+      reason: current.reason ?? 'link_failed',
+    });
+
+  if (layout.launcher === 'node' && layout.nodeKey) {
+    const nodeRoot = path.join(runtimeRoot, 'node');
+    const nodeDir = path.join(nodeRoot, layout.nodeKey);
+    const nodeCurrentLink = path.join(nodeRoot, 'current');
+    const nodeCurrent = updateStableLink(nodeCurrentLink, nodeDir, 'node-current', options);
+    if (nodeCurrent.status === 'updated') result.updated.push('node-current');
+    else if (nodeCurrent.status === 'skipped') result.skipped.push('node-current');
+    else {
+      result.failed.push({
+        link: 'node-current',
+        target: layout.nodeKey,
+        reason: nodeCurrent.reason ?? 'link_failed',
+      });
+    }
+  }
+  return result;
 }
 
 /**
  * Derive a runtime descriptor from a server process command line. Only paths
- * under `<home>/runtime/<name>/server/src/index.ts` are accepted; dev / direct
- * stage runs have no runtime identity and return null.
+ * under `<home>/runtime/<name>/server/src/index.ts` are accepted (including
+ * `runtime/current/...` resolved through its real target); dev / direct stage
+ * runs have no runtime identity and return null.
  */
 export function serverDescriptorFromProcess(home: string, command: string): RuntimeDescriptor | null {
   const resolvedHome = path.resolve(home);
-  const prefix = `${resolvedHome}${path.sep}runtime${path.sep}`;
-  const entries: string[] = [];
-  const prefixIndex = command.indexOf(prefix);
-  if (prefixIndex >= 0) {
-    const rest = command.slice(prefixIndex);
-    const match = /^(\S+?\/server\/src\/index\.ts)(?=\s|$)/.exec(rest);
-    if (match?.[1]) entries.push(path.join(resolvedHome, match[1]));
+  let realHome = resolvedHome;
+  try {
+    realHome = realpathSync(resolvedHome);
+  } catch {
+    /* home may not exist yet */
   }
+  const suffixSlash = '/server/src/index.ts';
+  const suffixBack = 'serversrcindex.ts';
+  const candidates: string[] = [];
+  const pushCandidate = (raw: string): void => {
+    const token = raw.replace(/^["']|["']$/g, '').trim();
+    if (!token) return;
+    if (!token.endsWith(suffixSlash) && !token.endsWith(suffixBack)) return;
+    const resolved = path.resolve(token);
+    if (!candidates.includes(resolved)) candidates.push(resolved);
+  };
   const tokens = command.match(/"[^"]+"|'[^']+'|\S+/g) ?? [];
-  for (const raw of tokens) {
-    const token = raw.replace(/^["']|["']$/g, '');
-    if (!token.endsWith('/server/src/index.ts') && !token.endsWith('\\server\\src\\index.ts')) continue;
-    const candidate = path.resolve(token);
-    if (!entries.includes(candidate)) entries.push(candidate);
+  for (const raw of tokens) pushCandidate(raw);
+  // Paths with spaces may appear unquoted in a process command line; take
+  // everything between the home/runtime prefix and the entry suffix.
+  const prefixVariants = [`${resolvedHome}${path.sep}runtime${path.sep}`];
+  if (realHome !== resolvedHome) prefixVariants.push(`${realHome}${path.sep}runtime${path.sep}`);
+  for (const suffix of [suffixSlash, suffixBack]) {
+    let searchFrom = 0;
+    for (;;) {
+      const suffixIndex = command.indexOf(suffix, searchFrom);
+      if (suffixIndex < 0) break;
+      const end = suffixIndex + suffix.length;
+      for (const prefix of prefixVariants) {
+        const prefixIndex = command.lastIndexOf(prefix, suffixIndex);
+        if (prefixIndex < 0) continue;
+        // Do not cross a command separator before the prefix.
+        const between = command.slice(prefixIndex, suffixIndex);
+        if (between.includes('\0') || between.includes('\n')) continue;
+        pushCandidate(command.slice(prefixIndex, end));
+      }
+      searchFrom = end;
+    }
   }
-  for (const entry of entries) {
-    const relative = path.relative(resolvedHome, entry);
-    const parts = relative.split(path.sep);
-    if (parts.length !== 5) continue;
-    if (parts[0] !== 'runtime' || parts[2] !== 'server' || parts[3] !== 'src' || parts[4] !== 'index.ts') continue;
-    const runtimeDir = `runtime/${parts[1]}`;
-    const layout = layoutFromRuntimeDir(resolvedHome, runtimeDir);
-    if (layout && path.resolve(layout.entry) === path.resolve(entry)) return descriptorFromLayout(layout, resolvedHome);
+  for (const candidate of candidates) {
+    let resolvedEntry = candidate;
+    try {
+      resolvedEntry = realpathSync(candidate);
+    } catch {
+      /* keep lexical path for diagnostics */
+    }
+    for (const homeRoot of realHome === resolvedHome ? [resolvedHome] : [resolvedHome, realHome]) {
+      const relative = path.relative(homeRoot, resolvedEntry);
+      const parts = relative.split(path.sep);
+      if (parts.length !== 5) continue;
+      if (parts[0] !== 'runtime' || parts[2] !== 'server' || parts[3] !== 'src' || parts[4] !== 'index.ts') continue;
+      const runtimeDir = `runtime/${parts[1]}`;
+      const layout = layoutFromRuntimeDir(resolvedHome, runtimeDir);
+      if (layout) {
+        let layoutEntry = path.resolve(layout.entry);
+        try {
+          layoutEntry = realpathSync(layout.entry);
+        } catch {
+          /* keep lexical entry */
+        }
+        if (layoutEntry === path.resolve(resolvedEntry)) {
+          return descriptorFromLayout(layout, resolvedHome);
+        }
+      }
+    }
   }
   return null;
 }

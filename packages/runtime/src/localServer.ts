@@ -11,7 +11,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import path from 'node:path';
-import { type HostAdapter } from '@hermit/platform';
+import type { HostAdapter } from '@hermit/platform';
 import {
   clearStaleInstanceLock,
   isHermitServerCommand,
@@ -27,11 +27,15 @@ import { MAX_RESTART_ATTEMPTS, STABLE_AFTER_MS, restartDelay } from './restartPo
 import { tr } from './localeCore.js';
 import { logDesktopEvent } from './log.js';
 import {
+  alignRuntimeLinks,
   descriptorFromLayout,
   directStageLayout,
   ensureRuntimeAsync,
+  launchCommand,
   layoutFromDescriptor,
   layoutIsComplete,
+  serverDescriptorFromProcess,
+  type RuntimeLauncher,
   type RuntimeLayout,
 } from './runtime.js';
 import { readUpgradeLock, readUpgradeState } from './upgradeState.js';
@@ -107,6 +111,7 @@ export interface ServerHealth {
   buildId?: string;
   runtimeBuildKey?: string;
   runtimeBuiltAt?: string;
+  runtimeLauncher?: RuntimeLauncher;
   activeRuns: number;
   activeTasks: number;
   /** Absent on servers that predate terminal accounting. */
@@ -162,6 +167,7 @@ interface ProbeInfo {
   pid?: number;
   bootId?: string;
   buildId?: string;
+  runtimeLauncher?: RuntimeLauncher;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -294,6 +300,10 @@ export interface LocalServerOptions {
   lockGuardTimeoutMs?: number;
   /** Structured log sink; defaults to the module-level desktop log writer. */
   log?: (msg: string, data?: Record<string, string | number | boolean | null | undefined>) => void;
+  /** Ownership recorded in the spawned server; CLI sets `cli`. */
+  owner?: string;
+  /** CLI rejects Electron-only runtime layouts with runtime_launcher_unavailable. */
+  allowElectron?: boolean;
 }
 
 export class LocalServer {
@@ -302,6 +312,8 @@ export class LocalServer {
   private child: ChildProcess | null = null;
   private readonly options: LocalServerOptions;
   private adoptedBuildId: string | null = null;
+  private adoptedLauncher: RuntimeLauncher | null = null;
+  private adoptedNodeVersion: string | null = null;
   /** Identity of the current server, re-checked before signals and on loss. */
   private adoptedRecord: RecordedServer | null = null;
   /** Set once `start()` confirmed the child we spawned actually answers. */
@@ -439,13 +451,22 @@ export class LocalServer {
       if (response.status === 401 || response.status === 403) return { result: 'unauthorized' };
       const shuttingDown = response.headers.get(SHUTDOWN_HEADER) === '1';
       if (!response.ok) return { result: shuttingDown ? 'shuttingDown' : 'foreign' };
-      const body = (await response.json()) as { app?: string; pid?: number; bootId?: string; buildId?: string };
+      const body = (await response.json()) as {
+        app?: string;
+        pid?: number;
+        bootId?: string;
+        buildId?: string;
+        runtimeLauncher?: string;
+      };
       if (body?.app !== 'hermit') return { result: 'foreign' };
       return {
         result: shuttingDown ? 'shuttingDown' : 'hermit',
         ...(typeof body.pid === 'number' ? { pid: body.pid } : {}),
         ...(typeof body.bootId === 'string' ? { bootId: body.bootId } : {}),
         ...(typeof body.buildId === 'string' ? { buildId: body.buildId } : {}),
+        ...(body.runtimeLauncher === 'node' || body.runtimeLauncher === 'electron'
+          ? { runtimeLauncher: body.runtimeLauncher }
+          : {}),
       };
     } catch {
       return { result: 'down' };
@@ -473,6 +494,9 @@ export class LocalServer {
         ...(typeof body.buildId === 'string' ? { buildId: body.buildId } : {}),
         ...(typeof body.runtimeBuildKey === 'string' ? { runtimeBuildKey: body.runtimeBuildKey } : {}),
         ...(typeof body.runtimeBuiltAt === 'string' ? { runtimeBuiltAt: body.runtimeBuiltAt } : {}),
+        ...(body.runtimeLauncher === 'node' || body.runtimeLauncher === 'electron'
+          ? { runtimeLauncher: body.runtimeLauncher }
+          : {}),
         activeRuns: body.activeRuns,
         activeTasks: body.activeTasks,
         ...(typeof body.activeTerminals === 'number' ? { activeTerminals: body.activeTerminals } : {}),
@@ -595,9 +619,27 @@ export class LocalServer {
       mode,
       serverPid: pid,
       ...(this.adoptedBuildId ? { serverBuildId: this.adoptedBuildId } : {}),
+      ...(this.adoptedLauncher ? { runtimeLauncher: this.adoptedLauncher } : {}),
+      ...(this.adoptedNodeVersion ? { nodeVersion: this.adoptedNodeVersion } : {}),
       serverPort: this.activePort,
       appVersion: this.appVersion(),
       waitedMs: Math.max(0, Date.now() - startedAtMs),
+    });
+  }
+
+  private layoutForPid(pid: number): RuntimeLayout | null {
+    const identity = this.host.identityOf(pid);
+    if (!identity) return null;
+    const descriptor = serverDescriptorFromProcess(this.paths.home, identity.command);
+    if (!descriptor) return null;
+    return layoutFromDescriptor(this.paths.home, descriptor);
+  }
+
+  private alignLinksForLayout(layout: RuntimeLayout): void {
+    if (!layout.runtimeDir) return;
+    alignRuntimeLinks(layout, {
+      platform: layout.platform,
+      log: (msg, data) => this.log(msg, data),
     });
   }
 
@@ -617,6 +659,10 @@ export class LocalServer {
     };
     this.mode = 'adopted';
     this.unverifiableWarned = false;
+    const adoptedLayout = this.layoutForPid(decision.pid);
+    this.adoptedLauncher = adoptedLayout?.launcher ?? probe.runtimeLauncher ?? 'electron';
+    this.adoptedNodeVersion = adoptedLayout?.nodeVersion ?? null;
+    if (adoptedLayout) this.alignLinksForLayout(adoptedLayout);
     if (decision.owner === 'unverifiable') {
       this.log('server_identity_unverifiable', { serverPid: decision.pid, kept: true });
     }
@@ -1076,6 +1122,8 @@ export class LocalServer {
     this.supervised = true;
     this.unverifiableWarned = false;
     if (spawnedLayout?.buildId) this.adoptedBuildId = spawnedLayout.buildId;
+    this.adoptedLauncher = spawnedLayout?.launcher ?? health.runtimeLauncher ?? 'electron';
+    this.adoptedNodeVersion = spawnedLayout?.nodeVersion ?? null;
     this.armStableTimer();
     this.logAttach('spawned', spawnedPid, startedAt);
     return 'spawned';
@@ -1179,10 +1227,11 @@ export class LocalServer {
   }
 
   private spawnedRuntimeMatches(layout: RuntimeLayout, health: ServerHealth, pid: number | null): boolean {
+    if (health.runtimeLauncher !== undefined && health.runtimeLauncher !== layout.launcher) return false;
+    if (health.buildId !== undefined && layout.buildId && health.buildId !== layout.buildId) return false;
     if (health.runtimeBuildKey !== undefined) {
       return health.runtimeBuildKey === layout.buildKey;
     }
-    if (health.buildId !== undefined && layout.buildId && health.buildId !== layout.buildId) return false;
     if (pid === null) return false;
     const identity = this.host.identityOf(pid);
     if (!identity) return true;
@@ -1200,66 +1249,33 @@ export class LocalServer {
       throw errorWithCode(new Error(tr('start.serverMissing', { stage: cwd })), 'spawn_failed');
     }
     this.note(`server runtime ready build=${layout.buildKey} path=${layout.buildDir}`);
-
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    // The shell that launched the app may carry experiments; the formal
-    // instance gets its own, explicit configuration.
-    //
-    // `HERMIT_ALLOWED_SOURCES` is deliberately not scrubbed: it is how a user
-    // opts into LAN access, the settings page points at it, and the app has no
-    // UI for it. A stale export only widens the allow-list to networks the
-    // person who exported it chose; every request still needs a key.
-    for (const key of [
-      'HERMIT_TOKEN',
-      'HERMIT_STATE_DIR',
-      'HERMIT_CONFIG_FILE',
-      'HERMIT_ALLOWED_ORIGINS',
-      'HERMIT_HTTPS_ORIGIN',
-      // Remote access is an explicit setting of the packaged app: a stale
-      // export in the launching shell must not turn it on behind the user's
-      // back.
-      'HERMIT_REMOTE',
-      'HERMIT_OWNER',
-      'HERMIT_BUILD_ID',
-      'HERMIT_RUNTIME_BUILD_KEY',
-      'HERMIT_RUNTIME_BUILT_AT',
-      'HERMIT_KEEP_AWAKE',
-      'HERMIT_LOG_FILE',
-      // The shell reads HERMIT_LOG_LEVEL for its own log; the formal server
-      // takes its level from its own config at launch, not a stale export.
-      'HERMIT_LOG_LEVEL',
-      'PORT',
-      'HOST',
-    ]) {
-      delete env[key];
-    }
     const buildId = layout.buildId || this.options.buildId;
-    Object.assign(env, {
-      ELECTRON_RUN_AS_NODE: '1',
-      PATH: this.options.envPath,
-      PORT: String(this.paths.port),
-      HOST: '::',
-      HERMIT_STATE_DIR: this.paths.home,
-      HERMIT_CONFIG_FILE: this.paths.configFile,
-      HERMIT_OWNER: 'desktop',
-      HERMIT_KEEP_AWAKE: '1',
-      HERMIT_BUILD_ID: buildId,
-      HERMIT_LOG_FILE: this.paths.logFile,
+    // The shell that launched the app may carry experiments; the formal
+    // instance gets its own, explicit configuration. `launchCommand` scrubs
+    // those keys and sets PORT/HOST/HERMIT_* plus the launcher-specific env.
+    const command = launchCommand(layout, {
+      env: process.env,
+      envPath: this.options.envPath,
+      port: this.paths.port,
+      stateDir: this.paths.home,
+      configFile: this.paths.configFile,
+      logFile: this.paths.logFile,
+      buildId,
+      owner: this.options.owner ?? 'desktop',
+      allowElectron: this.options.allowElectron,
     });
-    if (layout.runtimeDir) {
-      env.HERMIT_RUNTIME_BUILD_KEY = layout.buildKey;
-      if (layout.builtAt) env.HERMIT_RUNTIME_BUILT_AT = layout.builtAt;
-    }
+    this.alignLinksForLayout(layout);
 
     const fd = openSync(this.paths.logFile, 'a');
     let child;
     try {
       // `--import tsx` runs src/index.ts in place: one process writes
       // server.json, so the spawned pid is the pid that owns the instance.
-      child = spawn(process.execPath, ['--import', 'tsx', entry], {
-        cwd,
-        env,
-        detached: true,
+      child = spawn(command.executable, command.args, {
+        cwd: command.cwd,
+        env: command.env,
+        detached: command.detached,
+        windowsHide: command.windowsHide,
         stdio: ['ignore', fd, fd],
       });
     } finally {
@@ -1271,6 +1287,8 @@ export class LocalServer {
     this.pid = child.pid;
     this.adoptedRecord = { pid: child.pid };
     this.adoptedBuildId = buildId;
+    this.adoptedLauncher = layout.launcher;
+    this.adoptedNodeVersion = layout.nodeVersion ?? null;
     this.spawnedStart = this.host.identityOf(child.pid)?.startToken ?? null;
     // `unref()` only detaches the handle from the event loop; the exit event
     // still fires, and it is the whole basis of supervision.

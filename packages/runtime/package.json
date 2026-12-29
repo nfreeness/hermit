@@ -18,7 +18,9 @@
     "./upgradeState": "./src/upgradeState.ts",
     "./serverUpgrade": "./src/serverUpgrade.ts",
     "./localeCore": "./src/localeCore.ts",
-    "./updatePolicy": "./src/updatePolicy.ts"
+    "./updatePolicy": "./src/updatePolicy.ts",
+    "./wrapper": "./src/wrapper.ts",
+    "./binaryFormat": "./src/binaryFormat.ts"
   },
   "dependencies": {
     "@hermit/platform": "workspace:*"
