@@ -69,6 +69,36 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     reason: 'worker 线程内的解析/读取/SQLite 访问，主线程不调用（主线程走异步端口或 worker 结果）',
     owner: 'worker 模块（不迁移到主线程）',
   },
+  'cli/index.ts': {
+    sinks: { realpathSync: 2 },
+    reason: 'Electron-free CLI 一次性命令进程（非 server 请求/广播热路径）：解析入口与归档根目录',
+    owner: 'CLI / 便携运行时维护者',
+  },
+  'cli/install.ts': {
+    sinks: { chmodSync: 1, existsSync: 1, mkdirSync: 1, renameSync: 1, writeFileSync: 1 },
+    reason: 'Electron-free CLI 一次性命令进程：安装时写包装脚本与 runtime 布局，不在 server 热路径',
+    owner: 'CLI / 便携运行时维护者',
+  },
+  'cli/logs.ts': {
+    sinks: { closeSync: 1, existsSync: 1, openSync: 1, readFileSync: 1, readSync: 1, statSync: 1 },
+    reason: 'Electron-free CLI logs 命令：一次性读取日志尾部并脱敏，不进入 server 请求/广播路径',
+    owner: 'CLI / 便携运行时维护者',
+  },
+  'cli/open.ts': {
+    sinks: { existsSync: 1 },
+    reason: 'Electron-free CLI open 命令：只检查 token 文件是否存在，不读取令牌',
+    owner: 'CLI / 便携运行时维护者',
+  },
+  'cli/runtimeState.ts': {
+    sinks: { existsSync: 4, readFileSync: 3, realpathSync: 1, statSync: 1 },
+    reason: 'Electron-free CLI 一次性命令进程：读取隔离 home 的运行时/升级状态与归档 manifest，不在 server 热路径',
+    owner: 'CLI / 便携运行时维护者',
+  },
+  'cli/upgrade.ts': {
+    sinks: { readFileSync: 1 },
+    reason: 'Electron-free CLI upgrade 命令：读取 server.json 校验切换目标身份，不在 server 热路径',
+    owner: 'CLI / 便携运行时维护者',
+  },
   'claude/background-jobs.ts': {
     sinks: { readdirSync: 1, readFileSync: 1, statSync: 1 },
     reason: 'Claude 后台任务 jobs 目录共享快照异步刷新；同步定点读只服务既有 guardSync boundary',

@@ -8,9 +8,13 @@
       "ignoreDependencies": ["ws", "@types/react", "@types/react-dom"]
     },
     "server": {
-      "entry": ["src/costs/indexer-worker.mjs", "src/costs/parse-worker.mjs", "src/claude/settings-probe.worker.mjs"],
-      "project": ["src/**/*.{ts,mjs}"],
-      "ignoreDependencies": ["@hermit/runtime"]
+      "entry": [
+        "src/costs/indexer-worker.mjs",
+        "src/costs/parse-worker.mjs",
+        "src/claude/settings-probe.worker.mjs",
+        "src/cli/index.ts"
+      ],
+      "project": ["src/**/*.{ts,mjs}"]
     },
     "web": {
       "entry": ["src/main.tsx", "src/state/sessionCacheWorker.ts", "vite.config.ts"],
