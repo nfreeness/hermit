@@ -67,6 +67,7 @@ const SCENARIO_FILTER = argValue('scenarios', 'A,B,C,D')
   .split(',')
   .map((item) => item.trim().toUpperCase())
   .filter(Boolean);
+const BASE_MANIFEST_PATH = path.join(APP_ARG, 'Contents', 'Resources', 'stage', '.hermit-stage.json');
 const KEEP = process.argv.includes('--keep');
 const VERBOSE = process.argv.includes('--verbose');
 
@@ -74,6 +75,8 @@ const SESSION_A = '11111111-1111-4111-8111-111111111111';
 const SESSION_B = '22222222-2222-4222-8222-222222222222';
 const SESSION_D1 = '33333333-3333-4333-8333-333333333333';
 const SESSION_D7 = '77777777-7777-4777-8777-777777777777';
+const SESSION_E = '44444444-4444-4444-8444-444444444444';
+const SESSION_F = '55555555-5555-4555-8555-555555555555';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -352,7 +355,7 @@ function asarHeaderHash(file) {
     .digest('hex');
 }
 
-async function makeModifiedApp(baseApp, destination, { version, marker }) {
+async function makeModifiedApp(baseApp, destination, { version, marker, stageVariant }) {
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   execFileSync('ditto', [baseApp, destination], { stdio: 'ignore' });
   const entitlements = `${destination}.entitlements.plist`;
@@ -386,6 +389,24 @@ async function makeModifiedApp(baseApp, destination, { version, marker }) {
   }
   const hash = asarHeaderHash(asarFile);
   execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set :ElectronAsarIntegrity:Resources/app.asar:hash ${hash}`, plist]);
+  if (stageVariant) {
+    const stageDir = path.join(destination, 'Contents', 'Resources', 'stage');
+    const manifestFile = path.join(stageDir, '.hermit-stage.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    if (!manifest || manifest.format !== 1 || typeof manifest.depsKey !== 'string') {
+      throw new Error('stage manifest 缺少 format/depsKey');
+    }
+    fs.writeFileSync(
+      manifestFile,
+      `${JSON.stringify({
+        format: 1,
+        depsKey: manifest.depsKey,
+        buildKey: stageVariant.buildKey,
+        builtAt: stageVariant.builtAt,
+      })}\n`,
+    );
+    fs.writeFileSync(path.join(stageDir, 'acceptance-variant.txt'), `${stageVariant.contentMarker}\n`);
+  }
   const signArgs = ['--force', '--deep', '--sign', '-', '--options', 'runtime'];
   if (fs.existsSync(entitlements)) signArgs.push('--entitlements', entitlements);
   signArgs.push(destination);
@@ -393,6 +414,281 @@ async function makeModifiedApp(baseApp, destination, { version, marker }) {
   if (fs.existsSync(entitlements)) fs.rmSync(entitlements, { force: true });
   verifyCodesign(destination);
   return { version, marker, path: destination };
+}
+
+/* ------------------------- deferred-upgrade helpers ------------------------ */
+
+function safeVariantName(value) {
+  return value.replace(/[^A-Za-z0-9._@-]+/g, '_');
+}
+
+function baseAppInstallInfo() {
+  if (!fs.existsSync(BASE_MANIFEST_PATH)) {
+    throw new Error(`缺少 fast App stage manifest：${BASE_MANIFEST_PATH}（先运行 pnpm desktop:dist:arm64:fast）`);
+  }
+  const manifest = JSON.parse(fs.readFileSync(BASE_MANIFEST_PATH, 'utf8'));
+  if (
+    !manifest ||
+    manifest.format !== 1 ||
+    typeof manifest.depsKey !== 'string' ||
+    typeof manifest.buildKey !== 'string'
+  ) {
+    throw new Error(`fast App stage manifest 非法：${BASE_MANIFEST_PATH}`);
+  }
+  const plist = path.join(APP_ARG, 'Contents', 'Info.plist');
+  const version = plistValue(plist, 'CFBundleShortVersionString');
+  return {
+    version,
+    depsKey: manifest.depsKey,
+    buildKey: manifest.buildKey,
+    builtAt:
+      typeof manifest.builtAt === 'string' && !Number.isNaN(Date.parse(manifest.builtAt)) ? manifest.builtAt : null,
+  };
+}
+
+let variantRootDir = null;
+let variantSpecs = null;
+const variantBuildPromises = new Map();
+
+function acceptanceVariants() {
+  if (variantSpecs) return variantSpecs;
+  const base = baseAppInstallInfo();
+  const match = /^(\d+)\.(\d+)\.(\d+)(.*)$/.exec(base.version);
+  if (!match) throw new Error(`无法解析 App 版本：${base.version}`);
+  const nextVersion = `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
+  const baseline = base.builtAt ? Date.parse(base.builtAt) : Date.parse('2026-01-01T00:00:00.000Z');
+  const keyFor = (label) =>
+    createHash('sha256').update(`hermit-lifecycle-variant:${label}:${base.buildKey}`).digest('hex').slice(0, 18);
+  const make = ({ kind, label, version, buildKey, builtAt, uiMarker }) => {
+    const buildId = `desktop@${version}`;
+    return {
+      kind,
+      label,
+      version,
+      buildId,
+      buildKey,
+      depsKey: base.depsKey,
+      builtAt,
+      uiMarker,
+      appPath: kind === 'K1' ? APP_ARG : null,
+      runtimeDirName: `${safeVariantName(buildId)}-${process.platform}-${process.arch}-${buildKey}`,
+      contentMarker: kind === 'K1' ? null : `${kind}:${buildKey}`,
+    };
+  };
+  variantSpecs = {
+    K1: make({
+      kind: 'K1',
+      label: 'k1',
+      version: base.version,
+      buildKey: base.buildKey,
+      builtAt: base.builtAt,
+      uiMarker: null,
+    }),
+    K2: make({
+      kind: 'K2',
+      label: 'k2',
+      version: nextVersion,
+      buildKey: keyFor('K2'),
+      builtAt: new Date(baseline + 3600_000).toISOString(),
+      uiMarker: 'accept-k2',
+    }),
+    K3: make({
+      kind: 'K3',
+      label: 'k3',
+      version: nextVersion,
+      buildKey: keyFor('K3'),
+      builtAt: new Date(baseline + 7200_000).toISOString(),
+      uiMarker: 'accept-k3',
+    }),
+  };
+  return variantSpecs;
+}
+
+async function ensureVariantApp(kind) {
+  const spec = acceptanceVariants()[kind];
+  if (!spec) throw new Error(`unknown variant: ${kind}`);
+  if (spec.appPath) return spec;
+  let promise = variantBuildPromises.get(kind);
+  if (!promise) {
+    if (!variantRootDir) variantRootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-lifecycle-variants-'));
+    const destination = path.join(variantRootDir, kind, 'Hermit.app');
+    promise = makeModifiedApp(APP_ARG, destination, {
+      version: spec.version,
+      marker: spec.uiMarker,
+      stageVariant: {
+        buildKey: spec.buildKey,
+        builtAt: spec.builtAt,
+        contentMarker: spec.contentMarker,
+      },
+    }).then(() => {
+      spec.appPath = destination;
+      return spec;
+    });
+    variantBuildPromises.set(kind, promise);
+  }
+  return await promise;
+}
+
+function cleanupVariantApps() {
+  if (variantRootDir) {
+    fs.rmSync(variantRootDir, { recursive: true, force: true });
+    variantRootDir = null;
+  }
+  variantBuildPromises.clear();
+}
+
+function variantAppInContext(ctx, variant) {
+  const destination = path.join(ctx.appsDir, variant.label, 'Hermit.app');
+  if (!fs.existsSync(destination)) {
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    execFileSync('ditto', [variant.appPath, destination], { stdio: 'ignore' });
+  }
+  ctx.appPaths.add(destination);
+  return destination;
+}
+
+function variantEnv(ctx, name, extra = {}) {
+  return isolatedEnv(ctx, name, extra, {
+    HERMIT_DESKTOP_APP_NAME: `HermitLife${ctx.id}${name.replace(/[^A-Za-z0-9]/g, '')}`,
+  });
+}
+
+function runtimeDirOf(ctx, variant) {
+  return path.join(ctx.home, 'runtime', variant.runtimeDirName);
+}
+
+function runtimeMarkerOf(ctx, variant) {
+  const file = path.join(runtimeDirOf(ctx, variant), '.hermit-runtime.json');
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function runtimeEntryOf(ctx, variant) {
+  return path.join(runtimeDirOf(ctx, variant), 'server', 'src', 'index.ts');
+}
+
+function readUpgradeStateJson(ctx) {
+  const file = path.join(ctx.home, 'runtime', 'upgrade.json');
+  if (!fs.existsSync(file)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function snapshotUpgradeState(ctx, entry, label) {
+  const dir = path.join(ARTIFACT_DIR, 'state');
+  fs.mkdirSync(dir, { recursive: true });
+  const tokens = [...ctx.tokens, ctx.token, readToken(ctx.home)].filter(Boolean);
+  const snapshot = {};
+  const files = {
+    upgrade: path.join(ctx.home, 'runtime', 'upgrade.json'),
+    lock: path.join(ctx.home, 'runtime', 'upgrade.lock'),
+  };
+  for (const [key, file] of Object.entries(files)) {
+    if (!fs.existsSync(file)) continue;
+    const raw = redact(fs.readFileSync(file, 'utf8'), tokens);
+    const target = path.join(dir, `${ctx.id.toLowerCase()}-${label}-${key}.json`);
+    fs.writeFileSync(target, raw);
+    let data = null;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      data = null;
+    }
+    snapshot[key] = data;
+    snapshot[`${key}File`] = target;
+  }
+  entry.evidence.upgradeStates = entry.evidence.upgradeStates || {};
+  entry.evidence.upgradeStates[label] = snapshot;
+  return snapshot;
+}
+
+async function waitVariantPending(ctx, variant, timeoutMs = 30_000) {
+  return await waitUntil(
+    () => {
+      const marker = runtimeMarkerOf(ctx, variant);
+      const state = readUpgradeStateJson(ctx);
+      if (!marker || marker.buildKey !== variant.buildKey) return undefined;
+      if (state?.pending?.target?.buildKey !== variant.buildKey) return undefined;
+      if (!fs.existsSync(runtimeEntryOf(ctx, variant))) return undefined;
+      return { marker, state };
+    },
+    timeoutMs,
+    `pending ${variant.kind}`,
+    200,
+  );
+}
+
+async function waitVariantActive(ctx, variant, { timeoutMs = 45_000, notPid } = {}) {
+  await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      return state?.active?.buildKey === variant.buildKey && state?.pending === null ? true : undefined;
+    },
+    timeoutMs,
+    `active ${variant.kind}`,
+    200,
+  );
+  const health = await waitHealth(ctx, timeoutMs, {
+    needle: ctx.home,
+    ...(notPid !== undefined ? { notPid } : {}),
+    label: `${variant.kind} health`,
+  });
+  return health;
+}
+
+function runtimeServerRows(ctx) {
+  return psRows().filter((row) => row.command.includes(`${ctx.home}/runtime/`) && row.command.includes('src/index.ts'));
+}
+
+function recordUpgradeEvidence(ctx, entry, filter) {
+  const events = readJsonl(desktopLogFile(ctx)).filter(filter);
+  entry.evidence.updateEvents = events.slice(-120);
+}
+
+function upgradeEventFilter(line) {
+  return (
+    /^server_upgrade_/.test(line.msg ?? '') ||
+    [
+      'server_switch_detected',
+      'server_build_mismatch',
+      'server_stop_requested',
+      'server_stop_result',
+      'server_intentional_stop_detected',
+      'server_stopped',
+    ].includes(line.msg ?? '')
+  );
+}
+
+async function stopShellProcess(ctx, pid) {
+  if (!alive(pid)) return true;
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    /* gone */
+  }
+  if (await waitDead(pid, 8000)) return true;
+  const live = psIdentity(pid);
+  const record = ctx.shellRecords.get(pid);
+  const identityOk = Boolean(
+    live &&
+      (record?.lstart ? record.lstart === live.lstart : true) &&
+      [...ctx.appPaths].some((appPath) => live.command.includes(appPath)),
+  );
+  if (identityOk) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* gone */
+    }
+  }
+  return await waitDead(pid, 3000);
 }
 
 async function makeBadApp(root) {
@@ -492,6 +788,7 @@ async function createContext(id) {
     wsList: [],
     shellPids: new Set(),
     shellRecords: new Map(),
+    appPaths: new Set([appPath]),
     serverRecords: new Map(),
     ownedPids: new Map(),
     cleanups: [],
@@ -541,27 +838,29 @@ function isolatedEnv(ctx, userDataName, extra = {}, overrides = {}) {
   return env;
 }
 
-function rememberShell(ctx, pid) {
+function rememberShell(ctx, pid, appPath = ctx.appPath) {
   if (!Number.isInteger(pid) || pid <= 0) return;
   ctx.shellPids.add(pid);
+  if (appPath) ctx.appPaths.add(appPath);
   if (!ctx.shellRecords.has(pid)) {
     const identity = psIdentity(pid);
     ctx.shellRecords.set(pid, {
       pid,
       lstart: identity?.lstart ?? null,
       command: identity?.command ?? '',
-      needle: ctx.appPath,
+      needle: appPath,
     });
   }
 }
 
-function spawnAppShell(ctx, { env, debugPort, args = [] }) {
-  const exe = path.join(ctx.appPath, 'Contents', 'MacOS', 'Hermit');
+function spawnAppShell(ctx, { env, debugPort, args = [], appPath = ctx.appPath }) {
+  const exe = path.join(appPath, 'Contents', 'MacOS', 'Hermit');
   const finalArgs = [...(debugPort ? [`--remote-debugging-port=${debugPort}`] : []), ...args];
   const child = spawn(exe, finalArgs, { env, detached: true, stdio: 'ignore' });
   child.unref();
   if (!child.pid) throw new Error('无法启动 Hermit 壳');
-  rememberShell(ctx, child.pid);
+  rememberShell(ctx, child.pid, appPath);
+  if (appPath !== ctx.appPath) recordOwned(ctx, child.pid, appPath);
   return { pid: child.pid, child };
 }
 
@@ -989,6 +1288,11 @@ async function cleanupContext(ctx, entry) {
       });
     }
   }
+  for (const row of psRows()) {
+    if (row.command.includes(`${ctx.home}/runtime/`) && row.command.includes('src/index.ts')) {
+      recordServer(ctx, row.pid, ctx.home);
+    }
+  }
   if (ctx.serverRecords.size > 0) {
     await waitUntil(
       () => {
@@ -1023,9 +1327,10 @@ async function cleanupContext(ctx, entry) {
   const shellPids = new Set(ctx.shellPids);
   const rootPrefixes = [ctx.root, fs.realpathSync(ctx.root)].map((root) => `${root}/`);
   const underRoot = (command) => rootPrefixes.some((prefix) => command.includes(prefix));
+  const appPaths = [...ctx.appPaths];
   for (const row of psRows()) {
     if (
-      policy.shellPidsForPath([row], ctx.appPath).length > 0 ||
+      appPaths.some((appPath) => policy.shellPidsForPath([row], appPath).length > 0) ||
       (policy.isAppMainCommand(row.command) && underRoot(row.command))
     ) {
       shellPids.add(row.pid);
@@ -1036,7 +1341,7 @@ async function cleanupContext(ctx, entry) {
     const record = ctx.shellRecords.get(pid);
     return Boolean(
       live &&
-        (live.command.includes(ctx.appPath) ||
+        (appPaths.some((appPath) => live.command.includes(appPath)) ||
           (policy.isAppMainCommand(live.command) && underRoot(live.command)) ||
           (record?.lstart && record.lstart === live.lstart && live.command.includes(DESKTOP_DIR))),
     );
@@ -1092,6 +1397,14 @@ async function cleanupContext(ctx, entry) {
       }
     }
   }
+  if (!KEEP) {
+    for (const file of [
+      path.join(ctx.home, 'runtime', 'upgrade.json'),
+      path.join(ctx.home, 'runtime', 'upgrade.lock'),
+    ]) {
+      fs.rmSync(file, { force: true });
+    }
+  }
   if (entry) {
     entry.evidence.root = KEEP ? ctx.root : null;
   }
@@ -1104,6 +1417,7 @@ function snapshotLogs(ctx, entry) {
     desktopLog: desktopLogFile(ctx),
     serverLog: path.join(ctx.home, 'logs', 'server.jsonl'),
     auditLog: path.join(ctx.home, 'audit.log'),
+    clientLog: path.join(ctx.home, 'logs', 'client.jsonl'),
   };
   const paths = {};
   const leaks = [];
@@ -1187,9 +1501,7 @@ async function runCase(id, title, fn) {
 }
 
 function selected(id) {
-  return SCENARIO_FILTER.some(
-    (item) => item === id || (item === 'D' && id.startsWith('D')) || (item === 'ALL' && true),
-  );
+  return SCENARIO_FILTER.some((item) => item === id || (item.length === 1 && id.startsWith(item)) || item === 'ALL');
 }
 
 /* -------------------------------- scenario A ------------------------------- */
@@ -2697,6 +3009,1824 @@ async function runD8(ctx, entry) {
   await stopServerCleanly(ctx, entry);
 }
 
+/* -------------------------------- scenario E ------------------------------- */
+
+async function runE(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const k3 = await ensureVariantApp('K3');
+  const k2Path = variantAppInContext(ctx, k2);
+  const k3Path = variantAppInContext(ctx, k3);
+  const debug1 = await freePort();
+  const shell1 = spawnAppShell(ctx, { env: variantEnv(ctx, 'e-k1'), debugPort: debug1 });
+  entry.evidence.shell1Pid = shell1.pid;
+  const health1 = await waitHealth(ctx, 60_000, { label: 'E initial health' });
+  const oldPid = health1.body.pid;
+  const oldIdentity = psIdentity(oldPid);
+  assertCheck(
+    entry,
+    'K1 shell spawns server from its own runtime copy',
+    health1.body.runtimeBuildKey === k1.buildKey &&
+      health1.body.buildId === k1.buildId &&
+      Boolean(oldIdentity?.command.includes(`${runtimeDirOf(ctx, k1)}/server/src/index.ts`)),
+    { health: health1.body, command: oldIdentity?.command },
+  );
+  const oldBootId = health1.body.bootId;
+  await waitLogAfter(
+    ctx,
+    0,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.serverPid === oldPid &&
+      line.data?.appVersion === k1.version,
+    25_000,
+    'E K1 attach',
+  );
+  await waitLogAfter(ctx, 0, (line) => line.msg === 'window_loaded', 20_000, 'E K1 window_loaded');
+
+  await startFakeRun(ctx, {
+    runId: 'e-k1-long-run',
+    sessionId: SESSION_E,
+    projectDir: ctx.projectDir,
+    config: { label: 'e-lifecycle' },
+  });
+  const transcript = fakeTranscriptPath(ctx, ctx.projectDir, SESSION_E);
+  await waitUntil(() => (fs.existsSync(transcript) ? true : undefined), 10_000, 'E fake transcript');
+  const beforeRun = await fetchHealth(ctx.port, ctx.token);
+  assertCheck(
+    entry,
+    'fake run active on the K1 server before the new app starts',
+    beforeRun.ok && beforeRun.body?.activeRuns === 1 && fakeRunningMarkers(ctx).length === 1,
+    { health: beforeRun.body, markers: fakeRunningMarkers(ctx) },
+  );
+
+  assertCheck(
+    entry,
+    'K1 shell exits cleanly leaving the server and run alive',
+    await stopShellProcess(ctx, shell1.pid),
+  );
+  const afterShellExit = await fetchHealth(ctx.port, ctx.token);
+  assertCheck(
+    entry,
+    'server pid, bootId and live run survive the old shell exit',
+    afterShellExit.ok &&
+      afterShellExit.body.pid === oldPid &&
+      afterShellExit.body.bootId === oldBootId &&
+      afterShellExit.body.activeRuns === 1,
+    afterShellExit.body,
+  );
+
+  const markK2 = markLogs(ctx);
+  const debug2 = await freePort();
+  const shell2 = spawnAppShell(ctx, {
+    env: variantEnv(ctx, 'e-k2'),
+    debugPort: debug2,
+    appPath: k2Path,
+  });
+  entry.evidence.shell2Pid = shell2.pid;
+  const pending = await waitVariantPending(ctx, k2, 45_000);
+  entry.evidence.k2RuntimeMarker = pending.marker;
+  assertCheck(
+    entry,
+    'K2 runtime copy has its own marker and content',
+    pending.marker.buildKey === k2.buildKey &&
+      pending.marker.buildId === k2.buildId &&
+      pending.marker.depsKey === k2.depsKey &&
+      pending.marker.builtAt === k2.builtAt &&
+      fs.readFileSync(path.join(runtimeDirOf(ctx, k2), 'acceptance-variant.txt'), 'utf8').trim() === k2.contentMarker,
+    pending.marker,
+  );
+  const pendingState = pending.state;
+  assertCheck(
+    entry,
+    'K2 shell registers pending without touching the K1 runtime',
+    pendingState.active?.buildKey === k1.buildKey &&
+      pendingState.pending?.target?.buildKey === k2.buildKey &&
+      pendingState.pending?.target?.buildId === k2.buildId &&
+      pendingState.pending?.target?.appVersion === k2.version &&
+      pendingState.pending?.target?.builtAt === k2.builtAt &&
+      pendingState.pending?.target?.runtimeDir === `runtime/${k2.runtimeDirName}` &&
+      pendingState.pending?.status === 'pending' &&
+      pendingState.pending?.attempts === 0,
+    pendingState,
+  );
+  snapshotUpgradeState(ctx, entry, 'E-pending');
+  const healthPending = await fetchHealth(ctx.port, ctx.token);
+  const identityPending = psIdentity(oldPid);
+  assertCheck(
+    entry,
+    'pending registration keeps the old K1 pid/bootId/command and activeRuns=1',
+    healthPending.ok &&
+      healthPending.body.pid === oldPid &&
+      healthPending.body.bootId === oldBootId &&
+      healthPending.body.runtimeBuildKey === k1.buildKey &&
+      healthPending.body.activeRuns === 1 &&
+      identityPending?.lstart === oldIdentity?.lstart &&
+      identityPending?.command === oldIdentity?.command,
+    { health: healthPending.body, identity: identityPending },
+  );
+  assertCheck(
+    entry,
+    'no switch logs while the live run is on the old server',
+    !readJsonl(desktopLogFile(ctx)).some((line) =>
+      ['server_upgrade_started', 'server_upgrade_completed', 'server_upgrade_failed'].includes(line.msg),
+    ),
+  );
+  const k2Attach = await waitLogAfter(
+    ctx,
+    markK2,
+    (line) => line.msg === 'server_attach' && line.data?.mode === 'adopted' && line.data?.appVersion === k2.version,
+    25_000,
+    'E K2 attach',
+  );
+  assertCheck(
+    entry,
+    'K2 shell adopts the existing K1 server',
+    k2Attach[0]?.data?.serverPid === oldPid,
+    k2Attach[0]?.data,
+  );
+  await waitLogAfter(ctx, markK2, (line) => line.msg === 'window_loaded', 20_000, 'E K2 window_loaded');
+  const uiPending = await readUiState(debug2);
+  assertCheck(
+    entry,
+    'K2 shell window uses the rebuilt UI assets and is usable while pending',
+    uiPending.hasToken && uiPending.prefsStatus === 200 && uiPending.marker === k2.uiMarker,
+    uiPending,
+  );
+  await sleep(13_000);
+  const healthAfterPoll = await fetchHealth(ctx.port, ctx.token);
+  assertCheck(
+    entry,
+    'one idle poll cycle leaves the busy K1 server and run untouched',
+    healthAfterPoll.ok &&
+      healthAfterPoll.body.pid === oldPid &&
+      healthAfterPoll.body.activeRuns === 1 &&
+      fakeRunningMarkers(ctx).length === 1 &&
+      !readJsonl(desktopLogFile(ctx)).some((line) =>
+        ['server_upgrade_started', 'server_upgrade_completed'].includes(line.msg),
+      ),
+    { health: healthAfterPoll.body, runPids: fakeRunningMarkers(ctx) },
+  );
+
+  const markSwitch = markLogs(ctx);
+  const runResult = await completeFakeRun(ctx, SESSION_E);
+  assertCheck(entry, 'fake run completes before the idle switch', runResult.reason === 'complete', runResult);
+  const switched = await waitVariantActive(ctx, k2, { timeoutMs: 45_000, notPid: oldPid });
+  const newPid = switched.body.pid;
+  assertCheck(entry, 'old K1 server pid exits after the switch', await waitDead(oldPid, 5000), { oldPid });
+  const newIdentity = psIdentity(newPid);
+  assertCheck(
+    entry,
+    'new server runs from the K2 runtime with the K2 build identity',
+    switched.body.pid === newPid &&
+      switched.body.runtimeBuildKey === k2.buildKey &&
+      switched.body.buildId === k2.buildId &&
+      switched.body.runtimeBuiltAt === k2.builtAt &&
+      switched.body.activeRuns === 0 &&
+      Boolean(newIdentity?.command.includes(`${runtimeDirOf(ctx, k2)}/server/src/index.ts`)),
+    { health: switched.body, command: newIdentity?.command },
+  );
+  const instanceAfter = JSON.parse(fs.readFileSync(path.join(ctx.home, 'server.json'), 'utf8'));
+  assertCheck(
+    entry,
+    'server.json matches the new K2 runtime',
+    instanceAfter.pid === newPid &&
+      instanceAfter.runtimeBuildKey === k2.buildKey &&
+      instanceAfter.buildId === k2.buildId,
+    instanceAfter,
+  );
+  const activeState = readUpgradeStateJson(ctx);
+  assertCheck(
+    entry,
+    'upgrade.json moved pending to active K2 and cleared pending',
+    activeState.active?.buildKey === k2.buildKey &&
+      activeState.active?.pid === newPid &&
+      activeState.active?.runtimeDir === `runtime/${k2.runtimeDirName}` &&
+      activeState.pending === null,
+    activeState,
+  );
+  snapshotUpgradeState(ctx, entry, 'E-active');
+  const switchEvents = readJsonl(desktopLogFile(ctx)).slice(markSwitch);
+  const startedEvent = switchEvents.find((line) => line.msg === 'server_upgrade_started');
+  const completedEvent = switchEvents.find((line) => line.msg === 'server_upgrade_completed');
+  assertCheck(
+    entry,
+    'auto switch logs server_upgrade_started and server_upgrade_completed',
+    startedEvent?.data?.manual === false &&
+      startedEvent?.data?.targetBuildKey === k2.buildKey &&
+      completedEvent?.data?.manual === false &&
+      completedEvent?.data?.oldPid === oldPid &&
+      completedEvent?.data?.newPid === newPid &&
+      completedEvent?.data?.targetBuildKey === k2.buildKey,
+    { started: startedEvent?.data, completed: completedEvent?.data },
+  );
+  const serverRows = runtimeServerRows(ctx);
+  assertCheck(
+    entry,
+    'only the new K2 server remains for this isolated home',
+    serverRows.length === 1 && serverRows[0].pid === newPid,
+    serverRows,
+  );
+  assertCheck(
+    entry,
+    'fake run result and transcript survive the idle switch',
+    fakeResultMarker(ctx, SESSION_E)?.reason === 'complete' &&
+      fs.readFileSync(transcript, 'utf8').includes('e-lifecycle reply to:'),
+  );
+  const sessionAfter = await apiRequest(ctx.port, ctx.token, `/api/sessions/${SESSION_E}`);
+  assertCheck(
+    entry,
+    'session and result remain readable from the new K2 server',
+    sessionAfter.status === 200 && sessionAfter.text.includes('e-lifecycle reply to:'),
+    { status: sessionAfter.status, bytes: sessionAfter.text.length },
+  );
+  const uiAfter = await readUiState(debug2);
+  assertCheck(
+    entry,
+    'K2 shell window and origin remain usable after the switch',
+    uiAfter.hasToken && uiAfter.prefsStatus === 200 && uiAfter.marker === k2.uiMarker,
+    uiAfter,
+  );
+  const afterProject = path.join(ctx.root, 'project-after-e-switch');
+  fs.mkdirSync(afterProject, { recursive: true });
+  const afterWrite = await writeProjectThroughPage(debug2, afterProject);
+  assertCheck(
+    entry,
+    'K2 window can read and write through its origin after reconnect',
+    afterWrite.postStatus === 200 && afterWrite.listStatus === 200 && afterWrite.listed === true,
+    afterWrite,
+  );
+  const connectionBannerCount = await cdpEvaluate(
+    debug2,
+    `JSON.stringify({ banners: document.querySelectorAll('.connection-status').length })`,
+  );
+  assertCheck(
+    entry,
+    'connection recovery banner is cleared after the switch',
+    connectionBannerCount.banners === 0,
+    connectionBannerCount,
+  );
+  const clientLogFile = path.join(ctx.home, 'logs', 'client.jsonl');
+  const wsRecovered = (line) =>
+    line.msg === 'ws_status' &&
+    line.bindings?.bootId === switched.body.bootId &&
+    line.data?.previous === 'recovering' &&
+    line.data?.status === 'online' &&
+    line.data?.reason === 'hello';
+  await waitUntil(
+    () => (readJsonl(clientLogFile).some(wsRecovered) ? true : undefined),
+    15_000,
+    'E client ws recovery after switch',
+  );
+  const clientEvents = readJsonl(clientLogFile).filter((line) =>
+    ['ws_open', 'ws_closed', 'ws_status', 'ws_ticket_failed'].includes(line.msg),
+  );
+  entry.evidence.clientWsEvents = clientEvents.slice(-20);
+  assertCheck(
+    entry,
+    'page WebSocket recovered from downtime and reconnected to the K2 server',
+    clientEvents.some(wsRecovered),
+    clientEvents.slice(-8),
+  );
+  entry.evidence.screenshot = await cdpScreenshot(debug2, path.join(ARTIFACT_DIR, 'E-after-switch.png'));
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+
+  assertCheck(entry, 'K2 shell exits cleanly before the same-version rebuild', await stopShellProcess(ctx, shell2.pid));
+  assertCheck(
+    entry,
+    'K2 server stays alive after the K2 shell exits',
+    (await fetchHealth(ctx.port, ctx.token)).body?.pid === newPid,
+  );
+
+  const markK3 = markLogs(ctx);
+  const debug3 = await freePort();
+  const shell3 = spawnAppShell(ctx, {
+    env: variantEnv(ctx, 'e-k3'),
+    debugPort: debug3,
+    appPath: k3Path,
+  });
+  entry.evidence.shell3Pid = shell3.pid;
+  const pendingK3 = await waitVariantPending(ctx, k3, 45_000);
+  assertCheck(
+    entry,
+    'same-version newer-builtAt K3 rebuild registers pending once',
+    pendingK3.marker.buildKey === k3.buildKey &&
+      pendingK3.marker.buildId === k3.buildId &&
+      pendingK3.marker.builtAt === k3.builtAt &&
+      pendingK3.state.pending?.target?.buildKey === k3.buildKey &&
+      pendingK3.state.pending?.target?.appVersion === k3.version &&
+      pendingK3.state.pending?.target?.builtAt === k3.builtAt &&
+      pendingK3.state.active?.buildKey === k2.buildKey &&
+      k3.version === k2.version &&
+      Date.parse(k3.builtAt) > Date.parse(k2.builtAt),
+    { marker: pendingK3.marker, pending: pendingK3.state.pending },
+  );
+  snapshotUpgradeState(ctx, entry, 'E-k3-pending');
+  await waitLogAfter(ctx, markK3, (line) => line.msg === 'window_loaded', 20_000, 'E K3 window_loaded');
+  const uiK3 = await readUiState(debug3);
+  assertCheck(
+    entry,
+    'K3 shell loads its own rebuilt UI assets',
+    uiK3.marker === k3.uiMarker && uiK3.prefsStatus === 200,
+    uiK3,
+  );
+  const switchedK3 = await waitVariantActive(ctx, k3, { timeoutMs: 45_000, notPid: newPid });
+  const k3Pid = switchedK3.body.pid;
+  assertCheck(entry, 'K2 server pid exits after the same-version rebuild switch', await waitDead(newPid, 5000), {
+    oldPid: newPid,
+  });
+  const k3Identity = psIdentity(k3Pid);
+  assertCheck(
+    entry,
+    'same-version rebuild switches to K3 once and clears pending',
+    switchedK3.body.runtimeBuildKey === k3.buildKey &&
+      switchedK3.body.buildId === k3.buildId &&
+      switchedK3.body.runtimeBuiltAt === k3.builtAt &&
+      Boolean(k3Identity?.command.includes(`${runtimeDirOf(ctx, k3)}/server/src/index.ts`)),
+    { health: switchedK3.body, command: k3Identity?.command },
+  );
+  const stateK3 = readUpgradeStateJson(ctx);
+  assertCheck(
+    entry,
+    'upgrade.json records active K3 with no pending after the rebuild switch',
+    stateK3.active?.buildKey === k3.buildKey && stateK3.active?.pid === k3Pid && stateK3.pending === null,
+    stateK3,
+  );
+  const completions = readJsonl(desktopLogFile(ctx)).filter((line) => line.msg === 'server_upgrade_completed');
+  assertCheck(
+    entry,
+    'rebuild switch logs one K2→K3 completion with the K3 target',
+    completions.filter(
+      (line) =>
+        line.data?.targetBuildKey === k3.buildKey && line.data?.oldPid === newPid && line.data?.newPid === k3Pid,
+    ).length === 1,
+    completions,
+  );
+  snapshotUpgradeState(ctx, entry, 'E-k3-active');
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
+/* ------------------------------- scenario F1 ------------------------------- */
+
+async function runF1(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const k2Path = variantAppInContext(ctx, k2);
+  const debug1 = await freePort();
+  const shell1 = spawnAppShell(ctx, { env: variantEnv(ctx, 'f1-k1'), debugPort: debug1 });
+  const health1 = await waitHealth(ctx, 60_000, { label: 'F1 initial health' });
+  const oldPid = health1.body.pid;
+  const oldBootId = health1.body.bootId;
+  await waitLogAfter(ctx, 0, (line) => line.msg === 'window_loaded', 20_000, 'F1 K1 window_loaded');
+  await startFakeRun(ctx, {
+    runId: 'f1-long-run',
+    sessionId: SESSION_F,
+    projectDir: ctx.projectDir,
+    config: { label: 'f1-lifecycle' },
+  });
+  const transcript = fakeTranscriptPath(ctx, ctx.projectDir, SESSION_F);
+  await waitUntil(() => (fs.existsSync(transcript) ? true : undefined), 10_000, 'F1 fake transcript');
+  assertCheck(entry, 'K1 shell exits leaving K1 server and run alive', await stopShellProcess(ctx, shell1.pid));
+
+  const mark2 = markLogs(ctx);
+  const debug2 = await freePort();
+  const shell2 = spawnAppShell(ctx, {
+    env: variantEnv(ctx, 'f1-k2'),
+    debugPort: debug2,
+    appPath: k2Path,
+  });
+  entry.evidence.shell2Pid = shell2.pid;
+  await waitLogAfter(ctx, mark2, (line) => line.msg === 'window_loaded', 25_000, 'F1 K2 window_loaded');
+  await waitVariantPending(ctx, k2, 45_000);
+  snapshotUpgradeState(ctx, entry, 'F1-pending');
+
+  const entryFile = runtimeEntryOf(ctx, k2);
+  fs.writeFileSync(entryFile, 'process.exit(1);\n');
+  const result = await completeFakeRun(ctx, SESSION_F);
+  assertCheck(entry, 'fake run completes before the failing attempt', result.reason === 'complete', result);
+
+  const rolledState = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      if (
+        state?.pending?.status === 'backoff' &&
+        state.pending.attempts === 1 &&
+        state.pending.lastAttempt?.result === 'rolled_back' &&
+        state.pending.lastAttempt?.rolledBack === true
+      ) {
+        return state;
+      }
+      return undefined;
+    },
+    45_000,
+    'F1 rollback state',
+  );
+  const rolledHealth = await waitHealth(ctx, 20_000, { needle: ctx.home, notPid: oldPid, label: 'F1 rollback health' });
+  const newPid = rolledHealth.body.pid;
+  const newIdentity = psIdentity(newPid);
+  entry.evidence.rollback = { state: rolledState, health: rolledHealth.body, newPid };
+  snapshotUpgradeState(ctx, entry, 'F1-rolled-back');
+  assertCheck(entry, 'old K1 server pid exited during the failed switch', await waitDead(oldPid, 5000), { oldPid });
+  assertCheck(
+    entry,
+    'rollback restarts a fresh K1 server from the K1 runtime',
+    newPid !== oldPid &&
+      rolledHealth.body.runtimeBuildKey === k1.buildKey &&
+      rolledHealth.body.buildId === k1.buildId &&
+      Boolean(newIdentity?.command.includes(`${runtimeDirOf(ctx, k1)}/server/src/index.ts`)),
+    { health: rolledHealth.body, command: newIdentity?.command },
+  );
+  assertCheck(
+    entry,
+    'failed attempt records backoff, attempts, nextEligibleAt and rolledBack',
+    rolledState.pending.target?.buildKey === k2.buildKey &&
+      rolledState.pending.status === 'backoff' &&
+      rolledState.pending.attempts === 1 &&
+      Date.parse(rolledState.pending.nextEligibleAt) > Date.now() - 1000 &&
+      rolledState.pending.lastAttempt?.reason === 'exited' &&
+      rolledState.pending.lastAttempt?.rolledBack === true &&
+      rolledState.active?.buildKey === k1.buildKey &&
+      rolledState.active?.pid === newPid,
+    rolledState.pending,
+  );
+  const failedEvents = readJsonl(desktopLogFile(ctx)).filter((line) => line.msg === 'server_upgrade_failed');
+  const rolledLog = readJsonl(desktopLogFile(ctx)).find((line) => line.msg === 'server_upgrade_rolled_back');
+  assertCheck(
+    entry,
+    'logs record the failed start and the rollback back to K1',
+    failedEvents.some(
+      (line) =>
+        line.data?.phase === 'start' &&
+        line.data?.reason === 'exited' &&
+        line.data?.targetBuildKey === k2.buildKey &&
+        line.data?.manual === false,
+    ) &&
+      rolledLog?.data?.reason === 'exited' &&
+      rolledLog?.data?.oldRuntimeBuildKey === k1.buildKey &&
+      rolledLog?.data?.oldPid === oldPid &&
+      rolledLog?.data?.newPid === newPid,
+    { failed: failedEvents.map((line) => line.data), rolledBack: rolledLog?.data },
+  );
+  const desktopEvents = readJsonl(desktopLogFile(ctx));
+  assertCheck(
+    entry,
+    'failed K2 process is reaped and only the K1 server remains',
+    runtimeServerRows(ctx).length === 1 &&
+      runtimeServerRows(ctx)[0].pid === newPid &&
+      !desktopEvents.some((line) => line.msg === 'server_upgrade_completed') &&
+      !desktopEvents.some((line) => line.msg === 'server_upgrade_rollback_failed'),
+    runtimeServerRows(ctx),
+  );
+  assertCheck(
+    entry,
+    'session and transcript remain readable on the rolled-back K1 server',
+    fs.readFileSync(transcript, 'utf8').includes('f1-lifecycle reply to:') &&
+      (await apiRequest(ctx.port, ctx.token, `/api/sessions/${SESSION_F}`)).status === 200,
+  );
+  const uiRolled = await readUiState(debug2);
+  assertCheck(
+    entry,
+    'K2 shell window stays usable after automatic rollback',
+    uiRolled.hasToken && uiRolled.prefsStatus === 200 && uiRolled.marker === k2.uiMarker,
+    uiRolled,
+  );
+  entry.evidence.screenshot = await cdpScreenshot(debug2, path.join(ARTIFACT_DIR, 'F1-rolled-back.png'));
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+
+  const startedCount = readJsonl(desktopLogFile(ctx)).filter((line) => line.msg === 'server_upgrade_started').length;
+  const nextEligibleAt = rolledState.pending.nextEligibleAt;
+  await sleep(26_000);
+  const afterWait = readUpgradeStateJson(ctx);
+  const afterHealth = await fetchHealth(ctx.port, ctx.token);
+  const startedAfter = readJsonl(desktopLogFile(ctx)).filter((line) => line.msg === 'server_upgrade_started').length;
+  snapshotUpgradeState(ctx, entry, 'F1-after-two-polls');
+  assertCheck(
+    entry,
+    'two poll cycles in backoff do not retry or disturb the rolled-back server',
+    afterHealth.ok &&
+      afterHealth.body.pid === newPid &&
+      afterHealth.body.runtimeBuildKey === k1.buildKey &&
+      afterStateMatches(afterWait, rolledState) &&
+      startedAfter === startedCount,
+    {
+      before: { attempts: rolledState.pending.attempts, nextEligibleAt, startedCount },
+      after: {
+        pid: afterHealth.body?.pid,
+        runtimeBuildKey: afterHealth.body?.runtimeBuildKey,
+        pending: afterWait?.pending,
+        startedAfter,
+      },
+    },
+  );
+  assertCheck(
+    entry,
+    'K1 bootId and identity remain after rollback',
+    afterHealth.body.bootId !== oldBootId &&
+      Boolean(psIdentity(newPid)?.command.includes(`${runtimeDirOf(ctx, k1)}/server/src/index.ts`)),
+  );
+  await stopServerCleanly(ctx, entry);
+}
+
+function afterStateMatches(after, before) {
+  return Boolean(
+    after?.pending?.status === before.pending.status &&
+      after.pending.attempts === before.pending.attempts &&
+      after.pending.nextEligibleAt === before.pending.nextEligibleAt &&
+      after.pending.lastAttempt?.result === before.pending.lastAttempt?.result &&
+      after.pending.lastAttempt?.rolledBack === before.pending.lastAttempt?.rolledBack,
+  );
+}
+
+/* ------------------------------- scenario F2 ------------------------------- */
+
+async function runF2(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const k2Path = variantAppInContext(ctx, k2);
+  const debug1 = await freePort();
+  const shell1 = spawnAppShell(ctx, { env: variantEnv(ctx, 'f2-k1'), debugPort: debug1 });
+  const health1 = await waitHealth(ctx, 60_000, { label: 'F2 initial health' });
+  const oldPid = health1.body.pid;
+  await waitLogAfter(ctx, 0, (line) => line.msg === 'window_loaded', 20_000, 'F2 K1 window_loaded');
+  assertCheck(entry, 'K1 shell exits leaving the K1 server idle', await stopShellProcess(ctx, shell1.pid));
+
+  const mark2 = markLogs(ctx);
+  const debug2 = await freePort();
+  const shell2 = spawnAppShell(ctx, {
+    env: variantEnv(ctx, 'f2-k2'),
+    debugPort: debug2,
+    appPath: k2Path,
+  });
+  entry.evidence.shell2Pid = shell2.pid;
+  await waitLogAfter(ctx, mark2, (line) => line.msg === 'window_loaded', 25_000, 'F2 K2 window_loaded');
+  await waitVariantPending(ctx, k2, 45_000);
+  snapshotUpgradeState(ctx, entry, 'F2-pending');
+  const preRollbackPage = await cdpEvaluate(debug2, '1+1');
+  entry.evidence.preRollbackPage = preRollbackPage;
+
+  const k2Entry = runtimeEntryOf(ctx, k2);
+  const k1Entry = runtimeEntryOf(ctx, k1);
+  const originalK1Entry = fs.readFileSync(k1Entry, 'utf8');
+  fs.writeFileSync(k2Entry, 'process.exit(1);\n');
+  fs.writeFileSync(k1Entry, 'process.exit(1);\n');
+
+  const pausedState = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      if (state?.pending?.status === 'paused' && state.pending.lastAttempt?.result === 'failed') return state;
+      return undefined;
+    },
+    45_000,
+    'F2 rollback failure state',
+  );
+  await waitDead(oldPid, 5000);
+  await waitUntil(() => (runtimeServerRows(ctx).length === 0 ? true : undefined), 5000, 'F2 no stray servers');
+  const noServer = await fetchHealth(ctx.port, ctx.token, 800);
+  const rollbackFailed = readJsonl(desktopLogFile(ctx)).find((line) => line.msg === 'server_upgrade_rollback_failed');
+  entry.evidence.rollbackFailure = {
+    state: pausedState,
+    rollbackFailed,
+    serverRunning: noServer.ok,
+    shellAlive: alive(shell2.pid),
+  };
+  snapshotUpgradeState(ctx, entry, 'F2-rollback-failed');
+  assertCheck(
+    entry,
+    'failed rollback pauses with the K1 fallback and no server running',
+    pausedState.pending.status === 'paused' &&
+      pausedState.pending.attempts === 1 &&
+      pausedState.pending.lastAttempt?.result === 'failed' &&
+      pausedState.pending.lastAttempt?.reason === 'rollback_exited' &&
+      pausedState.pending.lastAttempt?.rolledBack === false &&
+      pausedState.pending.fallback?.buildKey === k1.buildKey &&
+      pausedState.pending.fallback?.runtimeDir === `runtime/${k1.runtimeDirName}` &&
+      !noServer.ok &&
+      runtimeServerRows(ctx).length === 0,
+    { pending: pausedState.pending, health: noServer.body, rows: runtimeServerRows(ctx) },
+  );
+  assertCheck(
+    entry,
+    'rollback failure logs an error with the rollback reason',
+    rollbackFailed?.level === 'error' &&
+      rollbackFailed?.data?.reason === 'rollback_exited' &&
+      rollbackFailed?.data?.oldRuntimeBuildKey === k1.buildKey &&
+      rollbackFailed?.data?.targetBuildKey === k2.buildKey,
+    rollbackFailed,
+  );
+  const cdpProbe = await fetch(`http://127.0.0.1:${debug2}/json/list`, { signal: AbortSignal.timeout(1500) })
+    .then(async (response) => ({
+      ok: response.ok,
+      status: response.status,
+      body: await response.text().catch(() => ''),
+    }))
+    .catch((error) => ({ ok: false, error: String(error?.message ?? error) }));
+  entry.evidence.cdpAfterRollbackFailure = cdpProbe;
+  let pageValue = null;
+  let pageError = null;
+  if (cdpProbe.ok) {
+    try {
+      pageValue = await cdpEvaluate(debug2, '1+1');
+    } catch (error) {
+      pageError = String(error?.message ?? error);
+    }
+  }
+  assertCheck(
+    entry,
+    'shell stays alive and the window/renderer remains responsive after the error dialog path',
+    alive(shell2.pid) && pageValue === 2,
+    { shellPid: shell2.pid, pageValue, pageError, cdpProbe },
+  );
+  if (cdpProbe.ok) {
+    entry.evidence.screenshot = await cdpScreenshot(debug2, path.join(ARTIFACT_DIR, 'F2-rollback-failed.png'));
+  }
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+
+  assertCheck(entry, 'failed-rollback shell exits before recovery launch', await stopShellProcess(ctx, shell2.pid));
+  fs.writeFileSync(k1Entry, originalK1Entry);
+  const markRecover = markLogs(ctx);
+  const debugRecover = await freePort();
+  const shellRecover = spawnAppShell(ctx, {
+    env: variantEnv(ctx, 'f2-recover'),
+    debugPort: debugRecover,
+    appPath: k2Path,
+  });
+  entry.evidence.shellRecoverPid = shellRecover.pid;
+  const recoveredHealth = await waitHealth(ctx, 45_000, {
+    needle: ctx.home,
+    notPid: oldPid,
+    label: 'F2 recovered health',
+  });
+  const recoveredPid = recoveredHealth.body.pid;
+  const recoveredState = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      return state?.active?.pid === recoveredPid ? state : undefined;
+    },
+    15_000,
+    'F2 recovered active state',
+    200,
+  );
+  snapshotUpgradeState(ctx, entry, 'F2-recovered');
+  assertCheck(
+    entry,
+    'restoring K1 lets the next start run the K1 fallback layout',
+    recoveredPid !== oldPid &&
+      recoveredHealth.body.runtimeBuildKey === k1.buildKey &&
+      recoveredHealth.body.buildId === k1.buildId &&
+      Boolean(psIdentity(recoveredPid)?.command.includes(`${runtimeDirOf(ctx, k1)}/server/src/index.ts`)),
+    { health: recoveredHealth.body, command: psIdentity(recoveredPid)?.command },
+  );
+  assertCheck(
+    entry,
+    'paused pending target and attempts remain recorded after fallback recovery',
+    recoveredState.pending?.status === 'paused' &&
+      recoveredState.pending?.attempts === 1 &&
+      recoveredState.pending?.target?.buildKey === k2.buildKey &&
+      recoveredState.pending?.fallback?.buildKey === k1.buildKey &&
+      recoveredState.active?.buildKey === k1.buildKey &&
+      recoveredState.active?.pid === recoveredPid,
+    recoveredState,
+  );
+  const recoveredAttach = await waitLogAfter(
+    ctx,
+    markRecover,
+    (line) => line.msg === 'server_attach' && line.data?.mode === 'spawned' && line.data?.appVersion === k2.version,
+    25_000,
+    'F2 recovery attach',
+  );
+  assertCheck(
+    entry,
+    'recovery shell spawns the fallback K1 runtime',
+    recoveredAttach[0]?.data?.serverBuildId === k1.buildId,
+    recoveredAttach[0]?.data,
+  );
+  await waitLogAfter(ctx, markRecover, (line) => line.msg === 'window_loaded', 20_000, 'F2 recovery window_loaded');
+  const uiRecover = await readUiState(debugRecover);
+  assertCheck(
+    entry,
+    'recovery shell window loads after K1 is restored',
+    uiRecover.hasToken && uiRecover.prefsStatus === 200 && uiRecover.marker === k2.uiMarker,
+    uiRecover,
+  );
+  entry.evidence.recoveryScreenshot = await cdpScreenshot(debugRecover, path.join(ARTIFACT_DIR, 'F2-recovered.png'));
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
+/* ------------------------------- scenario F3 ------------------------------- */
+
+async function runF3(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const k2Path = variantAppInContext(ctx, k2);
+  const debug1 = await freePort();
+  spawnAppShell(ctx, { env: variantEnv(ctx, 'f3-k1'), debugPort: debug1 });
+  const health1 = await waitHealth(ctx, 60_000, { label: 'F3 initial health' });
+  const oldPid = health1.body.pid;
+  const oldIdentity = psIdentity(oldPid);
+  const oldBootId = health1.body.bootId;
+  await waitLogAfter(ctx, 0, (line) => line.msg === 'window_loaded', 20_000, 'F3 K1 window_loaded');
+
+  const mark2 = markLogs(ctx);
+  const debug2 = await freePort();
+  const shell2 = spawnAppShell(ctx, {
+    env: variantEnv(ctx, 'f3-k2'),
+    debugPort: debug2,
+    appPath: k2Path,
+  });
+  entry.evidence.shell2Pid = shell2.pid;
+  await waitLogAfter(ctx, mark2, (line) => line.msg === 'window_loaded', 25_000, 'F3 K2 window_loaded');
+  await waitVariantPending(ctx, k2, 45_000);
+  snapshotUpgradeState(ctx, entry, 'F3-pending');
+  const mark = markLogs(ctx);
+  fs.rmSync(runtimeEntryOf(ctx, k2), { force: true });
+
+  const failedState = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      if (
+        state?.pending?.status === 'backoff' &&
+        state.pending.attempts === 1 &&
+        state.pending.lastAttempt?.reason === 'runtime_incomplete' &&
+        state.pending.lastAttempt?.result === 'failed'
+      ) {
+        return state;
+      }
+      return undefined;
+    },
+    35_000,
+    'F3 prepare failure state',
+  );
+  const afterHealth = await fetchHealth(ctx.port, ctx.token);
+  const afterIdentity = psIdentity(oldPid);
+  const desktopEvents = readJsonl(desktopLogFile(ctx)).slice(mark);
+  const failedLog = desktopEvents.find((line) => line.msg === 'server_upgrade_failed');
+  snapshotUpgradeState(ctx, entry, 'F3-prepare-failed');
+  assertCheck(
+    entry,
+    'prepare failure does not stop or replace the old K1 server',
+    afterHealth.ok &&
+      afterHealth.body.pid === oldPid &&
+      afterHealth.body.bootId === oldBootId &&
+      afterHealth.body.runtimeBuildKey === k1.buildKey &&
+      afterIdentity?.lstart === oldIdentity?.lstart &&
+      afterIdentity?.command === oldIdentity?.command &&
+      runtimeServerRows(ctx).length === 1,
+    { health: afterHealth.body, identity: afterIdentity, rows: runtimeServerRows(ctx) },
+  );
+  assertCheck(
+    entry,
+    'prepare failure logs phase prepare/runtime_incomplete and writes no switch logs',
+    failedLog?.data?.phase === 'prepare' &&
+      failedLog?.data?.reason === 'runtime_incomplete' &&
+      failedLog?.data?.targetBuildKey === k2.buildKey &&
+      !desktopEvents.some((line) => line.msg === 'server_upgrade_started') &&
+      !desktopEvents.some((line) => line.msg === 'server_upgrade_completed') &&
+      !desktopEvents.some((line) => line.msg === 'server_stop_requested') &&
+      !desktopEvents.some((line) => line.msg === 'server_stop_result') &&
+      !fs.existsSync(path.join(ctx.home, 'server.stop.json')),
+    { failed: failedLog?.data, events: desktopEvents.map((line) => line.msg) },
+  );
+  assertCheck(
+    entry,
+    'prepare failure records failed backoff without touching pending target',
+    failedState.pending.status === 'backoff' &&
+      failedState.pending.attempts === 1 &&
+      failedState.pending.lastAttempt?.rolledBack === false &&
+      failedState.pending.target?.buildKey === k2.buildKey &&
+      Date.parse(failedState.pending.nextEligibleAt) > Date.now() &&
+      failedState.active?.buildKey === k1.buildKey,
+    failedState.pending,
+  );
+  const ui = await readUiState(debug2);
+  assertCheck(
+    entry,
+    'K2 shell window is still usable after prepare failure',
+    ui.prefsStatus === 200 && ui.marker === k2.uiMarker,
+    ui,
+  );
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
+/* ------------------------------- scenario G -------------------------------- */
+
+const TSX_CLI = path.join(repoRoot, 'server', 'node_modules', 'tsx', 'dist', 'cli.mjs');
+const UPGRADE_HARNESS = path.join(repoRoot, 'tests', 'unit', 'fixtures', 'serverUpgradeHarness.ts');
+
+function harnessEnv(root, port) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (
+      key.startsWith('HERMIT_') ||
+      key === 'PORT' ||
+      key === 'HOST' ||
+      key.startsWith('CLAUDE_') ||
+      key === 'CODEX_HOME' ||
+      key === 'CODEX_BIN' ||
+      key === 'ELECTRON_RUN_AS_NODE' ||
+      key === 'NODE_TEST_CONTEXT'
+    ) {
+      delete env[key];
+    }
+  }
+  const home = path.join(root, 'home');
+  const claude = path.join(root, 'claude');
+  const codex = path.join(root, 'codex');
+  const project = path.join(root, 'project');
+  for (const dir of [home, path.join(home, 'logs'), claude, codex, project]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  env.HERMIT_DESKTOP_HOME = home;
+  env.HERMIT_DESKTOP_PORT = String(port);
+  env.HERMIT_LOG_LEVEL = 'info';
+  env.HERMIT_TERMINAL_DISABLED = '1';
+  env.CLAUDE_CONFIG_DIR = claude;
+  env.CODEX_HOME = codex;
+  env.CLAUDE_BIN = FIXTURE;
+  return { env, home, claude, project };
+}
+
+async function cleanupHarnessRoot(root) {
+  const records = [];
+  for (const row of psRows()) {
+    if (row.command.includes(`${root}/`) && row.command.includes('src/index.ts')) {
+      records.push({ pid: row.pid, lstart: row.lstart });
+    }
+  }
+  const matches = (record) => {
+    const live = psIdentity(record.pid);
+    return Boolean(live && live.lstart === record.lstart && live.command.includes(root));
+  };
+  for (const record of records) {
+    if (matches(record)) {
+      try {
+        process.kill(record.pid, 'SIGTERM');
+      } catch {
+        /* gone */
+      }
+    }
+  }
+  const runningDir = path.join(root, 'claude', 'fake-claude', 'running');
+  if (fs.existsSync(runningDir)) {
+    for (const name of fs.readdirSync(runningDir)) {
+      try {
+        const marker = JSON.parse(fs.readFileSync(path.join(runningDir, name), 'utf8'));
+        if (Number.isInteger(marker.pid) && alive(marker.pid)) {
+          const live = psIdentity(marker.pid);
+          if (live?.command.includes(FIXTURE)) process.kill(marker.pid, 'SIGKILL');
+        }
+      } catch {
+        /* gone */
+      }
+    }
+  }
+  await sleep(600);
+  for (const record of records) {
+    if (matches(record)) {
+      try {
+        process.kill(record.pid, 'SIGKILL');
+      } catch {
+        /* gone */
+      }
+    }
+  }
+  await sleep(200);
+}
+
+async function runHarnessScenario(ctx, entry, name, timeoutMs = 120_000) {
+  const scenarioRoot = path.join(ctx.root, `g-${name}`);
+  fs.mkdirSync(scenarioRoot, { recursive: true });
+  const port = await freePort();
+  const { env, home, project } = harnessEnv(scenarioRoot, port);
+  entry.evidence.g = entry.evidence.g || { scenarios: {} };
+  entry.evidence.g.scenarios[name] = { port, portHome: home, project };
+  let child;
+  let stdout = '';
+  let stderr = '';
+  try {
+    child = spawn(process.execPath, [TSX_CLI, UPGRADE_HARNESS, name], {
+      cwd: repoRoot,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* gone */
+        }
+        reject(new Error(`harness ${name} timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      }, timeoutMs);
+      child.once('error', (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once('exit', (exitCode) => {
+        clearTimeout(timer);
+        resolve(exitCode);
+      });
+    });
+    if (code !== 0) {
+      throw new Error(`harness ${name} exited ${code}\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    }
+    const marker = '__RESULT__';
+    const line = stdout
+      .split('\n')
+      .reverse()
+      .find((item) => item.startsWith(marker));
+    if (!line) throw new Error(`harness ${name} produced no result\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    const result = JSON.parse(line.slice(marker.length));
+    const tokens = [readToken(home)].filter(Boolean);
+    const logTargets = {};
+    for (const [key, rel] of [
+      ['desktopLog', path.join('logs', 'desktop.log')],
+      ['serverLog', path.join('logs', 'server.jsonl')],
+      ['auditLog', 'audit.log'],
+      ['clientLog', path.join('logs', 'client.jsonl')],
+    ]) {
+      const source = path.join(home, rel);
+      if (!fs.existsSync(source)) continue;
+      const target = path.join(ARTIFACT_DIR, 'logs', `${ctx.id.toLowerCase()}-g-${name}-${key}.log`);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const raw = redact(fs.readFileSync(source, 'utf8'), tokens);
+      fs.writeFileSync(target, raw);
+      logTargets[key] = target;
+    }
+    const stateFile = path.join(home, 'runtime', 'upgrade.json');
+    if (fs.existsSync(stateFile)) {
+      const stateTarget = path.join(ARTIFACT_DIR, 'state', `${ctx.id.toLowerCase()}-g-${name}-upgrade.json`);
+      fs.mkdirSync(path.dirname(stateTarget), { recursive: true });
+      fs.writeFileSync(stateTarget, redact(fs.readFileSync(stateFile, 'utf8'), tokens));
+      logTargets.upgradeState = stateTarget;
+    }
+    entry.evidence.g.scenarios[name].logs = logTargets;
+    entry.evidence.g.scenarios[name].result = result;
+    return result;
+  } finally {
+    await cleanupHarnessRoot(scenarioRoot);
+    if (!KEEP) fs.rmSync(scenarioRoot, { recursive: true, force: true });
+  }
+}
+
+async function runG(ctx, entry) {
+  entry.evidence.g = { scenarios: {} };
+  const cancel = await runHarnessScenario(ctx, entry, 'manual-busy-cancel');
+  assertCheck(
+    entry,
+    'G busy cancel keeps counts, defaults and zero changes',
+    cancel.ui.action === 'cancel' &&
+      cancel.ui.switched === false &&
+      cancel.ui.described.confirm.busy === true &&
+      cancel.ui.described.confirm.needsConfirm === true &&
+      cancel.ui.described.confirm.counts.activeRuns === 1 &&
+      cancel.ui.described.spec.defaultId === 0 &&
+      cancel.ui.described.spec.cancelId === 0 &&
+      cancel.ui.described.spec.confirmIndex === 1 &&
+      JSON.stringify(cancel.ui.described.spec.buttons) === JSON.stringify(['Cancel', 'Interrupt and Switch']) &&
+      cancel.ui.described.spec.detail.includes('1 session, 0 background tasks, and 0 terminals are running') &&
+      cancel.before.state === cancel.afterCancel.state &&
+      cancel.before.lock === false &&
+      cancel.afterCancel.lock === false &&
+      cancel.afterCancel.pid === cancel.before.pid &&
+      cancel.afterCancel.health.activeRuns === 1 &&
+      JSON.stringify(cancel.afterCancel.markers) === JSON.stringify(cancel.before.markers) &&
+      cancel.afterCancel.transcript === cancel.before.transcript &&
+      cancel.afterCancel.marker === null &&
+      cancel.cancelledLog === true &&
+      cancel.started === false &&
+      cancel.completed === false &&
+      cancel.stopRequested.length === 0,
+    {
+      action: cancel.ui.action,
+      confirm: cancel.ui.described.confirm,
+      spec: cancel.ui.described.spec,
+      stopRequested: cancel.stopRequested,
+    },
+  );
+
+  const confirm = await runHarnessScenario(ctx, entry, 'manual-busy-confirm');
+  assertCheck(
+    entry,
+    'G busy confirm interrupts the run and switches with confirm:true intent switch',
+    confirm.ui.action === 'confirm' &&
+      confirm.ui.switched === true &&
+      confirm.ui.described.confirm.busy === true &&
+      confirm.ui.described.confirm.counts.activeRuns === 1 &&
+      confirm.ui.described.spec.defaultId === 0 &&
+      confirm.ui.described.spec.cancelId === 0 &&
+      confirm.oldDead === true &&
+      confirm.newPid !== confirm.oldPid &&
+      confirm.health.runtimeBuildKey === 'keyB000000000002' &&
+      confirm.health.buildId === 'desktop@0.2.3' &&
+      confirm.health.activeRuns === 0 &&
+      confirm.state.pending === null &&
+      confirm.state.active.buildKey === 'keyB000000000002' &&
+      confirm.sessionStatus === 200 &&
+      confirm.sessionHasReply === true &&
+      confirm.transcriptHasReply === true &&
+      confirm.startedManual === true &&
+      confirm.completedManual === true &&
+      confirm.failed.length === 0 &&
+      confirm.stopRequestedServer.some((item) => item?.confirmed === true && item?.intent === 'switch') &&
+      confirm.stopRequestedDesktop.some((item) => item?.confirmed === true && item?.intent === 'switch'),
+    {
+      action: confirm.ui.action,
+      confirm: confirm.ui.described.confirm,
+      stopRequestedServer: confirm.stopRequestedServer,
+      stopRequestedDesktop: confirm.stopRequestedDesktop,
+      sessionStatus: confirm.sessionStatus,
+    },
+  );
+
+  const direct = await runHarnessScenario(ctx, entry, 'manual-idle-direct');
+  assertCheck(
+    entry,
+    'G idle manual switch skips the dialog and stops with confirm:false intent switch',
+    direct.ui.action === 'direct' &&
+      direct.ui.switched === true &&
+      direct.ui.described.confirm.needsConfirm === false &&
+      direct.ui.described.confirm.busy === false &&
+      direct.oldDead === true &&
+      direct.newPid !== direct.oldPid &&
+      direct.health.runtimeBuildKey === 'keyB000000000002' &&
+      direct.state.pending === null &&
+      direct.state.active.buildKey === 'keyB000000000002' &&
+      direct.startedManual === true &&
+      direct.completedManual === true &&
+      direct.stopRequestedServer.some((item) => item?.confirmed === false && item?.intent === 'switch'),
+    { action: direct.ui.action, confirm: direct.ui.described.confirm, stopRequestedServer: direct.stopRequestedServer },
+  );
+
+  const risk = await runHarnessScenario(ctx, entry, 'manual-rollback-risk');
+  assertCheck(
+    entry,
+    'G switch without rollback layout still confirms with the no-rollback line',
+    risk.ui.action === 'confirm' &&
+      risk.ui.switched === true &&
+      risk.ui.described.confirm.rollbackUnavailable === true &&
+      risk.ui.described.confirm.needsConfirm === true &&
+      risk.ui.described.confirm.legacyServer === false &&
+      risk.ui.described.spec.detail.includes('cannot be restored automatically') &&
+      risk.oldDead === true &&
+      risk.health.runtimeBuildKey === 'keyB000000000002' &&
+      risk.state.pending === null &&
+      risk.completedManual === true,
+    { confirm: risk.ui.described.confirm, spec: risk.ui.described.spec },
+  );
+
+  const legacy = await runHarnessScenario(ctx, entry, 'manual-legacy-signal');
+  assertCheck(
+    entry,
+    'G legacy server confirms and stops through the signal fallback',
+    legacy.ui.action === 'confirm' &&
+      legacy.ui.switched === true &&
+      legacy.ui.described.confirm.legacyServer === true &&
+      legacy.ui.described.confirm.terminalsUnknown === true &&
+      legacy.ui.described.confirm.needsConfirm === true &&
+      legacy.ui.described.spec.defaultId === 0 &&
+      legacy.ui.described.spec.cancelId === 0 &&
+      legacy.ui.described.spec.detail.includes('does not support graceful drain checks') &&
+      legacy.ui.described.spec.detail.includes('does not report terminals') &&
+      legacy.oldHealth.activeTerminals === undefined &&
+      legacy.oldHealth.runtimeBuildKey === undefined &&
+      legacy.stopResult.some(
+        (item) => item?.ok === true && (item?.method === 'signal' || item?.method === 'sigkill'),
+      ) &&
+      legacy.serverStopRequested.some((item) => item?.reason === 'SIGTERM') &&
+      legacy.oldDead === true &&
+      legacy.health.runtimeBuildKey === 'keyB000000000002' &&
+      legacy.state.pending === null &&
+      legacy.completedManual === true &&
+      legacy.failed.length === 0,
+    {
+      confirm: legacy.ui.described.confirm,
+      stopResult: legacy.stopResult,
+      serverStopRequested: legacy.serverStopRequested,
+    },
+  );
+
+  const downgrade = await runHarnessScenario(ctx, entry, 'manual-downgrade-confirm');
+  assertCheck(
+    entry,
+    'G manual downgrade confirms busy work and switches back to this shell',
+    downgrade.statusBefore.activeNewer === true &&
+      downgrade.statusBefore.pending === null &&
+      JSON.stringify(downgrade.tray.map((item) => item.kind)) === JSON.stringify(['downgrade', 'stop']) &&
+      downgrade.ui.action === 'confirm' &&
+      downgrade.ui.switched === true &&
+      downgrade.ui.described.kind === 'downgrade' &&
+      downgrade.ui.described.confirm.busy === true &&
+      downgrade.ui.described.confirm.counts.activeRuns === 1 &&
+      downgrade.ui.described.spec.defaultId === 0 &&
+      downgrade.ui.described.spec.cancelId === 0 &&
+      JSON.stringify(downgrade.ui.described.spec.buttons) === JSON.stringify(['Cancel', 'Downgrade to This Version']) &&
+      downgrade.bDead === true &&
+      downgrade.health.runtimeBuildKey === 'keyA000000000001' &&
+      downgrade.health.buildId === 'desktop@0.2.2' &&
+      downgrade.health.activeRuns === 0 &&
+      downgrade.state.pending === null &&
+      downgrade.state.active.buildKey === 'keyA000000000001' &&
+      downgrade.statusAfter.activeNewer === false &&
+      downgrade.sessionStatus === 200 &&
+      downgrade.sessionHasReply === true &&
+      downgrade.transcriptHasReply === true &&
+      downgrade.stopRequestedServer.some((item) => item?.confirmed === true && item?.intent === 'switch') &&
+      downgrade.startedManual === true &&
+      downgrade.completedManual === true,
+    {
+      statusBefore: downgrade.statusBefore,
+      tray: downgrade.tray,
+      confirm: downgrade.ui.described.confirm,
+      spec: downgrade.ui.described.spec,
+    },
+  );
+}
+
+/* ------------------------------- scenario H -------------------------------- */
+
+async function waitActiveBuild(ctx, buildKey, timeoutMs = 30_000) {
+  return await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      return state?.active?.buildKey === buildKey ? state : undefined;
+    },
+    timeoutMs,
+    `active build ${buildKey}`,
+    200,
+  );
+}
+
+async function launchVariantShell(ctx, variant, name) {
+  const appPath = variantAppInContext(ctx, variant);
+  const debugPort = await freePort();
+  const mark = markLogs(ctx);
+  const shell = spawnAppShell(ctx, { env: variantEnv(ctx, name), debugPort, appPath });
+  return { shell, debugPort, mark, appPath };
+}
+
+async function runH1(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const k3 = await ensureVariantApp('K3');
+  const shellK2 = await launchVariantShell(ctx, k2, 'h1-k2');
+  entry.evidence.shellK2Pid = shellK2.shell.pid;
+  const healthK2 = await waitHealth(ctx, 60_000, { label: 'H1 K2 health' });
+  const serverPid = healthK2.body.pid;
+  await waitLogAfter(ctx, shellK2.mark, (line) => line.msg === 'window_loaded', 20_000, 'H1 K2 window_loaded');
+  await waitActiveBuild(ctx, k2.buildKey);
+  assertCheck(
+    entry,
+    'K2 shell spawns a K2 server (0.2.3)',
+    healthK2.body.runtimeBuildKey === k2.buildKey &&
+      healthK2.body.buildId === k2.buildId &&
+      Boolean(psIdentity(serverPid)?.command.includes(`${runtimeDirOf(ctx, k2)}/server/src/index.ts`)),
+    { health: healthK2.body },
+  );
+
+  const shellK3 = await launchVariantShell(ctx, k3, 'h1-k3');
+  entry.evidence.shellK3Pid = shellK3.shell.pid;
+  await waitLogAfter(ctx, shellK3.mark, (line) => line.msg === 'window_loaded', 20_000, 'H1 K3 window_loaded');
+  const pending3 = await waitVariantPending(ctx, k3, 45_000);
+  const pendingBefore = JSON.stringify(pending3.state.pending);
+  assertCheck(
+    entry,
+    'K3 shell exits leaving K3 pending on the K2 server',
+    await stopShellProcess(ctx, shellK3.shell.pid),
+  );
+
+  const markOld = markLogs(ctx);
+  const debugK1 = await freePort();
+  const shellK1 = spawnAppShell(ctx, {
+    env: variantEnv(ctx, 'h1-k1'),
+    debugPort: debugK1,
+    appPath: ctx.appPath,
+  });
+  entry.evidence.shellK1Pid = shellK1.pid;
+  await waitLogAfter(
+    ctx,
+    markOld,
+    (line) => line.msg === 'server_attach' && line.data?.mode === 'adopted' && line.data?.serverPid === serverPid,
+    25_000,
+    'H1 K1 adopts K2 server',
+  );
+  const skipped = await waitLogAfter(
+    ctx,
+    markOld,
+    (line) => line.msg === 'server_upgrade_skipped' && line.data?.reason === 'active_newer',
+    20_000,
+    'H1 K1 skip active_newer',
+  );
+  const mismatch = readJsonl(desktopLogFile(ctx))
+    .slice(markOld)
+    .find((line) => line.msg === 'server_build_mismatch' && line.data?.relation === 'newer');
+  await waitLogAfter(ctx, markOld, (line) => line.msg === 'window_loaded', 20_000, 'H1 K1 window_loaded');
+  assertCheck(
+    entry,
+    'old K1 shell logs the newer server and skips without downgrading',
+    skipped[0]?.data?.ownBuildKey === k1.buildKey &&
+      skipped[0]?.data?.activeBuildKey === k2.buildKey &&
+      mismatch?.data?.serverBuildId === k2.buildId &&
+      mismatch?.data?.appBuildId === k1.buildId,
+    { skipped: skipped[0]?.data, mismatch: mismatch?.data },
+  );
+  const uiBefore = await readUiState(debugK1);
+  assertCheck(
+    entry,
+    'old K1 shell window stays usable on the adopted K2 server',
+    alive(shellK1.pid) && uiBefore.hasToken && uiBefore.prefsStatus === 200 && uiBefore.appVersion === k1.version,
+    { alive: alive(shellK1.pid), ui: uiBefore },
+  );
+  const markAfterAttach = readJsonl(desktopLogFile(ctx)).length;
+  await sleep(13_000);
+  const healthAfter = await fetchHealth(ctx.port, ctx.token);
+  const stateAfter = readUpgradeStateJson(ctx);
+  const eventsAfter = readJsonl(desktopLogFile(ctx)).slice(markAfterAttach);
+  snapshotUpgradeState(ctx, entry, 'H1-after-old-shell');
+  assertCheck(
+    entry,
+    'old K1 shell does not switch, downgrade or overwrite pending K3',
+    healthAfter.ok &&
+      healthAfter.body.pid === serverPid &&
+      healthAfter.body.runtimeBuildKey === k2.buildKey &&
+      alive(shellK1.pid) &&
+      stateAfter?.active?.buildKey === k2.buildKey &&
+      JSON.stringify(stateAfter?.pending) === pendingBefore &&
+      stateAfter?.pending?.target?.buildKey === k3.buildKey &&
+      !eventsAfter.some((line) => line.msg === 'server_upgrade_started') &&
+      !eventsAfter.some((line) => line.msg === 'server_upgrade_completed') &&
+      runtimeServerRows(ctx).length === 1,
+    {
+      health: healthAfter.body,
+      pending: stateAfter?.pending,
+      events: eventsAfter.map((line) => line.msg),
+      servers: runtimeServerRows(ctx),
+    },
+  );
+  entry.evidence.screenshot = await cdpScreenshot(debugK1, path.join(ARTIFACT_DIR, 'H1-old-shell.png'));
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
+async function runH2(ctx, entry) {
+  const k2 = await ensureVariantApp('K2');
+  const debug0 = await freePort();
+  const shell0 = spawnAppShell(ctx, { env: variantEnv(ctx, 'h2-k1'), debugPort: debug0, appPath: ctx.appPath });
+  entry.evidence.shell0Pid = shell0.pid;
+  const health1 = await waitHealth(ctx, 60_000, { label: 'H2 K1 health' });
+  const oldPid = health1.body.pid;
+  await waitLogAfter(ctx, 0, (line) => line.msg === 'window_loaded', 20_000, 'H2 K1 window_loaded');
+  assertCheck(entry, 'K1 shell exits leaving K1 server for two K2 shells', await stopShellProcess(ctx, shell0.pid));
+
+  const mark = markLogs(ctx);
+  const shellA = await launchVariantShell(ctx, k2, 'h2-a');
+  const shellB = await launchVariantShell(ctx, k2, 'h2-b');
+  entry.evidence.shellAPid = shellA.shell.pid;
+  entry.evidence.shellBPid = shellB.shell.pid;
+  await waitUntil(
+    () =>
+      readJsonl(desktopLogFile(ctx))
+        .slice(mark)
+        .filter(
+          (line) =>
+            line.msg === 'server_attach' &&
+            line.data?.mode === 'adopted' &&
+            line.data?.appVersion === k2.version &&
+            line.data?.serverPid === oldPid,
+        ).length >= 2
+        ? true
+        : undefined,
+    30_000,
+    'H2 two K2 shells adopt K1 server',
+  );
+  await waitLogAfter(ctx, mark, (line) => line.msg === 'server_upgrade_registered', 20_000, 'H2 pending registered');
+  const switchedHealth = await waitVariantActive(ctx, k2, { timeoutMs: 60_000, notPid: oldPid });
+  const newPid = switchedHealth.body.pid;
+  entry.evidence.oldPid = oldPid;
+  entry.evidence.newPid = newPid;
+  assertCheck(entry, 'old K1 server exits after one shell switches', await waitDead(oldPid, 8000), { oldPid });
+  await waitUntil(
+    () =>
+      readJsonl(desktopLogFile(ctx)).filter((line) => line.msg === 'server_upgrade_completed').length === 1
+        ? true
+        : undefined,
+    15_000,
+    'H2 single upgrade completed',
+  );
+  await waitUntil(
+    () => {
+      const events = readJsonl(desktopLogFile(ctx)).slice(mark);
+      const adoptedNew = events.some(
+        (line) => line.msg === 'server_attach' && line.data?.mode === 'adopted' && line.data?.serverPid === newPid,
+      );
+      const sawSwitch =
+        events.some((line) => line.msg === 'server_switch_detected') ||
+        events.some((line) => line.msg === 'server_recovered' && line.data?.serverPid === newPid);
+      return adoptedNew && sawSwitch ? true : undefined;
+    },
+    25_000,
+    'H2 other shell reattaches to new server',
+  );
+  let uiA = null;
+  let uiB = null;
+  await waitUntil(
+    async () => {
+      try {
+        const [a, b] = await Promise.all([readUiState(shellA.debugPort), readUiState(shellB.debugPort)]);
+        uiA = a;
+        uiB = b;
+        return a.prefsStatus === 200 && b.prefsStatus === 200 ? true : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    30_000,
+    'H2 both shells usable after switch',
+    1000,
+  );
+  const desktop = readJsonl(desktopLogFile(ctx));
+  const intentional = desktop.filter(
+    (line) => line.msg === 'server_intentional_stop_detected' && line.data?.serverPid === oldPid,
+  );
+  const started = desktop.filter((line) => line.msg === 'server_upgrade_started');
+  const completed = desktop.filter((line) => line.msg === 'server_upgrade_completed');
+  const switchDetected = desktop.filter((line) => line.msg === 'server_switch_detected');
+  const recovered = desktop.filter((line) => line.msg === 'server_recovered' && line.data?.serverPid === newPid);
+  const adoptedNewAttach = desktop.filter(
+    (line) => line.msg === 'server_attach' && line.data?.mode === 'adopted' && line.data?.serverPid === newPid,
+  );
+  snapshotUpgradeState(ctx, entry, 'H2-after-switch');
+  assertCheck(
+    entry,
+    'two K2 shells switch once and both reattach to the new server without stopping',
+    alive(shellA.shell.pid) &&
+      alive(shellB.shell.pid) &&
+      healthCheck(switchedHealth, k2) &&
+      started.length === 1 &&
+      completed.length === 1 &&
+      (switchDetected.length >= 1 || recovered.length >= 1) &&
+      adoptedNewAttach.length >= 1 &&
+      intentional.length === 0 &&
+      runtimeServerRows(ctx).length === 1 &&
+      runtimeServerRows(ctx)[0].pid === newPid &&
+      uiA?.prefsStatus === 200 &&
+      uiB?.prefsStatus === 200 &&
+      uiA?.marker === k2.uiMarker &&
+      uiB?.marker === k2.uiMarker &&
+      uiA?.hasToken &&
+      uiB?.hasToken,
+    {
+      alive: [alive(shellA.shell.pid), alive(shellB.shell.pid)],
+      started: started.length,
+      completed: completed.length,
+      switchDetected: switchDetected.map((line) => line.data),
+      recovered: recovered.map((line) => line.data),
+      adoptedNewAttach: adoptedNewAttach.length,
+      intentional: intentional.map((line) => line.data),
+      uiA,
+      uiB,
+      servers: runtimeServerRows(ctx),
+    },
+  );
+  entry.evidence.screenshotA = await cdpScreenshot(shellA.debugPort, path.join(ARTIFACT_DIR, 'H2-shell-a.png'));
+  entry.evidence.screenshotB = await cdpScreenshot(shellB.debugPort, path.join(ARTIFACT_DIR, 'H2-shell-b.png'));
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
+function healthCheck(health, variant) {
+  return (
+    health?.ok === true && health.body?.runtimeBuildKey === variant.buildKey && health.body?.buildId === variant.buildId
+  );
+}
+
+async function runH3(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const debug0 = await freePort();
+  const shell0 = spawnAppShell(ctx, { env: variantEnv(ctx, 'h3-k1'), debugPort: debug0, appPath: ctx.appPath });
+  const health1 = await waitHealth(ctx, 60_000, { label: 'H3 K1 health' });
+  const oldPid = health1.body.pid;
+  await waitLogAfter(ctx, 0, (line) => line.msg === 'window_loaded', 20_000, 'H3 K1 window_loaded');
+  assertCheck(entry, 'K1 shell exits leaving the K1 server', await stopShellProcess(ctx, shell0.pid));
+
+  const shell1 = await launchVariantShell(ctx, k2, 'h3-k2');
+  entry.evidence.shellK2Pid = shell1.shell.pid;
+  await waitLogAfter(ctx, shell1.mark, (line) => line.msg === 'window_loaded', 20_000, 'H3 K2 window_loaded');
+  const pending = await waitVariantPending(ctx, k2, 45_000);
+  assertCheck(entry, 'K2 shell exits after registering pending K2', await stopShellProcess(ctx, shell1.shell.pid));
+
+  const now = new Date().toISOString();
+  const lockFile = path.join(ctx.home, 'runtime', 'upgrade.lock');
+  const staleLock = {
+    version: 1,
+    owner: { pid: 999999, processStart: 'crashed-shell', startedAt: now },
+    acquiredAt: now,
+    target: { buildKey: k2.buildKey, buildId: k2.buildId, runtimeDir: `runtime/${k2.runtimeDirName}` },
+    previous: { pid: oldPid, buildId: k1.buildId, runtimeBuildKey: k1.buildKey, exitMethod: 'api' },
+    manual: false,
+  };
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  fs.writeFileSync(lockFile, `${JSON.stringify(staleLock, null, 2)}\n`, { mode: 0o600 });
+  entry.evidence.staleLock = staleLock;
+  entry.evidence.pendingBefore = pending.state.pending;
+
+  const markRelaunch = markLogs(ctx);
+  const relaunch = await launchVariantShell(ctx, k2, 'h3-relaunch');
+  entry.evidence.relaunchPid = relaunch.shell.pid;
+  const recovered = await waitLogAfter(
+    ctx,
+    markRelaunch,
+    (line) => line.msg === 'server_upgrade_lock_recovered',
+    35_000,
+    'H3 stale lock recovery log',
+  );
+  let lockAfterRecover = null;
+  if (fs.existsSync(lockFile)) {
+    try {
+      lockAfterRecover = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+    } catch {
+      lockAfterRecover = null;
+    }
+  }
+  assertCheck(
+    entry,
+    'stale upgrade lock from a crashed shell is recovered as aborted',
+    recovered[0]?.data?.result === 'aborted' &&
+      recovered[0]?.data?.ownerPid === 999999 &&
+      (lockAfterRecover === null || lockAfterRecover.owner?.pid !== 999999),
+    { event: recovered[0]?.data, lockAfter: lockAfterRecover },
+  );
+  snapshotUpgradeState(ctx, entry, 'H3-lock-recovered');
+  const activeHealth = await waitVariantActive(ctx, k2, { timeoutMs: 60_000, notPid: oldPid });
+  const newPid = activeHealth.body.pid;
+  entry.evidence.newPid = newPid;
+  assertCheck(entry, 'old K1 server exits after recovery switches to K2', await waitDead(oldPid, 8000), { oldPid });
+  await waitLogAfter(ctx, markRelaunch, (line) => line.msg === 'window_loaded', 20_000, 'H3 relaunch window_loaded');
+  await waitLogAfter(
+    ctx,
+    markRelaunch,
+    (line) => line.msg === 'server_upgrade_completed' && line.data?.manual === false,
+    20_000,
+    'H3 completed',
+  );
+  const stateAfter = readUpgradeStateJson(ctx);
+  const ui = await readUiState(relaunch.debugPort);
+  snapshotUpgradeState(ctx, entry, 'H3-after-switch');
+  assertCheck(
+    entry,
+    'recovered shell continues to the deferred switch and clears pending',
+    healthCheck(activeHealth, k2) &&
+      activeHealth.body.pid !== oldPid &&
+      stateAfter?.pending === null &&
+      stateAfter?.active?.buildKey === k2.buildKey &&
+      stateAfter?.active?.pid === newPid &&
+      ui.prefsStatus === 200 &&
+      ui.marker === k2.uiMarker &&
+      runtimeServerRows(ctx).length === 1,
+    { health: activeHealth.body, state: stateAfter, ui, servers: runtimeServerRows(ctx) },
+  );
+  entry.evidence.screenshot = await cdpScreenshot(relaunch.debugPort, path.join(ARTIFACT_DIR, 'H3-after-recovery.png'));
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
+async function runH4(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const debug0 = await freePort();
+  const shell0 = spawnAppShell(ctx, { env: variantEnv(ctx, 'h4-k1'), debugPort: debug0, appPath: ctx.appPath });
+  const health1 = await waitHealth(ctx, 60_000, { label: 'H4 K1 health' });
+  const oldPid = health1.body.pid;
+  const oldIdentity = psIdentity(oldPid);
+  await waitLogAfter(ctx, 0, (line) => line.msg === 'window_loaded', 20_000, 'H4 K1 window_loaded');
+  assertCheck(entry, 'K1 shell exits leaving the K1 server', await stopShellProcess(ctx, shell0.pid));
+
+  const shell1 = await launchVariantShell(ctx, k2, 'h4-k2');
+  entry.evidence.shellK2Pid = shell1.shell.pid;
+  await waitLogAfter(ctx, shell1.mark, (line) => line.msg === 'window_loaded', 20_000, 'H4 K2 window_loaded');
+  await waitVariantPending(ctx, k2, 45_000);
+  assertCheck(entry, 'K2 shell exits after registering pending K2', await stopShellProcess(ctx, shell1.shell.pid));
+
+  const stateFile = path.join(ctx.home, 'runtime', 'upgrade.json');
+  const baseState = readUpgradeStateJson(ctx);
+  const nowIso = new Date().toISOString();
+  const backoffNext = new Date(Date.now() + 3600_000).toISOString();
+  const backoffState = {
+    ...baseState,
+    pending: {
+      ...baseState.pending,
+      status: 'backoff',
+      attempts: 1,
+      nextEligibleAt: backoffNext,
+      lastAttempt: { at: nowIso, result: 'rolled_back', reason: 'exited', manual: false, rolledBack: true },
+    },
+  };
+  fs.writeFileSync(stateFile, `${JSON.stringify(backoffState, null, 2)}\n`, { mode: 0o600 });
+
+  const markBackoff = markLogs(ctx);
+  const shellBackoff = await launchVariantShell(ctx, k2, 'h4-backoff');
+  entry.evidence.shellBackoffPid = shellBackoff.shell.pid;
+  await waitLogAfter(
+    ctx,
+    shellBackoff.mark,
+    (line) => line.msg === 'window_loaded',
+    20_000,
+    'H4 backoff window_loaded',
+  );
+  await sleep(14_000);
+  const healthBackoff = await fetchHealth(ctx.port, ctx.token);
+  const stateBackoff = readUpgradeStateJson(ctx);
+  const eventsBackoff = readJsonl(desktopLogFile(ctx)).slice(markBackoff);
+  snapshotUpgradeState(ctx, entry, 'H4-backoff');
+  assertCheck(
+    entry,
+    'restart with backoff in the future keeps the old K1 server and does not retry early',
+    healthBackoff.ok &&
+      healthBackoff.body.pid === oldPid &&
+      healthBackoff.body.runtimeBuildKey === k1.buildKey &&
+      stateBackoff?.pending?.status === 'backoff' &&
+      stateBackoff.pending.attempts === 1 &&
+      stateBackoff.pending.nextEligibleAt === backoffNext &&
+      stateBackoff.pending.target?.buildKey === k2.buildKey &&
+      !eventsBackoff.some((line) => line.msg === 'server_upgrade_started') &&
+      !eventsBackoff.some((line) => line.msg === 'server_upgrade_completed') &&
+      runtimeServerRows(ctx).length === 1 &&
+      runtimeServerRows(ctx)[0].pid === oldPid,
+    {
+      health: healthBackoff.body,
+      pending: stateBackoff?.pending,
+      events: eventsBackoff.map((line) => line.msg),
+      servers: runtimeServerRows(ctx),
+    },
+  );
+  assertCheck(entry, 'backoff shell exits before paused restart', await stopShellProcess(ctx, shellBackoff.shell.pid));
+
+  const fallback = {
+    buildKey: k1.buildKey,
+    depsKey: k1.depsKey,
+    buildId: k1.buildId,
+    appVersion: k1.version,
+    builtAt: k1.builtAt,
+    platform: process.platform,
+    arch: process.arch,
+    runtimeDir: `runtime/${k1.runtimeDirName}`,
+  };
+  const pausedNext = new Date(Date.now() - 60_000).toISOString();
+  const pausedState = {
+    ...backoffState,
+    pending: {
+      ...backoffState.pending,
+      status: 'paused',
+      attempts: 3,
+      nextEligibleAt: pausedNext,
+      fallback,
+      lastAttempt: { at: nowIso, result: 'failed', reason: 'rollback_exited', manual: false, rolledBack: false },
+    },
+  };
+  fs.writeFileSync(stateFile, `${JSON.stringify(pausedState, null, 2)}\n`, { mode: 0o600 });
+
+  const markPaused = markLogs(ctx);
+  const shellPaused = await launchVariantShell(ctx, k2, 'h4-paused');
+  entry.evidence.shellPausedPid = shellPaused.shell.pid;
+  await waitLogAfter(ctx, shellPaused.mark, (line) => line.msg === 'window_loaded', 20_000, 'H4 paused window_loaded');
+  await sleep(14_000);
+  const healthPaused = await fetchHealth(ctx.port, ctx.token);
+  const statePaused = readUpgradeStateJson(ctx);
+  const eventsPaused = readJsonl(desktopLogFile(ctx)).slice(markPaused);
+  const identityPaused = psIdentity(oldPid);
+  snapshotUpgradeState(ctx, entry, 'H4-paused');
+  assertCheck(
+    entry,
+    'restart with paused pending keeps the same K1 server and never retries automatically',
+    healthPaused.ok &&
+      healthPaused.body.pid === oldPid &&
+      healthPaused.body.runtimeBuildKey === k1.buildKey &&
+      identityPaused?.lstart === oldIdentity?.lstart &&
+      statePaused?.pending?.status === 'paused' &&
+      statePaused.pending.attempts === 3 &&
+      statePaused.pending.nextEligibleAt === pausedNext &&
+      statePaused.pending.fallback?.buildKey === k1.buildKey &&
+      statePaused.pending.target?.buildKey === k2.buildKey &&
+      !eventsPaused.some((line) => line.msg === 'server_upgrade_started') &&
+      !eventsPaused.some((line) => line.msg === 'server_upgrade_completed') &&
+      runtimeServerRows(ctx).length === 1 &&
+      runtimeServerRows(ctx)[0].pid === oldPid,
+    {
+      health: healthPaused.body,
+      pending: statePaused?.pending,
+      events: eventsPaused.map((line) => line.msg),
+      servers: runtimeServerRows(ctx),
+    },
+  );
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
+async function runH5(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const debugK1 = await freePort();
+  const shellK1 = spawnAppShell(ctx, { env: variantEnv(ctx, 'h5-k1'), debugPort: debugK1, appPath: ctx.appPath });
+  entry.evidence.shellK1Pid = shellK1.pid;
+  const health1 = await waitHealth(ctx, 60_000, { label: 'H5 K1 health' });
+  const oldPid = health1.body.pid;
+  await waitLogAfter(ctx, 0, (line) => line.msg === 'window_loaded', 20_000, 'H5 K1 window_loaded');
+
+  const shellK2 = await launchVariantShell(ctx, k2, 'h5-k2');
+  entry.evidence.shellK2Pid = shellK2.shell.pid;
+  await waitLogAfter(ctx, shellK2.mark, (line) => line.msg === 'window_loaded', 20_000, 'H5 K2 window_loaded');
+  const pending = await waitVariantPending(ctx, k2, 45_000);
+  entry.evidence.pendingBeforeStop = pending.state.pending;
+
+  const markStop = markLogs(ctx);
+  const stopResponse = await apiRequest(ctx.port, ctx.token, '/api/server/stop', {
+    method: 'POST',
+    body: { confirm: true },
+    timeoutMs: 3000,
+  });
+  assertCheck(entry, 'explicit stop API accepted while K2 is pending', stopResponse.status === 200, stopResponse.body);
+  assertCheck(entry, 'old K1 server exits on explicit stop', await waitDead(oldPid, 10_000), { oldPid });
+  await waitLogAfter(
+    ctx,
+    markStop,
+    (line) => line.msg === 'server_intentional_stop_detected' && line.data?.reason === 'api',
+    15_000,
+    'H5 intentional stop detected',
+  );
+  await sleep(4000);
+  const healthStopped = await fetchHealth(ctx.port, ctx.token, 800);
+  const stateStopped = readUpgradeStateJson(ctx);
+  const eventsStopped = readJsonl(desktopLogFile(ctx)).slice(markStop);
+  snapshotUpgradeState(ctx, entry, 'H5-stopped');
+  assertCheck(
+    entry,
+    'explicit stop keeps the stopped state without auto-starting a new server',
+    !healthStopped.ok &&
+      runtimeServerRows(ctx).length === 0 &&
+      stateStopped?.pending?.status === 'pending' &&
+      stateStopped.pending.attempts === 0 &&
+      stateStopped.pending.target?.buildKey === k2.buildKey &&
+      stateStopped.active?.buildKey === k1.buildKey &&
+      !eventsStopped.some((line) => line.msg === 'server_upgrade_started') &&
+      !eventsStopped.some((line) => line.msg === 'server_upgrade_completed') &&
+      psRows().every((row) => !(row.command.includes(`${ctx.home}/runtime/`) && row.command.includes('src/index.ts'))),
+    {
+      health: healthStopped.body,
+      pending: stateStopped?.pending,
+      events: eventsStopped.map((line) => line.msg),
+      servers: runtimeServerRows(ctx),
+    },
+  );
+  assertCheck(
+    entry,
+    'stopped shells exit before reopen',
+    (await stopShellProcess(ctx, shellK1.pid)) && (await stopShellProcess(ctx, shellK2.shell.pid)),
+  );
+
+  const markReopen = markLogs(ctx);
+  const reopen = await launchVariantShell(ctx, k2, 'h5-reopen');
+  entry.evidence.reopenPid = reopen.shell.pid;
+  const reopenedHealth = await waitHealth(ctx, 60_000, { needle: ctx.home, notPid: oldPid, label: 'H5 reopen health' });
+  const newPid = reopenedHealth.body.pid;
+  await waitLogAfter(
+    ctx,
+    markReopen,
+    (line) =>
+      line.msg === 'server_attach' &&
+      line.data?.mode === 'spawned' &&
+      line.data?.appVersion === k2.version &&
+      line.data?.serverPid === newPid,
+    20_000,
+    'H5 reopen spawned attach',
+  );
+  await waitLogAfter(ctx, markReopen, (line) => line.msg === 'window_loaded', 20_000, 'H5 reopen window_loaded');
+  const cleared = await waitLogAfter(
+    ctx,
+    markReopen,
+    (line) => line.msg === 'server_upgrade_cleared' && line.data?.reason === 'active_matches_target',
+    20_000,
+    'H5 cleared pending',
+  );
+  const stateReopened = await waitUntil(
+    () => {
+      const state = readUpgradeStateJson(ctx);
+      return state?.active?.buildKey === k2.buildKey && state?.pending === null ? state : undefined;
+    },
+    15_000,
+    'H5 reopened state',
+    200,
+  );
+  const ui = await readUiState(reopen.debugPort);
+  snapshotUpgradeState(ctx, entry, 'H5-reopen');
+  assertCheck(
+    entry,
+    'reopening the K2 shell starts the preferred K2 runtime and clears pending',
+    healthCheck(reopenedHealth, k2) &&
+      newPid !== oldPid &&
+      Boolean(psIdentity(newPid)?.command.includes(`${runtimeDirOf(ctx, k2)}/server/src/index.ts`)) &&
+      stateReopened.active.pid === newPid &&
+      cleared[0]?.data?.targetBuildKey === k2.buildKey &&
+      ui.prefsStatus === 200 &&
+      ui.marker === k2.uiMarker &&
+      runtimeServerRows(ctx).length === 1 &&
+      runtimeServerRows(ctx)[0].pid === newPid,
+    {
+      health: reopenedHealth.body,
+      state: stateReopened,
+      cleared: cleared[0]?.data,
+      ui,
+      servers: runtimeServerRows(ctx),
+    },
+  );
+  entry.evidence.screenshot = await cdpScreenshot(reopen.debugPort, path.join(ARTIFACT_DIR, 'H5-reopen.png'));
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
+async function runH6(ctx, entry) {
+  const k1 = acceptanceVariants().K1;
+  const k2 = await ensureVariantApp('K2');
+  const shellK2 = await launchVariantShell(ctx, k2, 'h6-k2');
+  entry.evidence.shellK2Pid = shellK2.shell.pid;
+  const healthK2 = await waitHealth(ctx, 60_000, { label: 'H6 K2 health' });
+  const k2Pid = healthK2.body.pid;
+  await waitLogAfter(ctx, shellK2.mark, (line) => line.msg === 'window_loaded', 20_000, 'H6 K2 window_loaded');
+  await waitActiveBuild(ctx, k2.buildKey);
+  assertCheck(entry, 'K2 shell spawns the active K2 server', healthCheck(healthK2, k2), healthK2.body);
+
+  const markOld = markLogs(ctx);
+  const debugK1 = await freePort();
+  const shellK1 = spawnAppShell(ctx, {
+    env: variantEnv(ctx, 'h6-k1'),
+    debugPort: debugK1,
+    appPath: ctx.appPath,
+  });
+  entry.evidence.shellK1Pid = shellK1.pid;
+  await waitLogAfter(
+    ctx,
+    markOld,
+    (line) => line.msg === 'server_build_mismatch' && line.data?.relation === 'newer',
+    25_000,
+    'H6 K1 mismatch newer',
+  );
+  const skipped = await waitLogAfter(
+    ctx,
+    markOld,
+    (line) => line.msg === 'server_upgrade_skipped' && line.data?.reason === 'active_newer',
+    20_000,
+    'H6 K1 skip active_newer',
+  );
+  await waitLogAfter(ctx, markOld, (line) => line.msg === 'window_loaded', 20_000, 'H6 K1 window_loaded');
+  const uiBefore = await readUiState(debugK1);
+  const markAfterAttach = readJsonl(desktopLogFile(ctx)).length;
+  await sleep(13_000);
+  const healthAfter = await fetchHealth(ctx.port, ctx.token);
+  const stateAfter = readUpgradeStateJson(ctx);
+  const eventsAfter = readJsonl(desktopLogFile(ctx)).slice(markAfterAttach);
+  snapshotUpgradeState(ctx, entry, 'H6-no-downgrade');
+  assertCheck(
+    entry,
+    'rollback-installed old K1 shell never downgrades the K2 server automatically',
+    skipped[0]?.data?.ownBuildKey === k1.buildKey &&
+      skipped[0]?.data?.activeBuildKey === k2.buildKey &&
+      alive(shellK1.pid) &&
+      uiBefore.hasToken &&
+      uiBefore.prefsStatus === 200 &&
+      uiBefore.appVersion === k1.version &&
+      healthAfter.ok &&
+      healthAfter.body.pid === k2Pid &&
+      healthAfter.body.runtimeBuildKey === k2.buildKey &&
+      stateAfter?.active?.buildKey === k2.buildKey &&
+      stateAfter?.active?.pid === k2Pid &&
+      stateAfter?.pending === null &&
+      !eventsAfter.some((line) => line.msg === 'server_upgrade_started') &&
+      !eventsAfter.some((line) => line.msg === 'server_upgrade_completed') &&
+      runtimeServerRows(ctx).length === 1 &&
+      runtimeServerRows(ctx)[0].pid === k2Pid,
+    {
+      skipped: skipped[0]?.data,
+      health: healthAfter.body,
+      state: stateAfter,
+      events: eventsAfter.map((line) => line.msg),
+      ui: uiBefore,
+      servers: runtimeServerRows(ctx),
+    },
+  );
+  entry.evidence.screenshot = await cdpScreenshot(debugK1, path.join(ARTIFACT_DIR, 'H6-old-shell.png'));
+  recordUpgradeEvidence(ctx, entry, upgradeEventFilter);
+  await stopServerCleanly(ctx, entry);
+}
+
 /* --------------------------------- run all --------------------------------- */
 
 const report = {
@@ -2731,6 +4861,17 @@ try {
     ['D6', 'half-dead SIGSTOP server recovered after grace', runD6],
     ['D7', 'install --force kills stopped shell, previous exit is warn only', runD7],
     ['D8', 'server crash without marker is restarted by shell', runD8],
+    ['E', 'deferred runtime upgrade: pending, idle auto switch, same-version rebuild', runE],
+    ['F1', 'upgrade failure rolls back to K1, backs off and does not retry', runF1],
+    ['F2', 'failed rollback pauses, falls back to K1 after restore', runF2],
+    ['F3', 'prepare failure keeps the old K1 server running', runF3],
+    ['G', 'manual switch confirm/cancel, idle direct, legacy signal, downgrade', runG],
+    ['H1', 'old shell on newer server skips without downgrade or pending overwrite', runH1],
+    ['H2', 'two slice-4 shells share one switch and the other reattaches', runH2],
+    ['H3', 'crashed shell stale lock is recovered and deferred switch completes', runH3],
+    ['H4', 'backoff and paused survive restart without early retry', runH4],
+    ['H5', 'explicit stop while pending then reopen starts K2 and clears pending', runH5],
+    ['H6', 'old App on newer server does not auto downgrade', runH6],
   ];
   for (const [id, title, fn] of cases) {
     if (!selected(id)) continue;
@@ -2740,6 +4881,7 @@ try {
   console.error(`[lifecycle] fatal: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 } finally {
+  cleanupVariantApps();
   report.finishedAt = new Date().toISOString();
   report.summary.total = report.scenarios.length;
   report.summary.passed = report.scenarios.filter((scenario) => scenario.pass).length;
