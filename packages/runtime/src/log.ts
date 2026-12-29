@@ -70,6 +70,9 @@ export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLo
     return 'error';
   }
   if (msg === 'server_stop_result' && data?.ok === false && data?.reason !== 'busy') return 'error';
+  if (msg === 'cli_upgrade' && data?.ok === false) {
+    return data?.reason === 'rollback_failed' || data?.outcome === 'rollback_failed' ? 'error' : 'warn';
+  }
   if (
     msg === 'renderer_unresponsive' ||
     msg === 'ui_load_failed' ||
@@ -230,12 +233,15 @@ export interface InitDesktopLogOptions {
   maxBytes?: number;
   keep?: number;
   maxAgeDays?: number;
+  /** Mirror events to stderr; CLI disables this to avoid duplicating output. */
+  echo?: boolean;
 }
 
 interface ActiveDesktopLog {
   writer: DesktopLogWriter;
   level: DesktopLogLevel;
   now: () => number;
+  echo: boolean;
 }
 
 /** Resolve the shell's `desktop` module level from `HERMIT_LOG_LEVEL`. */
@@ -453,6 +459,7 @@ export function createDesktopLog(paths: DesktopLogPaths): DesktopLog {
       ),
       level,
       now,
+      echo: options.echo !== false,
     };
     return migrated;
   }
@@ -489,7 +496,7 @@ export function createDesktopLog(paths: DesktopLogPaths): DesktopLog {
       };
       const json = JSON.stringify(line);
       state.writer.write(json);
-      console.warn(`[hermit] ${json}`);
+      if (state.echo) console.warn(`[hermit] ${json}`);
     } catch {
       /* A log that cannot be written must not break the window. */
     }

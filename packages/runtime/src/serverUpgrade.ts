@@ -8,7 +8,7 @@
  * health/identity, then commits `active` and clears `pending`. Failures roll
  * back to the previous layout and back off / pause.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { logDesktopEvent, type DesktopLogData } from './log.js';
 import { processIdentityOf } from '@hermit/platform/identity';
@@ -18,6 +18,7 @@ import {
   descriptorFromLayout,
   layoutFromDescriptor,
   layoutIsComplete,
+  runtimeDirName,
   serverDescriptorFromProcess,
   type RuntimeLayout,
 } from './runtime.js';
@@ -70,7 +71,7 @@ export interface UpgradeLocalServer {
   };
   health(): Promise<ServerHealth | null>;
   capabilities(): Promise<Set<string> | null>;
-  stop(options: { confirm?: boolean; intent?: 'switch' }): Promise<StopResult>;
+  stop(options: { confirm?: boolean; intent?: 'switch'; waitMs?: number }): Promise<StopResult>;
   startWithLayout(layout: RuntimeLayout): Promise<'adopted' | 'spawned' | 'external'>;
 }
 
@@ -90,6 +91,8 @@ export interface ServerUpgradeCoordinatorOptions {
   lockLookup?: LockLookup;
   healthRetryBaseMs?: number;
   healthRetryMaxMs?: number;
+  /** Override the post-stop wait used by manual CLI switches on slow hosts. */
+  stopWaitMs?: number;
   onStateChanged?: (status: ServerUpgradeStatus) => void;
   onUpgraded?: (info: {
     manual: boolean;
@@ -118,6 +121,28 @@ export interface ServerUpgradeStatus {
   activeNewer: boolean;
 }
 
+export type ServerSwitchOutcomeKind =
+  | 'upgraded'
+  | 'rolled_back'
+  | 'rollback_failed'
+  | 'deferred'
+  | 'failed'
+  | 'prepare_failed';
+
+/** Structured result of one switch attempt (shared by desktop and CLI). */
+export interface ServerSwitchOutcome {
+  outcome: ServerSwitchOutcomeKind;
+  reason?: string;
+  targetBuildKey?: string;
+  oldPid?: number | null;
+  newPid?: number | null;
+  activeRuns?: number;
+  activeTasks?: number;
+  activeTerminals?: number;
+  attempts?: number;
+  startReason?: string;
+}
+
 /** Read-only plan for the tray's manual switch / downgrade confirmation. */
 export interface ManualSwitchPlan {
   kind: 'upgrade' | 'downgrade';
@@ -136,6 +161,9 @@ interface InstanceLike {
   startedAt?: string;
   runtimeBuildKey?: string;
   runtimeBuiltAt?: string;
+  runtimePlatform?: string;
+  runtimeArch?: string;
+  runtimeLauncher?: string;
 }
 
 interface ServerSummary {
@@ -386,6 +414,61 @@ export class ServerUpgradeCoordinator {
     return true;
   }
 
+  /**
+   * Switch the attached server to an explicit target layout the caller has
+   * already prepared. Used by `hermit upgrade`; shares lock, stop marker,
+   * health verification, commit and rollback with deferred switches.
+   */
+  async switchToTarget(input: {
+    target: RuntimeDescriptor;
+    confirmed?: boolean;
+    manual?: boolean;
+  }): Promise<ServerSwitchOutcome> {
+    if (!this.enabled || this.disposed) return { outcome: 'failed', reason: 'disabled' };
+    if (this.switching) return { outcome: 'deferred', reason: 'switch_in_progress' };
+    const target = input.target;
+    if (!target.buildKey || !target.runtimeDir) {
+      return { outcome: 'prepare_failed', reason: 'runtime_incomplete' };
+    }
+    const ownLayout = layoutFromDescriptor(this.options.home, target);
+    if (!ownLayout || !layoutIsComplete(ownLayout)) {
+      return { outcome: 'prepare_failed', reason: 'runtime_incomplete', targetBuildKey: target.buildKey };
+    }
+    const own = descriptorFromLayout(ownLayout, this.options.home);
+    this.rememberOwn(own);
+    const existing = readUpgradeState(this.options.home).state ?? createEmptyState();
+    const nowIso = new Date(this.now()).toISOString();
+    const pending: UpgradePendingRecord =
+      existing.pending && existing.pending.target.buildKey === target.buildKey
+        ? existing.pending
+        : {
+            target,
+            status: 'pending',
+            attempts: 0,
+            nextEligibleAt: null,
+            registeredAt: nowIso,
+            registeredBy: { appVersion: this.options.appVersion, pid: process.pid },
+            notified: true,
+          };
+    const state: UpgradeStateV1 = { ...existing, pending };
+    await this.recoverStaleLock();
+    const summary = await this.collectServerSummary();
+    if (!summary || !this.localAttached()) {
+      return { outcome: 'failed', reason: 'not_attached', targetBuildKey: target.buildKey };
+    }
+    const health = await this.options.localServer.health();
+    return this.executeSwitch({
+      manual: input.manual === true,
+      confirmed: input.confirmed === true,
+      state,
+      target,
+      own,
+      summary,
+      health,
+      capabilities: await this.options.localServer.capabilities(),
+    });
+  }
+
   /** Exposed for tests and for main after external state changes. */
   async tick(): Promise<void> {
     if (!this.enabled || this.disposed || this.ticking) return;
@@ -433,6 +516,30 @@ export class ServerUpgradeCoordinator {
       healthNow?.runtimeBuildKey ?? (instance?.pid === pid ? instance.runtimeBuildKey : undefined) ?? base?.buildKey;
     const runtimeBuiltAt = healthNow?.runtimeBuiltAt ?? (instance?.pid === pid ? instance.runtimeBuiltAt : undefined);
     const buildId = healthNow?.buildId ?? (instance?.pid === pid ? instance.buildId : undefined) ?? base?.buildId;
+    const platform =
+      base?.platform ??
+      healthNow?.runtimePlatform ??
+      (instance?.pid === pid ? instance.runtimePlatform : undefined) ??
+      process.platform;
+    const arch =
+      base?.arch ??
+      healthNow?.runtimeArch ??
+      (instance?.pid === pid ? instance.runtimeArch : undefined) ??
+      process.arch;
+    // `serverDescriptorFromProcess` depends on the OS command line, which may be
+    // escaped/truncated for non-ASCII home paths. Fall back to the persisted
+    // active record or the deterministic runtime directory name.
+    let runtimeDir = base?.runtimeDir;
+    if (!runtimeDir && runtimeBuildKey) {
+      const persisted = readUpgradeState(this.options.home).state?.active;
+      if (persisted?.runtimeDir && persisted.buildKey === runtimeBuildKey) {
+        runtimeDir = persisted.runtimeDir;
+      }
+      if (!runtimeDir && buildId) {
+        const candidate = `runtime/${runtimeDirName(buildId, platform, arch, runtimeBuildKey)}`;
+        if (existsSync(path.join(this.options.home, candidate))) runtimeDir = candidate;
+      }
+    }
     const descriptor: RuntimeDescriptor & { pid?: number; bootId?: string } = {
       ...(base ?? {}),
       ...(runtimeBuildKey ? { buildKey: runtimeBuildKey } : {}),
@@ -443,9 +550,9 @@ export class ServerUpgradeCoordinator {
           : {}),
       ...(buildId ? { buildId } : {}),
       ...(base?.appVersion ? {} : appVersionOfBuildId(buildId) ? { appVersion: appVersionOfBuildId(buildId) } : {}),
-      ...(base?.platform ? {} : { platform: process.platform }),
-      ...(base?.arch ? {} : { arch: process.arch }),
-      ...(base?.runtimeDir ? { runtimeDir: base.runtimeDir } : {}),
+      ...(base?.platform ? {} : { platform }),
+      ...(base?.arch ? {} : { arch }),
+      ...(runtimeDir ? { runtimeDir } : {}),
       pid,
       ...(bootId ? { bootId } : {}),
     };
@@ -723,8 +830,10 @@ export class ServerUpgradeCoordinator {
     summary: ServerSummary;
     health: ServerHealth | null;
     capabilities: Set<string> | null;
-  }): Promise<void> {
-    if (this.switching) return;
+  }): Promise<ServerSwitchOutcome> {
+    if (this.switching) {
+      return { outcome: 'deferred', reason: 'switch_in_progress', targetBuildKey: input.target.buildKey };
+    }
     this.switching = true;
     this.emitStateChanged();
     const startedAt = this.now();
@@ -767,14 +876,12 @@ export class ServerUpgradeCoordinator {
           } catch (error) {
             const reason =
               upgradeErrorCode(error) === 'runtime_incomplete' ? 'runtime_incomplete' : 'runtime_copy_failed';
-            this.failPrepare(reason, manual, targetBuildKey, startedAt, state, pendingBefore);
-            return;
+            return this.failPrepare(reason, manual, targetBuildKey, startedAt, state, pendingBefore);
           }
         }
       }
       if (!targetLayout || !layoutIsComplete(targetLayout) || !target.buildKey || !target.runtimeDir) {
-        this.failPrepare('runtime_incomplete', manual, targetBuildKey, startedAt, state, pendingBefore);
-        return;
+        return this.failPrepare('runtime_incomplete', manual, targetBuildKey, startedAt, state, pendingBefore);
       }
       // Precheck old server layout for rollback.
       const oldDescriptor = summary.descriptor;
@@ -797,7 +904,7 @@ export class ServerUpgradeCoordinator {
               pendingBuildKey: targetBuildKey,
             });
           }
-          return;
+          return { outcome: 'deferred', reason: 'legacy_server', targetBuildKey, oldPid: summary.pid };
         }
         if (!oldRollbackAvailable) {
           const key = `rollback_unavailable:${targetBuildKey}`;
@@ -810,20 +917,28 @@ export class ServerUpgradeCoordinator {
               pendingBuildKey: targetBuildKey,
             });
           }
-          return;
+          return { outcome: 'deferred', reason: 'rollback_unavailable', targetBuildKey, oldPid: summary.pid };
         }
         const eligibility = evaluateAutoEligibility(input.health, { supportsServerStop });
         if (eligibility !== 'eligible') {
-          this.log('server_upgrade_deferred', {
-            reason:
-              eligibility === 'busy'
-                ? 'busy'
-                : eligibility === 'legacy_server'
-                  ? 'legacy_server'
-                  : 'health_unavailable',
-            activePid: summary.pid,
-          });
-          return;
+          const reason =
+            eligibility === 'busy' ? 'busy' : eligibility === 'legacy_server' ? 'legacy_server' : 'health_unavailable';
+          this.log('server_upgrade_deferred', { reason, activePid: summary.pid });
+          return {
+            outcome: 'deferred',
+            reason,
+            targetBuildKey,
+            oldPid: summary.pid,
+            ...(input.health
+              ? {
+                  activeRuns: input.health.activeRuns,
+                  activeTasks: input.health.activeTasks,
+                  ...(input.health.activeTerminals !== undefined
+                    ? { activeTerminals: input.health.activeTerminals }
+                    : {}),
+                }
+              : {}),
+          };
         }
       }
       // Acquire switch lock (stale holders were recovered on the tick path).
@@ -834,7 +949,7 @@ export class ServerUpgradeCoordinator {
         existingLock.lock.owner.pid !== process.pid
       ) {
         this.log('server_upgrade_deferred', { reason: 'lock_busy', activePid: summary.pid });
-        return;
+        return { outcome: 'deferred', reason: 'lock_busy', targetBuildKey, oldPid: summary.pid };
       }
       if (existingLock.status === 'invalid') {
         clearStaleUpgradeLockFile(upgradeLockPath(this.options.home), this.lookup);
@@ -872,7 +987,7 @@ export class ServerUpgradeCoordinator {
       };
       if (!acquireUpgradeLock(upgradeLockPath(this.options.home), candidateLock)) {
         this.log('server_upgrade_deferred', { reason: 'lock_busy', activePid: summary.pid });
-        return;
+        return { outcome: 'deferred', reason: 'lock_busy', targetBuildKey, oldPid: summary.pid };
       }
       lock = candidateLock;
       lockOwner = candidateLock.owner;
@@ -889,7 +1004,12 @@ export class ServerUpgradeCoordinator {
           reason: 'identity_changed',
           activePid: freshSummary?.pid ?? summary.pid,
         });
-        return;
+        return {
+          outcome: 'deferred',
+          reason: 'identity_changed',
+          targetBuildKey,
+          oldPid: freshSummary?.pid ?? summary.pid,
+        };
       }
       if (!manual) {
         const freshCapabilities = await this.options.localServer.capabilities();
@@ -897,7 +1017,21 @@ export class ServerUpgradeCoordinator {
         const freshEligibility = evaluateAutoEligibility(freshHealth, { supportsServerStop: freshSupports });
         if (freshEligibility === 'busy') {
           this.log('server_upgrade_deferred', { reason: 'busy', activePid: freshSummary.pid });
-          return;
+          return {
+            outcome: 'deferred',
+            reason: 'busy',
+            targetBuildKey,
+            oldPid: freshSummary.pid,
+            ...(freshHealth
+              ? {
+                  activeRuns: freshHealth.activeRuns,
+                  activeTasks: freshHealth.activeTasks,
+                  ...(freshHealth.activeTerminals !== undefined
+                    ? { activeTerminals: freshHealth.activeTerminals }
+                    : {}),
+                }
+              : {}),
+          };
         }
         if (freshEligibility === 'legacy_server') {
           const key = `legacy_server:${targetBuildKey}`;
@@ -910,9 +1044,16 @@ export class ServerUpgradeCoordinator {
               pendingBuildKey: targetBuildKey,
             });
           }
-          return;
+          return { outcome: 'deferred', reason: 'legacy_server', targetBuildKey, oldPid: freshSummary.pid };
         }
-        if (freshEligibility !== 'eligible') return;
+        if (freshEligibility !== 'eligible') {
+          return {
+            outcome: 'deferred',
+            reason: freshEligibility === 'health_unavailable' ? 'health_unavailable' : freshEligibility,
+            targetBuildKey,
+            oldPid: freshSummary.pid,
+          };
+        }
       }
       const healthForLog = freshHealth ?? input.health;
       this.log('server_upgrade_started', {
@@ -932,21 +1073,33 @@ export class ServerUpgradeCoordinator {
       const stopResult = await this.options.localServer.stop({
         confirm: manual && input.confirmed === true,
         intent: 'switch',
+        ...(this.options.stopWaitMs !== undefined ? { waitMs: this.options.stopWaitMs } : {}),
       });
       // 503 draining means someone else already started shutting the server
       // down (an explicit user/sibling stop); never adopt that as our switch.
       if (stopResult.draining) {
         this.log('server_upgrade_deferred', { reason: 'user_stopped', activePid: freshSummary.pid });
-        return;
+        return { outcome: 'deferred', reason: 'user_stopped', targetBuildKey, oldPid: freshSummary.pid };
       }
       const classification = classifyStopResult(stopResult);
       if (classification.outcome === 'ignored') {
         this.log('server_upgrade_deferred', { reason: 'external', activePid: freshSummary.pid });
-        return;
+        return { outcome: 'deferred', reason: 'external', targetBuildKey, oldPid: freshSummary.pid };
       }
       if (classification.outcome === 'deferred') {
         this.log('server_upgrade_deferred', { reason: classification.reason, activePid: freshSummary.pid });
-        return;
+        const activeRuns = stopResult.activeRuns ?? freshHealth?.activeRuns;
+        const activeTasks = stopResult.activeTasks ?? freshHealth?.activeTasks;
+        const activeTerminals = stopResult.activeTerminals ?? freshHealth?.activeTerminals;
+        return {
+          outcome: 'deferred',
+          reason: classification.reason,
+          targetBuildKey,
+          oldPid: freshSummary.pid,
+          ...(activeRuns !== undefined ? { activeRuns } : {}),
+          ...(activeTasks !== undefined ? { activeTasks } : {}),
+          ...(activeTerminals !== undefined ? { activeTerminals } : {}),
+        };
       }
       if (classification.outcome === 'failed') {
         const reason = classification.reason;
@@ -961,7 +1114,7 @@ export class ServerUpgradeCoordinator {
         });
         const nextPending = pendingBefore ? failPending(reason) : null;
         this.persistState({ version: 1, active: state.active, pending: nextPending });
-        return;
+        return { outcome: 'failed', reason, targetBuildKey, oldPid: freshSummary.pid };
       }
 
       // Step 5: confirm stop intent marker.
@@ -990,7 +1143,7 @@ export class ServerUpgradeCoordinator {
       else expectedReasons = [];
       if (marker && markerMatches && !expectedReasons.includes(marker.reason)) {
         this.log('server_upgrade_deferred', { reason: 'user_stopped', activePid: freshSummary.pid });
-        return;
+        return { outcome: 'deferred', reason: 'user_stopped', targetBuildKey, oldPid: freshSummary.pid };
       }
 
       // Step 6: start the target layout.
@@ -1001,7 +1154,7 @@ export class ServerUpgradeCoordinator {
         const mode = await this.options.localServer.startWithLayout(targetLayout);
         if (mode === 'external') {
           this.log('server_upgrade_deferred', { reason: 'external', activePid: freshSummary.pid });
-          return;
+          return { outcome: 'deferred', reason: 'external', targetBuildKey, oldPid: freshSummary.pid };
         }
         const newHealth = await this.options.localServer.health();
         newPid = this.options.localServer.identitySnapshot().pid ?? newHealth?.pid ?? null;
@@ -1065,7 +1218,12 @@ export class ServerUpgradeCoordinator {
           /* hook must not break switch */
         }
         this.pendingTargetKey = target.buildKey ?? null;
-        return;
+        return {
+          outcome: 'upgraded',
+          targetBuildKey,
+          oldPid: freshSummary.pid,
+          newPid: newPid ?? null,
+        };
       } catch (error) {
         const startFailure = classifyStartFailure(error);
         const startReason = startFailure.reason;
@@ -1109,9 +1267,23 @@ export class ServerUpgradeCoordinator {
           } catch {
             /* ignore */
           }
-          return;
+          return {
+            outcome: 'rollback_failed',
+            reason: rbReason,
+            startReason,
+            targetBuildKey,
+            oldPid: freshSummary.pid,
+            ...(discardPid !== null ? { newPid: discardPid } : {}),
+          };
         }
         try {
+          const relink = alignRuntimeLinks(oldLayout, {
+            platform: oldLayout.platform,
+            log: (msg, data) => this.log(msg, data),
+          });
+          if (relink.failed.length > 0) {
+            throw Object.assign(new Error('rollback link update failed'), { code: 'runtime_link_update_failed' });
+          }
           await this.options.localServer.startWithLayout(oldLayout);
           const oldHealth = await this.options.localServer.health();
           const rbPid = this.options.localServer.identitySnapshot().pid ?? oldHealth?.pid ?? null;
@@ -1178,6 +1350,14 @@ export class ServerUpgradeCoordinator {
           } catch {
             /* ignore */
           }
+          return {
+            outcome: 'rolled_back',
+            reason: startReason,
+            targetBuildKey,
+            oldPid: freshSummary.pid,
+            newPid: rbPid,
+            attempts: nextPending?.attempts ?? 0,
+          };
         } catch (rbError) {
           const rbCode = upgradeErrorCode(rbError);
           const rbReason = rollbackFailureReason(rbCode ?? startReason);
@@ -1207,6 +1387,14 @@ export class ServerUpgradeCoordinator {
           } catch {
             /* ignore */
           }
+          return {
+            outcome: 'rollback_failed',
+            reason: rbReason,
+            startReason,
+            targetBuildKey,
+            oldPid: freshSummary.pid,
+            ...(discardPid !== null ? { newPid: discardPid } : {}),
+          };
         }
       }
     } finally {
@@ -1214,6 +1402,7 @@ export class ServerUpgradeCoordinator {
       this.switching = false;
       this.emitStateChanged();
     }
+    return { outcome: 'failed', reason: 'unknown', targetBuildKey };
   }
 
   private failPrepare(
@@ -1223,7 +1412,7 @@ export class ServerUpgradeCoordinator {
     startedAt: number,
     state: UpgradeStateV1,
     pending: UpgradePendingRecord | null,
-  ): void {
+  ): ServerSwitchOutcome {
     this.log('server_upgrade_failed', {
       phase: 'prepare',
       reason,
@@ -1232,15 +1421,17 @@ export class ServerUpgradeCoordinator {
       ...(state.active?.buildKey ? { activeBuildKey: state.active.buildKey } : {}),
       durationMs: this.now() - startedAt,
     });
-    if (!pending) return;
-    const nextPending = recordAttemptFailure(pending, {
-      nowMs: this.now(),
-      reason,
-      manual,
-      result: 'failed',
-      rolledBack: false,
-      fallback: null,
-    });
-    this.persistState({ version: 1, active: state.active, pending: nextPending });
+    if (pending) {
+      const nextPending = recordAttemptFailure(pending, {
+        nowMs: this.now(),
+        reason,
+        manual,
+        result: 'failed',
+        rolledBack: false,
+        fallback: null,
+      });
+      this.persistState({ version: 1, active: state.active, pending: nextPending });
+    }
+    return { outcome: 'prepare_failed', reason, targetBuildKey };
   }
 }

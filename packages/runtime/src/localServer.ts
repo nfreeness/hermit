@@ -112,6 +112,8 @@ export interface ServerHealth {
   runtimeBuildKey?: string;
   runtimeBuiltAt?: string;
   runtimeLauncher?: RuntimeLauncher;
+  runtimePlatform?: string;
+  runtimeArch?: string;
   activeRuns: number;
   activeTasks: number;
   /** Absent on servers that predate terminal accounting. */
@@ -127,6 +129,8 @@ export interface StopOptions {
   confirm?: boolean;
   /** Deferred upgrade asks the server to record a switch marker. */
   intent?: 'switch';
+  /** How long to wait for the process to exit after an accepted API stop. */
+  waitMs?: number;
 }
 
 export type StopMethod = 'api' | 'signal' | 'sigkill' | 'none';
@@ -497,6 +501,8 @@ export class LocalServer {
         ...(body.runtimeLauncher === 'node' || body.runtimeLauncher === 'electron'
           ? { runtimeLauncher: body.runtimeLauncher }
           : {}),
+        ...(typeof body.runtimePlatform === 'string' ? { runtimePlatform: body.runtimePlatform } : {}),
+        ...(typeof body.runtimeArch === 'string' ? { runtimeArch: body.runtimeArch } : {}),
         activeRuns: body.activeRuns,
         activeTasks: body.activeTasks,
         ...(typeof body.activeTerminals === 'number' ? { activeTerminals: body.activeTerminals } : {}),
@@ -1031,7 +1037,9 @@ export class LocalServer {
     try {
       spawnedLayout = await this.spawnServer(layout);
     } catch (error) {
-      const code = errorWithCode(error instanceof Error ? error : new Error(String(error)), 'spawn_failed');
+      const base = error instanceof Error ? error : new Error(String(error));
+      const innerCode = upgradeErrorCodeOf(base);
+      const code = errorWithCode(base, innerCode ?? 'spawn_failed');
       this.log('server_attach_failed', {
         reason: upgradeErrorCodeOf(code) ?? 'spawn_failed',
         serverPort: this.paths.port,
@@ -1919,6 +1927,7 @@ export class LocalServer {
     }
     const confirm = options.confirm !== false;
     const intent = options.intent;
+    const waitMs = options.waitMs ?? STOP_WAIT_MS;
     const prev = {
       mode: this.mode,
       supervised: this.supervised,
@@ -2048,7 +2057,7 @@ export class LocalServer {
       // exit (never signal it again) and report the external drain so an
       // upgrade switch treats this as a user stop instead of a switch.
       const finishDraining = async (): Promise<StopResult> => {
-        const dead = await this.waitDead(targetPid, STOP_WAIT_MS);
+        const dead = await this.waitDead(targetPid, waitMs);
         if (dead) {
           await this.reapRegistered();
           this.completeStopped(targetPid);
@@ -2082,7 +2091,7 @@ export class LocalServer {
         const outcome = await this.postStopApi(targetPort, confirm, intent);
         if (outcome.kind === 'accepted' || outcome.kind === 'draining') {
           const wasDraining = outcome.kind === 'draining';
-          const dead = await this.waitDead(targetPid, STOP_WAIT_MS);
+          const dead = await this.waitDead(targetPid, waitMs);
           if (dead) {
             await this.reapRegistered();
             this.completeStopped(targetPid);

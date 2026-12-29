@@ -1,6 +1,7 @@
 export {
   mapSymlinkTarget,
   linkNodeModules,
+  runtimeDirName,
   ensureRuntime,
   ensureRuntimeAsync,
   directStageLayout,

@@ -255,6 +255,11 @@ function safeName(value: string): string {
   return value.replace(/[^A-Za-z0-9._@-]+/g, '_');
 }
 
+/** Deterministic runtime directory name for a portable build. */
+export function runtimeDirName(buildId: string, platform: string, arch: string, buildKey: string): string {
+  return `${safeName(buildId)}-${platform}-${arch}-${buildKey}`;
+}
+
 function writeMarker(file: string, value: unknown): void {
   writeFileSync(file, `${JSON.stringify(value)}\n`, { mode: 0o600 });
 }
@@ -718,6 +723,8 @@ export interface EnsureRuntimeOptions {
   arch?: string;
   /** Optional structured/log sink for stable link updates. */
   log?: (msg: string, data?: Record<string, string | number | boolean | null | undefined>) => void;
+  /** Set false to prepare a build without switching stable links (CLI upgrade). */
+  alignLinks?: boolean;
 }
 
 interface PreparedBuild {
@@ -844,7 +851,7 @@ function prepareContext(
 ): PreparedBuild {
   const runtimeRoot = path.join(options.home, 'runtime');
   const buildId = effectiveBuildId(options.buildId, manifest);
-  const name = `${safeName(buildId)}-${platform}-${arch}-${manifest.buildKey}`;
+  const name = runtimeDirName(buildId, platform, arch, manifest.buildKey);
   const launcher: RuntimeLauncher = manifest.launcher === 'node' ? 'node' : 'electron';
   const nodeDir =
     launcher === 'node' && manifest.nodeKey ? path.join(runtimeRoot, 'node', manifest.nodeKey) : undefined;
@@ -928,7 +935,7 @@ export function ensureRuntime(options: EnsureRuntimeOptions): RuntimeLayout {
     }
   }
   const layout = layoutFromPrepared(prepared);
-  alignRuntimeLinks(layout, { platform, log: options.log });
+  if (options.alignLinks !== false) alignRuntimeLinks(layout, { platform, log: options.log });
   return layout;
 }
 
@@ -953,7 +960,7 @@ export async function ensureRuntimeAsync(options: EnsureRuntimeOptions): Promise
     if (!acquired) break;
   }
   const layout = layoutFromPrepared(prepared);
-  alignRuntimeLinks(layout, { platform, log: options.log });
+  if (options.alignLinks !== false) alignRuntimeLinks(layout, { platform, log: options.log });
   return layout;
 }
 
@@ -1026,10 +1033,29 @@ export function isValidRuntimeDir(value: unknown): value is string {
 
 /** Relative `runtime/<name>` when `buildDir` is a direct child of `<home>/runtime`. */
 export function runtimeDirForBuildDir(home: string, buildDir: string): string | null {
-  const relative = path.relative(path.resolve(home), path.resolve(buildDir));
-  if (!relative || path.isAbsolute(relative)) return null;
-  const normalized = relative.split(path.sep).join('/');
-  return isValidRuntimeDir(normalized) ? normalized : null;
+  const homes = [path.resolve(home)];
+  const dirs = [path.resolve(buildDir)];
+  try {
+    const realHome = realpathSync(home);
+    if (!homes.includes(realHome)) homes.push(realHome);
+  } catch {
+    /* home may not exist yet */
+  }
+  try {
+    const realDir = realpathSync(buildDir);
+    if (!dirs.includes(realDir)) dirs.push(realDir);
+  } catch {
+    /* buildDir may not exist yet */
+  }
+  for (const homeRoot of homes) {
+    for (const dir of dirs) {
+      const relative = path.relative(homeRoot, dir);
+      if (!relative || path.isAbsolute(relative)) continue;
+      const normalized = relative.split(path.sep).join('/');
+      if (isValidRuntimeDir(normalized)) return normalized;
+    }
+  }
+  return null;
 }
 
 /**
