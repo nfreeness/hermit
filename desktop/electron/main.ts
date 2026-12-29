@@ -241,7 +241,8 @@ function ownRuntimeReused(buildId: string): boolean {
   try {
     const stageRoot = path.dirname(stageServerDir());
     const manifest = resolveStageManifest(stageRoot, process.platform, process.arch);
-    const safeId = buildId.replace(/[^A-Za-z0-9._@-]+/g, '_');
+    const effectiveBuildId = manifest.version ? `desktop@${manifest.version}` : buildId;
+    const safeId = effectiveBuildId.replace(/[^A-Za-z0-9._@-]+/g, '_');
     const name = `${safeId}-${process.platform}-${process.arch}-${manifest.buildKey}`;
     return existsSync(path.join(HERMIT_HOME, 'runtime', name, '.hermit-runtime.json'));
   } catch {
@@ -270,6 +271,9 @@ function ensureOwnRuntimeForShell(): Promise<RuntimeLayout> {
         ...(layout.builtAt ? { builtAt: layout.builtAt } : {}),
         platform: layout.platform,
         arch: layout.arch,
+        launcher: layout.launcher,
+        ...(layout.nodeKey ? { nodeKey: layout.nodeKey } : {}),
+        ...(layout.nodeVersion ? { nodeVersion: layout.nodeVersion } : {}),
         durationMs: Math.max(0, Date.now() - startedAt),
         reused,
       });

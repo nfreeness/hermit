@@ -25,6 +25,7 @@ coverage/
 /CLAUDE.local.md
 
 # desktop build output
+/desktop/.cache/
 /desktop/stage/
 /desktop/stage-*/
 /desktop/dist/

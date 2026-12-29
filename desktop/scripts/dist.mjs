@@ -1,9 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync,
+  chmodSync,
   constants,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -13,7 +15,15 @@ import {
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { argValue, machOFor, platformFor, resolveTargetArch } from './arch.mjs';
+import {
+  argValue,
+  binaryMatchesFormat,
+  describeBinaryFormat,
+  platformFor,
+  resolveTargetArch,
+  resolveTargetPlatform,
+} from './arch.mjs';
+import { NODE_MARKER_FILE, nodeBinaryPath, nodeKeyFor, readNodeMarker } from './stage-manifest.mjs';
 import { FEED_BASE } from '../update-feed.mjs';
 
 /**
@@ -61,8 +71,8 @@ const { buildBlockMap } = electronBuilderRequire('app-builder-lib/out/targets/bl
 const targetArch = resolveTargetArch(process.argv, 'dist');
 // 版本号唯一事实源是根 package.json，desktop 的版本由 set-version 同步。
 const appVersion = JSON.parse(readFileSync(path.join(desktop, 'package.json'), 'utf8')).version;
-const targetPlatform = platformFor(targetArch);
-const expectedMachO = machOFor(targetArch);
+const targetPlatform = resolveTargetPlatform(process.argv, 'dist');
+const targetPlat = platformFor(targetPlatform, targetArch);
 const skipNotarize = process.argv.includes('--no-notarize');
 const skipDmg = process.argv.includes('--no-dmg');
 const skipZip = process.argv.includes('--no-zip');
@@ -108,6 +118,85 @@ function executable(file) {
   } catch {
     return false;
   }
+}
+
+function walkFiles(root, visit) {
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) visit(full);
+    }
+  };
+  walk(root);
+}
+
+function findByPathSuffix(root, predicate) {
+  const matches = [];
+  walkFiles(root, (file) => {
+    if (predicate(file)) matches.push(file);
+  });
+  matches.sort();
+  return matches;
+}
+
+function codesignNode(file, identity) {
+  run(
+    'codesign',
+    [
+      '--force',
+      '--options',
+      'runtime',
+      '--entitlements',
+      path.join(desktop, 'build', 'entitlements.mac.plist'),
+      '--timestamp',
+      '--sign',
+      identity,
+      file,
+    ],
+    repoRoot,
+  );
+  run('codesign', ['--verify', '--strict', file], repoRoot);
+}
+
+function assertSignedNode(file, identity) {
+  if (!existsSync(file)) fail(`包内缺少 stage/node 二进制：${file}`);
+  if (!executable(file)) fail(`包内 stage/node 二进制不可执行：${file}`);
+  const details = spawnSync('codesign', ['-dv', '--verbose=4', file], { encoding: 'utf8' });
+  const text = `${details.stdout || ''}${details.stderr || ''}`;
+  if (details.status !== 0) fail(`stage/node 签名无法读取：${text.trim()}`);
+  if (!text.includes(`Authority=${identity}`)) {
+    fail(`stage/node 未使用预期身份签名：期望 ${identity}\n${text.trim()}`);
+  }
+  if (!/flags=.*runtime/.test(text)) {
+    fail(`stage/node 未启用 hardened runtime：\n${text.trim()}`);
+  }
+  run('codesign', ['--verify', '--strict', file], repoRoot);
+}
+
+function validateStageNode(stageRoot) {
+  const nodeDir = path.join(stageRoot, 'node');
+  const marker = readNodeMarker(nodeDir);
+  if (!marker) fail(`stage 缺少有效 node/${NODE_MARKER_FILE}`);
+  if (marker.platform !== targetPlatform || marker.arch !== targetArch) {
+    fail(`stage Node 平台不符：期望 ${targetPlatform}-${targetArch}，实际 ${marker.platform}-${marker.arch}`);
+  }
+  if (marker.nodeKey !== nodeKeyFor(marker.nodeVersion, marker.platform, marker.arch)) {
+    fail(`stage Node nodeKey 公式不符：${marker.nodeKey}`);
+  }
+  const binary = path.join(nodeDir, nodeBinaryPath(targetPlatform));
+  if (!existsSync(binary)) fail(`stage 缺少 Node 二进制：${binary}`);
+  if (!executable(binary)) fail(`stage Node 二进制不可执行：${binary}`);
+  if (!binaryMatchesFormat(binary, targetPlatform, targetArch)) {
+    fail(`stage Node 架构不符：期望 ${targetPlat}，实际 ${describeBinaryFormat(binary)}`);
+  }
+  return binary;
 }
 
 function fail(message) {
@@ -337,11 +426,20 @@ if (reusing) {
   log(`打包 server + web（stage: ${stageDir}）`);
   const stageArgs = [
     path.join(desktop, 'scripts', 'stage-server.mjs'),
+    `--platform=${targetPlatform}`,
     `--arch=${targetArch}`,
     `--stage-dir=${stageDir}`,
   ];
   if (skipWebBuild) stageArgs.push('--skip-web-build');
   run(process.execPath, stageArgs, repoRoot);
+  const stageNode = validateStageNode(stageDir);
+  if (identity) {
+    // extraResources are copied into the app; sign the source Node with the
+    // same identity/entitlements before builder so the copied binary is
+    // covered even if builder skips extraResources for code signing.
+    log('签名 stage/node 二进制（hardened runtime + entitlements）');
+    codesignNode(stageNode, identity);
+  }
 
   if (skipMainBuild) {
     for (const name of ['main.js', 'preload.js']) {
@@ -399,62 +497,54 @@ if (!existsSync(path.join(resources, 'stage', 'web', 'dist', 'index.html'))) {
 
 // node-pty cannot spawn without the executable bit. stage-server already fixed
 // the target arch's copy; this keeps a hand-copied stage working too.
-const helpers = capture('find', [path.join(resources, 'stage'), '-path', `*prebuilds/${targetPlatform}/spawn-helper`])
-  .trim()
-  .split('\n')
-  .filter(Boolean);
-if (helpers.length === 0) fail(`包内缺少 node-pty spawn-helper（${targetPlatform}）`);
-for (const helper of helpers) execFileSync('chmod', ['755', helper]);
+const shippedStage = path.join(resources, 'stage');
+const helpers = findByPathSuffix(
+  shippedStage,
+  (file) =>
+    file.includes(`${path.sep}prebuilds${path.sep}${targetPlat}${path.sep}`) && path.basename(file) === 'spawn-helper',
+);
+if (helpers.length === 0) fail(`包内缺少 node-pty spawn-helper（${targetPlat}）`);
+for (const helper of helpers) chmodSync(helper, 0o755);
 
 // The platform CLI binary is the one thing a missing copy would only reveal on
 // the first run.
-const claude = capture('find', [
-  path.join(resources, 'stage'),
-  '-path',
-  `*claude-agent-sdk-${targetPlatform}*`,
-  '-name',
-  'claude',
-  '-type',
-  'f',
-])
-  .trim()
-  .split('\n')
-  .filter(Boolean)[0];
+const claude = findByPathSuffix(
+  path.join(shippedStage, 'server', 'node_modules'),
+  (file) => path.basename(file) === 'claude' && file.includes(`claude-agent-sdk-${targetPlat}`),
+)[0];
 if (!claude || !executable(claude)) fail('包内缺少可执行的 claude 二进制');
-
-const claudeDescription = capture('file', ['-b', claude]);
-if (!claudeDescription.includes(expectedMachO)) {
-  fail(`claude 二进制架构不符：期望 ${expectedMachO}，实际 ${claudeDescription.trim()}`);
+if (!binaryMatchesFormat(claude, targetPlatform, targetArch)) {
+  fail(`claude 二进制架构不符：期望 ${targetPlat}，实际 ${describeBinaryFormat(claude)}`);
 }
 assertAnthropicClaude(claude);
+const shippedNode = path.join(shippedStage, 'node', nodeBinaryPath(targetPlatform));
+if (!existsSync(shippedNode)) fail('包内缺少 stage/node 二进制');
+if (!executable(shippedNode)) fail('包内 stage/node 二进制不可执行');
+if (!binaryMatchesFormat(shippedNode, targetPlatform, targetArch)) {
+  fail(`stage/node 二进制架构不符：期望 ${targetPlat}，实际 ${describeBinaryFormat(shippedNode)}`);
+}
 
 if (identity) {
   // electron-builder signed with hardened runtime + entitlements. Verify the
-  // whole bundle, including the staged binaries it had to re-sign.
+  // whole bundle, including the staged Node and other binaries it had to sign.
   run('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath], repoRoot);
   run('codesign', ['-dv', '--verbose=4', appPath], repoRoot);
+  assertSignedNode(shippedNode, identity);
 
   // signIgnore must leave the Claude Code binary untouched. Re-check the copy
   // that actually ships, not just the stage.
-  const shippedClaude = capture('find', [
-    path.join(resources, 'stage'),
-    '-path',
-    `*claude-agent-sdk-${targetPlatform}*`,
-    '-name',
-    'claude',
-    '-type',
-    'f',
-  ])
-    .trim()
-    .split('\n')
-    .filter(Boolean)[0];
-  if (!shippedClaude) fail('发布包内缺少 claude 二进制');
-  assertAnthropicClaude(shippedClaude);
+  assertAnthropicClaude(claude);
 } else {
   log('ad-hoc 签名（仅本地验证，不可发布）');
+  // Fast local builds must also cover stage/node; re-sign it ad-hoc before the
+  // deep app signature so the seal includes the Node binary.
+  run('codesign', ['--force', '--sign', '-', shippedNode], repoRoot);
+  run('codesign', ['--verify', '--strict', shippedNode], repoRoot);
+  chmodSync(shippedNode, 0o755);
   run('codesign', ['--force', '--deep', '--sign', '-', appPath], repoRoot);
   run('codesign', ['--verify', '--deep', '--strict', appPath], repoRoot);
   run('codesign', ['-dv', '--verbose=4', appPath], repoRoot);
+  run('codesign', ['-dv', '--verbose=4', shippedNode], repoRoot);
 }
 
 // Notarize the app before packaging the dmg, so the copy inside the image

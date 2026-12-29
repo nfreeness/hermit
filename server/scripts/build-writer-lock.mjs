@@ -25,9 +25,13 @@ function argValue(argv, name) {
 }
 
 const arch = argValue(process.argv, 'arch') ?? process.arch;
-const platform = argValue(process.argv, 'platform') ?? (process.platform === 'darwin' ? 'darwin' : process.platform);
+const platform = argValue(process.argv, 'platform') ?? process.platform;
 if (!/^(arm64|x64)$/.test(arch)) {
   console.error(`[writer-lock] 不支持的架构：${arch}`);
+  process.exit(1);
+}
+if (!/^(darwin|linux|win32)$/.test(platform)) {
+  console.error(`[writer-lock] 不支持的平台：${platform}`);
   process.exit(1);
 }
 
@@ -71,9 +75,10 @@ function findNodedir() {
   process.exit(1);
 }
 
-if (platform !== 'darwin') {
-  // Only macOS ships the native probe; other platforms degrade to unknown.
-  console.log(`[writer-lock] 跳过非 macOS 平台：${platform}-${arch}`);
+if (platform !== 'darwin' && platform !== 'linux') {
+  // macOS requires the native probe; Linux tries to build and degrades in
+  // stage-server when the toolchain is unavailable; Windows omits it.
+  console.log(`[writer-lock] 跳过平台：${platform}-${arch}`);
   process.exit(0);
 }
 

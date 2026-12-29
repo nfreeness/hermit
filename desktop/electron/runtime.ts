@@ -12,6 +12,14 @@ export {
   descriptorFromLayout,
   layoutFromDescriptor,
   serverDescriptorFromProcess,
+  launchCommand,
+  alignRuntimeLinks,
+  layoutCompatible,
+  readNodeMarker,
+  nodeKeyFor,
+  nodeBinaryPath,
+  NODE_MARKER_FILE,
+  RUNTIME_ARCHIVE_ROOT_FILES,
   DEPS_MARKER_FILE,
   RUNTIME_FORMAT,
   RUNTIME_MARKER_FILE,
@@ -26,4 +34,18 @@ export type {
   StageManifest,
   RuntimeLayout,
   EnsureRuntimeOptions,
+  LaunchHost,
+  LaunchCommand,
+  AlignRuntimeLinksOptions,
+  AlignRuntimeLinksResult,
+  NodeRuntimeMarker,
 } from '@hermit/runtime/runtime';
+export {
+  archiveWrapperScripts,
+  installedWrapperScripts,
+  hermitArchiveScript,
+  hermitArchiveCmdScript,
+  hermitInstalledScript,
+  hermitInstalledCmdScript,
+} from '@hermit/runtime/wrapper';
+export type { WrapperScripts } from '@hermit/runtime/wrapper';

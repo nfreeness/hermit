@@ -45,6 +45,8 @@ electronFuses:
   onlyLoadAppFromAsar: true
   grantFileProtocolExtraPrivileges: false
 npmRebuild: false
+# Windows 壳/安装包尚未启用；可选 Authenticode 钩子见 scripts/win-sign.mjs
+# （HERMIT_WIN_SIGN_CERT，仅签 exe/dll，claude 原始二进制保持 Anthropic 签名）。
 mac:
   target: [dir]
   category: public.app-category.developer-tools

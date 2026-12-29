@@ -19,7 +19,8 @@
     "dist:all:fast": "node scripts/dist-all.mjs --fast",
     "release": "node scripts/dist-all.mjs",
     "manifest": "node scripts/update-manifest.mjs",
-    "install:app": "node scripts/install.mjs"
+    "install:app": "node scripts/install.mjs",
+    "build": "node scripts/build-main.mjs"
   },
   "devDependencies": {
     "@hermit/platform": "workspace:*",
