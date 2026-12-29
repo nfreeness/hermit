@@ -3214,7 +3214,8 @@ img.welcome-icon {
 
 /* Status rows share one overlay stack at the transcript's top edge. The stack
    never takes layout space and lets pointer events through, so rows behind it
-   stay scrollable; only the notices themselves are interactive. */
+   stay scrollable; only the notices themselves are interactive. Their opaque
+   floating surface lives in controls.css with the notice primitive. */
 .transcript-notices {
   position: absolute;
   top: 6px;

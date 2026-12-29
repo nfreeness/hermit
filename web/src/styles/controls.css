@@ -591,8 +591,11 @@
   color: var(--text-primary);
 }
 
-/* Raised above scrolling content or other surfaces. */
-.hm-notice.is-floating {
+/* Raised above scrolling content or other surfaces. Everything in the
+   transcript's top overlay stack floats by position, so it gets the same
+   opaque surface as a toast instead of the translucent inline fill. */
+.hm-notice.is-floating,
+.transcript-notices .hm-notice {
   background: var(--surface-elevated);
   box-shadow: var(--shadow-popover);
 }
