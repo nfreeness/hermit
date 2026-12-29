@@ -102,6 +102,6 @@
     "fake-indexeddb": "^6.2.8",
     "fast-check": "^4.10.3",
     "knip": "^6.52.0",
-    "typescript": "^5.9.3"
+    "typescript": "^7.1.2"
   }
 }

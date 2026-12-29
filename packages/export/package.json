@@ -39,6 +39,6 @@
     "@types/react": "^19.0.7",
     "@types/react-dom": "^19.0.3",
     "style-dictionary": "^5.8.0",
-    "typescript": "^5.7.3"
+    "typescript": "^7.1.2"
   }
 }
