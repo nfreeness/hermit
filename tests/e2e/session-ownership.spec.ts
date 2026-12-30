@@ -652,3 +652,52 @@ test.describe('手机布局', () => {
     }
   });
 });
+
+test('占用结束的提示只留在会话页，不浮到设置或其他页面', async ({ page }) => {
+  const sessionId = SESSION_IDS.group;
+  const mock = await mockControl(page, sessionId, external('running'));
+  const socket: { pushListChange: () => void } = {
+    pushListChange: () => {
+      throw new Error('websocket mock is not connected');
+    },
+  };
+  await page.routeWebSocket(/\/ws\?ticket=/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((message) => server.send(message));
+    server.onMessage((message) => ws.send(message));
+    // Empty ids are the list/runtime-state signal: the client refreshes the
+    // session list without fetching transcript content.
+    socket.pushListChange = () => ws.send(JSON.stringify({ type: 'sessions_changed', revision: Date.now(), ids: [] }));
+  });
+  await openControlled(page, sessionId);
+
+  // Enter settings while the external writer still owns the conversation.
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
+  await expect(page.locator('.settings-page')).toBeVisible();
+  const beforeSettings = mock.listRequests;
+  mock.control = null;
+  socket.pushListChange();
+  await expect.poll(() => mock.listRequests).toBeGreaterThan(beforeSettings);
+  await page.waitForTimeout(250);
+  await expect(page.locator('.hm-toast')).toHaveCount(0);
+
+  // Back on the conversation the control is gone, without a stale toast.
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
+  await expect(page.locator('.composer-input')).toBeVisible();
+  await expect(page.locator('.hm-toast')).toHaveCount(0);
+
+  // With the conversation on screen the same transition still reports itself.
+  mock.control = external('running');
+  socket.pushListChange();
+  await expect(page.locator('.session-hold-card')).toBeVisible();
+  const beforeChat = mock.listRequests;
+  mock.control = null;
+  socket.pushListChange();
+  await expect.poll(() => mock.listRequests).toBeGreaterThan(beforeChat);
+  await expect(page.locator('.hm-toast')).toContainText('外部会话已结束，可以继续输入了');
+
+  // Leaving the conversation dismisses its toast instead of carrying it over.
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
+  await expect(page.locator('.settings-page')).toBeVisible();
+  await expect(page.locator('.hm-toast')).toHaveCount(0);
+});

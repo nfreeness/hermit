@@ -419,7 +419,7 @@ import {
   ArrowLeftIcon,
   CheckIcon,
   CostIcon,
-  ExtensionsIcon,
+  PuzzleIcon,
   MonitorSmartphoneIcon,
   TrashIcon,
 } from './components/Icons';
@@ -1046,8 +1046,13 @@ function promptBindingNeedsRepair(code: string | undefined): boolean {
   return code !== undefined && PROMPT_REPAIR_CODES.has(code);
 }
 
+type AppView = 'chat' | 'settings' | 'costs' | 'extensions' | 'remote';
+
+/** Toasts belong to the view that raised them; only app-wide notices are global. */
+type ToastScope = 'global' | AppView;
+
 /** The address a bottom-bar destination owns. */
-function mobileRootPath(view: 'chat' | 'settings' | 'costs' | 'extensions' | 'remote'): string {
+function mobileRootPath(view: AppView): string {
   if (view === 'settings') return '/settings';
   if (view === 'costs') return '/costs';
   if (view === 'extensions') return '/extensions';
@@ -1590,27 +1595,36 @@ export default function App() {
   }, [sidebarPeek, leftPinned, closeSidebar]);
 
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [toast, setToastState] = useState<(ToastContent & { id: number }) | null>(null);
+  const [toast, setToastState] = useState<(ToastContent & { id: number; scope: ToastScope }) | null>(null);
+  const viewRef = useRef<AppView>('chat');
   const toastSeq = useRef(0);
   /** Id of the toast currently on screen, so a stale edit only dismisses its own. */
   const toastIdRef = useRef<number | null>(null);
   /**
    * Strings keep the old call shape; objects carry tone/icons/actions. Every
    * call bumps `id`, so re-showing the same text replays the enter animation.
+   * A view-scoped toast is dropped when its view is not on screen, so async
+   * work from a left tab cannot pop over the current page.
    */
-  const setToast = useCallback((next: ToastContent | string | null): number | null => {
-    if (next === null) {
-      toastIdRef.current = null;
-      setToastState(null);
-      return null;
-    }
-    toastSeq.current += 1;
-    toastIdRef.current = toastSeq.current;
-    setToastState(
-      typeof next === 'string' ? { message: next, id: toastSeq.current } : { ...next, id: toastSeq.current },
-    );
-    return toastSeq.current;
-  }, []);
+  const setToast = useCallback(
+    (next: ToastContent | string | null, scope: ToastScope = viewRef.current): number | null => {
+      if (next === null) {
+        toastIdRef.current = null;
+        setToastState(null);
+        return null;
+      }
+      if (scope !== 'global' && scope !== viewRef.current) return null;
+      toastSeq.current += 1;
+      toastIdRef.current = toastSeq.current;
+      setToastState(
+        typeof next === 'string'
+          ? { message: next, id: toastSeq.current, scope }
+          : { ...next, id: toastSeq.current, scope },
+      );
+      return toastSeq.current;
+    },
+    [],
+  );
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   /** Local background action requests, keyed by sessionId; never persisted. */
   const [pendingControl, setPendingControl] = useState<Record<string, PendingControlEntry>>({});
@@ -1669,12 +1683,17 @@ export default function App() {
   // A phone has no hover, so its footer (time + actions) is opened by a tap
   // instead. This is the row currently showing it.
   const [revealedMessage, setRevealedMessage] = useState<string | null>(null);
-  const [view, setView] = useState<'chat' | 'settings' | 'costs' | 'extensions' | 'remote'>(viewFromPath() ?? 'chat');
+  const [view, setView] = useState<AppView>(viewFromPath() ?? 'chat');
+  viewRef.current = view;
   // Settings is entered over another destination. Keep the last one that was
   // actually on screen so backing out restores it instead of jumping to the
   // last conversation.
   const lastViewRef = useRef<'chat' | 'costs' | 'extensions' | 'remote'>(view === 'settings' ? 'chat' : view);
   if (view !== 'settings') lastViewRef.current = view;
+  useEffect(() => {
+    if (!toast || toast.scope === 'global' || toast.scope === view) return;
+    setToast(null);
+  }, [view, toast, setToast]);
   // Phone navigation is a stack inside the conversation tab: the session list
   // is the root, a conversation is pushed on top. Desktop derives the same
   // state from `activeSessionId`, so this only decides what a phone shows.
@@ -2137,8 +2156,8 @@ export default function App() {
   // two downloads for the same conversation.
   const exportInFlightRef = useRef(false);
   // The message handler outlives renders, and "am I looking at the transcript"
-  // is part of whether an event deserves a notification.
-  const viewRef = useRef(view);
+  // is part of whether an event deserves a notification. Declared with the
+  // toast scope above so both share the current destination.
   viewRef.current = view;
   // A phone keeps the chat view selected while the conversation list is on
   // screen. "View is chat" alone would claim the unmounted transcript is being
@@ -2200,7 +2219,7 @@ export default function App() {
   const sendChatRef = useRef<(text: string, options?: SendChatOptions) => boolean>(() => false);
   const notifyConnectionRequired = useCallback(
     (message?: string) => {
-      setToast(message ?? connectionRetryToast(connectionStatusRef.current));
+      setToast(message ?? connectionRetryToast(connectionStatusRef.current), 'global');
     },
     [setToast],
   );
@@ -3592,11 +3611,14 @@ export default function App() {
         ...(options.code ? { code: options.code } : {}),
       });
       if (options.message !== undefined) {
-        setToast({
-          message: options.message,
-          ...(options.tone ? { tone: options.tone } : {}),
-          ...(options.actions ? { actions: options.actions } : {}),
-        });
+        setToast(
+          {
+            message: options.message,
+            ...(options.tone ? { tone: options.tone } : {}),
+            ...(options.actions ? { actions: options.actions } : {}),
+          },
+          'chat',
+        );
       }
       return true;
     },
@@ -3821,6 +3843,21 @@ export default function App() {
     (message, options) => setToast(options ? { message, ...options } : message),
     [setToast],
   );
+  // View-bound notifies stay with the page that raised them even when an async
+  // request settles after the reader moved to another destination.
+  const notifyByView = useMemo(() => {
+    const make =
+      (scope: AppView): ToastNotify =>
+      (message, options) =>
+        void setToast(options ? { message, ...options } : message, scope);
+    return {
+      chat: make('chat'),
+      settings: make('settings'),
+      costs: make('costs'),
+      extensions: make('extensions'),
+      remote: make('remote'),
+    };
+  }, [setToast]);
 
   const [recoveryDismissed, setRecoveryDismissed] = useState<string | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
@@ -3838,7 +3875,7 @@ export default function App() {
     () =>
       onConfigRecoveryRequired((error) => {
         setRecoveryDismissed(null);
-        setToast({ message: error.message, tone: 'error' });
+        setToast({ message: error.message, tone: 'error' }, 'global');
         void refreshList();
       }),
     [refreshList, setToast],
@@ -3865,7 +3902,7 @@ export default function App() {
                   ? error.message
                   : t`处理配置恢复失败`;
             setRecoveryError(detail);
-            setToast({ message: detail, tone: 'error' });
+            setToast({ message: detail, tone: 'error' }, 'global');
           },
         });
         if (!result.ok) return;
@@ -3873,6 +3910,7 @@ export default function App() {
         await refreshList();
         setToast(
           action === 'restore' ? t`已恢复上一份配置` : action === 'adopt' ? t`已保留外部修改` : t`已重置为空配置`,
+          'global',
         );
       } finally {
         setRecoveryBusy(false);
@@ -3888,11 +3926,11 @@ export default function App() {
     try {
       const fresh = await api.preferences();
       applyServerPreferences(fresh, 'refresh');
-      if (!fresh.configRecovery) setToast(t`配置已恢复`);
+      if (!fresh.configRecovery) setToast(t`配置已恢复`, 'global');
     } catch (error) {
       const detail = error instanceof Error ? error.message : t`重新检查失败`;
       setRecoveryError(detail);
-      setToast({ message: detail, tone: 'error' });
+      setToast({ message: detail, tone: 'error' }, 'global');
     } finally {
       setRecoveryBusy(false);
     }
@@ -3927,7 +3965,7 @@ export default function App() {
         .catch((error: unknown) => {
           if (controller.signal.aborted) return;
           if (seq !== subagentFetchSeq.current || activeSessionRef.current !== sessionId) return;
-          setToast({ message: error instanceof Error ? error.message : t`加载子代理失败`, tone: 'error' });
+          setToast({ message: error instanceof Error ? error.message : t`加载子代理失败`, tone: 'error' }, 'chat');
         })
         .finally(() => {
           if (seq === subagentFetchSeq.current && activeSessionRef.current === sessionId) {
@@ -4918,7 +4956,7 @@ export default function App() {
     const configured = preferences.defaultSystemPromptIds?.['claude-code'];
     if (configured && !isBuiltinPromptId(backends, configured) && systemPrompts.corrupt) {
       corruptPromptWarningShownRef.current = true;
-      setToast({ message: t`提示词库已损坏，新会话已改用内置默认提示词`, tone: 'error' });
+      setToast({ message: t`提示词库已损坏，新会话已改用内置默认提示词`, tone: 'error' }, 'chat');
     }
   }, [activeSessionId, backends, preferences, systemPrompts, setToast]);
 
@@ -4960,7 +4998,7 @@ export default function App() {
     if (isBuiltinPromptId(backends, draftSystemPromptPick)) return;
     if (systemPrompts.prompts.some((prompt) => prompt.id === draftSystemPromptPick)) return;
     setDraftSystemPromptPick(undefined);
-    if (!systemPrompts.corrupt) setToast(t`原提示词已被删除，已改用默认提示词`);
+    if (!systemPrompts.corrupt) setToast(t`原提示词已被删除，已改用默认提示词`, 'chat');
   }, [activeSessionId, backends, draftBackend, draftSystemPromptPick, systemPrompts, setToast]);
 
   // Drop the optimistic pick once the session summary echoes it, so another
@@ -6298,7 +6336,7 @@ export default function App() {
       const pending = activeSessionId ? pendingControlRef.current[activeSessionId] : undefined;
       if (activeSessionId && pending && pendingControlSettled(pending.control, sessionControl)) {
         clearPendingControl(activeSessionId);
-        setToast(controlSuccessToast(pending.action));
+        setToast(controlSuccessToast(pending.action), 'chat');
       }
       return;
     }
@@ -6308,11 +6346,11 @@ export default function App() {
     const pending = pendingControlRef.current[activeSessionId];
     if (pending) {
       clearPendingControl(activeSessionId);
-      setToast(controlSuccessToast(pending.action));
+      setToast(controlSuccessToast(pending.action), 'chat');
       return;
     }
     const auto = controlAutoToast(previous.control, sessionControl);
-    if (auto) setToast(auto);
+    if (auto) setToast(auto, 'chat');
   }, [activeSessionId, sessionControl, clearPendingControl, setToast]);
 
   useEffect(
@@ -6339,7 +6377,7 @@ export default function App() {
       const timer = window.setTimeout(() => {
         controlTimersRef.current.delete(sessionId);
         clearPendingControl(sessionId);
-        setToast({ message: controlFailureToast(), tone: 'error' });
+        setToast({ message: controlFailureToast(), tone: 'error' }, 'chat');
         void refreshList();
         void refreshDetail(sessionId, true);
       }, CONTROL_ACTION_TIMEOUT_MS);
@@ -6352,15 +6390,18 @@ export default function App() {
       } catch (error) {
         clearPendingControl(sessionId);
         const code = error instanceof ApiError && typeof error.body?.code === 'string' ? error.body.code : null;
-        setToast({
-          message:
-            error instanceof ApiError
-              ? errorText(code, error.message)
-              : error instanceof Error
-                ? error.message
-                : controlFailureToast(),
-          tone: 'error',
-        });
+        setToast(
+          {
+            message:
+              error instanceof ApiError
+                ? errorText(code, error.message)
+                : error instanceof Error
+                  ? error.message
+                  : controlFailureToast(),
+            tone: 'error',
+          },
+          'chat',
+        );
         void refreshList();
         void refreshDetail(sessionId, true);
       }
@@ -6994,9 +7035,9 @@ export default function App() {
       activeSessionRef.current = null;
       setActiveSessionId(null);
       setDraftSystemPromptPick(undefined);
-      setToast({ message: t`会话不存在或已被删除`, tone: 'error' });
+      setToast({ message: t`会话不存在或已被删除`, tone: 'error' }, 'chat');
     } else {
-      setToast({ message: t`会话暂时无法加载，请稍后重试`, tone: 'error' });
+      setToast({ message: t`会话暂时无法加载，请稍后重试`, tone: 'error' }, 'chat');
     }
     clearMissing();
   }, [missingSessionId, structureVersion, retryMissingDetail]);
@@ -7371,7 +7412,7 @@ export default function App() {
         draftRef.current = null;
         setDraftRunId(null);
       }
-      setToast({ message, tone: 'error', ...(actions ? { actions } : {}) });
+      setToast({ message, tone: 'error', ...(actions ? { actions } : {}) }, 'chat');
     },
     [applyComposerText, clientStores, invalidateDraftReconcile],
   );
@@ -7381,9 +7422,9 @@ export default function App() {
       try {
         await api.clearSessionPromptBinding(sessionId);
         await refreshList();
-        setToast(t`已清除损坏的提示词绑定，可以重新发送`);
+        setToast(t`已清除损坏的提示词绑定，可以重新发送`, 'chat');
       } catch (error) {
-        setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
+        setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' }, 'chat');
       }
     },
     [refreshList, setToast],
@@ -7618,7 +7659,7 @@ export default function App() {
         draft,
         restoredToComposer,
       });
-      setToast(connectionRestoreToast(recovering && isTransientRecovery('recovering')));
+      setToast(connectionRestoreToast(recovering && isTransientRecovery('recovering')), 'global');
     },
     [applyComposerText, dispatch, invalidateDraftReconcile, setToast, syncDraftPresence, updateAttachments],
   );
@@ -7892,7 +7933,7 @@ export default function App() {
         }
         const interrupted = message.interrupted ?? [];
         if (interrupted.some((entry) => entry.sessionId === activeSessionRef.current)) {
-          setToast({ message: t`上次生成因服务端重启中断`, tone: 'error' });
+          setToast({ message: t`上次生成因服务端重启中断`, tone: 'error' }, 'chat');
         }
         return;
       }
@@ -7956,11 +7997,14 @@ export default function App() {
             updateAttachments(() => pending.attachments);
           }
           const actions = promptRepairActions(message.code, message.sessionId);
-          setToast({
-            message: errorText(message.code, message.error, message.detail),
-            tone: 'error',
-            ...(actions ? { actions } : {}),
-          });
+          setToast(
+            {
+              message: errorText(message.code, message.error, message.detail),
+              tone: 'error',
+              ...(actions ? { actions } : {}),
+            },
+            'chat',
+          );
           // A goal clear sent into a run that ended (or refused it) falls back
           // to an idle run without touching the composer draft.
           if (pendingClear && activeSessionRef.current === pendingClear.sessionId) {
@@ -7974,7 +8018,7 @@ export default function App() {
       if (message.type === 'run_interrupted') {
         dispatch({ type: 'event', message });
         if (activeSessionRef.current === message.sessionId) {
-          setToast({ message: t`上次生成因服务端重启中断`, tone: 'error' });
+          setToast({ message: t`上次生成因服务端重启中断`, tone: 'error' }, 'chat');
         }
         return;
       }
@@ -8023,7 +8067,7 @@ export default function App() {
           activeSessionRef.current = null;
           setActiveSessionId(null);
           setDraftSystemPromptPick(undefined);
-          setToast({ message: t`当前会话已被删除`, tone: 'error' });
+          setToast({ message: t`当前会话已被删除`, tone: 'error' }, 'chat');
         }
         removeSessionLocal(message.sessionId);
         return;
@@ -8261,11 +8305,14 @@ export default function App() {
           settlePlanExit(message.sessionId, new Error(errorText(message.code, message.message, message.detail)));
         }
         const actions = promptRepairActions(message.code, message.sessionId);
-        setToast({
-          message: errorText(message.code, message.message, message.detail),
-          tone: 'error',
-          ...(actions ? { actions } : {}),
-        });
+        setToast(
+          {
+            message: errorText(message.code, message.message, message.detail),
+            tone: 'error',
+            ...(actions ? { actions } : {}),
+          },
+          'chat',
+        );
       }
       if (message.type === 'session_started') {
         dispatch({ type: 'event', message });
@@ -8328,7 +8375,10 @@ export default function App() {
         const repairTarget = message.sessionId ?? runsRef.current.runs[message.runId]?.sessionId;
         const actions = promptRepairActions(message.code, repairTarget);
         if (actions) {
-          setToast({ message: errorText(message.code, message.message, message.detail), tone: 'error', actions });
+          setToast(
+            { message: errorText(message.code, message.message, message.detail), tone: 'error', actions },
+            'chat',
+          );
         }
       }
       dispatch({ type: 'event', message });
@@ -8466,11 +8516,14 @@ export default function App() {
     }
     if (webUpdateNotifiedRef.current === webUpdateBuild) return;
     webUpdateNotifiedRef.current = webUpdateBuild;
-    setToast({
-      message: t`Hermit 有新版本`,
-      actions: [{ label: t`刷新`, onClick: () => location.reload() }],
-      duration: 12_000,
-    });
+    setToast(
+      {
+        message: t`Hermit 有新版本`,
+        actions: [{ label: t`刷新`, onClick: () => location.reload() }],
+        duration: 12_000,
+      },
+      'global',
+    );
   }, [webUpdateBuild, setToast]);
 
   // The desktop shell owns the app update. The rail and 关于 read one shared
@@ -10308,6 +10361,7 @@ export default function App() {
           result.systemPromptWarning === 'binding_write_failed'
             ? { message: t`已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词`, tone: 'error' }
             : (options.toast ?? t`已创建分叉会话`),
+          'chat',
         );
       } catch (error) {
         const code = error instanceof ApiError && typeof error.body?.code === 'string' ? error.body.code : '';
@@ -10316,18 +10370,24 @@ export default function App() {
           // state, and leave the retry to the reader.
           void refreshList();
           void refreshDetail(sessionId, true);
-          setToast({
-            message: errorText(code, error instanceof Error ? error.message : t`分叉会话失败`),
-            tone: 'error',
-          });
+          setToast(
+            {
+              message: errorText(code, error instanceof Error ? error.message : t`分叉会话失败`),
+              tone: 'error',
+            },
+            'chat',
+          );
           return;
         }
         const actions = promptRepairActions(code, sessionId);
-        setToast({
-          message: error instanceof Error ? error.message : t`分叉会话失败`,
-          tone: 'error',
-          ...(actions ? { actions } : {}),
-        });
+        setToast(
+          {
+            message: error instanceof Error ? error.message : t`分叉会话失败`,
+            tone: 'error',
+            ...(actions ? { actions } : {}),
+          },
+          'chat',
+        );
       }
     },
     [promptRepairActions, refreshList, refreshDetail, persistComposerDraft, isMobile],
@@ -10373,7 +10433,7 @@ export default function App() {
     const control = summary?.control;
     const fork = shownFork ?? (control ? controlForkPlan(control) : null);
     if (!control || !fork) return;
-    notify(t`正在打开分叉会话…`);
+    notifyByView.chat(t`正在打开分叉会话…`);
     await runFork(sessionId, {
       safe: { controlRevision: control.revision, forkToken: fork.token },
       refreshOnConflict: true,
@@ -10844,16 +10904,19 @@ export default function App() {
         setCapabilities(result);
         setCapabilitiesError(null);
         if (result.models.length === 0) {
-          setToast({
-            message: t`暂时无法获取模型列表，请检查 ${backendName(capabilitiesBackend)} 是否可用`,
-            tone: 'error',
-          });
+          setToast(
+            {
+              message: t`暂时无法获取模型列表，请检查 ${backendName(capabilitiesBackend)} 是否可用`,
+              tone: 'error',
+            },
+            'chat',
+          );
         }
       })
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         setCapabilitiesError(message);
-        setToast({ message, tone: 'error' });
+        setToast({ message, tone: 'error' }, 'chat');
       })
       .finally(() => setRefreshingModels(false));
   };
@@ -11671,15 +11734,19 @@ export default function App() {
 
   const openPending = jumpToPending;
 
+  // A view-scoped toast survives only on its own destination; global notices
+  // (connection, updates, config recovery) still show on every destination.
+  const visibleToast = toast && (toast.scope === 'global' || toast.scope === view) ? toast : null;
   const toastNode = (
     <Toast
-      message={toast?.message ?? null}
-      tone={toast?.tone}
-      icon={toast?.icon}
-      actions={toast?.actions}
-      duration={toast?.duration}
-      dismissible={toast?.dismissible}
-      nonce={toast?.id}
+      key={view}
+      message={visibleToast?.message ?? null}
+      tone={visibleToast?.tone}
+      icon={visibleToast?.icon}
+      actions={visibleToast?.actions}
+      duration={visibleToast?.duration}
+      dismissible={visibleToast?.dismissible}
+      nonce={visibleToast?.id}
       onDismiss={() => setToast(null)}
     />
   );
@@ -11855,7 +11922,7 @@ export default function App() {
       defaultSystemPromptIds={preferences?.defaultSystemPromptIds ?? {}}
       onDefaultSystemPromptChange={saveDefaultSystemPrompt}
       onRefreshSystemPrompts={() => void refreshSystemPrompts()}
-      onToast={notify}
+      onToast={notifyByView.settings}
       projects={projects}
       projectMerges={preferences?.projectMerges ?? []}
       onUnmergeProject={unmergeProject}
@@ -11917,7 +11984,7 @@ export default function App() {
     {
       id: 'extensions',
       label: t`扩展`,
-      icon: <ExtensionsIcon size={15} />,
+      icon: <PuzzleIcon size={15} />,
       active: view === 'extensions',
       onClick: openExtensions,
       onPreload: () => preloadViewOnIntent('extensions'),
@@ -12823,7 +12890,7 @@ export default function App() {
                   onGoalEditingChange={setGoalEditing}
                   goalActionsRef={composerGoalActionsRef}
                   onExitPlan={exitPlan}
-                  onToast={notify}
+                  onToast={notifyByView.chat}
                   placeholder={cwd ? t`发消息，/ 调用命令，@ 引用文件或会话` : t`先选择一个项目`}
                   cwd={cwd}
                   currentSessionId={activeSessionId}
@@ -12988,7 +13055,7 @@ export default function App() {
               revision={settingsRevision}
               projects={projects}
               backends={backends}
-              onToast={notify}
+              onToast={notifyByView.extensions}
               phone
             />
           </LazyBoundary>
@@ -13001,7 +13068,7 @@ export default function App() {
               projects={projects}
               revision={sessionsRevision}
               onOpenSession={selectSession}
-              onToast={notify}
+              onToast={notifyByView.costs}
               active={mobileTab === 'costs'}
             />
           </LazyBoundary>
@@ -13012,7 +13079,7 @@ export default function App() {
           <div className="mobile-remote-page">
             <MobileDetailHeader title={t`远程连接`} onBack={closeRemote} />
             <LazyBoundary fallback={<RemotePageSkeleton />}>
-              <RemoteView devicesRevision={devicesRevision} onToast={notify} phoneView />
+              <RemoteView devicesRevision={devicesRevision} onToast={notifyByView.remote} phoneView />
             </LazyBoundary>
           </div>
         ) : (
@@ -13024,7 +13091,7 @@ export default function App() {
       <TerminalEngineProvider
         sessionKey={activeSessionId ?? DRAFT_SESSION_KEY}
         cwd={cwd}
-        onToast={notify}
+        onToast={notifyByView.chat}
         terminalSocketEnabled={mobileRightOpen}
       >
         <>
@@ -13049,7 +13116,7 @@ export default function App() {
                 maximized={false}
                 onToggleMaximize={toggleRightMaximized}
                 onClose={closeRight}
-                onToast={notify}
+                onToast={notifyByView.chat}
               />
             }
           />
@@ -13073,7 +13140,7 @@ export default function App() {
             onCopyFilePath={(path) => void copyFileLinkPath(path)}
             onOpenFileExternally={(path) => openFileExternally(path)}
             onRevealFilePath={(path) => void revealFileLink(path)}
-            notify={notify}
+            notify={notifyByView.chat}
           />
 
           {searchPaletteNode}
@@ -13130,14 +13197,14 @@ export default function App() {
                     projects={projects}
                     revision={sessionsRevision}
                     onOpenSession={selectSession}
-                    onToast={notify}
+                    onToast={notifyByView.costs}
                     onMergeProject={(source) => mergeProject({ path: source.projectPath, name: source.projectName })}
                     active
                   />
                 </LazyBoundary>
               ) : view === 'remote' ? (
                 <LazyBoundary fallback={<RemotePageSkeleton />}>
-                  <RemoteView devicesRevision={devicesRevision} onToast={notify} />
+                  <RemoteView devicesRevision={devicesRevision} onToast={notifyByView.remote} />
                 </LazyBoundary>
               ) : (
                 <LazyBoundary fallback={<ExtensionsPageSkeleton />}>
@@ -13147,7 +13214,7 @@ export default function App() {
                     revision={settingsRevision}
                     projects={projects}
                     backends={backends}
-                    onToast={notify}
+                    onToast={notifyByView.extensions}
                   />
                 </LazyBoundary>
               )}
@@ -13168,7 +13235,7 @@ export default function App() {
 
   if (view === 'settings') {
     return (
-      <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notify}>
+      <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notifyByView.chat}>
         <>
           <div className="settings-page">{settingsNode}</div>
           <WorkbenchOverlays
@@ -13190,7 +13257,7 @@ export default function App() {
             onCopyFilePath={(path) => void copyFileLinkPath(path)}
             onOpenFileExternally={(path) => openFileExternally(path)}
             onRevealFilePath={(path) => void revealFileLink(path)}
-            notify={notify}
+            notify={notifyByView.chat}
           />
           {searchPaletteNode}
           {shortcutHelpDialog}
@@ -13204,7 +13271,7 @@ export default function App() {
   }
 
   return (
-    <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notify}>
+    <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notifyByView.chat}>
       <>
         <AppShell
           sidebarOpen={shellSidebarOpen}
@@ -13306,7 +13373,7 @@ export default function App() {
               onOpenBottomTerminal={openBottomTerminal}
               onToggleMaximize={toggleRightMaximized}
               onClose={closeRight}
-              onToast={notify}
+              onToast={notifyByView.chat}
             />
           }
           terminal={
@@ -13341,7 +13408,7 @@ export default function App() {
           onCopyFilePath={(path) => void copyFileLinkPath(path)}
           onOpenFileExternally={(path) => openFileExternally(path)}
           onRevealFilePath={(path) => void revealFileLink(path)}
-          notify={notify}
+          notify={notifyByView.chat}
         />
 
         {searchPaletteNode}

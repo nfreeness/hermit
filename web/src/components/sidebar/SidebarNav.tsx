@@ -3,7 +3,7 @@ import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, 
 import { Dialog } from '../ui/Dialog';
 import { PopoverLayer } from '../ui/PopoverLayer';
 import { Tip } from '../ui/Tooltip';
-import { CheckIcon, EllipsisIcon, GripVerticalIcon, RotateCcwIcon, SlidersHorizontalIcon } from '../Icons';
+import { CheckIcon, GripVerticalIcon, LayoutGridIcon, RotateCcwIcon, SlidersHorizontalIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
 import { DEFAULT_SIDEBAR_NAV_HIDDEN, DEFAULT_SIDEBAR_NAV_ORDER } from '@hermit/protocol';
 
@@ -197,7 +197,7 @@ function SidebarMore({
         }}
       >
         <span className="sidebar-nav-icon">
-          <EllipsisIcon size={15} />
+          <LayoutGridIcon size={15} />
         </span>
         <span>{t`更多`}</span>
       </button>

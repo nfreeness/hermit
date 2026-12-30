@@ -10,15 +10,7 @@ import {
 } from 'react';
 import type { AgentBackendInfo, SessionSummary } from '@hermit/protocol';
 import { SessionMenu } from '../SessionMenu';
-import {
-  ChevronLeftIcon,
-  CostIcon,
-  ExtensionsIcon,
-  MenuIcon,
-  MessageIcon,
-  PanelRightIcon,
-  SettingsIcon,
-} from '../Icons';
+import { ChevronLeftIcon, CostIcon, PuzzleIcon, MenuIcon, MessageIcon, PanelRightIcon, SettingsIcon } from '../Icons';
 import { isOverlayOpen } from '../../utils/overlayBack';
 import { RunningRing } from '../ui/RunningRing';
 import { t } from '@lingui/core/macro';
@@ -29,7 +21,7 @@ export type MobileTab = 'chat' | 'extensions' | 'costs' | 'settings';
 function buildTabs(): { id: MobileTab; label: string; icon: typeof MessageIcon }[] {
   return [
     { id: 'chat', label: t`会话`, icon: MessageIcon },
-    { id: 'extensions', label: t`扩展`, icon: ExtensionsIcon },
+    { id: 'extensions', label: t`扩展`, icon: PuzzleIcon },
     { id: 'costs', label: t`用量`, icon: CostIcon },
     { id: 'settings', label: t`设置`, icon: SettingsIcon },
   ];
