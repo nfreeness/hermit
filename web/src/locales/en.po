@@ -2393,7 +2393,6 @@ msgstr "Full screen"
 
 #: src/components/costs/options.ts
 #: src/components/extensions/HooksPage.tsx
-#: src/components/settings/claude-code/schema.ts
 #: src/components/settings/DiagnosticsSection.tsx
 msgid "全部"
 msgstr "All"
@@ -2401,10 +2400,6 @@ msgstr "All"
 #: src/components/extensions/HooksPage.tsx
 msgid "全部 Hooks"
 msgstr "All Hooks"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "全部可编辑项。"
-msgstr "All editable items."
 
 #: src/components/Composer.tsx
 #: src/components/settings/claude-code/schema.ts
@@ -2601,8 +2596,8 @@ msgid "关闭输入框里的 emoji 短码补全"
 msgstr "Disable emoji shortcode completion in the input box"
 
 #: src/components/settings/claude-code/schema.ts
-msgid "关闭遥测、特性拉取、错误上报与自动更新。模型请求里的身份字段仍会发送"
-msgstr "Disable telemetry, feature fetching, error reporting, and auto-updates. Model requests still include identity fields."
+msgid "关闭遥测、特性拉取、错误上报与自动更新，并停用 AI 标题生成、插件下载及云端功能。模型请求里的身份字段仍会发送"
+msgstr "Disable telemetry, feature fetching, error reporting, and auto-updates, and turn off AI title generation, plugin downloads, and cloud features. Model requests still include identity fields."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "关闭遥测与非必要请求"
@@ -3387,10 +3382,6 @@ msgstr "Send only a minimal system prompt"
 msgid "只向模型提供名称和描述，不加载完整说明"
 msgstr "Only the name and description are shared with the model; the full instructions aren't loaded"
 
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "只在组织托管层生效，不能在这里修改。"
-msgstr "Managed layer only; cannot be changed here."
-
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "只影响之后新建的会话"
 msgstr "Only affects sessions created afterwards"
@@ -3400,12 +3391,12 @@ msgid "只影响终端里的 claude。Hermit 的主题在外观页设置"
 msgstr "Only affects claude in the terminal. Set Hermit's theme on the Appearance page"
 
 #: src/components/settings/claude-code/schema.ts
-msgid "只影响选中的项目，随仓库共享（.claude/settings.json）"
-msgstr "Affects only the selected project; shared with the repository (.claude/settings.json)"
+msgid "只影响选中的项目，随仓库共享"
+msgstr "Affects only the selected project; shared with the repository"
 
 #: src/components/settings/claude-code/schema.ts
-msgid "只影响选中的项目和这台机器，通常不入库（.claude/settings.local.json）"
-msgstr "Affects only the selected project on this machine; usually not committed (.claude/settings.local.json)"
+msgid "只影响选中的项目和这台机器，通常不入库"
+msgstr "Affects only the selected project on this machine; usually not committed"
 
 #: src/components/Composer.tsx
 msgid "只执行已允许的操作，其余拒绝"
@@ -4285,8 +4276,8 @@ msgid "对应 /output-style，例如 Explanatory、Learning"
 msgstr "Corresponds to /output-style, such as Explanatory or Learning"
 
 #: src/components/settings/claude-code/schema.ts
-msgid "对所有项目生效（~/.claude/settings.json）"
-msgstr "Applies to all projects (~/.claude/settings.json)"
+msgid "对所有项目生效"
+msgstr "Applies to all projects"
 
 #: src/components/settings/GeneralSection.tsx
 msgid "对话"
@@ -4825,10 +4816,6 @@ msgstr "Marketplace allowlist (new alias)"
 #: src/components/settings/claude-code/schema.ts
 msgid "市场黑名单"
 msgstr "Marketplace blocklist"
-
-#: src/components/settings/claude-code/schema.ts
-msgid "常用"
-msgstr "Common"
 
 #. placeholder {0}: money(summary.averageCostPerSession)
 #: src/components/costs/charts.tsx
@@ -5766,10 +5753,6 @@ msgid "搜索结果"
 msgstr "Search results"
 
 #: src/components/settings/ClaudeCodeSection.tsx
-msgid "搜索覆盖全部设置。"
-msgstr "Search covers all settings."
-
-#: src/components/settings/ClaudeCodeSection.tsx
 #: src/components/settings/CodexSection.tsx
 msgid "搜索设置"
 msgstr "Search settings"
@@ -6174,10 +6157,6 @@ msgstr "No authentication"
 #: src/components/QuestionWizard.tsx
 msgid "无预览"
 msgstr "No preview"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "日常项；搜索可找到全部。"
-msgstr "Everyday items; search finds the rest."
 
 #: src/components/settings/DiagnosticsSection.tsx
 msgid "日志"
@@ -8472,10 +8451,6 @@ msgstr "Line counts are cumulative; repeated edits to one file add up"
 
 #: src/components/extensions/shared.tsx
 msgid "组织"
-msgstr "Organization"
-
-#: src/components/settings/claude-code/schema.ts
-msgid "组织托管"
 msgstr "Organization"
 
 #: src/components/extensions/shared.tsx
