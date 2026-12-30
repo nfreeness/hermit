@@ -1683,6 +1683,10 @@ msgstr "The team reviews the new version together at 3 p.m. today."
 msgid "仍然打开"
 msgstr "Open anyway"
 
+#: src/components/SessionMenu.tsx
+msgid "从“{currentSectionName}”中移除"
+msgstr "Remove from “{currentSectionName}”"
+
 #: src/utils/sessionControl.ts
 msgid "从上一轮已完成对话创建新会话；当前未结束的一轮、未回答的问题和未批准的权限不会带入。"
 msgstr "Create a new session from the last completed turn; the current unfinished turn, unanswered questions, and unapproved permissions are not carried over."
@@ -1888,6 +1892,10 @@ msgstr "Session archived. A running session is stopped first. File history and s
 msgid "会话已恢复"
 msgstr "Session restored"
 
+#: src/i18n/server-errors.ts
+msgid "会话已经在这个项目中"
+msgstr "This session is already in this project"
+
 #: src/utils/sessionControl.ts
 msgid "会话已释放，可以继续输入了"
 msgstr "Session released. You can continue typing here."
@@ -1927,6 +1935,10 @@ msgstr "Can't load the session right now. Try again later."
 msgid "会话更新失败，已显示的内容仍可阅读"
 msgstr "Session update failed. The displayed content is still readable."
 
+#: src/i18n/server-errors.ts
+msgid "会话正在移动，请稍后再试"
+msgstr "The session is being moved. Try again shortly."
+
 #: src/App.tsx
 #: src/i18n/server-errors.ts
 msgid "会话正在被占用，暂时不能在这里继续。"
@@ -1939,6 +1951,10 @@ msgstr "A background job is using this session, so it can't continue here right 
 #: src/i18n/server-errors.ts
 msgid "会话正在运行，先停止再删除"
 msgstr "The session is running. Stop it before deleting"
+
+#: src/i18n/server-errors.ts
+msgid "会话正在运行，先停止再移动"
+msgstr "The session is running. Stop it before moving"
 
 #: src/i18n/server-errors.ts
 msgid "会话状态已变化，请确认后再分叉。"
@@ -2119,6 +2135,25 @@ msgstr "Keep external changes"
 #: src/components/settings/claude-code/schema.ts
 msgid "信任 .mcp.json 中声明的全部服务器"
 msgstr "Trust all servers declared in .mcp.json"
+
+#: src/App.tsx
+msgid "信任并移动"
+msgstr "Trust and move"
+
+#. placeholder {0}: confirm.directory
+#: src/App.tsx
+msgid "信任目录：{0}"
+msgstr "Trusted directory: {0}"
+
+#. placeholder {0}: confirm.directory
+#. placeholder {1}: confirm.trustRoot
+#: src/App.tsx
+msgid "信任目录：{0}（信任范围：{1}）"
+msgstr "Trusted directory: {0} (trust scope: {1})"
+
+#: src/App.tsx
+msgid "信任目录并移动会话？"
+msgstr "Trust the directory and move the session?"
 
 #: src/components/extensions/SkillsPage.tsx
 msgid "修改"
@@ -3208,10 +3243,6 @@ msgstr "The original directory {0} no longer exists, so this conversation starts
 #: src/components/NewChatView.tsx
 msgid "原目录 {0} 已不在项目列表中，已在“{name}”中新建会话。"
 msgstr "The original directory {0} is no longer in the project list, so this conversation starts in “{name}”."
-
-#: src/components/Sidebar.tsx
-msgid "原项目"
-msgstr "Original project"
 
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "参数"
@@ -4619,6 +4650,11 @@ msgstr "Exported HTML"
 msgid "已导出 Markdown"
 msgstr "Exported Markdown"
 
+#. placeholder {0}: movedProject.name
+#: src/App.tsx
+msgid "已将会话移至“{0}”"
+msgstr "Session moved to “{0}”"
+
 #: src/App.tsx
 msgid "已将项目合并到“{targetName}”"
 msgstr "Merged the project into “{targetName}”"
@@ -4712,6 +4748,10 @@ msgstr "Turned off by “{0}”"
 #: src/utils/processActivity.ts
 msgid "已监视"
 msgstr "Monitored"
+
+#: src/App.tsx
+msgid "已移动会话"
+msgstr "Session moved"
 
 #. placeholder {0}: getShortcutDefinition(conflict).label
 #: src/components/settings/ShortcutsSection.tsx
@@ -5978,6 +6018,10 @@ msgstr "New session or add project"
 #: src/components/SidebarMenu.tsx
 msgid "新建分区"
 msgstr "New section"
+
+#: src/components/SessionMenu.tsx
+msgid "新建分区…"
+msgstr "New section…"
 
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "新建提示词"
@@ -8046,6 +8090,11 @@ msgstr "The goal is running. Compact after the current turn ends, or pause the g
 msgid "目标项目"
 msgstr "Target project"
 
+#. placeholder {0}: confirm.projectName
+#: src/App.tsx
+msgid "目标项目“{0}”所在的目录尚未被该运行时信任。继续会信任该目录，并把会话“{relocateSessionTitle}”移到这个项目。"
+msgstr "The directory for target project “{0}” is not yet trusted by this runtime. Continuing trusts that directory and moves session “{relocateSessionTitle}” into this project."
+
 #: src/i18n/server-errors.ts
 msgid "目标项目路径未知"
 msgstr "Target project path is unknown"
@@ -8174,13 +8223,18 @@ msgstr "Recap after you return"
 msgid "秒"
 msgstr "sec"
 
-#: src/components/Sidebar.tsx
-msgid "移回项目：{projectName}"
-msgstr "Move back to project: {projectName}"
+#: src/App.tsx
+#: src/i18n/server-errors.ts
+msgid "移动会话失败"
+msgstr "Failed to move session"
 
 #: src/components/SessionMenu.tsx
-msgid "移至"
-msgstr "Move to"
+msgid "移至分区"
+msgstr "Move to section"
+
+#: src/components/SessionMenu.tsx
+msgid "移至项目"
+msgstr "Move to project"
 
 #: src/App.tsx
 msgid "移除"
@@ -9337,6 +9391,10 @@ msgstr "Runtime"
 #: src/components/extensions/ExtensionsView.tsx
 msgid "运行时：{0}"
 msgstr "Runtime: {0}"
+
+#: src/App.tsx
+msgid "运行时仍要求信任目录，移动未完成"
+msgstr "The runtime still requires directory trust; the move did not complete."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "运行该命令输出 Proxy-Authorization 头的值"

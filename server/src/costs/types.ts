@@ -79,10 +79,12 @@ export interface ConversationFact {
   source: string;
   id: string;
   title: string;
-  /** The `cwd` this file recorded; null when the file never carried one. */
+  /** The project directory this conversation belongs to; null when never recorded. */
   projectPath: string | null;
-  /** The fallback project label (Claude Code's encoded folder name) when there is no cwd. */
+  /** The fallback project label (Claude Code's encoded folder name) when there is no path. */
   projectDir: string;
+  /** True when an explicit runtime relocation row supplied `projectPath`. */
+  projectRelocated?: boolean;
   /** Earlier than any event: rows dropped as non-conversational still extend it. */
   firstAt: string | null;
   lastAt: string | null;

@@ -51,6 +51,39 @@ function ref(file: string): SourceFileRef {
   };
 }
 
+test('an appended relocation row replaces the stored project path', async () => {
+  const file = path.join(projectDir, 'relocated.jsonl');
+  fs.writeFileSync(file, `${JSON.stringify(row('user', 'reloc-a0'))}\n`);
+  const first = ref(file);
+  const batch = await parseClaudeCodeFile(first);
+  assert.ok(batch);
+  const db = openWriter();
+  try {
+    applyFileFacts(db, 'claude-code', first, batch, 1);
+    const before = fileRow(db, 'claude-code', file);
+    assert.ok(before);
+    assert.equal(before.project_path, '/repo/write');
+
+    fs.appendFileSync(
+      file,
+      `${JSON.stringify({ type: 'relocated', relocatedCwd: '/repo/target' })}\n${JSON.stringify(row('assistant', 'reloc-a1'))}\n`,
+    );
+    const second = ref(file);
+    const suffix = await parseClaudeCodeFile(second, {
+      startOffset: batch.consumedBytes,
+      eventBase: batch.events.length,
+      expectedPrefixHash: batch.prefixHash,
+    });
+    assert.ok(suffix);
+    appendFileFacts(db, 'claude-code', second, suffix, before.parser_version + 1, batch.events.length, 'price', 1);
+
+    const after = fileRow(db, 'claude-code', file);
+    assert.equal(after?.project_path, '/repo/target');
+  } finally {
+    db.close();
+  }
+});
+
 test('a failure in the middle of an append rolls the checkpoint back', async () => {
   const file = path.join(projectDir, 'atomic.jsonl');
   fs.writeFileSync(file, `${JSON.stringify(row('user', 'a0'))}\n${JSON.stringify(row('assistant', 'a1'))}\n`);

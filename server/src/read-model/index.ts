@@ -410,6 +410,8 @@ const abandoned = new Map<string, string>();
 
 let notifySessions: (ids: string[]) => void = () => {};
 let dirtyTimer: NodeJS.Timeout | null = null;
+/** The flush currently draining `dirty`; targeted refreshes wait for it. */
+let dirtyFlush: Promise<void> | null = null;
 let broadcastTimer: NodeJS.Timeout | null = null;
 let persistTimer: NodeJS.Timeout | null = null;
 let reconcileTimer: NodeJS.Timeout | null = null;
@@ -2189,9 +2191,20 @@ function scheduleDirtyFlush(delay = DIRTY_DEBOUNCE_MS): void {
   if (dirtyTimer) clearTimeout(dirtyTimer);
   dirtyTimer = setTimeout(() => {
     dirtyTimer = null;
-    void flushDirty();
+    void flushDirtyNow();
   }, delay);
   dirtyTimer.unref?.();
+}
+
+function flushDirtyNow(): Promise<void> {
+  if (dirtyFlush) {
+    return dirtyFlush.then(() => (dirty.size > 0 ? flushDirtyNow() : undefined));
+  }
+  const run = flushDirty().finally(() => {
+    if (dirtyFlush === run) dirtyFlush = null;
+  });
+  dirtyFlush = run;
+  return run;
 }
 
 async function flushDirty(): Promise<void> {
@@ -3275,7 +3288,10 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
   if (!started) return;
   if (options.reparse !== false) {
     for (const id of ids) {
-      dirty.set(id, undefined);
+      // Prefer the index's selected file: after a native move the snapshot
+      // still points at the deleted old path while the index already knows
+      // the target (a relocate probe, or the watcher's new-file event).
+      dirty.set(id, currentIndexedFile(id)?.file);
       clearRetry(id);
     }
     if (ids.length > 0) scheduleDirtyFlush();
@@ -3296,6 +3312,38 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
   // time (list, changes, detail). They are list/state signals, not content
   // invalidation: broadcast empty ids and leave `changedIds` to real parses.
   scheduleBroadcast();
+}
+
+/**
+ * Parse one indexed session now, ahead of the dirty debounce. A native move
+ * (or any write-through action that changes the file path) uses this so the
+ * response and the run-start gate observe the new project before returning.
+ * Unknown sessions, an unstarted read model, or a failed parse are no-ops.
+ */
+export async function refreshReadModelSession(id: string): Promise<void> {
+  if (!started) return;
+  while (dirtyFlush) {
+    await dirtyFlush.catch(() => undefined);
+  }
+  const indexed = currentIndexedFile(id);
+  const existing = getSnapshot().sessions.get(id);
+  const file = indexed?.file ?? existing?.file ?? null;
+  const backend = indexed?.backend ?? existing?.backend ?? backendOfSession(id);
+  if (!file || !backend) return;
+  dirty.delete(id);
+  const visible = scanVisiblePaths();
+  const unreadable = makeUnreadableDirsSource();
+  const collectText = existing ? visible.has(existing.summary.projectPath) || existing.units !== undefined : false;
+  const entry: IndexEntry = {
+    file,
+    id,
+    backend,
+    ...(indexed ? { mtimeMs: indexed.mtimeMs, size: indexed.size } : {}),
+  };
+  await indexFile(entry, collectText, unreadable, false, 'foreground');
+  refreshVisibility();
+  if (changedIds.size > 0) scheduleBroadcast();
+  schedulePersist();
 }
 
 export interface AppliedSessionTitle {

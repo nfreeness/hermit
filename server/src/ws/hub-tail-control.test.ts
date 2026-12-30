@@ -60,6 +60,7 @@ function controlledSocket() {
 function setup() {
   const runManager = {
     isRunning: () => false,
+    isRelocating: () => false,
     isWorking: () => false,
     runStartedAt: () => null,
     sessionActivity: () => null,

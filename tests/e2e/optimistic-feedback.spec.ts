@@ -348,10 +348,10 @@ test('moving a conversation to a section is optimistic and moves back when the c
     });
 
     await targetRow.click({ button: 'right' });
-    const moveTrigger = page.getByRole('menuitem', { name: '移至' });
+    const moveTrigger = page.getByRole('menuitem', { name: '移至分区' });
     await expect(moveTrigger).toBeVisible();
     await moveTrigger.click();
-    const sectionItem = page.getByRole('menu', { name: '移至' }).getByRole('menuitem', { name, exact: true });
+    const sectionItem = page.getByRole('menu', { name: '移至分区' }).getByRole('menuitem', { name, exact: true });
     await expect(sectionItem).toBeVisible();
     await sectionItem.click();
 

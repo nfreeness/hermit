@@ -1,13 +1,24 @@
 import type { AccountPreferences, Preferences, SessionSummary } from '@hermit/protocol';
 import { applySessionPatch, mergeSessionPatch, stripPendingPatchKeys } from './sessionListSync';
 
-export type SessionMutationKind = 'pin' | 'move' | 'unread' | 'archive' | 'rename' | 'model' | 'effort' | 'waiting-ack';
+export type SessionMutationKind =
+  | 'pin'
+  | 'move'
+  | 'unread'
+  | 'archive'
+  | 'rename'
+  | 'relocate'
+  | 'model'
+  | 'effort'
+  | 'waiting-ack';
 
 /** Normalized response of every optimistic session write. */
 export interface SessionMutationResponse {
   session?: SessionSummary;
   /** Rename answers with the stored title instead of a full summary. */
   title?: string;
+  /** Action answers with authoritative session fields (for example a relocate's target path). */
+  patch?: Partial<SessionSummary>;
   /** Commands such as pin/move also return the account preferences snapshot. */
   preferences?: Preferences;
 }
@@ -307,6 +318,7 @@ export class OptimisticSessionQueue {
     const guarded = response.session !== undefined && (intent.guardAgainstResult?.(response.session) ?? false);
     const session = guarded ? undefined : response.session;
     const title = response.title;
+    const serverPatch = guarded ? undefined : response.patch;
 
     const effectiveBefore = host.getRow(sessionId);
     const pendingPatches = [intent.patch, ...waiting.map((item) => item.patch)];
@@ -326,6 +338,15 @@ export class OptimisticSessionQueue {
       } else if (stripped) {
         confirmedBase = applySessionPatch(stripped, { title });
       }
+    } else if (serverPatch !== undefined) {
+      const serverRow = host.getServerRow(sessionId);
+      if (serverRow) {
+        confirmedBase = applySessionPatch(serverRow, serverPatch);
+      } else if (state.baseRow) {
+        confirmedBase = applySessionPatch(state.baseRow, serverPatch);
+      } else if (stripped) {
+        confirmedBase = applySessionPatch(stripped, serverPatch);
+      }
     } else if (state.baseRow) {
       confirmedBase = applySessionPatch(state.baseRow, intent.patch);
     } else if (stripped) {
@@ -342,6 +363,7 @@ export class OptimisticSessionQueue {
     }
     if (session) host.confirmRow(sessionId, session);
     else if (title !== undefined) host.confirmServerPatch(sessionId, { title });
+    else if (serverPatch !== undefined) host.confirmServerPatch(sessionId, serverPatch);
     else host.confirmLocalPatch(sessionId, intent.patch);
     host.onStickyCleared(sessionId);
     intent.onSuccess?.(response);

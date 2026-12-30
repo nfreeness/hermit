@@ -42,6 +42,7 @@ function fakeRunManager(runSessions: Record<string, string> = { r1: 's1', r2: 's
     sessionCwd: () => stateDir,
     sessionBackend: () => 'claude-code',
     isRunning: () => false,
+    isRelocating: () => false,
     liveSnapshots: () => [],
     startRunResync: (runId: string, resyncId: string, sink: RunResyncSink, options: { flowControl?: boolean } = {}) => {
       const error = startErrors.get(runId);

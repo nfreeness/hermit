@@ -664,3 +664,39 @@ test('applySessionPatch deletes keys set to undefined; local overlay helpers pre
   );
   assert.deepEqual([...reset.keys()], ['a']);
 });
+
+test('relocate applies the target immediately, confirms the server patch, and rolls back on failure', async () => {
+  const host = new FakeHost();
+  const base = summary('s1', { projectPath: '/repo/a', projectId: 'a' });
+  host.rows.set('s1', base);
+  host.serverRows.set('s1', base);
+  const queue = new OptimisticSessionQueue(host);
+  const first = deferred<SessionMutationResponse>();
+  const p1 = queue.enqueue({
+    sessionId: 's1',
+    kind: 'relocate',
+    patch: { projectPath: '/repo/b', projectId: 'b' },
+    request: () => first.promise,
+  });
+  assert.equal(host.rows.get('s1')?.projectPath, '/repo/b', 'optimistic relocation is visible before the response');
+  assert.equal(host.rows.get('s1')?.projectId, 'b');
+  first.resolve({ patch: { projectPath: '/repo/b-real', projectId: 'b-real' } });
+  assert.deepEqual(await p1, { ok: true, superseded: false });
+  assert.equal(host.rows.get('s1')?.projectPath, '/repo/b-real');
+  assert.equal(host.rows.get('s1')?.projectId, 'b-real');
+  assert.equal(host.serverRows.get('s1')?.projectPath, '/repo/b-real');
+
+  const second = deferred<SessionMutationResponse>();
+  const p2 = queue.enqueue({
+    sessionId: 's1',
+    kind: 'relocate',
+    patch: { projectPath: '/repo/c', projectId: 'c' },
+    request: () => second.promise,
+  });
+  assert.equal(host.rows.get('s1')?.projectPath, '/repo/c');
+  second.reject(new Error('relocate failed'));
+  assert.deepEqual(await p2, { ok: false, superseded: false });
+  assert.equal(host.rows.get('s1')?.projectPath, '/repo/b-real');
+  assert.equal(host.rows.get('s1')?.projectId, 'b-real');
+  assert.equal(host.errors.length, 1);
+});

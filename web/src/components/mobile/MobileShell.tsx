@@ -8,7 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
-import type { AgentBackendInfo, SessionSummary } from '@hermit/protocol';
+import type { AgentBackendInfo, ProjectInfo, SessionSummary } from '@hermit/protocol';
 import { SessionMenu } from '../SessionMenu';
 import { ChevronLeftIcon, CostIcon, PuzzleIcon, MenuIcon, MessageIcon, PanelRightIcon, SettingsIcon } from '../Icons';
 import { isOverlayOpen } from '../../utils/overlayBack';
@@ -520,6 +520,8 @@ interface ChatHeadProps {
   session: SessionSummary | null;
   /** Registered runtimes; the session menu reads their declared features. */
   backends: AgentBackendInfo[] | null;
+  relocateProjects?: readonly ProjectInfo[];
+  onRelocate?: (projectPath: string) => void;
   onBack: () => void;
   onToggleRight: () => void;
   /** Opens the workbench straight on its tasks tab, like the desktop count. */
@@ -547,6 +549,8 @@ export function MobileChatHeader({
   rightOpen,
   session,
   backends,
+  relocateProjects,
+  onRelocate,
   onBack,
   onToggleRight,
   onOpenTasks,
@@ -730,6 +734,15 @@ export function MobileChatHeader({
             setMenu(null);
             onDelete();
           }}
+          relocateProjects={relocateProjects}
+          onRelocate={
+            onRelocate
+              ? (projectPath) => {
+                  setMenu(null);
+                  onRelocate(projectPath);
+                }
+              : undefined
+          }
         />
       )}
     </header>

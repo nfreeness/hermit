@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { CheckIcon, ChevronRight } from '../Icons';
 import { PopoverLayer } from './PopoverLayer';
 
@@ -9,10 +17,12 @@ interface MenuRowProps {
   /** Destructive rows read red in the phone sheet; the popover keeps its tone. */
   danger?: boolean;
   disabled?: boolean;
+  /** Marks the current choice, as in a section flyout flattened into a sheet. */
+  checked?: boolean;
   onClick: () => void;
 }
 
-export function MenuRow({ icon, label, shortcut, danger, disabled, onClick }: MenuRowProps) {
+export function MenuRow({ icon, label, shortcut, danger, disabled, checked, onClick }: MenuRowProps) {
   return (
     <button
       role="menuitem"
@@ -22,6 +32,7 @@ export function MenuRow({ icon, label, shortcut, danger, disabled, onClick }: Me
     >
       {icon}
       <span className="ctx-menu-label">{label}</span>
+      {checked ? <CheckIcon size={14} /> : null}
       {shortcut ? <span className="ctx-menu-shortcut">{shortcut}</span> : null}
     </button>
   );
@@ -32,6 +43,8 @@ export interface SubmenuEntry {
   icon: ReactNode;
   label: string;
   checked?: boolean;
+  /** Draw a hairline above this entry, splitting groups inside one flyout. */
+  separatorBefore?: boolean;
   onSelect: () => void;
 }
 
@@ -71,6 +84,35 @@ export function Submenu({ icon, label, items }: SubmenuProps) {
       setOpen(false);
     }, 120);
   };
+  /**
+   * The panel is portaled beside the trigger, so moving between them crosses
+   * DOM roots. Ignore leaves that land on either surface (or that happen while
+   * the panel mounts under a stationary pointer), otherwise the panel opens,
+   * schedules a hide, and flickers shut until the pointer moves again.
+   */
+  const handlePointerLeave = (event: ReactPointerEvent<HTMLElement>) => {
+    // Touch taps emit pointerleave too; only a real mouse should close the
+    // panel, otherwise nested entries are unreachable on phones.
+    if (event.pointerType !== 'mouse') return;
+    if (panelRef.current?.contains(document.activeElement)) return;
+    const related = event.relatedTarget;
+    if (related instanceof Node && (triggerRef.current?.contains(related) || panelRef.current?.contains(related))) {
+      return;
+    }
+    const inside = (rect: DOMRect | undefined) => {
+      if (!rect) return false;
+      return (
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom
+      );
+    };
+    if (inside(triggerRef.current?.getBoundingClientRect()) || inside(panelRef.current?.getBoundingClientRect())) {
+      return;
+    }
+    scheduleHide();
+  };
 
   useEffect(() => () => window.clearTimeout(hideTimer.current), []);
 
@@ -106,18 +148,7 @@ export function Submenu({ icon, label, items }: SubmenuProps) {
   };
 
   return (
-    <div
-      className="ctx-menu-sub"
-      role="none"
-      onPointerEnter={show}
-      onPointerLeave={(event) => {
-        // Touch taps emit pointerleave too; only a real mouse should close the
-        // panel, otherwise nested entries are unreachable on phones.
-        if (event.pointerType !== 'mouse') return;
-        if (panelRef.current?.contains(document.activeElement)) return;
-        scheduleHide();
-      }}
-    >
+    <div className="ctx-menu-sub" role="none" onPointerEnter={show} onPointerLeave={handlePointerLeave}>
       <button
         ref={triggerRef}
         role="menuitem"
@@ -146,20 +177,19 @@ export function Submenu({ icon, label, items }: SubmenuProps) {
           aria-label={label}
           onKeyDown={onPanelKeyDown}
           onPointerEnter={show}
-          onPointerLeave={(event) => {
-            if (event.pointerType !== 'mouse') return;
-            if (panelRef.current?.contains(document.activeElement)) return;
-            scheduleHide();
-          }}
+          onPointerLeave={handlePointerLeave}
           panelRef={panelRef}
           onPlaced={(next) => setFlipped(next.startsWith('left'))}
         >
           {items.map((item) => (
-            <button key={item.key} role="menuitem" onClick={item.onSelect}>
-              {item.icon}
-              <span className="ctx-menu-label">{item.label}</span>
-              {item.checked ? <CheckIcon size={14} /> : null}
-            </button>
+            <Fragment key={item.key}>
+              {item.separatorBefore ? <div className="ctx-sep" role="separator" /> : null}
+              <button role="menuitem" onClick={item.onSelect}>
+                {item.icon}
+                <span className="ctx-menu-label">{item.label}</span>
+                {item.checked ? <CheckIcon size={14} /> : null}
+              </button>
+            </Fragment>
           ))}
         </PopoverLayer>
       )}

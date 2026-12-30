@@ -91,13 +91,14 @@ import {
   deleteSessionRecord,
   forkSessionAction,
   preparePlanApprovalAction,
+  relocateSessionAction,
   renameSessionAction,
   type SessionActionDeps,
 } from '../claude/session-actions.js';
 import type { TranscriptSource } from '../agent/transcript.js';
 import { invalidateSession, sessionFilePath } from '../claude/store.js';
 import { readTurnDurations, refreshTurnDurations } from '../state/turn-durations.js';
-import { parserVersionFor } from '../agent/registry.js';
+import { parserVersionFor, supportsFeature } from '../agent/registry.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
 import { sessionResumeTimesAsync } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
@@ -152,6 +153,7 @@ import {
   setPinned,
   setSessionEffort,
   setSessionModel,
+  setSessionProjectPath,
   setUnread,
   sessionStatesSnapshot,
   setWaitingAck,
@@ -203,6 +205,7 @@ import {
   clearModelTail,
   indexHeader,
   loadModelTail,
+  refreshReadModelSession,
   resolveFullTailMeta,
   readModelTail,
   readModelStatus,
@@ -747,18 +750,18 @@ export function apiRouter(deps: ApiDeps): Router {
     }
   };
 
-  /** Per-session FIFO for native rename write-through and its follow-up work. */
-  const sessionRenameQueues = new Map<string, Promise<void>>();
-  const enqueueSessionRename = <T>(sessionId: string, task: () => Promise<T>): Promise<T> => {
-    const previous = sessionRenameQueues.get(sessionId) ?? Promise.resolve();
+  /** Per-session FIFO for native rename/relocate write-through and follow-up work. */
+  const sessionActionQueues = new Map<string, Promise<void>>();
+  const enqueueSessionAction = <T>(sessionId: string, task: () => Promise<T>): Promise<T> => {
+    const previous = sessionActionQueues.get(sessionId) ?? Promise.resolve();
     const run = previous.then(task);
     const tail = run.then(
       () => undefined,
       () => undefined,
     );
-    sessionRenameQueues.set(sessionId, tail);
+    sessionActionQueues.set(sessionId, tail);
     void tail.then(() => {
-      if (sessionRenameQueues.get(sessionId) === tail) sessionRenameQueues.delete(sessionId);
+      if (sessionActionQueues.get(sessionId) === tail) sessionActionQueues.delete(sessionId);
     });
     return run;
   };
@@ -1909,7 +1912,8 @@ export function apiRouter(deps: ApiDeps): Router {
       }
 
       const moves = command.type === 'move-session-to-section' || command.type === 'move-session-to-project';
-      if (moves) {
+      const createsWithSession = command.type === 'create-section' && command.sessionId !== undefined;
+      if (moves || createsWithSession) {
         await assertConfigWritable();
         const sessionId = 'sessionId' in command && typeof command.sessionId === 'string' ? command.sessionId : '';
         if (!sessionId) return sendError(res, 400, 'request_malformed', '侧栏排序请求无效');
@@ -1925,9 +1929,6 @@ export function apiRouter(deps: ApiDeps): Router {
           const target = getPreferences().sidebarSections?.find((item) => item.id === command.sectionId);
           if (!target) return sendSidebarError(res, 'section_missing');
         }
-        // State first, then config: the same order the pin route uses, so the
-        // two locks never nest in opposite directions.
-        await setPinned(sessionId, false);
       }
 
       // Pinned membership lives in session state; the rank array only holds
@@ -1946,26 +1947,9 @@ export function apiRouter(deps: ApiDeps): Router {
             })()
           : undefined;
 
-      let result: Awaited<ReturnType<typeof applySidebarCommand>>;
-      try {
-        result = await applySidebarCommand(command, { pinnedIds });
-      } catch (error) {
-        if (error instanceof ConfigRecoveryPendingError && moves) {
-          deps.notifySessionsChanged([command.sessionId], { reparse: false });
-        }
-        throw error;
-      }
-      if (!result.ok) {
-        // The move already cleared the pin; other windows would otherwise
-        // keep showing the session in 置顶 after this command failed.
-        if (command.type === 'move-session-to-section' || command.type === 'move-session-to-project')
-          deps.notifySessionsChanged([command.sessionId], { reparse: false });
-        return sendSidebarError(res, result.error);
-      }
+      const result = await applySidebarCommand(command, { pinnedIds });
+      if (!result.ok) return sendSidebarError(res, result.error);
       deps.broadcast({ type: 'preferences_changed', preferences: result.preferences });
-      if (command.type === 'move-session-to-section' || command.type === 'move-session-to-project') {
-        deps.notifySessionsChanged([command.sessionId], { reparse: false });
-      }
       res.json(result.preferences);
     }),
   );
@@ -4320,7 +4304,7 @@ export function apiRouter(deps: ApiDeps): Router {
     const id = req.params.id;
     const title = typeof req.body?.title === 'string' ? req.body.title : '';
     if (!title.trim()) return sendError(res, 400, 'session_title_required', '标题不能为空');
-    const task = enqueueSessionRename(id, async () => {
+    const task = enqueueSessionAction(id, async () => {
       if (!(await guardWritable(res, id))) return;
       try {
         const result = await renameSessionAction(id, title, actionDepsFor(req, res));
@@ -4408,6 +4392,189 @@ export function apiRouter(deps: ApiDeps): Router {
         result: 'failed',
       });
       sendError(res, 500, 'session_rename_failed', errorMessage(error));
+    });
+  });
+
+  /**
+   * Move a session to another sidebar project through its runtime's native
+   * relocation. The first call may return `needs_trust`; after the user
+   * confirms, the client retries with the exact directory the runtime named.
+   */
+  router.post('/sessions/:id/relocate', (req, res) => {
+    const id = req.params.id;
+    const rawProjectPath = typeof req.body?.projectPath === 'string' ? req.body.projectPath : '';
+    if (!rawProjectPath.trim()) return sendError(res, 400, 'request_malformed', 'projectPath required');
+    const rawTrustAccepted = req.body?.trustAccepted;
+    if (rawTrustAccepted !== undefined && typeof rawTrustAccepted !== 'boolean') {
+      return sendError(res, 400, 'request_malformed', 'trustAccepted must be boolean');
+    }
+    const trustAccepted = rawTrustAccepted === true;
+    const trustedDirectory = typeof req.body?.trustedDirectory === 'string' ? req.body.trustedDirectory : '';
+    if (trustAccepted && !trustedDirectory.trim()) {
+      return sendError(res, 400, 'request_malformed', 'trustedDirectory required');
+    }
+    if (!trustAccepted && req.body?.trustedDirectory !== undefined) {
+      return sendError(res, 400, 'request_malformed', 'trustedDirectory requires trustAccepted');
+    }
+
+    const task = enqueueSessionAction(id, async () => {
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
+      const summary = mergeSessionDynamic(resolved.base, id, resolved.listed);
+      const backend = summary.backend ?? getSessionState(id).backend ?? backendOfSession(id) ?? 'claude-code';
+      if (!supportsFeature(backend, 'relocate')) {
+        return sendError(res, 400, 'session_backend_unsupported', '这个会话的运行时不支持该操作');
+      }
+      const hasRuntimeSession =
+        resolved.listed ||
+        Boolean(deps.transcript.transcriptFile?.(id)) ||
+        (!deps.interactivePool && Boolean(deps.transcript.getSession(id)));
+      if (!hasRuntimeSession) return sendError(res, 404, 'session_missing', 'session not found');
+      if (deps.runManager.isRunning(id)) {
+        return sendError(res, 409, 'session_relocate_running', '会话正在运行，先停止再移动');
+      }
+      if (!(await guardWritable(res, id))) return;
+      if (!deps.runManager.beginRelocation(id)) {
+        return sendError(res, 409, 'session_relocate_running', '会话正在运行，先停止再移动');
+      }
+
+      try {
+        const projects = deps.transcript.listProjectsAsync
+          ? await deps.transcript.listProjectsAsync()
+          : deps.transcript.listProjects();
+        const requested = resolveUserPath(rawProjectPath);
+        const requestedCanonical = await canonicalPathAsync(requested);
+        let targetProject: (typeof projects)[number] | null = null;
+        for (const project of projects) {
+          const spellings = [project.path, ...(project.paths ?? [])];
+          for (const spelling of spellings) {
+            if (
+              spelling === rawProjectPath ||
+              spelling === requested ||
+              (await canonicalPathAsync(spelling)) === requestedCanonical
+            ) {
+              targetProject = project;
+              break;
+            }
+          }
+          if (targetProject) break;
+        }
+        if (!targetProject) {
+          return sendError(res, 400, 'project_not_registered', '目标项目未添加到侧栏');
+        }
+        const targetPath = targetProject.path;
+        if (targetProject.exists === false) {
+          return sendError(res, 404, 'project_missing', '目标项目目录不存在');
+        }
+        let targetInfo;
+        try {
+          targetInfo = await stat(targetPath);
+        } catch {
+          targetInfo = null;
+        }
+        if (!targetInfo?.isDirectory()) {
+          return sendError(res, 404, 'project_missing', '目标项目目录不存在');
+        }
+        if (trustAccepted) {
+          const trustedCanonical = await canonicalPathAsync(resolveUserPath(trustedDirectory));
+          if (trustedCanonical !== (await canonicalPathAsync(targetPath))) {
+            return sendError(res, 400, 'request_malformed', '信任目录与目标项目不一致');
+          }
+        }
+        const group = await projectGroupPathsAsync(targetPath, [summary.projectPath]);
+        if (group.has(summary.projectPath)) {
+          return sendError(res, 400, 'session_relocate_same_project', '会话已经在这个项目中');
+        }
+
+        const result = await relocateSessionAction(
+          id,
+          targetPath,
+          trustAccepted ? { trustAccepted: true, trustedDirectory } : {},
+          actionDepsFor(req, res),
+        );
+        if (!result.ok) {
+          diagnosticsLog.info('session_relocate', {
+            sessionId: id,
+            backend,
+            targetProjectId: targetProject.id,
+            result: 'needs_trust',
+          });
+          res.json({
+            ok: false,
+            status: 'needs_trust',
+            directory: result.directory,
+            ...(result.trustRoot ? { trustRoot: result.trustRoot } : {}),
+          });
+          return;
+        }
+        try {
+          await setSessionProjectPath(id, result.projectPath);
+        } catch (error) {
+          diagnosticsLog.warn('session_relocate_state_failed', {
+            sessionId: id,
+            backend,
+            error: errorMessage(error),
+          });
+        }
+        try {
+          deps.notifySessionsChanged([id]);
+        } catch (error) {
+          diagnosticsLog.warn('session_relocate_notify_failed', {
+            sessionId: id,
+            backend,
+            error: errorMessage(error),
+          });
+        }
+        try {
+          await refreshReadModelSession(id);
+        } catch (error) {
+          diagnosticsLog.warn('session_relocate_refresh_failed', {
+            sessionId: id,
+            backend,
+            error: errorMessage(error),
+          });
+        }
+        diagnosticsLog.info('session_relocate', {
+          sessionId: id,
+          backend,
+          targetProjectId: targetProject.id,
+          result: 'ok',
+          changed: result.changed,
+        });
+        res.json({
+          ok: true,
+          status: 'relocated',
+          sessionId: id,
+          projectPath: result.projectPath,
+          projectId: deps.transcript.projectIdFor(result.projectPath),
+        });
+      } catch (error) {
+        diagnosticsLog.warn('session_relocate', {
+          sessionId: id,
+          backend,
+          result: 'failed',
+          ...(error instanceof CodedError ? { code: error.code } : {}),
+        });
+        if (await sendSessionActionError(res, error, id)) return;
+        if (sendInteractiveError(res, error)) return;
+        sendError(
+          res,
+          error instanceof CodedError ? 400 : 500,
+          error instanceof CodedError ? error.code : 'session_relocate_failed',
+          errorMessage(error),
+        );
+      } finally {
+        deps.runManager.endRelocation(id);
+      }
+    });
+    void task.catch((error: unknown) => {
+      if (res.headersSent || res.writableEnded) return;
+      diagnosticsLog.warn('session_relocate', {
+        sessionId: id,
+        backend: backendOfSession(id) ?? 'unknown',
+        result: 'failed',
+      });
+      sendError(res, 500, 'session_relocate_failed', errorMessage(error));
     });
   });
 
@@ -4508,7 +4675,8 @@ export function apiRouter(deps: ApiDeps): Router {
       const pinned = req.body?.pinned !== false;
       await setPinned(id, pinned);
       // Both directions drop the old rank: a re-pin starts at the top, and a
-      // move that failed after unpinning cannot resurrect a stale slot. The
+      // stale unpin rank cannot return on a later pin. Pinning is independent
+      // of section membership: this route never edits sidebar sections. The
       // pin itself lives in session state; only the rank cleanup touches
       // config, so config recovery pending must not block pinning.
       let changed = false;

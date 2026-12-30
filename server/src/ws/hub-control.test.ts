@@ -61,6 +61,7 @@ function harness(guard: () => Guard) {
     sessionCwd: (id: string) => (id === 'sess-1' ? projectDir : null),
     sessionBackend: () => 'claude-code',
     isRunning: () => false,
+    isRelocating: () => false,
     sessionForRun: (runId: string) => (runId === 'run-1' ? 'sess-1' : null),
     start: (input: Record<string, unknown>) => {
       started.push(input);

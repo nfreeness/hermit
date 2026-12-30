@@ -587,6 +587,8 @@ export class RunManager {
    */
   private taskOwners = new Map<string, string>();
   private editGates = new Map<string, EditGate>();
+  /** Sessions reserved for a native relocation; no run may start meanwhile. */
+  private relocating = new Set<string>();
   private callbacks: RunManagerCallbacks;
   private controls: RunManagerControlPort | null = null;
   private queues = new Map<string, QueueEntry>();
@@ -2447,6 +2449,25 @@ export class RunManager {
   }
 
   /**
+   * Reserve a session for native relocation. Refuses when a local run, edit
+   * gate, retained background task or side question already owns it. The
+   * caller must release with `endRelocation` in a finally.
+   */
+  beginRelocation(sessionId: string): boolean {
+    if (this.relocating.has(sessionId) || this.isLocallyHeld(sessionId) || this.isRunning(sessionId)) return false;
+    this.relocating.add(sessionId);
+    return true;
+  }
+
+  endRelocation(sessionId: string): void {
+    this.relocating.delete(sessionId);
+  }
+
+  isRelocating(sessionId: string): boolean {
+    return this.relocating.has(sessionId);
+  }
+
+  /**
    * Working directory of the live run that owns this session, if any. The hub
    * checks a message's session id against the transcript, but the CLI announces
    * the id at init and writes the jsonl at prompt delivery, so a client that
@@ -2608,6 +2629,9 @@ export class RunManager {
         error: '当前会话有侧边提问正在进行，请稍候',
         code: 'session_side_question_busy',
       };
+    }
+    if (input.sessionId && this.relocating.has(input.sessionId)) {
+      return { ok: false, error: '会话正在移动，请稍后再试', code: 'session_relocating' };
     }
     if (input.sessionId) {
       const existing = this.runBySession.get(input.sessionId);
@@ -4523,5 +4547,6 @@ export class RunManager {
     this.spool.close();
     this.runs.clear();
     this.runBySession.clear();
+    this.relocating.clear();
   }
 }

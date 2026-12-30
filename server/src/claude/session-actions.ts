@@ -1,8 +1,10 @@
-import { deleteSession, forkSession, renameSession } from '@anthropic-ai/claude-agent-sdk';
+import { deleteSession, forkSession, query, renameSession } from '@anthropic-ai/claude-agent-sdk';
+import type { Options, Query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { AgentBackend, BackendFeature, SessionSummary } from '@hermit/protocol';
 import type { PromptStore } from '../agent/system-prompts.js';
 import { backendOfSession, supportsFeature, transcripts } from '../agent/registry.js';
 import { CodedError } from '../coded-error.js';
+import { createClaudeSpawner } from '../process/claude-spawn.js';
 import {
   runCodexOneShot,
   runCodexSequence,
@@ -43,7 +45,24 @@ export interface SessionActionDeps {
     backend: AgentBackend,
     upToMessageId: string,
   ) => Promise<string | null> | string | null;
+  /** Test seam for the one-shot Claude control query used by relocate. */
+  relocateQuery?: (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => RelocatableQuery;
+  /** Override the control-request timeout in tests. */
+  relocateTimeoutMs?: number;
 }
+
+interface RelocatableQuery extends Query {
+  setCwd(path: string, options?: { trustAccepted?: boolean; trustedDirectory?: string }): Promise<unknown>;
+}
+
+export interface RelocateOptions {
+  trustAccepted?: boolean;
+  trustedDirectory?: string;
+}
+
+export type RelocateSessionResult =
+  | { ok: false; status: 'needs_trust'; directory: string; trustRoot?: string }
+  | { ok: true; status: 'relocated'; sessionId: string; projectPath: string; changed: boolean };
 
 /**
  * Rename, fork and delete are the runtime's own native operations — the SDK
@@ -55,7 +74,7 @@ export interface SessionActionDeps {
  */
 function requireNativeSession(
   sessionId: string,
-  feature: Extract<BackendFeature, 'rename' | 'delete' | 'fork'>,
+  feature: Extract<BackendFeature, 'rename' | 'delete' | 'fork' | 'relocate'>,
 ): AgentBackend {
   const backend = backendOfSession(sessionId);
   if (!backend || !supportsFeature(backend, feature)) {
@@ -71,7 +90,7 @@ async function resolveSummary(sessionId: string, deps: SessionActionDeps): Promi
 
 async function resolveSession(
   sessionId: string,
-  feature: Extract<BackendFeature, 'rename' | 'delete' | 'fork'>,
+  feature: Extract<BackendFeature, 'rename' | 'delete' | 'fork' | 'relocate'>,
   deps: SessionActionDeps,
 ): Promise<{ summary: SessionSummary; backend: AgentBackend }> {
   const backend = requireNativeSession(sessionId, feature);
@@ -105,6 +124,117 @@ export async function renameSessionAction(
   // stat now instead of waiting for the watcher (which still delivers the row).
   void requestSessionProbe(sessionId, backend, { reason: 'rename', throttle: false }).catch(() => undefined);
   return { ok: true, sessionId, projectPath: summary.projectPath, title: trimmed, backend };
+}
+
+const RELOCATE_TIMEOUT_MS = 20_000;
+
+function idlePrompt(): AsyncIterable<SDKUserMessage> {
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: () => new Promise<IteratorResult<SDKUserMessage>>(() => {}),
+    }),
+  };
+}
+
+/**
+ * Move a Claude Code session to another project directory through the
+ * runtime's own `setCwd` control request. The runtime owns the transcript
+ * move and appends the `relocated` marker; Hermit never relocates files
+ * itself. An untrusted directory answers `needs_trust` and is retried by the
+ * caller after explicit confirmation.
+ */
+export async function relocateSessionAction(
+  sessionId: string,
+  targetPath: string,
+  options: RelocateOptions = {},
+  deps: SessionActionDeps = {},
+): Promise<RelocateSessionResult> {
+  const { summary, backend } = await resolveSession(sessionId, 'relocate', deps);
+  if (backend !== 'claude-code') {
+    throw new CodedError('session_backend_unsupported', '这个会话的运行时不支持该操作');
+  }
+  if (options.trustAccepted && !options.trustedDirectory) {
+    throw new CodedError('session_relocate_failed', '缺少需要信任的目录');
+  }
+  const controller = new AbortController();
+  const buildQuery =
+    deps.relocateQuery ??
+    ((params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => query(params) as RelocatableQuery);
+  const stream = buildQuery({
+    prompt: idlePrompt(),
+    options: {
+      cwd: summary.projectPath,
+      resume: sessionId,
+      permissionMode: 'default',
+      settingSources: ['user'],
+      settings: { disableAllHooks: true },
+      strictMcpConfig: true,
+      mcpServers: {},
+      tools: [],
+      abortController: controller,
+      spawnClaudeCodeProcess: createClaudeSpawner({ runId: 'session-relocate', sessionId }),
+      ...(process.env.CLAUDE_BIN ? { pathToClaudeCodeExecutable: process.env.CLAUDE_BIN } : {}),
+    },
+  });
+  // Consume control notifications so the transport keeps flowing; the prompt
+  // never yields a model turn. Closing the stream ends the drain.
+  void (async () => {
+    try {
+      for await (const _ of stream) {
+        /* control traffic only */
+      }
+    } catch {
+      /* closed or aborted */
+    }
+  })();
+  suppressAutoUnread(sessionId);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new CodedError('session_relocate_failed', '移动会话超时，请重试'));
+      }, deps.relocateTimeoutMs ?? RELOCATE_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    const response = await Promise.race([
+      options.trustAccepted
+        ? stream.setCwd(targetPath, {
+            trustAccepted: true,
+            trustedDirectory: options.trustedDirectory,
+          })
+        : stream.setCwd(targetPath),
+      timeout,
+    ]);
+    const payload = response && typeof response === 'object' ? (response as Record<string, unknown>) : {};
+    const status = payload.status;
+    if (status === 'needs_trust') {
+      const directory = typeof payload.directory === 'string' && payload.directory ? payload.directory : targetPath;
+      return {
+        ok: false,
+        status: 'needs_trust',
+        directory,
+        ...(typeof payload.trust_root === 'string' && payload.trust_root ? { trustRoot: payload.trust_root } : {}),
+      };
+    }
+    if (status !== 'ok') {
+      throw new CodedError('session_relocate_failed', '移动会话失败');
+    }
+    if (payload.transcript_relocated === false) {
+      throw new CodedError('session_relocate_failed', '运行时没有移动会话记录，请刷新后重试');
+    }
+    const projectPath = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : targetPath;
+    invalidateSession(sessionId);
+    await requestSessionProbe(sessionId, backend, { reason: 'relocate', throttle: false }).catch(() => undefined);
+    return { ok: true, status: 'relocated', sessionId, projectPath, changed: payload.changed !== false };
+  } finally {
+    if (timer) clearTimeout(timer);
+    try {
+      stream.close();
+    } catch {
+      /* ignore */
+    }
+    controller.abort();
+  }
 }
 
 const FORK_TITLE_PREFIX = '[Fork] ';

@@ -82,6 +82,46 @@ function assistant(over: Record<string, unknown> = {}): unknown {
   };
 }
 
+test('a relocated row re-homes the conversation to the latest target', async () => {
+  const batch = await parse([
+    { ...(user('hello') as object), cwd: '/repo/a' },
+    { type: 'relocated', relocatedCwd: '/repo/b' },
+    { ...(user('next') as object), cwd: '/repo/b' },
+  ]);
+  const conversation = batch.conversations[0];
+  assert.equal(conversation?.projectPath, '/repo/b');
+  assert.equal(conversation?.projectRelocated, true);
+});
+
+test('ordinary cwd rows do not mark the conversation as explicitly relocated', async () => {
+  const batch = await parse([{ ...(user('hello') as object), cwd: '/repo/a' }]);
+  const conversation = batch.conversations[0];
+  assert.equal(conversation?.projectPath, '/repo/a');
+  assert.equal(conversation?.projectRelocated, undefined);
+});
+
+test('an appended relocated row carries the new target and the explicit flag', async () => {
+  const file = writeSession([{ ...(user('hello') as object), cwd: '/repo/a' }]);
+  const initialRef = ref(file);
+  const initial = await claudeCodeSource.parseFile(initialRef);
+  assert.ok(initial);
+  appendFileSync(
+    file,
+    `${JSON.stringify({ type: 'relocated', relocatedCwd: '/repo/b' })}\n${JSON.stringify({
+      ...(user('next') as object),
+      cwd: '/repo/b',
+    })}\n`,
+  );
+  const suffix = await claudeCodeSource.parseFile(ref(file), {
+    startOffset: initial.consumedBytes,
+    eventBase: initial.events.length,
+    expectedPrefixHash: initial.prefixHash,
+  });
+  assert.ok(suffix);
+  assert.equal(suffix.conversations[0]?.projectPath, '/repo/b');
+  assert.equal(suffix.conversations[0]?.projectRelocated, true);
+});
+
 test('ai-title wins over the first user message even when it is appended later', async () => {
   // Reproduces 750d7f1f: Claude Code appends `ai-title` after the first turn.
   const title = await titleOf([

@@ -28,6 +28,7 @@ const {
   setSessionEffort,
   setSessionModeState,
   setSessionModel,
+  setSessionProjectPath,
   setPinned,
   setUnread,
   setWaitingAck,
@@ -58,6 +59,22 @@ test('concurrent mutations in one batch share a single disk write', async () => 
     sessions: Record<string, Record<string, unknown>>;
   };
   assert.equal(onDisk.sessions['batch-d']?.model, 'm1');
+});
+
+test('setSessionProjectPath follows an explicit move only for existing origin records', async () => {
+  await recordSessionOrigin('relocate-state', {
+    backend: 'claude-code',
+    projectPath: '/repo/a',
+    titleSeed: 'hello',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    runId: 'run-relocate',
+  });
+  const moved = await setSessionProjectPath('relocate-state', '/repo/b');
+  assert.equal(moved.projectPath, '/repo/b');
+  assert.equal(getSessionState('relocate-state').projectPath, '/repo/b');
+  // A session without an origin path is not invented by this helper.
+  await setSessionProjectPath('not-an-origin', '/repo/c');
+  assert.equal(getSessionState('not-an-origin').projectPath, undefined);
 });
 
 test('reads use the committed store and the origin snapshot stays indexed', async () => {

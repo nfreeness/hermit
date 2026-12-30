@@ -17,6 +17,8 @@ export interface VirtualListProps<T> {
   threshold?: number;
   /** Optional aria label for the list container. */
   ariaLabel?: string;
+  /** Scroll the row with this key into view once per nonce (e.g. after moving a session). */
+  reveal?: { key: string; nonce: number } | null;
 }
 
 interface Viewport {
@@ -48,7 +50,9 @@ export function VirtualList<T>({
   overscan = VIRTUAL_OVERSCAN,
   threshold = VIRTUALIZE_AFTER_ROWS,
   ariaLabel,
+  reveal,
 }: VirtualListProps<T>) {
+  const revealHandledRef = useRef<number | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const metricsRef = useRef<KeyedRowMetrics | null>(null);
   if (metricsRef.current === null) metricsRef.current = new KeyedRowMetrics(estimateHeight, gap);
@@ -170,6 +174,66 @@ export function VirtualList<T>({
   useEffect(() => {
     if (!virtualized) metrics.clearMeasurements();
   }, [virtualized, metrics]);
+
+  // Bring a requested row into view after a move or other cross-container
+  // jump. Runs after every render because an expanding Collapse, a virtualized
+  // range change, or newly patched session data can make the row available on
+  // a later pass; once it is visible the nonce is marked handled.
+  useEffect(() => {
+    if (!reveal || revealHandledRef.current === reveal.nonce) return;
+    const scroller = scrollerRef.current;
+    const list = listRef.current;
+    if (!scroller || !list) return;
+    if (metrics.indexOfKey(reveal.key) < 0) return;
+    if (scroller.clientHeight <= 0 || list.getClientRects().length === 0) return;
+    const listStyle = window.getComputedStyle(list);
+    if (listStyle.display === 'none' || listStyle.visibility === 'hidden') return;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const paddingTop = Number.parseFloat(listStyle.paddingTop) || 0;
+    const margin = 12;
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    let row: HTMLElement | null = null;
+    for (const element of list.querySelectorAll<HTMLElement>('[data-virtual-key]')) {
+      if (element.dataset.virtualKey === reveal.key) {
+        row = element;
+        break;
+      }
+    }
+    if (row) {
+      const rowRect = row.getBoundingClientRect();
+      if (rowRect.height <= 0) return;
+      const above = rowRect.top - scrollerRect.top;
+      const below = rowRect.bottom - scrollerRect.bottom;
+      if (above >= 0 && below <= 0) {
+        revealHandledRef.current = reveal.nonce;
+        return;
+      }
+      const centered = Math.max(margin, (scroller.clientHeight - rowRect.height) / 2);
+      const next = Math.max(0, Math.min(maxScroll, scroller.scrollTop + above - centered));
+      if (Math.abs(next - scroller.scrollTop) > 0.5) {
+        scroller.scrollTop = next;
+        readRef.current?.();
+      }
+      const settled = row.getBoundingClientRect();
+      if (settled.top - scrollerRect.top >= 0 && settled.bottom - scrollerRect.bottom <= 0) {
+        revealHandledRef.current = reveal.nonce;
+      }
+      return;
+    }
+    if (!virtualized) return;
+    const offset = metrics.offsetOfKey(reveal.key);
+    if (offset === null) return;
+    const listTop = list.getBoundingClientRect().top - scrollerRect.top + scroller.scrollTop + paddingTop;
+    const rowHeight = metrics.heightOfKey(reveal.key);
+    const centered = Math.max(margin, (scroller.clientHeight - rowHeight) / 2);
+    const next = Math.max(0, Math.min(maxScroll, listTop + offset - centered));
+    if (Math.abs(next - scroller.scrollTop) > 0.5) {
+      scroller.scrollTop = next;
+      readRef.current?.();
+    } else {
+      readRef.current?.();
+    }
+  });
 
   const visible: ReactNode[] = [];
   for (let index = range.start; index < range.end; index += 1) {

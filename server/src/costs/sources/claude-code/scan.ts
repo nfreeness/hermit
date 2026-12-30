@@ -171,6 +171,7 @@ export async function parseClaudeCodeFile(ref: SourceFileRef, options: ParseOpti
   const events: UsageEvent[] = [];
   const costStateRecords: ParsedCostState[] = [];
   let projectCwd: string | null = null;
+  let projectRelocated = false;
   // Explicit titles (custom/ai) outrank the first user message. The fallback
   // is applied after the scan, not when the first user row is seen: Claude
   // Code appends `ai-title` later, and an eager fallback would block it.
@@ -198,6 +199,13 @@ export async function parseClaudeCodeFile(ref: SourceFileRef, options: ParseOpti
         costStateRecords.push(record);
         lastCostStateIndex = events.length;
         coveredUntil = lastAt;
+      }
+      return;
+    }
+    if (type === 'relocated') {
+      if (typeof row.relocatedCwd === 'string' && row.relocatedCwd) {
+        projectCwd = row.relocatedCwd;
+        projectRelocated = true;
       }
       return;
     }
@@ -338,6 +346,7 @@ export async function parseClaudeCodeFile(ref: SourceFileRef, options: ParseOpti
     title: explicitTitle || fallbackTitle,
     projectPath: projectCwd,
     projectDir,
+    ...(projectRelocated ? { projectRelocated: true } : {}),
     firstAt,
     lastAt,
     subagent: isSubagent,

@@ -123,7 +123,7 @@ test('restart skips an unchanged ignored transcript', async () => {
     key: `${stat.mtimeMs}:${stat.size}`,
     file,
     backend: 'claude-code',
-    parserVersion: 3,
+    parserVersion: 4,
   });
 
   __resetReadModelForTests();
@@ -174,7 +174,7 @@ test('changed bytes and parser version invalidate the persisted conclusion', asy
   await waitReady();
   await waitFor(() => poolStats().index.count === beforeVersion + 1);
   await shutdownReadModel();
-  assert.equal(loadStoredReadModelSync()?.ignored.get('cmd')?.parserVersion, 3);
+  assert.equal(loadStoredReadModelSync()?.ignored.get('cmd')?.parserVersion, 4);
 });
 
 test('deleting an ignored transcript removes its persisted conclusion', async () => {

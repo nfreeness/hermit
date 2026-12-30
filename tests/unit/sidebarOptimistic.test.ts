@@ -4,6 +4,8 @@ import { type AccountPreferences, SIDEBAR_BLOCK_PINNED, SIDEBAR_BLOCK_PROJECTS }
 import {
   deleteSidebarSectionOptimistic,
   insertSidebarSectionOptimistic,
+  moveSessionToSectionOptimistic,
+  removeSessionFromSectionsOptimistic,
   renameSidebarSectionOptimistic,
   setSessionSortModeOptimistic,
 } from '../../web/src/utils/sidebarOptimistic.ts';
@@ -75,4 +77,48 @@ test('rename, delete and sort mode update only the intended fields', () => {
   assert.deepEqual(deleted.sidebarBlockOrder, [SIDEBAR_BLOCK_PINNED, SIDEBAR_BLOCK_PROJECTS]);
   assert.equal(setSessionSortModeOptimistic(current, 'manual').sessionSortMode, 'manual');
   assert.equal(current.sessionSortMode, 'updated');
+});
+
+test('creating a section with a session detaches it from older sections and keeps pin state', () => {
+  const current: AccountPreferences = {
+    pinnedOrder: ['s1'],
+    sidebarSections: [
+      { id: 'one', name: 'One', sessionIds: ['s1', 's2'] },
+      { id: 'two', name: 'Two', sessionIds: ['s1'] },
+    ],
+    sidebarBlockOrder: [SIDEBAR_BLOCK_PINNED, 'one', 'two', SIDEBAR_BLOCK_PROJECTS],
+  };
+  const next = insertSidebarSectionOptimistic(current, { id: 'three', name: 'Three', sessionId: 's1' });
+  assert.deepEqual(next.sidebarBlockOrder, [SIDEBAR_BLOCK_PINNED, 'one', 'two', 'three', SIDEBAR_BLOCK_PROJECTS]);
+  assert.deepEqual(
+    next.sidebarSections?.map((section) => [section.id, section.sessionIds]),
+    [
+      ['one', ['s2']],
+      ['two', []],
+      ['three', ['s1']],
+    ],
+  );
+  assert.deepEqual(next.pinnedOrder, ['s1']);
+});
+
+test('moving and removing section membership leave pinnedOrder untouched', () => {
+  const current: AccountPreferences = {
+    pinnedOrder: ['s1'],
+    sidebarSections: [
+      { id: 'one', name: 'One', sessionIds: ['s1'] },
+      { id: 'two', name: 'Two', sessionIds: ['s2'] },
+    ],
+  };
+  const moved = moveSessionToSectionOptimistic(current, 's1', 'two');
+  assert.deepEqual(
+    moved.sidebarSections?.map((section) => section.sessionIds),
+    [[], ['s1', 's2']],
+  );
+  assert.deepEqual(moved.pinnedOrder, ['s1']);
+  const removed = removeSessionFromSectionsOptimistic(moved, 's1');
+  assert.deepEqual(
+    removed.sidebarSections?.map((section) => section.sessionIds),
+    [[], ['s2']],
+  );
+  assert.deepEqual(removed.pinnedOrder, ['s1']);
 });

@@ -551,7 +551,10 @@ function mergeConversation(previous: DbFileRow, fact: ConversationFact | null): 
     source: previous.source,
     id: previous.conversation_id || fact?.id || '',
     title,
-    projectPath: previous.project_path || fact?.projectPath || null,
+    projectPath:
+      fact?.projectRelocated && fact.projectPath
+        ? fact.projectPath
+        : previous.project_path || fact?.projectPath || null,
     projectDir: previous.project_dir || fact?.projectDir || '',
     firstAt: earlierTimestamp(previous.first_at, fact?.firstAt ?? null),
     lastAt: laterTimestamp(previous.last_at, fact?.lastAt ?? null),

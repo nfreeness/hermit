@@ -3,11 +3,12 @@ import { Sheet } from './ui/Sheet';
 import { PopoverLayer, pointAnchor } from './ui/PopoverLayer';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 import { MenuRow, Submenu, type SubmenuEntry } from './ui/Menu';
-import type { AgentBackendInfo, SessionSummary } from '@hermit/protocol';
+import type { AgentBackendInfo, ProjectInfo, SessionSummary } from '@hermit/protocol';
 import { useShortcutLabel } from '../shortcuts/useShortcut';
 import { canShowFileManagerActions, fileManagerPlatform } from '../desktop';
 import { fileManagerActionLabel } from '../utils/file-manager';
 import { supportsFeature } from '../utils/backend';
+import { projectPaths } from '../utils/projectPaths';
 import { buildSessionMenuGroups, type SessionMenuAction } from './sessionMenuGroups';
 import {
   ArchiveIcon,
@@ -20,22 +21,24 @@ import {
   EyeIcon,
   FileCodeIcon,
   FileTextIcon,
+  FolderIcon,
   FolderInputIcon,
   FolderOpenIcon,
   GitBranchIcon,
+  LayersIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
+  PlusIcon,
   SearchIcon,
   TrashIcon,
+  XIcon,
 } from './Icons';
 import { t } from '@lingui/core/macro';
 
-export interface MoveTarget {
-  key: string;
-  icon: ReactNode;
-  label: string;
-  onSelect: () => void;
+export interface SectionMenuItem {
+  id: string;
+  name: string;
 }
 
 interface Props {
@@ -72,8 +75,16 @@ interface Props {
   onMoveDown?: () => void;
   canMoveUp?: boolean;
   canMoveDown?: boolean;
-  /** `移至`: a custom section, or back to the project. */
-  moveTargets?: readonly MoveTarget[];
+  /** `移至分区`: every section, plus creation; current membership drives remove. */
+  sectionTargets?: readonly SectionMenuItem[];
+  currentSectionId?: string;
+  currentSectionName?: string;
+  onMoveToSection?: (sectionId: string) => void;
+  onRemoveFromSection?: () => void;
+  onCreateSection?: () => void;
+  /** Sidebar projects a runtime with native relocation can move the session to. */
+  relocateProjects?: readonly ProjectInfo[];
+  onRelocate?: (projectPath: string) => void;
 }
 
 interface ActionsProps {
@@ -97,7 +108,14 @@ interface ActionsProps {
   onMoveDown?: () => void;
   canMoveUp?: boolean;
   canMoveDown?: boolean;
-  moveTargets?: readonly MoveTarget[];
+  sectionTargets?: readonly SectionMenuItem[];
+  currentSectionId?: string;
+  currentSectionName?: string;
+  onMoveToSection?: (sectionId: string) => void;
+  onRemoveFromSection?: () => void;
+  onCreateSection?: () => void;
+  relocateProjects?: readonly ProjectInfo[];
+  onRelocate?: (projectPath: string) => void;
 }
 
 /**
@@ -126,7 +144,14 @@ function SessionActions({
   onMoveDown,
   canMoveUp = false,
   canMoveDown = false,
-  moveTargets,
+  sectionTargets,
+  currentSectionId,
+  currentSectionName,
+  onMoveToSection,
+  onRemoveFromSection,
+  onCreateSection,
+  relocateProjects,
+  onRelocate,
 }: ActionsProps) {
   const renameKey = useShortcutLabel('rename-session');
   const pinKey = useShortcutLabel('pin-session');
@@ -139,6 +164,65 @@ function SessionActions({
   const shortcut = (key: string) => (sheet ? undefined : key);
   const showFileManager = canShowFileManagerActions();
   const platform = fileManagerPlatform();
+
+  const projectEntries: SubmenuEntry[] = [];
+  const canRelocate = supportsFeature(backends, session.backend, 'relocate');
+  if (canRelocate && onRelocate && relocateProjects) {
+    const currentProject = relocateProjects.find(
+      (project) => project.path === session.projectPath || projectPaths(project).includes(session.projectPath),
+    );
+    for (const project of relocateProjects) {
+      if (project.exists === false || project === currentProject) continue;
+      projectEntries.push({
+        key: `project:${project.path}`,
+        icon: <FolderIcon size={iconSize} />,
+        label: project.name,
+        onSelect: () => onRelocate(project.path),
+      });
+    }
+  }
+
+  const sectionEntries: SubmenuEntry[] = [];
+  if (onMoveToSection && onCreateSection) {
+    for (const section of sectionTargets ?? []) {
+      sectionEntries.push({
+        key: `section:${section.id}`,
+        icon: <LayersIcon size={iconSize} />,
+        label: section.name,
+        checked: section.id === currentSectionId,
+        onSelect: () => onMoveToSection(section.id),
+      });
+    }
+    if (currentSectionName && onRemoveFromSection) {
+      sectionEntries.push({
+        key: 'remove-section',
+        icon: <XIcon size={iconSize} />,
+        label: t`从“${currentSectionName}”中移除`,
+        onSelect: onRemoveFromSection,
+      });
+    }
+    sectionEntries.push({
+      key: 'create-section',
+      icon: <PlusIcon size={iconSize} />,
+      label: t`新建分区…`,
+      separatorBefore: sectionEntries.length > 0,
+      onSelect: onCreateSection,
+    });
+  }
+
+  const flatEntries = (label: string, entries: readonly SubmenuEntry[]) => (
+    <div role="group" aria-label={label}>
+      <div className="ctx-menu-group-label" aria-hidden="true">
+        {label}
+      </div>
+      {entries.map((entry) => (
+        <Fragment key={entry.key}>
+          {entry.separatorBefore ? <div className="ctx-sep" role="separator" /> : null}
+          <MenuRow icon={entry.icon} label={entry.label} checked={entry.checked} onClick={entry.onSelect} />
+        </Fragment>
+      ))}
+    </div>
+  );
 
   const exportEntries: SubmenuEntry[] = [
     {
@@ -191,17 +275,15 @@ function SessionActions({
         disabled={!canMoveDown}
       />
     ),
-    'move-targets': sheet ? (
-      <div role="group" aria-label={t`移至`}>
-        <div className="ctx-menu-group-label" aria-hidden="true">
-          {t`移至`}
-        </div>
-        {(moveTargets ?? []).map((target) => (
-          <MenuRow key={target.key} icon={target.icon} label={target.label} onClick={target.onSelect} />
-        ))}
-      </div>
+    'move-to-project': sheet ? (
+      flatEntries(t`移至项目`, projectEntries)
     ) : (
-      <Submenu icon={<FolderInputIcon size={iconSize} />} label={t`移至`} items={moveTargets ?? []} />
+      <Submenu icon={<FolderInputIcon size={iconSize} />} label={t`移至项目`} items={projectEntries} />
+    ),
+    'move-to-section': sheet ? (
+      flatEntries(t`移至分区`, sectionEntries)
+    ) : (
+      <Submenu icon={<LayersIcon size={iconSize} />} label={t`移至分区`} items={sectionEntries} />
     ),
     unread: (
       <MenuRow
@@ -268,7 +350,8 @@ function SessionActions({
     unread: Boolean(onToggleUnread),
     find: Boolean(onFind),
     reveal: Boolean(showFileManager && onRevealFile),
-    moveTargets: Boolean(moveTargets && moveTargets.length > 0),
+    moveToProject: projectEntries.length > 0,
+    moveToSection: sectionEntries.length > 0,
     moveSteps: Boolean(sheet && onMoveUp && onMoveDown),
     // The menu offers exactly what the session's runtime declares; a backend
     // without the capability hides the row instead of offering a failure.
@@ -318,7 +401,14 @@ export function SessionMenu({
   onMoveDown,
   canMoveUp,
   canMoveDown,
-  moveTargets,
+  sectionTargets,
+  currentSectionId,
+  currentSectionName,
+  onMoveToSection,
+  onRemoveFromSection,
+  onCreateSection,
+  relocateProjects,
+  onRelocate,
 }: Props) {
   const ref = useRef<HTMLDivElement | null>(null);
 
@@ -374,7 +464,14 @@ export function SessionMenu({
       onMoveDown={onMoveDown}
       canMoveUp={canMoveUp}
       canMoveDown={canMoveDown}
-      moveTargets={moveTargets}
+      sectionTargets={sectionTargets}
+      currentSectionId={currentSectionId}
+      currentSectionName={currentSectionName}
+      onMoveToSection={onMoveToSection}
+      onRemoveFromSection={onRemoveFromSection}
+      onCreateSection={onCreateSection}
+      relocateProjects={relocateProjects}
+      onRelocate={onRelocate}
     />
   );
 

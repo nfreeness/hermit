@@ -79,6 +79,7 @@ function harness(
     sessionBackend: () =>
       typeof options.sessionBackend === 'function' ? options.sessionBackend() : (options.sessionBackend ?? null),
     isRunning: (id: string) => id === 'live',
+    isRelocating: () => false,
     ...(options.ensureSessionMeta ? { ensureSessionMeta: options.ensureSessionMeta } : {}),
     start: (input: Record<string, unknown>) => {
       started.push(input);
@@ -408,6 +409,7 @@ function syncHarness(
     sessionCwd: () => null,
     sessionBackend: () => null,
     isRunning: () => false,
+    isRelocating: () => false,
     isWorking: () => false,
     snapshots: () => [],
     liveSnapshots: options.liveSnapshots ?? (() => []),
