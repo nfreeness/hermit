@@ -2393,7 +2393,6 @@ msgstr "全螢幕"
 
 #: src/components/costs/options.ts
 #: src/components/extensions/HooksPage.tsx
-#: src/components/settings/claude-code/schema.ts
 #: src/components/settings/DiagnosticsSection.tsx
 msgid "全部"
 msgstr "全部"
@@ -2401,10 +2400,6 @@ msgstr "全部"
 #: src/components/extensions/HooksPage.tsx
 msgid "全部 Hooks"
 msgstr "全部 Hooks"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "全部可编辑项。"
-msgstr "全部可編輯項。"
 
 #: src/components/Composer.tsx
 #: src/components/settings/claude-code/schema.ts
@@ -2601,8 +2596,8 @@ msgid "关闭输入框里的 emoji 短码补全"
 msgstr "關閉輸入框裡的 emoji 簡碼補全"
 
 #: src/components/settings/claude-code/schema.ts
-msgid "关闭遥测、特性拉取、错误上报与自动更新。模型请求里的身份字段仍会发送"
-msgstr "關閉遙測、特性拉取、錯誤回報與自動更新。模型請求裡的身分欄位仍會傳送"
+msgid "关闭遥测、特性拉取、错误上报与自动更新，并停用 AI 标题生成、插件下载及云端功能。模型请求里的身份字段仍会发送"
+msgstr "關閉遙測、特性拉取、錯誤回報與自動更新，並停用 AI 標題產生、外掛下載及雲端功能。模型請求裡的身分欄位仍會傳送"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "关闭遥测与非必要请求"
@@ -3387,10 +3382,6 @@ msgstr "只傳送最小系統提示"
 msgid "只向模型提供名称和描述，不加载完整说明"
 msgstr "只向模型提供名稱與描述，不載入完整說明"
 
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "只在组织托管层生效，不能在这里修改。"
-msgstr "僅在組織託管層生效，不能在這裡修改。"
-
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "只影响之后新建的会话"
 msgstr "只影響之後新建的工作階段"
@@ -3400,12 +3391,12 @@ msgid "只影响终端里的 claude。Hermit 的主题在外观页设置"
 msgstr "只影響終端機裡的 claude。Hermit 的主題請在外觀頁設定"
 
 #: src/components/settings/claude-code/schema.ts
-msgid "只影响选中的项目，随仓库共享（.claude/settings.json）"
-msgstr "只影響選取的專案，隨儲存庫共享（.claude/settings.json）"
+msgid "只影响选中的项目，随仓库共享"
+msgstr "只影響選取的專案，隨儲存庫共享"
 
 #: src/components/settings/claude-code/schema.ts
-msgid "只影响选中的项目和这台机器，通常不入库（.claude/settings.local.json）"
-msgstr "只影響選取的專案和這台機器，通常不會提交（.claude/settings.local.json）"
+msgid "只影响选中的项目和这台机器，通常不入库"
+msgstr "只影響選取的專案和這台機器，通常不會提交"
 
 #: src/components/Composer.tsx
 msgid "只执行已允许的操作，其余拒绝"
@@ -4285,8 +4276,8 @@ msgid "对应 /output-style，例如 Explanatory、Learning"
 msgstr "對應 /output-style，例如 Explanatory、Learning"
 
 #: src/components/settings/claude-code/schema.ts
-msgid "对所有项目生效（~/.claude/settings.json）"
-msgstr "對所有專案生效（~/.claude/settings.json）"
+msgid "对所有项目生效"
+msgstr "對所有專案生效"
 
 #: src/components/settings/GeneralSection.tsx
 msgid "对话"
@@ -4825,10 +4816,6 @@ msgstr "市集允許清單（新別名）"
 #: src/components/settings/claude-code/schema.ts
 msgid "市场黑名单"
 msgstr "市集封鎖清單"
-
-#: src/components/settings/claude-code/schema.ts
-msgid "常用"
-msgstr "常用"
 
 #. placeholder {0}: money(summary.averageCostPerSession)
 #: src/components/costs/charts.tsx
@@ -5766,10 +5753,6 @@ msgid "搜索结果"
 msgstr "搜尋結果"
 
 #: src/components/settings/ClaudeCodeSection.tsx
-msgid "搜索覆盖全部设置。"
-msgstr "搜尋涵蓋全部設定。"
-
-#: src/components/settings/ClaudeCodeSection.tsx
 #: src/components/settings/CodexSection.tsx
 msgid "搜索设置"
 msgstr "搜尋設定"
@@ -6174,10 +6157,6 @@ msgstr "無須驗證"
 #: src/components/QuestionWizard.tsx
 msgid "无预览"
 msgstr "無預覽"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "日常项；搜索可找到全部。"
-msgstr "日常項目；搜尋可找到全部。"
 
 #: src/components/settings/DiagnosticsSection.tsx
 msgid "日志"
@@ -8473,10 +8452,6 @@ msgstr "累計增刪行數，同一檔案多次編輯按次累加"
 #: src/components/extensions/shared.tsx
 msgid "组织"
 msgstr "組織"
-
-#: src/components/settings/claude-code/schema.ts
-msgid "组织托管"
-msgstr "組織託管"
 
 #: src/components/extensions/shared.tsx
 msgid "组织管理"

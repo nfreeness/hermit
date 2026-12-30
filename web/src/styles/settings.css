@@ -1172,20 +1172,6 @@
   color: var(--warning);
 }
 
-/* View filter (常用 / 全部 / 组织托管) sits under the scope row. */
-.cs-view {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-top: 10px;
-}
-
-.cs-view-note {
-  color: var(--text-tertiary);
-  font-size: var(--text-sm);
-}
-
 .cs-error {
   color: var(--danger);
 }
