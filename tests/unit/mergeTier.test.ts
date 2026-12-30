@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { localMergeBlockReason } from '../../scripts/ci-scope.mjs';
+
+/**
+ * `merge:local` only accepts fast-lane changes. The guard ignores docs and
+ * ordinary test sources but never build/test configuration or check scripts.
+ */
+
+test('docs and ordinary tests do not block merge:local', () => {
+  assert.equal(localMergeBlockReason([]), null);
+  assert.equal(localMergeBlockReason(['docs/DEVELOPMENT.md', 'README.md', 'LICENSE']), null);
+  assert.equal(
+    localMergeBlockReason([
+      'tests/unit/mergeTier.test.ts',
+      'tests/e2e/smoke.spec.ts',
+      'tests/e2e/corpus.ts',
+      'server/src/agent/run.test.ts',
+      'web/src/components/settings/ClaudeCodeSection.tsx',
+      'web/src/locales/zh-CN.po',
+      'packages/export/src/generated/styles.ts',
+    ]),
+    null,
+  );
+  assert.equal(localMergeBlockReason(['docs/COPY.md', 'tests/unit/example.test.ts']), null);
+});
+
+test('generated export styles are allowed alone or with web, mixed with server blocks', () => {
+  assert.equal(localMergeBlockReason(['packages/export/src/generated/styles.ts']), null);
+  assert.equal(localMergeBlockReason(['packages/export/src/generated/styles.ts', 'web/src/App.tsx']), null);
+  assert.match(
+    String(localMergeBlockReason(['packages/export/src/generated/styles.ts', 'server/src/index.ts'])),
+    /跨多个包/,
+  );
+});
+
+test('verification infrastructure stays in full and blocks merge:local even under tests/ or docs', () => {
+  for (const file of [
+    'package.json',
+    'web/package.json',
+    'pnpm-lock.yaml',
+    'playwright.config.ts',
+    'web/vite.config.ts',
+    'web/tsconfig.json',
+    'web/lingui.config.ts',
+    'web/scripts/check-i18n.mjs',
+    'server/tsconfig.json',
+    'desktop/scripts/dist.mjs',
+    'packages/export/scripts/build-assets.mjs',
+    'tests/tsconfig.json',
+    'tests/perf/perf-budgets.json',
+    '.github/workflows/ci.yml',
+    'scripts/ci-scope.mjs',
+    '.claude/settings.json',
+    '.claude/notes.md',
+    'packages/protocol/src/index.ts',
+    'packages/export/src/generated/locales.ts',
+  ]) {
+    const reason = localMergeBlockReason([file]);
+    assert.notEqual(reason, null, file);
+    assert.match(String(reason), /协议、验证基础设施|跨多个包/, file);
+  }
+});
+
+test('cross-package changes block merge:local', () => {
+  for (const files of [
+    ['web/src/App.tsx', 'desktop/src/main.ts'],
+    ['server/src/index.ts', 'desktop/src/main.ts'],
+    ['web/src/App.tsx', 'server/src/index.ts', 'desktop/src/main.ts'],
+  ]) {
+    assert.match(String(localMergeBlockReason(files)), /跨多个包/, files.join(','));
+  }
+});
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync(
+    'git',
+    ['-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args],
+    {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  ).trim();
+}
+
+function writeFiles(dir: string, files: Record<string, string>): void {
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), content);
+  }
+}
+
+function initTempRepo(baseFiles: Record<string, string> = {}): { root: string; main: string; work: string } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-merge-tier-'));
+  const main = path.join(root, 'main');
+  fs.mkdirSync(main);
+  git(main, ['init', '-b', 'main']);
+  fs.writeFileSync(path.join(main, 'README.md'), '# demo\n');
+  writeFiles(main, baseFiles);
+  git(main, ['add', '.']);
+  git(main, ['commit', '-m', 'docs: init']);
+  const work = path.join(root, 'work');
+  git(main, ['worktree', 'add', '-b', 'fix/demo', work]);
+  return { root, main, work };
+}
+
+function tempRepo(files: Record<string, string>, subject: string): { root: string; main: string; work: string } {
+  const repo = initTempRepo();
+  writeFiles(repo.work, files);
+  git(repo.work, ['add', '.']);
+  git(repo.work, ['commit', '-m', subject]);
+  return repo;
+}
+
+const mergeScript = path.join(process.cwd(), 'scripts/merge-to-main.mjs');
+
+function runLocalDry(dir: string) {
+  return spawnSync(process.execPath, [mergeScript, '--local', '--dry-run'], { cwd: dir, encoding: 'utf8' });
+}
+
+test('merge:local refuses a cross-package branch before running checks and points to merge:ci', () => {
+  const repo = tempRepo({ 'packages/protocol/src/index.ts': 'export {};\n' }, 'feat: protocol change');
+  try {
+    const mainBefore = git(repo.main, ['rev-parse', 'main']);
+    const result = runLocalDry(repo.work);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /merge:ci/);
+    assert.doesNotMatch(result.stdout, /本地门禁 1\//);
+    assert.equal(git(repo.main, ['rev-parse', 'main']), mainBefore);
+  } finally {
+    fs.rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('merge:local refuses a pure-rename protocol file moved into web (git mv keeps the old path)', () => {
+  const repo = initTempRepo({ 'packages/protocol/src/index.ts': 'export const keep = 1;\n' });
+  try {
+    fs.mkdirSync(path.join(repo.work, 'web/src'), { recursive: true });
+    git(repo.work, ['mv', 'packages/protocol/src/index.ts', 'web/src/moved.ts']);
+    git(repo.work, ['commit', '-m', 'refactor: move protocol file']);
+    const result = runLocalDry(repo.work);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /merge:ci/);
+    assert.doesNotMatch(result.stdout, /改动范围：web/);
+
+    const ciScope = spawnSync(process.execPath, [mergeScript, '--ci', '--dry-run'], {
+      cwd: repo.work,
+      encoding: 'utf8',
+    });
+    assert.equal(ciScope.status, 0, ciScope.stdout + ciScope.stderr);
+    assert.match(ciScope.stdout, /改动范围：full/);
+  } finally {
+    fs.rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('merge:local --dry-run accepts docs-only and prints without merging', () => {
+  const repo = tempRepo({ 'docs/note.md': 'note\n' }, 'docs: add note');
+  try {
+    const mainBefore = git(repo.main, ['rev-parse', 'main']);
+    const result = runLocalDry(repo.work);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /改动范围：docs/);
+    assert.match(result.stdout, /dry-run/);
+    assert.equal(git(repo.main, ['rev-parse', 'main']), mainBefore);
+  } finally {
+    fs.rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('a tests-only branch still runs the full local gate, not docs-only', () => {
+  const repo = tempRepo({ 'tests/unit/example.test.ts': 'export {};\n' }, 'test: add example');
+  try {
+    const result = runLocalDry(repo.work);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /改动范围：full/);
+    assert.match(result.stdout, /pnpm test:unit/);
+    assert.match(result.stdout, /pnpm test:server/);
+  } finally {
+    fs.rmSync(repo.root, { recursive: true, force: true });
+  }
+});
