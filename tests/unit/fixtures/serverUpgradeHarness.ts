@@ -223,6 +223,15 @@ function makeServerFor(buildId: string, layout: RuntimeLayout, appVersion: strin
   });
 }
 
+/**
+ * A shell that spawned the old runtime no longer exists once the next app
+ * generation takes over. Drop its supervision so it cannot detect the switch
+ * and race the new shell's own fallback start on the same port.
+ */
+function retireSpawner(server: LocalServer): void {
+  server.detach('quit');
+}
+
 function makeCoordinator(
   localServer: LocalServer,
   layout: RuntimeLayout,
@@ -331,6 +340,7 @@ async function scenarioAutoSwitch(): Promise<unknown> {
   const modeOld = await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const oldHealth = await healthBody();
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   const modeNew = await newServer.start();
@@ -412,6 +422,7 @@ async function scenarioRollback(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
   const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
@@ -452,6 +463,7 @@ async function scenarioRollbackFailureFallback(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
   const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
@@ -545,6 +557,7 @@ async function scenarioBackoffWake(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
   const dueAt = new Date(Date.now() + 700).toISOString();
@@ -607,6 +620,7 @@ async function scenarioDiscoverPendingAndWriteRetry(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
   const statePath = path.join(HERMIT_HOME, 'runtime', 'upgrade.json');
@@ -672,6 +686,7 @@ async function scenarioLegacySwitchCompat(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const oldHealth = await healthBody();
   const oldInstance = readJson(path.join(HERMIT_HOME, 'server.json'));
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
@@ -726,9 +741,7 @@ async function scenarioUserStopDrainingRace(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
-  // Drop the spawning shell's supervision so only the coordinator can start a
-  // replacement after the race.
-  oldServer.detach('quit');
+  retireSpawner(oldServer);
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
   const userShell = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
@@ -794,7 +807,7 @@ async function scenarioNewServerApiMarkerRace(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
-  oldServer.detach('quit');
+  retireSpawner(oldServer);
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
   const userShell = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
@@ -1149,6 +1162,7 @@ async function scenarioManualBusyCancel(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const run = await startFakeRun({
     runId: 'g-cancel-run',
     sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
@@ -1215,6 +1229,7 @@ async function scenarioManualBusyConfirm(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const sessionId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const run = await startFakeRun({ runId: 'g-confirm-run', sessionId, label: 'g-confirm' });
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
@@ -1269,6 +1284,7 @@ async function scenarioManualIdleDirect(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
   const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
@@ -1309,6 +1325,7 @@ async function scenarioManualRollbackRisk(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
   const coordinator = makeCoordinator(newServer, layoutB, 'desktop@0.2.3', '0.2.3');
@@ -1349,6 +1366,7 @@ async function scenarioManualLegacySignal(): Promise<unknown> {
   await oldServer.start();
   const oldPid = (await serverPidOf())!;
   track(oldPid);
+  retireSpawner(oldServer);
   const oldHealth = await healthBody();
   const newServer = makeServerFor('desktop@0.2.3', layoutB, '0.2.3', PORT);
   await newServer.start();
@@ -1394,6 +1412,7 @@ async function scenarioManualDowngradeConfirm(): Promise<unknown> {
   await newServer.start();
   const bPid = (await serverPidOf())!;
   track(bPid);
+  retireSpawner(newServer);
   const sessionId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   const run = await startFakeRun({ runId: 'g-downgrade-run', sessionId, label: 'g-downgrade' });
   const oldServer = makeServerFor('desktop@0.2.2', layoutA, '0.2.2', PORT);
