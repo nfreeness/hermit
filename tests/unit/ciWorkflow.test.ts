@@ -42,3 +42,7 @@ test('desktop-gate 去掉 PR 触发，保留定时与手动', () => {
   assert.match(desktop, /^ {2}schedule:/m);
   assert.match(desktop, /^ {2}workflow_dispatch:/m);
 });
+
+test('scope 步骤保留重命名的旧路径，避免移动协议或检查脚本后漏跑', () => {
+  assert.match(jobBlock(ci, 'scope'), /git diff --name-only --no-renames/);
+});

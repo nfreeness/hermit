@@ -80,16 +80,16 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 改动按风险分三档，不再为每个改动串行走方案审查、实现、独立验证、代码审查：
 
-- **快车道（默认）**：单包内局部修复、文案、样式或小范围行为修正；生产文件 ≤ 2 个、改动 ≤ 100 行（测试与文档不计），不新增依赖，不改协议、schema、配置格式、权限或状态语义。单会话完成：按 [AGENTS.md](../AGENTS.md#工作流) 的问题定性修根因，再补最低层回归测试；跑受影响检查并实际操作受影响界面，提交后用 `pnpm merge:local` 合并本地 main。不另开方案审查、独立验证或代码审查。
-- **标准档**：新功能、跨文件或跨包改动、需要新增接口/状态但语义明确的改动。实现前在同一会话写 5–15 行方案（范围、不做、验收），实现后补受影响测试和真实运行证据；把任务分支推到远端，用 `pnpm merge:ci` 等托管 CI（verify + e2e）全绿后合并本地 main。默认不另开独立审查；范围或风险判断不清时升级。
+- **快车道（默认）**：改动面限于文档与展示层，或单包内不触及其他档位高风险面的局部修复；不按文件数或行数设门槛，不新增依赖，不改协议、schema、配置格式、权限或状态语义。典型是只改 web 展示、文案、样式且不碰共享状态、协议或服务端契约的改动（含随源重新生成的 `packages/export/src/generated/styles.ts`）。单会话完成：按 [AGENTS.md](../AGENTS.md#工作流) 的问题定性修根因，再补最低层回归测试；跑受影响检查并实际操作受影响界面，提交后用 `pnpm merge:local` 合并本地 main。不另开方案审查、独立验证或代码审查。
+- **标准档**：新功能、其余 web 行为改动、跨包或共享包改动、需要新增接口/状态但语义明确的改动。实现前在同一会话写 5–15 行方案（范围、不做、验收），实现后补受影响测试和真实运行证据；把任务分支推到远端，用 `pnpm merge:ci` 等托管 CI（verify + e2e）全绿后合并本地 main。默认不另开独立审查；范围或风险判断不清时升级。
 - **高风险档**：触及 `packages/protocol/**`、服务端运行/会话/权限/鉴权、transcript/jsonl 解析、读模型与持久化写路径、原生桥、跨模块不变量，或验证基础设施（门禁、CI、hooks、合并脚本、构建与测试配置，以及会跳过 / 放宽已有断言、降低门槛的测试改动）。普通测试的新增或修改跟随被测代码分档，不因 `tests/**` 或 `*.test.*` 路径本身升级。写方案与实现后按 [REVIEW.md](REVIEW.md) 做独立方案审查与代码审查；CI 仍需通过，重型验证按下文分配。
-- 快车道中一旦改动超出上述范围，或排查发现同类问题涉及共享层，立即升级到标准/高风险档；不要为了快把跨层问题塞进单文件修复。
+- 快车道中一旦排查发现同类问题涉及共享层或改动超出上述改动面，立即升级到标准/高风险档；不要为了快把跨层问题塞进单文件修复。脚本只拦机器可判定的边界（`merge:local` 用 `scripts/ci-scope.mjs` 拒绝跨包与验证基础设施的 `full`/`mixed`）；「不碰共享状态、协议」等语义判断仍由实现会话自审。
 - 同一次修复要补能抓住这一类问题的最低层回归测试；修不好测就写明原因。同类问题第二次出现时，把规则落成脚本、CI 检查或测试，不只补文档。
 
 单台 Mac 与单个 GitHub 账号下的验证分工：
 
 - **本地**：受影响包的检查、真实运行证据；`merge:local` 跑格式、文档、CSS、deadcode、类型、单测、受影响 server 测试 / web 构建、i18n 与发布剥离检查，不跑性能与 e2e。
-- **托管 CI**（GitHub Ubuntu + Namespace macOS）：PR 与 `merge:ci` / `merge:main` 按改动范围跑 verify 与 e2e，是标准/高风险档的合并门禁。
+- **托管 CI**（GitHub Ubuntu + Namespace macOS）：PR 与 `merge:ci` / `merge:main` 按改动范围跑 verify 与 e2e，是标准/高风险档的合并门禁。web 改动只跑 web 相关 job（不跑 server 测试），e2e 仍跑全量：设置页等被多个 spec 交叉覆盖，按目录裁剪 spec 子集会静默漏检。
 - **自托管 Mac**：只跑定时或手动重型任务（`perf-gate`、`perf-desktop`、`soak`）；PR、普通 dispatch 与合并 CI 不触发自托管，避免排队和抢本机资源。
 - 夜间 `main-full` / `flake-watch` 兜底全量与 flake；nightly 变红或超过一个月的 soak 未通过时，发版前必须补跑并修复。
 
@@ -137,14 +137,15 @@ e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，�
 pnpm merge:local
 ```
 
-前置：当前 checkout 在该分支、工作区干净、分支已 rebase 到 main（main 是分支祖先）、提交信息符合 `type(scope): 描述` 且不含 merge commit。门禁按 `git diff main...HEAD` 用 `scripts/ci-scope.mjs` 分类，在本机依次跑：
+前置：当前 checkout 在该分支、工作区干净、分支已 rebase 到 main（main 是分支祖先）、提交信息符合 `type(scope): 描述` 且不含 merge commit。守卫 `localMergeBlockReason` 先分类 `git diff --no-renames main...HEAD`（重命名展开成旧/新两条路径，避免移动协议或检查脚本后只剩新路径）：忽略文档与普通测试源码（`*.test.*` / `*.spec.*`，`tests/**` 中除门禁基线/配置外），任意层的构建/测试配置与检查脚本（`package.json`、`tsconfig*.json`、`vite.config.*`、`lingui.config.*`、`playwright.config.*`、`scripts/`）、`tests/perf/**`、协议、未知/共享包归 `full`；跨包归 `mixed`；`full`/`mixed` 直接拒绝并提示改用 `merge:ci`。通过后门禁按完整 diff 用 `scripts/ci-scope.mjs` 分类，在本机依次跑：
 
 - 只有 `docs/**`、`*.md`：`pnpm check` 与 `pnpm check:docs`
 - 改到 `server/**`：加 `check:css`、`deadcode`、`typecheck`、单测与 server 测试
-- 改到 `web/**`、`packages/protocol/**` 或运行时/根配置：加 i18n catalog 校验、web 构建与发布构建剥离检查
-- 根配置、锁文件、CI、scripts、认不出的路径：全量非性能、非 e2e 项
+- 改到 `web/**`（含 `packages/export/src/generated/styles.ts`）：加 i18n catalog 校验、web 构建与发布构建剥离检查
+- 只改普通测试文件：按 `full` 跑本地全部非性能、非 e2e 项，不降级成 docs 检查
+- 协议、根/子包配置与检查脚本、锁文件、CI、`tests/perf/**`、共享包与认不出的路径：归 `full`，`merge:local` 在第一步就拒绝，改走 `merge:ci`
 
-默认全量，只有能明确归类的改动才缩小范围；`--force` 只给远端 dispatch 调试用。本地门禁不跑性能与 e2e；需要它们时用标准/高风险档的托管 CI，或按 [PERF.md](PERF.md) 手动运行。全绿后才 ff 合并进本地 main，不推送远端；通常几十秒到几分钟。`--dry-run` 只打印将执行的检查与写操作。合并前会检查线性历史与提交信息格式，不符合直接拒绝。
+默认全量，只有能明确归类的改动才缩小范围；`--force` 只给远端 dispatch 调试用。本地门禁不跑性能与 e2e；需要它们时用标准/高风险档的托管 CI，或按 [PERF.md](PERF.md) 手动运行。全绿后才 ff 合并进本地 main，不推送远端；通常几十秒到几分钟。`--dry-run` 只打印将执行的检查与写操作（仍会执行守卫与前置检查）。合并前会检查线性历史与提交信息格式，不符合直接拒绝。
 
 标准档与高风险档走托管 CI 门禁：
 

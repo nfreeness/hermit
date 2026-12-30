@@ -2,7 +2,8 @@
 /**
  * 合并前门禁：
  *   --local：不碰远端。在当前分支按 `git diff main...HEAD` 分类本地跑非性能、
- *            非 e2e 检查，全绿才 ff 合并进本地 main（快车道/日常合并）。
+ *            非 e2e 检查，全绿才 ff 合并进本地 main（快车道）。跨包、协议、
+ *            构建/测试配置与检查脚本（full/mixed）会被直接拒绝，提示走 merge:ci。
  *   --ci：推任务分支到远端，跑托管 CI（verify + e2e，不含性能），绿了只 ff
  *         合并进本地 main，不推 main（标准/高风险档）。
  *   默认：同 --ci，但合并后还会推送 main（同步远端/发版，仅在明确要求时用）。
@@ -25,7 +26,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { classifyChanges } from './ci-scope.mjs';
+import { classifyChanges, localMergeBlockReason } from './ci-scope.mjs';
 
 const CI_TIMEOUT_MS = 100 * 60 * 1000;
 const POLL_MS = 20 * 1000;
@@ -107,9 +108,13 @@ function main() {
 
 /** 本地门禁：按分支 diff 分类，跑非性能、非 e2e 检查，全绿才 ff 合并进本地 main。 */
 function mergeLocal(branch, mainWorktree) {
-  const files = git(['diff', '--name-only', `main...${branch}`])
+  const files = git(['diff', '--name-only', '--no-renames', `main...${branch}`])
     .split('\n')
     .filter(Boolean);
+  const block = localMergeBlockReason(files);
+  if (block) {
+    fail(`${block}；这类改动需要 \`pnpm merge:ci\` 走托管 CI。`);
+  }
   const scope = classifyChanges(files);
   step(`改动范围：${scope.scope}`);
   console.log(
@@ -253,7 +258,7 @@ function checkHistory(branch) {
 /** 只作提示；CI 会按 origin/main 的实际 diff 重新计算。 */
 function printScope(branch) {
   try {
-    const files = git(['diff', '--name-only', `main...${branch}`])
+    const files = git(['diff', '--name-only', '--no-renames', `main...${branch}`])
       .split('\n')
       .filter(Boolean);
     const scope = classifyChanges(files);

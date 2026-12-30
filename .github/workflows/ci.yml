@@ -75,7 +75,7 @@ jobs:
             node scripts/ci-scope.mjs --force "$forced" >> "$GITHUB_OUTPUT"
           else
             git fetch --no-tags origin "$BASE_REF"
-            git diff --name-only "origin/$BASE_REF"...HEAD | node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"
+            git diff --name-only --no-renames "origin/$BASE_REF"...HEAD | node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"
           fi
 
   verify:
