@@ -29,7 +29,7 @@ export interface SessionState {
    * longer owns the id.
    */
   originRunId?: string;
-  /** The directory the session was started in; the transcript may not exist yet. */
+  /** Current project directory; follows an explicit native move of the session. */
   projectPath?: string;
   /** The opening prompt's one-line title until the transcript supplies its own. */
   titleSeed?: string;
@@ -841,6 +841,27 @@ export async function setSessionEffort(sessionId: string, preferredEffort: strin
  */
 export async function setSessionBackend(sessionId: string, backend: AgentBackend): Promise<SessionState> {
   return update(sessionId, { backend });
+}
+
+/**
+ * Point an existing Hermit origin record at the project a native move put the
+ * session in. Records without a `projectPath` (or sessions Hermit never recorded)
+ * are left untouched; ownership for them comes from the transcript.
+ */
+export async function setSessionProjectPath(sessionId: string, projectPath: string): Promise<SessionState> {
+  return enqueueMutation<SessionState>((sessions) => {
+    const current = sessions[sessionId];
+    if (!current || current.projectPath === undefined || current.projectPath === projectPath) {
+      return { result: { ...(current ?? {}) }, changed: false };
+    }
+    const next: SessionState = {
+      ...current,
+      projectPath,
+      updatedAt: new Date().toISOString(),
+    };
+    sessions[sessionId] = next;
+    return { result: next, changed: true };
+  });
 }
 
 /**

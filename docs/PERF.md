@@ -168,6 +168,7 @@ W5/W6 的新指标全部走 `ci`/`nightly`/`soak` 三档 `absolute`（不加入 
 | `DELETE /sessions/:id`（仅 origin 记录路径） | 无池基线写入前后各 `getSession` 一次并探测 `transcriptFile`；池模式 `cancelSession(sessionId)` 后经 summary 解析不调用 `getSession` |
 | `POST /sessions/:id/fork` / `PATCH /sessions/:id` / `DELETE /sessions/:id`（原生动作路径） | 无池基线 SDK mock 命中且每次动作 `getSession` 一次，HTTP 路由另有写入前后 `getSession` 与 `transcriptFile`；池模式动作经 `pool.meta`/`pool.forkPoint` 等 worker job，`getSession=0` |
 | `POST /sessions/:id/plan-approval` | 无池基线经 registry spy `getSession` 一次；池模式经注入池 worker job（`getSession=0`），再由注入的 Codex app-server 序列返回批准提示词 |
+| `POST /sessions/:id/relocate` | 无池基线经 `getSession` 解析摘要并探测 `transcriptFile`；池模式走 listed 摘要或 `pool.meta`（`getSession=0`），SDK 控制请求由测试注入 |
 | `run` / `rename` / `delete` / `plan-approval` 原生动作（直接调用） | 每个动作经 registry spy `getSession` 一次（`delete` 还可能探测 `transcriptFile`） |
 | 类型化 `readSessionModeInfo` 端口 | registry spy 按 `readSessionModeInfo:<id>` 计数并分派到所属 harness；Claude 返回解析后的模式信息，Codex 返回 `null` |
 | RunManager 恢复启动 / `turn_end` / 空闲 `setSessionMode` / 编辑门禁退出 | 无池基线：启动 `hasSession` + `readSessionModeInfo` + `readGoal` 各 1、`referenceContext` 按引用 `getSession` 1；`turn_end` `readGoal` 1；`setSessionMode` `getSession` + `readSessionModeInfo` 各 1；退出 `getSession` 1。池模式 `referenceContext`/`verifyEditCheckpoint` 改走 `pool.reference`/`pool.verifyCheckpoint`，`getSession=0` |

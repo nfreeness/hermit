@@ -2264,7 +2264,7 @@ function dedupeSummary(id: string, projectPath: string): Record<string, unknown>
 
 function dedupeExpectedMetaVersion(id: string, file: string): string {
   return versionIdentityFor(
-    transcriptVersionInputs({ file, sessionId: id, parserVersion: 3, turnDurations: readTurnDurations(id) }),
+    transcriptVersionInputs({ file, sessionId: id, parserVersion: 4, turnDurations: readTurnDurations(id) }),
   ).metaVersion;
 }
 

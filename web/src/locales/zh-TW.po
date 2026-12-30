@@ -1683,6 +1683,10 @@ msgstr "今天下午三點，團隊一起審閱新版本。"
 msgid "仍然打开"
 msgstr "仍然開啟"
 
+#: src/components/SessionMenu.tsx
+msgid "从“{currentSectionName}”中移除"
+msgstr "從「{currentSectionName}」中移除"
+
 #: src/utils/sessionControl.ts
 msgid "从上一轮已完成对话创建新会话；当前未结束的一轮、未回答的问题和未批准的权限不会带入。"
 msgstr "從上一輪已完成對話建立新工作階段；目前未結束的一輪、未回答的問題和未批准的權限不會帶入。"
@@ -1888,6 +1892,10 @@ msgstr "工作階段已封存。執行中的工作階段會先停止。檔案歷
 msgid "会话已恢复"
 msgstr "工作階段已還原"
 
+#: src/i18n/server-errors.ts
+msgid "会话已经在这个项目中"
+msgstr "工作階段已經在這個專案中"
+
 #: src/utils/sessionControl.ts
 msgid "会话已释放，可以继续输入了"
 msgstr "工作階段已釋放，可以繼續輸入了"
@@ -1927,6 +1935,10 @@ msgstr "暫時無法載入工作階段，請稍後重試。"
 msgid "会话更新失败，已显示的内容仍可阅读"
 msgstr "工作階段更新失敗，已顯示的內容仍可閱讀"
 
+#: src/i18n/server-errors.ts
+msgid "会话正在移动，请稍后再试"
+msgstr "工作階段正在移動，請稍後再試"
+
 #: src/App.tsx
 #: src/i18n/server-errors.ts
 msgid "会话正在被占用，暂时不能在这里继续。"
@@ -1939,6 +1951,10 @@ msgstr "工作階段正在被後台任務佔用，暫時不能在這裡繼續。
 #: src/i18n/server-errors.ts
 msgid "会话正在运行，先停止再删除"
 msgstr "工作階段正在執行，先停止再刪除"
+
+#: src/i18n/server-errors.ts
+msgid "会话正在运行，先停止再移动"
+msgstr "工作階段正在執行，先停止再移動"
 
 #: src/i18n/server-errors.ts
 msgid "会话状态已变化，请确认后再分叉。"
@@ -2119,6 +2135,25 @@ msgstr "保留外部修改"
 #: src/components/settings/claude-code/schema.ts
 msgid "信任 .mcp.json 中声明的全部服务器"
 msgstr "信任 .mcp.json 中宣告的全部伺服器"
+
+#: src/App.tsx
+msgid "信任并移动"
+msgstr "信任並移動"
+
+#. placeholder {0}: confirm.directory
+#: src/App.tsx
+msgid "信任目录：{0}"
+msgstr "信任目錄：{0}"
+
+#. placeholder {0}: confirm.directory
+#. placeholder {1}: confirm.trustRoot
+#: src/App.tsx
+msgid "信任目录：{0}（信任范围：{1}）"
+msgstr "信任目錄：{0}（信任範圍：{1}）"
+
+#: src/App.tsx
+msgid "信任目录并移动会话？"
+msgstr "信任目錄並移動工作階段？"
 
 #: src/components/extensions/SkillsPage.tsx
 msgid "修改"
@@ -3208,10 +3243,6 @@ msgstr "原目錄 {0} 不存在，已在「{name}」中新建工作階段。"
 #: src/components/NewChatView.tsx
 msgid "原目录 {0} 已不在项目列表中，已在“{name}”中新建会话。"
 msgstr "原目錄 {0} 已不在專案清單中，已在「{name}」中新建工作階段。"
-
-#: src/components/Sidebar.tsx
-msgid "原项目"
-msgstr "原專案"
 
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "参数"
@@ -4619,6 +4650,11 @@ msgstr "已匯出 HTML"
 msgid "已导出 Markdown"
 msgstr "已匯出 Markdown"
 
+#. placeholder {0}: movedProject.name
+#: src/App.tsx
+msgid "已将会话移至“{0}”"
+msgstr "已將工作階段移至「{0}」"
+
 #: src/App.tsx
 msgid "已将项目合并到“{targetName}”"
 msgstr "已將專案合併到「{targetName}」"
@@ -4712,6 +4748,10 @@ msgstr "已由「{0}」統一關閉"
 #: src/utils/processActivity.ts
 msgid "已监视"
 msgstr "已監看"
+
+#: src/App.tsx
+msgid "已移动会话"
+msgstr "已移動工作階段"
 
 #. placeholder {0}: getShortcutDefinition(conflict).label
 #: src/components/settings/ShortcutsSection.tsx
@@ -5978,6 +6018,10 @@ msgstr "新增工作階段或新增專案"
 #: src/components/SidebarMenu.tsx
 msgid "新建分区"
 msgstr "新增分區"
+
+#: src/components/SessionMenu.tsx
+msgid "新建分区…"
+msgstr "新增分區…"
 
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "新建提示词"
@@ -8046,6 +8090,11 @@ msgstr "目標正在執行，等目前回合結束後再壓縮，或先暫停目
 msgid "目标项目"
 msgstr "目標專案"
 
+#. placeholder {0}: confirm.projectName
+#: src/App.tsx
+msgid "目标项目“{0}”所在的目录尚未被该运行时信任。继续会信任该目录，并把会话“{relocateSessionTitle}”移到这个项目。"
+msgstr "目標專案「{0}」所在的目錄尚未被該執行時信任。繼續會信任該目錄，並把工作階段「{relocateSessionTitle}」移到這個專案。"
+
 #: src/i18n/server-errors.ts
 msgid "目标项目路径未知"
 msgstr "目標專案路徑未知"
@@ -8174,13 +8223,18 @@ msgstr "離開後回顧"
 msgid "秒"
 msgstr "秒"
 
-#: src/components/Sidebar.tsx
-msgid "移回项目：{projectName}"
-msgstr "移回專案：{projectName}"
+#: src/App.tsx
+#: src/i18n/server-errors.ts
+msgid "移动会话失败"
+msgstr "移動工作階段失敗"
 
 #: src/components/SessionMenu.tsx
-msgid "移至"
-msgstr "移至"
+msgid "移至分区"
+msgstr "移至分區"
+
+#: src/components/SessionMenu.tsx
+msgid "移至项目"
+msgstr "移至專案"
 
 #: src/App.tsx
 msgid "移除"
@@ -9337,6 +9391,10 @@ msgstr "執行階段"
 #: src/components/extensions/ExtensionsView.tsx
 msgid "运行时：{0}"
 msgstr "執行時：{0}"
+
+#: src/App.tsx
+msgid "运行时仍要求信任目录，移动未完成"
+msgstr "執行階段仍要求信任目錄，移動未完成"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "运行该命令输出 Proxy-Authorization 头的值"

@@ -13,12 +13,21 @@ import type { SessionSummary } from '@hermit/protocol';
  * `session-actions.ts` 拉入 `config.ts`，状态目录必须在模块图加载前设置。
  */
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-session-actions-'));
-process.env.HERMIT_STATE_DIR = stateDir;
+process.env.HOME = path.join(stateDir, 'home');
+process.env.HERMIT_STATE_DIR = path.join(stateDir, 'state');
+process.env.CLAUDE_CONFIG_DIR = path.join(stateDir, 'claude');
+process.env.CODEX_HOME = path.join(stateDir, 'codex');
 
 const { registerHarness, setRecordedBackendSource } = await import('../agent/registry.js');
 const { CodedError } = await import('../coded-error.js');
-const { deleteSessionAction, deleteSessionRecord, forkSessionAction, preparePlanApprovalAction, renameSessionAction } =
-  await import('./session-actions.js');
+const {
+  deleteSessionAction,
+  deleteSessionRecord,
+  forkSessionAction,
+  preparePlanApprovalAction,
+  relocateSessionAction,
+  renameSessionAction,
+} = await import('./session-actions.js');
 const { getSessionState, recordSessionOrigin } = await import('../state/app-state.js');
 // Production installs this in index.ts; read the recorded backend from state.
 setRecordedBackendSource((sessionId) => getSessionState(sessionId).backend ?? null);
@@ -88,7 +97,7 @@ function declareHarness(
 }
 
 // Claude 只验证能力检查放行；会话文件不存在，动作随后以「会话不存在」失败。
-declareHarness('claude-code', ['rename', 'delete', 'fork'], 'claude-session', '/work/claude', false);
+declareHarness('claude-code', ['rename', 'delete', 'fork', 'relocate'], 'claude-session', '/work/claude', false);
 // Codex 的摘要可以从读侧拿到，改名/删除/分叉会真正走到注入的请求函数。
 declareHarness('codex', ['rename', 'delete', 'fork'], 'codex-session', '/work/codex', true, {
   listed: ['codex-listed-only'],
@@ -428,6 +437,169 @@ test('safe fork 校验失败回调清理并抛出 session_fork_changed', async (
   );
   assert.deepEqual(failed, ['codex-safe-bad@/work/codex']);
   assert.deepEqual(getSessionState('codex-safe-bad'), {});
+});
+
+test('Claude 会话移动走原生 setCwd，未信任时返回 needs_trust', async () => {
+  const calls: { target: string; options?: { trustAccepted?: boolean; trustedDirectory?: string } }[] = [];
+  let seenOptions: Record<string, unknown> | undefined;
+  let closed = 0;
+  const result = await relocateSessionAction(
+    'claude-session',
+    '/repo/b',
+    {},
+    {
+      resolveSummary: () => summary('claude-session', 'claude-code', '/repo/a'),
+      relocateQuery: ({ options }) => {
+        seenOptions = options as Record<string, unknown>;
+        return {
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+          setCwd: async (target: string, trust?: { trustAccepted?: boolean; trustedDirectory?: string }) => {
+            calls.push({ target, options: trust });
+            return { status: 'needs_trust', directory: '/repo/b', trust_root: '/repo' };
+          },
+          close: () => {
+            closed += 1;
+          },
+        } as never;
+      },
+    },
+  );
+  assert.deepEqual(result, {
+    ok: false,
+    status: 'needs_trust',
+    directory: '/repo/b',
+    trustRoot: '/repo',
+  });
+  assert.deepEqual(calls, [{ target: '/repo/b', options: undefined }]);
+  assert.equal(closed, 1);
+  assert.equal(seenOptions?.cwd, '/repo/a');
+  assert.equal(seenOptions?.resume, 'claude-session');
+  assert.equal(seenOptions?.permissionMode, 'default');
+  assert.deepEqual(seenOptions?.settingSources, ['user']);
+  assert.deepEqual(seenOptions?.settings, { disableAllHooks: true });
+  assert.equal(seenOptions?.strictMcpConfig, true);
+  assert.deepEqual(seenOptions?.mcpServers, {});
+  assert.deepEqual(seenOptions?.tools, []);
+});
+
+test('确认信任后重发 setCwd 并返回移动结果', async () => {
+  const calls: { target: string; options?: { trustAccepted?: boolean; trustedDirectory?: string } }[] = [];
+  const result = await relocateSessionAction(
+    'claude-session',
+    '/repo/b',
+    { trustAccepted: true, trustedDirectory: '/repo/b' },
+    {
+      resolveSummary: () => summary('claude-session', 'claude-code', '/repo/a'),
+      relocateQuery: () =>
+        ({
+          [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+          setCwd: async (target: string, trust?: { trustAccepted?: boolean; trustedDirectory?: string }) => {
+            calls.push({ target, options: trust });
+            return { status: 'ok', cwd: '/repo/b', changed: true, transcript_relocated: true };
+          },
+          close: () => undefined,
+        }) as never,
+    },
+  );
+  assert.deepEqual(calls, [{ target: '/repo/b', options: { trustAccepted: true, trustedDirectory: '/repo/b' } }]);
+  assert.deepEqual(result, {
+    ok: true,
+    status: 'relocated',
+    sessionId: 'claude-session',
+    projectPath: '/repo/b',
+    changed: true,
+  });
+});
+
+test('移动失败、未移动记录与超时都返回稳定错误码', async () => {
+  const deps = (setCwd: () => Promise<unknown>, timeoutMs?: number) => ({
+    resolveSummary: () => summary('claude-session', 'claude-code', '/repo/a'),
+    relocateQuery: () =>
+      ({
+        [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
+        setCwd,
+        close: () => undefined,
+      }) as never,
+    relocateTimeoutMs: timeoutMs,
+  });
+  await assert.rejects(
+    relocateSessionAction(
+      'claude-session',
+      '/repo/b',
+      {},
+      deps(async () => ({ status: 'error' })),
+    ),
+    (error: unknown) => error instanceof CodedError && error.code === 'session_relocate_failed',
+  );
+  await assert.rejects(
+    relocateSessionAction(
+      'claude-session',
+      '/repo/b',
+      {},
+      deps(async () => ({ status: 'ok', cwd: '/repo/b', transcript_relocated: false })),
+    ),
+    (error: unknown) => error instanceof CodedError && error.code === 'session_relocate_failed',
+  );
+  await assert.rejects(
+    relocateSessionAction(
+      'claude-session',
+      '/repo/b',
+      {},
+      deps(() => new Promise(() => {}), 10),
+    ),
+    (error: unknown) =>
+      error instanceof CodedError && error.code === 'session_relocate_failed' && /超时/.test(error.message),
+  );
+});
+
+test('确认信任但缺少信任目录时在请求前拒绝', async () => {
+  let queried = false;
+  await assert.rejects(
+    relocateSessionAction(
+      'claude-session',
+      '/repo/b',
+      { trustAccepted: true },
+      {
+        resolveSummary: () => summary('claude-session', 'claude-code', '/repo/a'),
+        relocateQuery: () => {
+          queried = true;
+          throw new Error('should not query');
+        },
+      },
+    ),
+    (error: unknown) => error instanceof CodedError && error.code === 'session_relocate_failed',
+  );
+  assert.equal(queried, false);
+});
+
+test('不支持 relocate 的运行时会被能力位拒绝', async () => {
+  await assert.rejects(
+    relocateSessionAction(
+      'codex-session',
+      '/repo/b',
+      {},
+      {
+        resolveSummary: () => summary('codex-session', 'codex', '/work/codex'),
+      },
+    ),
+    isUnsupported,
+  );
+  declareHarness('claude-code', ['rename', 'delete', 'fork'], 'claude-session', '/work/claude', false);
+  try {
+    await assert.rejects(
+      relocateSessionAction(
+        'claude-session',
+        '/repo/b',
+        {},
+        {
+          resolveSummary: () => summary('claude-session', 'claude-code', '/work/claude'),
+        },
+      ),
+      isUnsupported,
+    );
+  } finally {
+    declareHarness('claude-code', ['rename', 'delete', 'fork', 'relocate'], 'claude-session', '/work/claude', false);
+  }
 });
 
 test('safe fork 缺少切点时返回 session_fork_unavailable', async () => {

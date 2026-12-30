@@ -1005,6 +1005,8 @@ interface ParseState {
   generatedTitle: string;
   firstUserText: string;
   cwd: string | null;
+  /** Latest explicit runtime relocation target; outranks the starting cwd. */
+  relocatedCwd: string | null;
   model: string | null;
   permissionMode: string | null;
   /**
@@ -1176,6 +1178,7 @@ function createParseState(
     generatedTitle: '',
     firstUserText: '',
     cwd: null,
+    relocatedCwd: null,
     model: null,
     permissionMode: null,
     planBaseMode: null,
@@ -1476,7 +1479,7 @@ function recomputeTurnChanges(state: ParseState, turnId: string): void {
   if (state.turnOpaque.has(turnId)) partials.push('opaque-tool');
   if (turn.aborted) partials.push('interrupted');
   touchWeight(state, turn);
-  const next = foldTurnChanges(turnId, files.values(), state.cwd, partials);
+  const next = foldTurnChanges(turnId, files.values(), state.relocatedCwd || state.cwd, partials);
   if (next) turn.changes = next;
 }
 
@@ -2036,6 +2039,9 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
       state.generatedTitle = row.aiTitle.trim();
     }
     return;
+  }
+  if (type === 'relocated' && typeof row.relocatedCwd === 'string' && row.relocatedCwd) {
+    state.relocatedCwd = row.relocatedCwd;
   }
   if (type === 'permission-mode' && typeof row.permissionMode === 'string') {
     recordPermissionMode(state, row.permissionMode);
@@ -2929,7 +2935,7 @@ function finishParse(
   titleSource: ReadModelProfile['title']['source'] = 'appended-line',
   includeAssistantPreview = false,
 ): ParsedSession {
-  const projectPath = state.cwd || fallbackProjectPath(path.basename(path.dirname(file)));
+  const projectPath = state.relocatedCwd || state.cwd || fallbackProjectPath(path.basename(path.dirname(file)));
   if (state.collectItems) {
     pruneSettledTasks(state);
     trimTaskHistory(state);
@@ -3531,6 +3537,7 @@ export function buildCompactEntry(input: {
     generatedTitle: input.state.generatedTitle,
     firstUserText: input.state.firstUserText,
     cwd: input.state.cwd,
+    relocatedCwd: input.state.relocatedCwd,
     model: input.state.model,
     permissionMode: input.state.permissionMode,
     planBaseMode: input.state.planBaseMode,

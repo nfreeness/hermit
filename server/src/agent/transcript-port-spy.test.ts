@@ -228,6 +228,7 @@ test('HTTP native action routes count the registry transcript port', async () =>
     runManager: {
       isWorking: () => false,
       isRunning: () => false,
+      isRelocating: () => false,
       runStartedAt: () => null,
       taskSnapshot: () => null,
       sessionActivity: () => null,
@@ -367,6 +368,7 @@ test('WebSocket hub run entry resolves the session through the listed projection
     sessionCwd: () => null,
     sessionBackend: () => null,
     isRunning: () => false,
+    isRelocating: () => false,
     start: (input: unknown) => {
       started.push(input);
       return { ok: true, runId: 'run-1' };
@@ -473,6 +475,7 @@ test('pool-mode native action and sidebar routes stay off the main-thread getSes
     runManager: {
       isWorking: () => false,
       isRunning: () => false,
+      isRelocating: () => false,
       runStartedAt: () => null,
       taskSnapshot: () => null,
       sessionActivity: () => null,

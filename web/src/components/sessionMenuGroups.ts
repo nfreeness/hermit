@@ -9,7 +9,8 @@ export type SessionMenuAction =
   | 'pin'
   | 'move-up'
   | 'move-down'
-  | 'move-targets'
+  | 'move-to-project'
+  | 'move-to-section'
   | 'unread'
   | 'find'
   | 'new-window'
@@ -38,8 +39,10 @@ export interface SessionMenuCapabilities {
   find: boolean;
   /** The desktop shell can reveal the transcript in the OS file manager. */
   reveal: boolean;
-  /** At least one other container (a section or the original project) exists. */
-  moveTargets: boolean;
+  /** The runtime can relocate the session into another sidebar project. */
+  moveToProject: boolean;
+  /** The surface can place the session in or remove it from a custom section. */
+  moveToSection: boolean;
   /** The phone sheet offers explicit steps inside a manually ordered container. */
   moveSteps: boolean;
   /** The backend can rename a conversation. */
@@ -69,7 +72,8 @@ export function buildSessionMenuGroups({
   unread,
   find,
   reveal,
-  moveTargets,
+  moveToProject,
+  moveToSection,
   moveSteps,
   rename,
   fork,
@@ -81,7 +85,8 @@ export function buildSessionMenuGroups({
   if (rename) session.push('rename');
   if (!archived) {
     if (sheet && moveSteps) session.push('move-up', 'move-down');
-    if (moveTargets) session.push('move-targets');
+    if (moveToProject) session.push('move-to-project');
+    if (moveToSection) session.push('move-to-section');
     if (unread) session.push('unread');
   }
 

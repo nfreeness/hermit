@@ -9,7 +9,8 @@ const desktop: SessionMenuCapabilities = {
   unread: true,
   find: false,
   reveal: true,
-  moveTargets: true,
+  moveToProject: true,
+  moveToSection: true,
   moveSteps: false,
   rename: true,
   fork: true,
@@ -23,7 +24,8 @@ const phone: SessionMenuCapabilities = {
   unread: true,
   find: true,
   reveal: false,
-  moveTargets: true,
+  moveToProject: true,
+  moveToSection: true,
   moveSteps: true,
   rename: true,
   fork: true,
@@ -47,7 +49,7 @@ test('a runtime that cannot fork keeps the group only while export needs it', ()
 
 test('the desktop sidebar menu keeps the four fixed groups', () => {
   assert.deepEqual(buildSessionMenuGroups(desktop), [
-    { key: 'session', actions: ['pin', 'rename', 'move-targets', 'unread'] },
+    { key: 'session', actions: ['pin', 'rename', 'move-to-project', 'move-to-section', 'unread'] },
     { key: 'open', actions: ['copy-id', 'reveal', 'new-window'] },
     { key: 'derive', actions: ['fork', 'export'] },
     { key: 'lifecycle', actions: ['archive', 'delete'] },
@@ -55,7 +57,7 @@ test('the desktop sidebar menu keeps the four fixed groups', () => {
 });
 
 test('the title bar drops container moves without reordering the rest', () => {
-  assert.deepEqual(buildSessionMenuGroups({ ...desktop, moveTargets: false }), [
+  assert.deepEqual(buildSessionMenuGroups({ ...desktop, moveToProject: false, moveToSection: false }), [
     { key: 'session', actions: ['pin', 'rename', 'unread'] },
     { key: 'open', actions: ['copy-id', 'reveal', 'new-window'] },
     { key: 'derive', actions: ['fork', 'export'] },
@@ -65,7 +67,10 @@ test('the title bar drops container moves without reordering the rest', () => {
 
 test('the phone sheet adds find and steps, and drops desktop-only rows', () => {
   assert.deepEqual(buildSessionMenuGroups(phone), [
-    { key: 'session', actions: ['pin', 'rename', 'move-up', 'move-down', 'move-targets', 'unread'] },
+    {
+      key: 'session',
+      actions: ['pin', 'rename', 'move-up', 'move-down', 'move-to-project', 'move-to-section', 'unread'],
+    },
     { key: 'open', actions: ['find', 'copy-id'] },
     { key: 'derive', actions: ['fork'] },
     { key: 'lifecycle', actions: ['archive', 'delete'] },
@@ -83,18 +88,29 @@ test('a backend without lifecycle or session features hides those rows', () => {
     delete: false,
   });
   assert.deepEqual(groups, [
-    { key: 'session', actions: ['pin', 'move-targets', 'unread'] },
+    { key: 'session', actions: ['pin', 'move-to-project', 'move-to-section', 'unread'] },
     { key: 'open', actions: ['copy-id', 'reveal', 'new-window'] },
     { key: 'derive', actions: ['export'] },
   ]);
 });
 
 test('an archived conversation keeps only the actions that still apply', () => {
-  const groups = buildSessionMenuGroups({ ...desktop, archived: true, moveTargets: false });
+  const groups = buildSessionMenuGroups({ ...desktop, archived: true, moveToProject: false, moveToSection: false });
   assert.deepEqual(groups, [
     { key: 'session', actions: ['rename'] },
     { key: 'open', actions: ['copy-id', 'reveal', 'new-window'] },
     { key: 'derive', actions: ['fork', 'export'] },
     { key: 'lifecycle', actions: ['archive', 'delete'] },
   ]);
+});
+
+test('a runtime without project relocation still offers section moves', () => {
+  const groups = buildSessionMenuGroups({ ...desktop, moveToProject: false, moveToSection: true });
+  assert.deepEqual(
+    groups.find((group) => group.key === 'session'),
+    {
+      key: 'session',
+      actions: ['pin', 'rename', 'move-to-section', 'unread'],
+    },
+  );
 });

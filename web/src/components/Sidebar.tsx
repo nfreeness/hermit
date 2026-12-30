@@ -33,7 +33,6 @@ import {
   FolderIcon,
   FolderPlusIcon,
   HandIcon,
-  LayersIcon,
   LoaderCircleIcon,
   PencilLineIcon,
   PinIcon,
@@ -52,7 +51,7 @@ import { Collapse } from './ui/Collapse';
 import { VirtualList } from './ui/VirtualList';
 import { SectionMenu } from './SectionMenu';
 import { SectionNameDialog } from './SectionNameDialog';
-import { SessionMenu, type MoveTarget } from './SessionMenu';
+import { SessionMenu } from './SessionMenu';
 import { SidebarBlankMenu } from './SidebarBlankMenu';
 import { SidebarMenu } from './SidebarMenu';
 import { hiddenGroupAttention, isUnseenExternalWaiting, sessionStatus, type GroupAttention } from '../state/attention';
@@ -411,11 +410,15 @@ interface Props {
   /** Persists the dragged top-level block order. */
   onReorderBlocks: (order: string[]) => void;
   onSaveSessionSortMode: (mode: SessionSortMode) => void;
-  onCreateSection: (name: string) => void;
+  onCreateSection: (name: string, session?: SessionSummary) => void;
   onRenameSection: (sectionId: string, name: string) => void;
   onDeleteSection: (sectionId: string) => void;
   onMoveSessionToSection: (session: SessionSummary, sectionId: string) => void;
   onMoveSessionToProject: (session: SessionSummary) => void;
+  /** Native relocation to another sidebar project. */
+  onRelocateSession?: (session: SessionSummary, projectPath: string) => void;
+  /** Expand and scroll to the session after a native relocation. */
+  relocateReveal?: { sessionId: string; projectPath: string; nonce: number } | null;
   /** Cross-container drag: move membership and place the row in the target. */
   onMoveSessionToContainer: (session: SessionSummary, target: SidebarSessionTarget, order: string[]) => void;
   onRename: (session: SessionSummary, title: string) => void;
@@ -527,6 +530,8 @@ export function Sidebar({
   onDeleteSection,
   onMoveSessionToSection,
   onMoveSessionToProject,
+  onRelocateSession,
+  relocateReveal,
   onMoveSessionToContainer,
   onRename,
   onTogglePin,
@@ -608,7 +613,7 @@ export function Sidebar({
   const [blankMenu, setBlankMenu] = useState<{ x: number; y: number } | null>(null);
   const [sectionMenu, setSectionMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [sectionDialog, setSectionDialog] = useState<
-    { mode: 'create' } | { mode: 'rename'; id: string; name: string } | null
+    { mode: 'create'; session?: SessionSummary } | { mode: 'rename'; id: string; name: string } | null
   >(null);
   // Drag events can arrive in the same task as dragstart, before React commits
   // the state update. Refs keep the live drag usable in that window.
@@ -1546,6 +1551,70 @@ export function Sidebar({
     return forced ? [...list.slice(0, collapsedLimit - 1), forced] : list.slice(0, collapsedLimit);
   };
 
+  // A native move can land a session back in the project list with its
+  // historical rank. Open its target project and container before the row's
+  // VirtualList scrolls it into view.
+  const relocateRevealHandledRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!relocateReveal || relocateRevealHandledRef.current === relocateReveal.nonce) return;
+    const sessionId = relocateReveal.sessionId;
+    const pinned = sections.pinned.some((session) => session.id === sessionId);
+    const custom = pinned
+      ? undefined
+      : sections.customSections.find((section) => section.sessions.some((session) => session.id === sessionId));
+    const projectSection =
+      pinned || custom
+        ? undefined
+        : sections.projects.find((section) => section.sessions.some((session) => session.id === sessionId));
+    if (!pinned && !custom && !projectSection) return;
+    if (pinned && !sectionsOpen.pinned) {
+      dirtySections.current = true;
+      setSectionsOpen((prev) => ({ ...prev, pinned: true }));
+    }
+    if (custom && customCollapsed.has(custom.id)) setCustomSectionOpen(custom.id, true);
+    const targetProject =
+      projectSection ??
+      sections.projects.find(
+        (section) =>
+          section.project.path === relocateReveal.projectPath ||
+          (section.project.paths ?? []).includes(relocateReveal.projectPath),
+      );
+    if (targetProject) {
+      const path = targetProject.project.path;
+      if (!page && !sectionsOpen.projects) {
+        dirtySections.current = true;
+        setSectionsOpen((prev) => ({ ...prev, projects: true }));
+      }
+      if (page) {
+        if (phoneOpen !== path) {
+          dirtyPhoneOpen.current = true;
+          setPhoneOpen(path);
+        }
+      } else if (!expanded.has(path)) {
+        dirtyExpanded.current = true;
+        setExpanded((prev) => new Set(prev).add(path));
+      }
+      if (
+        projectSection &&
+        !projectVisibleSessions(projectSection.sessions, path).some((session) => session.id === sessionId)
+      ) {
+        setShowAll((prev) => new Set(prev).add(path));
+      }
+    }
+    relocateRevealHandledRef.current = relocateReveal.nonce;
+  }, [
+    relocateReveal,
+    sections,
+    sectionsOpen.projects,
+    sectionsOpen.pinned,
+    customCollapsed,
+    page,
+    phoneOpen,
+    expanded,
+    showAll,
+    activeSessionId,
+  ]);
+
   /**
    * A drop below a project's preview must still show its row: open a
    * collapsed project and lift the five-row cap instead of saving a position
@@ -2477,6 +2546,7 @@ export function Sidebar({
               itemKey={(session) => session.id}
               estimateHeight={32}
               gap={1}
+              reveal={relocateReveal ? { key: relocateReveal.sessionId, nonce: relocateReveal.nonce } : null}
               renderItem={(session) =>
                 sessionRow(session, {
                   container: { kind: 'project', id: project.path },
@@ -2562,6 +2632,7 @@ export function Sidebar({
             itemKey={(session) => session.id}
             estimateHeight={32}
             gap={1}
+            reveal={relocateReveal ? { key: relocateReveal.sessionId, nonce: relocateReveal.nonce } : null}
             renderItem={(session) => sessionRow(session, { container: { kind: 'section', id: section.id } })}
           />
         </Collapse>
@@ -2657,6 +2728,7 @@ export function Sidebar({
             itemKey={(session) => session.id}
             estimateHeight={32}
             gap={1}
+            reveal={relocateReveal ? { key: relocateReveal.sessionId, nonce: relocateReveal.nonce } : null}
             renderItem={(session) => sessionRow(session, { pinned: true })}
           />
         </Collapse>
@@ -2757,6 +2829,12 @@ export function Sidebar({
   const menuSection = menu
     ? sections.customSections.find((section) => section.sessions.some((item) => item.id === menu.session.id))
     : undefined;
+  // Section membership is independent of pin state: a pinned session still
+  // sits in its section for the 移至分区 submenu even though its row renders
+  // in 置顶 first.
+  const menuStoredSection = menu
+    ? sidebarSections.find((section) => section.sessionIds.includes(menu.session.id))
+    : undefined;
   const menuProject = menu
     ? sections.projects.find((section) => section.sessions.some((item) => item.id === menu.session.id))
     : undefined;
@@ -2774,34 +2852,7 @@ export function Sidebar({
     : [];
   const menuIndex = menu ? menuContainerOrder.indexOf(menu.session.id) : -1;
   const canMoveInContainer = page && mode === 'projects' && menuIndex >= 0;
-  const menuMoveTargets: MoveTarget[] = [];
-  if (menu) {
-    const session = menu.session;
-    for (const section of sections.customSections) {
-      if (section.id === menuSection?.id) continue;
-      menuMoveTargets.push({
-        key: `section:${section.id}`,
-        icon: <LayersIcon size={14} />,
-        label: section.name,
-        onSelect: () => {
-          setMenu(null);
-          onMoveSessionToSection(session, section.id);
-        },
-      });
-    }
-    if (session.pinnedAt || menuSection) {
-      const projectName = projectNames.get(session.projectPath)?.name ?? t`原项目`;
-      menuMoveTargets.push({
-        key: 'project',
-        icon: <FolderIcon size={14} />,
-        label: t`移回项目：${projectName}`,
-        onSelect: () => {
-          setMenu(null);
-          onMoveSessionToProject(session);
-        },
-      });
-    }
-  }
+  const menuSectionTargets = sidebarSections.map((section) => ({ id: section.id, name: section.name }));
   // One action for both shells: the desktop keeps its full-width row, the
   // phone puts the same handler in the 44px navigation bar.
   const createChat = () => {
@@ -3040,6 +3091,9 @@ export function Sidebar({
                           itemKey={(session) => session.id}
                           estimateHeight={32}
                           gap={1}
+                          reveal={
+                            relocateReveal ? { key: relocateReveal.sessionId, nonce: relocateReveal.nonce } : null
+                          }
                           renderItem={(session) => sessionRow(session, { activity: true })}
                         />
                       </Collapse>
@@ -3259,7 +3313,39 @@ export function Sidebar({
           }
           canMoveUp={canMoveInContainer && menuIndex > 0}
           canMoveDown={canMoveInContainer && menuIndex < menuContainerOrder.length - 1}
-          moveTargets={menuMoveTargets}
+          sectionTargets={menuSectionTargets}
+          currentSectionId={menuStoredSection?.id}
+          currentSectionName={menuStoredSection?.name}
+          onMoveToSection={(sectionId) => {
+            const session = menu.session;
+            setMenu(null);
+            if (sectionId === menuStoredSection?.id) return;
+            onMoveSessionToSection(session, sectionId);
+          }}
+          onRemoveFromSection={
+            menuStoredSection
+              ? () => {
+                  const session = menu.session;
+                  setMenu(null);
+                  onMoveSessionToProject(session);
+                }
+              : undefined
+          }
+          onCreateSection={() => {
+            const session = menu.session;
+            setMenu(null);
+            setSectionDialog({ mode: 'create', session });
+          }}
+          relocateProjects={orderedProjects.map((section) => section.project)}
+          onRelocate={
+            onRelocateSession
+              ? (projectPath) => {
+                  const session = menu.session;
+                  setMenu(null);
+                  onRelocateSession(session, projectPath);
+                }
+              : undefined
+          }
         />
       )}
 
@@ -3354,7 +3440,7 @@ export function Sidebar({
         onSubmit={(name) => {
           if (!sectionDialog) return;
           if (sectionDialog.mode === 'rename') onRenameSection(sectionDialog.id, name);
-          else onCreateSection(name);
+          else onCreateSection(name, sectionDialog.session);
         }}
         onClose={() => setSectionDialog(null)}
       />

@@ -218,6 +218,37 @@ test('start refuses a session a side question is resuming', () => {
   });
 });
 
+test('a relocation lock refuses new runs until the session is released', () => {
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+    } as never,
+    noHarness,
+    promptStore,
+  );
+  assert.equal(manager.beginRelocation('session-relocate'), true);
+  assert.equal(manager.beginRelocation('session-relocate'), false);
+  assert.equal(manager.isRelocating('session-relocate'), true);
+  const result = manager.start({
+    runId: 'run-relocate-busy',
+    sessionId: 'session-relocate',
+    cwd: stateDir,
+    text: 'hello',
+    permissionMode: 'default',
+    images: [],
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    error: '会话正在移动，请稍后再试',
+    code: 'session_relocating',
+  });
+  manager.endRelocation('session-relocate');
+  assert.equal(manager.isRelocating('session-relocate'), false);
+  assert.equal(manager.beginRelocation('session-relocate'), true);
+  manager.endRelocation('session-relocate');
+});
+
 test('dispatch leaves a queued message for the side-question writer', () => {
   const manager = new RunManager(
     {

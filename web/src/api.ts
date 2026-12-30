@@ -254,6 +254,10 @@ async function withRequestDeadline<T>(
   }
 }
 
+export type RelocateSessionResult =
+  | { ok: true; status: 'relocated'; sessionId: string; projectPath: string; projectId: string }
+  | { ok: false; status: 'needs_trust'; directory: string; trustRoot?: string };
+
 export class ApiError extends Error {
   status: number;
   /** The server's structured body, which carries versions on a 409. */
@@ -795,6 +799,14 @@ export const api = {
     request<{ ok: true; sessionId: string; title: string }>(`/api/sessions/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ title }),
+    }),
+  relocateSession: (id: string, projectPath: string, trust?: { trustAccepted: true; trustedDirectory: string }) =>
+    request<RelocateSessionResult>(`/api/sessions/${encodeURIComponent(id)}/relocate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        projectPath,
+        ...(trust ? { trustAccepted: trust.trustAccepted, trustedDirectory: trust.trustedDirectory } : {}),
+      }),
     }),
   deleteSession: (id: string, force = false) =>
     request<{ ok: true; sessionId: string; preferences: Preferences }>(

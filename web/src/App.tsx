@@ -64,6 +64,8 @@ import { resolveDraftBackend, resolveDraftSelection } from './utils/draft-select
 import {
   deleteSidebarSectionOptimistic,
   insertSidebarSectionOptimistic,
+  moveSessionToSectionOptimistic,
+  removeSessionFromSectionsOptimistic,
   renameSidebarSectionOptimistic,
   setSessionSortModeOptimistic,
 } from './utils/sidebarOptimistic';
@@ -1075,8 +1077,18 @@ function pushViewPath(view: ShellView | null, replace = false): void {
   pushViewPathRaw(view, replace);
 }
 
+class RelocateCancelledError extends Error {}
+
 type ConfirmState =
   | { kind: 'delete-session'; session: SessionSummary }
+  | {
+      kind: 'relocate-session';
+      session: SessionSummary;
+      projectPath: string;
+      projectName: string;
+      directory: string;
+      trustRoot?: string;
+    }
   | { kind: 'remove-project'; project: ProjectInfo }
   | { kind: 'clear-goal' }
   | { kind: 'open-web-document'; path: string }
@@ -1636,6 +1648,13 @@ export default function App() {
   });
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const pendingRelocateConfirmRef = useRef<{
+    directory: string;
+    resolve: (trust: { trustAccepted: true; trustedDirectory: string }) => void;
+    reject: (error: unknown) => void;
+  } | null>(null);
+  const relocateConfirmTokenRef = useRef<number | null>(null);
+  const relocateTokenSeqRef = useRef(0);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   /** Why the model/command fetch failed, so an empty picker can say it. */
   const [capabilitiesError, setCapabilitiesError] = useState<string | null>(null);
@@ -4208,7 +4227,7 @@ export default function App() {
   );
 
   const createSidebarSection = useCallback(
-    (name: string) => {
+    (name: string, session?: SessionSummary) => {
       const trimmed = name.trim();
       const taken = new Set<string>([
         SIDEBAR_BLOCK_PINNED,
@@ -4218,8 +4237,17 @@ export default function App() {
       ]);
       let id = uid();
       while (taken.has(id)) id = uid();
-      void runSidebarCommand({ type: 'create-section', name: trimmed, id }, (value) =>
-        value ? insertSidebarSectionOptimistic(value, { id, name: trimmed }) : value,
+      const sessionId = session?.id;
+      void runSidebarCommand(
+        { type: 'create-section', name: trimmed, id, ...(sessionId ? { sessionId } : {}) },
+        (value) =>
+          value
+            ? insertSidebarSectionOptimistic(value, {
+                id,
+                name: trimmed,
+                ...(sessionId ? { sessionId } : {}),
+              })
+            : value,
       );
     },
     [preferences, runSidebarCommand],
@@ -4264,84 +4292,29 @@ export default function App() {
 
   const moveSessionToSection = useCallback(
     async (session: SessionSummary, sectionId: string, order?: string[]) => {
-      sidebarEditSeqRef.current += 1;
-      clearSidebarUndo();
-      const result = await enqueueSessionMutation({
-        sessionId: session.id,
-        kind: 'move',
-        patch: { pinnedAt: undefined },
-        preferences: {
-          refreshOnFailure: true,
-          optimistic: (value) =>
-            value
-              ? {
-                  ...value,
-                  pinnedOrder: (value.pinnedOrder ?? []).filter((id) => id !== session.id),
-                  sidebarSections: value.sidebarSections?.map((section) => ({
-                    ...section,
-                    sessionIds:
-                      section.id === sectionId
-                        ? [session.id, ...section.sessionIds.filter((id) => id !== session.id)]
-                        : section.sessionIds.filter((id) => id !== session.id),
-                  })),
-                }
-              : value,
-        },
-        request: async () => ({
-          preferences: await api.sidebarCommand({
-            type: 'move-session-to-section',
-            sessionId: session.id,
-            sectionId,
-          }),
-        }),
-        onFailure: () => {
-          void refreshList();
-        },
-      });
+      const result = await runSidebarCommand(
+        { type: 'move-session-to-section', sessionId: session.id, sectionId },
+        (value) => (value ? moveSessionToSectionOptimistic(value, session.id, sectionId) : value),
+      );
       // A drag commits membership first, then the exact drop position. The
       // server merge keeps rows the submitting client did not render.
-      if (result.ok && !result.superseded && order) await reorderSectionSessions(sectionId, order);
+      if (result.ok && order && result.seq === sidebarEditSeqRef.current) {
+        await reorderSectionSessions(sectionId, order);
+      }
     },
-    [clearSidebarUndo, enqueueSessionMutation, reorderSectionSessions, refreshList],
+    [runSidebarCommand, reorderSectionSessions],
   );
 
   const moveSessionToProject = useCallback(
     async (session: SessionSummary, order?: string[], projectPath?: string) => {
-      sidebarEditSeqRef.current += 1;
-      clearSidebarUndo();
-      const result = await enqueueSessionMutation({
-        sessionId: session.id,
-        kind: 'move',
-        patch: { pinnedAt: undefined },
-        preferences: {
-          refreshOnFailure: true,
-          optimistic: (value) =>
-            value
-              ? {
-                  ...value,
-                  pinnedOrder: (value.pinnedOrder ?? []).filter((id) => id !== session.id),
-                  sidebarSections: value.sidebarSections?.map((section) => ({
-                    ...section,
-                    sessionIds: section.sessionIds.filter((id) => id !== session.id),
-                  })),
-                }
-              : value,
-        },
-        request: async () => ({
-          preferences: await api.sidebarCommand({
-            type: 'move-session-to-project',
-            sessionId: session.id,
-          }),
-        }),
-        onFailure: () => {
-          void refreshList();
-        },
-      });
-      if (result.ok && !result.superseded && order && projectPath) {
+      const result = await runSidebarCommand({ type: 'move-session-to-project', sessionId: session.id }, (value) =>
+        value ? removeSessionFromSectionsOptimistic(value, session.id) : value,
+      );
+      if (result.ok && order && projectPath && result.seq === sidebarEditSeqRef.current) {
         await reorderProjectSessions(projectPath, order, { undo: false });
       }
     },
-    [clearSidebarUndo, enqueueSessionMutation, reorderProjectSessions, refreshList],
+    [runSidebarCommand, reorderProjectSessions],
   );
 
   /**
@@ -4369,13 +4342,38 @@ export default function App() {
     [clearSidebarUndo, enqueueSessionMutation, reorderPinnedOrder],
   );
 
-  const moveSessionToContainer = useCallback(
-    (session: SessionSummary, target: SidebarSessionTarget, order: string[]) => {
-      if (target.kind === 'pinned') void moveSessionToPinned(session, order);
-      else if (target.kind === 'section') void moveSessionToSection(session, target.id, order);
-      else void moveSessionToProject(session, order, target.id);
+  /**
+   * Dropping a pinned row onto a section or project leaves 置顶: pin state is
+   * independent in the menu, while a drag destination is an explicit place.
+   * Clear the pin first so a failed unpin does not half-move the row.
+   */
+  const unpinForDrag = useCallback(
+    async (session: SessionSummary): Promise<boolean> => {
+      sidebarEditSeqRef.current += 1;
+      clearSidebarUndo();
+      const result = await enqueueSessionMutation({
+        sessionId: session.id,
+        kind: 'pin',
+        patch: { pinnedAt: undefined },
+        preferences: {},
+        request: () => api.pinSession(session.id, false),
+      });
+      return result.ok && !result.superseded;
     },
-    [moveSessionToPinned, moveSessionToProject, moveSessionToSection],
+    [clearSidebarUndo, enqueueSessionMutation],
+  );
+
+  const moveSessionToContainer = useCallback(
+    async (session: SessionSummary, target: SidebarSessionTarget, order: string[]) => {
+      if (target.kind === 'pinned') {
+        await moveSessionToPinned(session, order);
+        return;
+      }
+      if (session.pinnedAt && !(await unpinForDrag(session))) return;
+      if (target.kind === 'section') await moveSessionToSection(session, target.id, order);
+      else await moveSessionToProject(session, order, target.id);
+    },
+    [moveSessionToPinned, moveSessionToProject, moveSessionToSection, unpinForDrag],
   );
   const saveNotifications = useCallback(
     (patch: Partial<NotificationPreferences>) => {
@@ -4499,7 +4497,7 @@ export default function App() {
    * with each block's rows flattened. Archived conversations are excluded,
    * exactly like the list.
    */
-  const sidebarSessionOrder = useMemo(() => {
+  const { sidebarSessionOrder, sidebarProjectList } = useMemo(() => {
     const sections = buildSidebarSections({
       projects: projects,
       sessions: sessionsRef.current,
@@ -4509,11 +4507,14 @@ export default function App() {
       projectSessionOrder,
       sidebarSections,
     });
-    return orderSidebarBlocks(sections, sidebarBlockOrder).flatMap((block) => {
-      if (block.kind === 'pinned') return block.sessions;
-      if (block.kind === 'section') return block.section.sessions;
-      return block.projects.flatMap((section) => section.sessions);
-    });
+    return {
+      sidebarSessionOrder: orderSidebarBlocks(sections, sidebarBlockOrder).flatMap((block) => {
+        if (block.kind === 'pinned') return block.sessions;
+        if (block.kind === 'section') return block.section.sessions;
+        return block.projects.flatMap((section) => section.sessions);
+      }),
+      sidebarProjectList: sections.projects.map((section) => section.project),
+    };
   }, [
     projects,
     structureVersion,
@@ -4535,6 +4536,12 @@ export default function App() {
       return next;
     });
   }, []);
+  const [relocateReveal, setRelocateReveal] = useState<{
+    sessionId: string;
+    projectPath: string;
+    nonce: number;
+  } | null>(null);
+  const relocateRevealSeqRef = useRef(0);
 
   const activeSessionEntity = useSessionEntity(activeSessionId);
   const sessionSummary = useMemo(() => {
@@ -10440,6 +10447,114 @@ export default function App() {
     });
   };
 
+  const closeRelocateDialog = (token: number): void => {
+    if (relocateConfirmTokenRef.current !== token) return;
+    relocateConfirmTokenRef.current = null;
+    pendingRelocateConfirmRef.current = null;
+    setConfirm((prev) => (prev?.kind === 'relocate-session' ? null : prev));
+    setConfirmBusy(false);
+  };
+
+  const relocateSession = async (session: SessionSummary, projectPath: string): Promise<void> => {
+    const targetProject = projectForPath(projects, projectPath);
+    const optimisticPath = targetProject?.path ?? projectPath;
+    const token = ++relocateTokenSeqRef.current;
+    await enqueueSessionMutation({
+      sessionId: session.id,
+      kind: 'relocate',
+      dedupeKey: `relocate:${session.id}`,
+      patch: {
+        projectPath: optimisticPath,
+        ...(targetProject ? { projectId: targetProject.id } : {}),
+      },
+      silentFailure: true,
+      request: async () => {
+        let result = await api.relocateSession(session.id, projectPath);
+        if (!result.ok) {
+          const needsTrust = result;
+          const trust = await new Promise<{ trustAccepted: true; trustedDirectory: string }>((resolve, reject) => {
+            relocateConfirmTokenRef.current = token;
+            pendingRelocateConfirmRef.current = {
+              directory: needsTrust.directory,
+              resolve,
+              reject,
+            };
+            setConfirmBusy(false);
+            setConfirm({
+              kind: 'relocate-session',
+              session,
+              projectPath,
+              projectName: targetProject?.name ?? projectPath,
+              directory: needsTrust.directory,
+              ...(needsTrust.trustRoot ? { trustRoot: needsTrust.trustRoot } : {}),
+            });
+          });
+          result = await api.relocateSession(session.id, projectPath, trust);
+          if (!result.ok) {
+            throw new ApiError(t`运行时仍要求信任目录，移动未完成`, 400, { code: 'session_relocate_failed' });
+          }
+        }
+        return {
+          patch: { projectPath: result.projectPath, projectId: result.projectId },
+        };
+      },
+      onSuccess: (response) => {
+        const movedPath = response.patch?.projectPath ?? projectPath;
+        closeRelocateDialog(token);
+        if (activeSessionRef.current === session.id) {
+          activeProjectRef.current = movedPath;
+          setActiveProjectPath(movedPath);
+        }
+        if (sidebarMode !== 'projects') {
+          setSidebarMode('projects');
+          saveSidebarMode('projects');
+        }
+        relocateRevealSeqRef.current += 1;
+        setRelocateReveal({
+          sessionId: session.id,
+          projectPath: movedPath,
+          nonce: relocateRevealSeqRef.current,
+        });
+        const movedProject = projectForPath(projects, movedPath) ?? targetProject;
+        notify(movedProject ? t`已将会话移至“${movedProject.name}”` : t`已移动会话`);
+      },
+      onFailure: (error, superseded) => {
+        closeRelocateDialog(token);
+        if (superseded || error instanceof RelocateCancelledError) return;
+        const code = error instanceof ApiError && typeof error.body?.code === 'string' ? error.body.code : '';
+        setToast({
+          message: errorText(code, error instanceof Error ? error.message : t`移动会话失败`),
+          tone: 'error',
+        });
+        if (code === 'session_relocate_running' || code === 'session_missing') void refreshList();
+      },
+    });
+    if (relocateConfirmTokenRef.current === token && pendingRelocateConfirmRef.current) {
+      const pending = pendingRelocateConfirmRef.current;
+      pendingRelocateConfirmRef.current = null;
+      pending.reject(new RelocateCancelledError());
+    }
+    closeRelocateDialog(token);
+  };
+
+  const confirmRelocateSession = () => {
+    if (!confirm || confirm.kind !== 'relocate-session') return;
+    const pending = pendingRelocateConfirmRef.current;
+    if (!pending) return;
+    pendingRelocateConfirmRef.current = null;
+    setConfirmBusy(true);
+    pending.resolve({ trustAccepted: true, trustedDirectory: pending.directory });
+  };
+
+  const cancelRelocateSession = () => {
+    const pending = pendingRelocateConfirmRef.current;
+    pendingRelocateConfirmRef.current = null;
+    relocateConfirmTokenRef.current = null;
+    setConfirm(null);
+    setConfirmBusy(false);
+    pending?.reject(new RelocateCancelledError());
+  };
+
   const confirmDeleteSession = async () => {
     if (!confirm || confirm.kind !== 'delete-session') return;
     const target = confirm.session;
@@ -11752,6 +11867,13 @@ export default function App() {
   );
 
   const removeMergedCount = confirm?.kind === 'remove-project' ? (confirm.project.mergedSourceCount ?? 0) : 0;
+  const relocateSessionTitle = confirm?.kind === 'relocate-session' ? confirm.session.title || t`会话` : '';
+  const relocateTrustDetail =
+    confirm?.kind === 'relocate-session'
+      ? confirm.trustRoot && confirm.trustRoot !== confirm.directory
+        ? t`信任目录：${confirm.directory}（信任范围：${confirm.trustRoot}）`
+        : t`信任目录：${confirm.directory}`
+      : undefined;
   const confirmDialog = (
     <>
       <ConfirmDialog
@@ -11759,20 +11881,24 @@ export default function App() {
         title={
           confirm?.kind === 'delete-session'
             ? t`删除会话？`
-            : confirm?.kind === 'remove-project'
-              ? t`从主侧栏移除项目？`
-              : confirm?.kind === 'open-web-document'
-                ? t`打开网页文件？`
-                : t`清除目标？`
+            : confirm?.kind === 'relocate-session'
+              ? t`信任目录并移动会话？`
+              : confirm?.kind === 'remove-project'
+                ? t`从主侧栏移除项目？`
+                : confirm?.kind === 'open-web-document'
+                  ? t`打开网页文件？`
+                  : t`清除目标？`
         }
         message={
           confirm?.kind === 'delete-session'
             ? t`将删除会话“${confirm.session.title}”及其子代理记录。此操作无法恢复。`
-            : confirm?.kind === 'remove-project'
-              ? t`“${confirm.project.name}”会从主侧栏消失，项目文件和会话都不会删除。重新添加该路径后会话会再次显示。`
-              : confirm?.kind === 'open-web-document'
-                ? t`这个文件是 HTML 或 SVG，用默认应用打开时可能执行其中的脚本。`
-                : t`清除目标后，运行时不再围绕当前条件持续工作。`
+            : confirm?.kind === 'relocate-session'
+              ? t`目标项目“${confirm.projectName}”所在的目录尚未被该运行时信任。继续会信任该目录，并把会话“${relocateSessionTitle}”移到这个项目。`
+              : confirm?.kind === 'remove-project'
+                ? t`“${confirm.project.name}”会从主侧栏消失，项目文件和会话都不会删除。重新添加该路径后会话会再次显示。`
+                : confirm?.kind === 'open-web-document'
+                  ? t`这个文件是 HTML 或 SVG，用默认应用打开时可能执行其中的脚本。`
+                  : t`清除目标后，运行时不再围绕当前条件持续工作。`
         }
         detail={
           confirm?.kind === 'delete-session'
@@ -11781,35 +11907,45 @@ export default function App() {
               : busySessionIds.has(confirm.session.id) || (pendingCounts[confirm.session.id] ?? 0) > 0
                 ? t`这个会话正在运行或有待处理请求，删除前会先停止运行。`
                 : t`文件历史和会话环境不会删除，仍留在磁盘上。`
-            : confirm?.kind === 'remove-project'
-              ? removeMergedCount > 0
-                ? t`合并到它的 ${removeMergedCount} 个项目会恢复为独立项目；项目文件和会话都不会删除。`
-                : undefined
-              : confirm?.kind === 'open-web-document'
-                ? confirm.path
-                : undefined
+            : confirm?.kind === 'relocate-session'
+              ? relocateTrustDetail
+              : confirm?.kind === 'remove-project'
+                ? removeMergedCount > 0
+                  ? t`合并到它的 ${removeMergedCount} 个项目会恢复为独立项目；项目文件和会话都不会删除。`
+                  : undefined
+                : confirm?.kind === 'open-web-document'
+                  ? confirm.path
+                  : undefined
         }
         confirmLabel={
           confirm?.kind === 'delete-session'
             ? t`删除`
-            : confirm?.kind === 'remove-project'
-              ? t`移除`
-              : confirm?.kind === 'open-web-document'
-                ? t`仍然打开`
-                : t`清除`
+            : confirm?.kind === 'relocate-session'
+              ? t`信任并移动`
+              : confirm?.kind === 'remove-project'
+                ? t`移除`
+                : confirm?.kind === 'open-web-document'
+                  ? t`仍然打开`
+                  : t`清除`
         }
         danger={
-          confirm?.kind === 'delete-session' || confirm?.kind === 'clear-goal' || confirm?.kind === 'open-web-document'
+          confirm?.kind === 'delete-session' ||
+          confirm?.kind === 'relocate-session' ||
+          confirm?.kind === 'clear-goal' ||
+          confirm?.kind === 'open-web-document'
         }
         busy={confirmBusy}
         onConfirm={() => {
           if (confirm?.kind === 'delete-session') void confirmDeleteSession();
+          else if (confirm?.kind === 'relocate-session') confirmRelocateSession();
           else if (confirm?.kind === 'remove-project') void confirmRemoveProject();
           else if (confirm?.kind === 'clear-goal') confirmClearGoal();
           else if (confirm?.kind === 'open-web-document') confirmOpenWebDocument();
         }}
         onClose={() => {
-          if (!confirmBusy) setConfirm(null);
+          if (confirmBusy) return;
+          if (confirm?.kind === 'relocate-session') cancelRelocateSession();
+          else setConfirm(null);
         }}
       />
       <MergeProjectDialog
@@ -12112,6 +12248,8 @@ export default function App() {
       onDeleteSection={deleteSidebarSection}
       onMoveSessionToSection={moveSessionToSection}
       onMoveSessionToProject={moveSessionToProject}
+      onRelocateSession={(session, projectPath) => void relocateSession(session, projectPath)}
+      relocateReveal={relocateReveal}
       onMoveSessionToContainer={moveSessionToContainer}
       onRename={(session, nextTitle) => void renameSession(session, nextTitle)}
       onTogglePin={(session) => void togglePin(session)}
@@ -12976,6 +13114,10 @@ export default function App() {
           rightOpen={rightVisible}
           session={sessionSummary}
           backends={backends}
+          relocateProjects={sidebarProjectList}
+          onRelocate={(projectPath) => {
+            if (sessionSummary) void relocateSession(sessionSummary, projectPath);
+          }}
           onBack={() => {
             // The workbench sheet sits on top of the conversation: the first
             // back closes it, exactly like the system back gesture.
@@ -13313,6 +13455,10 @@ export default function App() {
                 rightOpen={rightVisible}
                 session={sessionSummary}
                 backends={backends}
+                relocateProjects={sidebarProjectList}
+                onRelocate={(projectPath) => {
+                  if (sessionSummary) void relocateSession(sessionSummary, projectPath);
+                }}
                 sidebarCollapsed={!leftColumnOpen}
                 onToggleSidebar={toggleSidebar}
                 // In the narrow band the click can only pin a floating sheet, so

@@ -8,10 +8,9 @@ import { listCostFiles, parseClaudeCodeFile } from './scan.js';
 export const claudeCodeSource: UsageSource = {
   id: 'claude-code',
   label: 'Claude Code',
-  // 2: cost-state folding and the subagent projection. The checkpoint digest
-  // rule changed without altering the projection; a mismatch only forces one
-  // full reread, so the version does not need another bump for it.
-  schemaVersion: 2,
+  // 3: explicit runtime relocation (`relocated` rows) decides the owning
+  // project; older stored facts need one full reread to apply it.
+  schemaVersion: 3,
   reading: 'line',
   capabilities: {
     billing: 'mixed',

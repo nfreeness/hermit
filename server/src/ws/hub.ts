@@ -3700,6 +3700,10 @@ export class Hub {
     // delivery. A client that already adopted the id can send in between; the
     // live run or Hermit's origin record still owns the directory, so the
     // message is not for a missing session.
+    if (sessionId && this.runManager.isRelocating(sessionId)) {
+      this.reject(ws, '会话正在移动，请稍后再试', message.runId, 'session_relocating', sessionId);
+      return;
+    }
     const sessionPath = sessionId ? this.sessionDirectory(sessionId) : null;
     if (sessionId && !sessionPath) {
       this.reject(ws, '会话不存在', message.runId, 'session_missing', sessionId);

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { AgentBackendInfo, SessionSummary } from '@hermit/protocol';
+import type { AgentBackendInfo, ProjectInfo, SessionSummary } from '@hermit/protocol';
 import { SessionMenu } from '../SessionMenu';
 import { HistoryControls } from './HistoryControls';
 import { SidebarToggle } from './SidebarToggle';
@@ -21,6 +21,9 @@ interface Props {
   session: SessionSummary | null;
   /** Registered runtimes; the session menu reads their declared features. */
   backends: AgentBackendInfo[] | null;
+  /** Sidebar projects offered by runtimes that support native relocation. */
+  relocateProjects?: readonly ProjectInfo[];
+  onRelocate?: (projectPath: string) => void;
   sidebarCollapsed: boolean;
   /** Settings has no workbench or terminal, so their controls are hidden. */
   hidePanelControls?: boolean;
@@ -62,6 +65,8 @@ export function WorkspaceHeader({
   rightOpen,
   session,
   backends,
+  relocateProjects,
+  onRelocate,
   sidebarCollapsed,
   hidePanelControls = false,
   hideRightToggle = false,
@@ -373,6 +378,15 @@ export function WorkspaceHeader({
             setMenu(null);
             onDelete();
           }}
+          relocateProjects={relocateProjects}
+          onRelocate={
+            onRelocate
+              ? (projectPath) => {
+                  setMenu(null);
+                  onRelocate(projectPath);
+                }
+              : undefined
+          }
         />
       )}
     </header>

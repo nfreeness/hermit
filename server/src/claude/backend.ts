@@ -34,6 +34,7 @@ const claudeHarness: Harness = {
     'rename',
     'delete',
     'archive',
+    'relocate',
     // AskUserQuestion 的「Chat about this」会把已选答案写进拒绝消息；
     // 这是提问卡里唯一带回答案的拒绝路径。
     'questionChat',

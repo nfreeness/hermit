@@ -229,7 +229,7 @@ export function readModelProfileFor(backend: AgentBackend | null | undefined): R
  * new harness declare its starting version.
  */
 export const PARSER_VERSION: Record<AgentBackend, number> = {
-  'claude-code': 3,
+  'claude-code': 4,
   codex: 4,
 };
 

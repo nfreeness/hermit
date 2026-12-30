@@ -289,7 +289,7 @@ function seedDatabase(
         session.id,
         session.file,
         `${stat.mtimeMs}:${stat.size}`,
-        session.parserVersion ?? 3,
+        session.parserVersion ?? 4,
         JSON.stringify(session.summary),
       );
     }
@@ -776,7 +776,7 @@ test('P1-1: current-schema corrupt and oversized tail rows with metadata are rem
   const files = ids.map((id) => transcript(id, 2, { projectPath }));
   const versions = ids.map((id, index) => ({
     metaVersion: versionIdentityFor(
-      transcriptVersionInputs({ file: files[index]!, sessionId: id, parserVersion: 3, turnDurations: {} }),
+      transcriptVersionInputs({ file: files[index]!, sessionId: id, parserVersion: 4, turnDurations: {} }),
     ).metaVersion,
     order: getDetailVersions().nextStateOrder(),
   }));
@@ -913,7 +913,7 @@ test('P1-2: startup restores over-budget current projections within the memory b
     const sessionSummary = summary(id);
     const order = getDetailVersions().nextStateOrder();
     const metaVersion = versionIdentityFor(
-      transcriptVersionInputs({ file, sessionId: id, parserVersion: 3, turnDurations: {} }),
+      transcriptVersionInputs({ file, sessionId: id, parserVersion: 4, turnDurations: {} }),
     ).metaVersion;
     const item: Item = {
       id: `item-${i}`,
@@ -951,7 +951,7 @@ test('P1-2: startup restores over-budget current projections within the memory b
         backend: 'claude-code',
         file,
         key: `${stat.mtimeMs}:${stat.size}`,
-        parserVersion: 3,
+        parserVersion: 4,
         summary: sessionSummary,
         substantive: true,
         units: [],

@@ -155,6 +155,7 @@ async function withHub(fn: (ctx: HubContext) => Promise<void>): Promise<void> {
     runBackend: () => null,
     sessionForRun: () => null,
     isRunning: () => false,
+    isRelocating: () => false,
     cancelRunResync: () => {},
     liveSnapshots: () => [],
     abort: (runId: string, options: unknown) => realManager.abort(runId, options as never),

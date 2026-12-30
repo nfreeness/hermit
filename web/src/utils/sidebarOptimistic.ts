@@ -10,14 +10,22 @@ import {
 /**
  * Mirror the server's create-section rule so an optimistically inserted
  * section has the same id, block slot and canonical section order the
- * authoritative snapshot will return.
+ * authoritative snapshot will return. A carried `sessionId` is detached from
+ * every older section and placed in the new one in the same step.
  */
 export function insertSidebarSectionOptimistic(
   current: AccountPreferences,
-  section: { id: string; name: string },
+  section: { id: string; name: string; sessionId?: string },
 ): AccountPreferences {
-  const existing = current.sidebarSections ?? [];
-  const sections: SidebarSection[] = [...existing, { ...section, sessionIds: [] }];
+  const movedId = section.sessionId;
+  const existing = (current.sidebarSections ?? []).map((item) => {
+    if (!movedId || !item.sessionIds.includes(movedId)) return item;
+    return { ...item, sessionIds: item.sessionIds.filter((id) => id !== movedId) };
+  });
+  const sections: SidebarSection[] = [
+    ...existing,
+    { id: section.id, name: section.name, sessionIds: movedId ? [movedId] : [] },
+  ];
   const blocks = normalizeSidebarBlockOrder(current.sidebarBlockOrder, existing);
   let insertAt: number | null = null;
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
@@ -36,6 +44,39 @@ export function insertSidebarSectionOptimistic(
   const ordered = blocks.map((id) => byId.get(id)).filter((item): item is SidebarSection => Boolean(item));
   const canonical = ordered.length === sections.length ? ordered : sections;
   return { ...current, sidebarSections: canonical, sidebarBlockOrder: blocks };
+}
+
+/** Move a session into a section without touching its pin state or rank. */
+export function moveSessionToSectionOptimistic(
+  current: AccountPreferences,
+  sessionId: string,
+  sectionId: string,
+): AccountPreferences {
+  return {
+    ...current,
+    sidebarSections: current.sidebarSections?.map((section) => ({
+      ...section,
+      sessionIds:
+        section.id === sectionId
+          ? [sessionId, ...section.sessionIds.filter((id) => id !== sessionId)]
+          : section.sessionIds.filter((id) => id !== sessionId),
+    })),
+  };
+}
+
+/** Remove a session from every section without touching its pin state. */
+export function removeSessionFromSectionsOptimistic(
+  current: AccountPreferences,
+  sessionId: string,
+): AccountPreferences {
+  return {
+    ...current,
+    sidebarSections: current.sidebarSections?.map((section) =>
+      section.sessionIds.includes(sessionId)
+        ? { ...section, sessionIds: section.sessionIds.filter((id) => id !== sessionId) }
+        : section,
+    ),
+  };
 }
 
 export function renameSidebarSectionOptimistic(

@@ -320,6 +320,8 @@ export const BACKEND_FEATURES = [
   'rename', // 改名
   'delete', // 删除
   'archive', // 归档
+  /** 会话在运行时内移到另一个项目工作目录（同一会话 id 与记录）。 */
+  'relocate',
   /**
    * 提问卡的「和助手讨论」：拒绝提问时把已选答案一并交回运行时。
    * 不声明的运行时仍能显示提问卡，但拒绝只表示放弃，已选内容不会送达，
@@ -2304,14 +2306,19 @@ export function reorderSubsequence(full: string[], nextVisible: string[]): strin
   return full.map((id) => (visibleSet.has(id) ? (visible[cursor++] ?? id) : id));
 }
 
-/** One write path for sidebar layout; each command touches one container. */
+/**
+ * One write path for sidebar layout; each command touches one container.
+ * Creating a section may carry a session id to place that session in the new
+ * section in the same write. Pin state is independent: section moves and
+ * removals never change `pinnedAt` or `pinnedOrder`.
+ */
 export type SidebarCommand =
   | { type: 'set-sort-mode'; mode: SessionSortMode }
   | { type: 'reorder-project-sessions'; projectPath: string; order: string[] }
   | { type: 'restore-project-sort'; projectPath: string; mode: SessionSortMode; order: string[] | null }
   | { type: 'reorder-pinned'; order: string[] }
   | { type: 'reorder-section-sessions'; sectionId: string; order: string[] }
-  | { type: 'create-section'; name: string; id?: string }
+  | { type: 'create-section'; name: string; id?: string; sessionId?: string }
   | { type: 'rename-section'; sectionId: string; name: string }
   | { type: 'delete-section'; sectionId: string }
   | { type: 'reorder-sections'; order: string[] }
@@ -3228,6 +3235,8 @@ export type ServerErrorCode =
   | 'session_background_action_failed'
   /** A side question owns the session; the caller must wait for it. */
   | 'session_side_question_busy'
+  /** A native relocation is moving the session; wait for it to finish. */
+  | 'session_relocating'
   | 'edit_confirming'
   | 'edit_confirm_failed'
   | 'session_project_missing'
@@ -3237,7 +3246,10 @@ export type ServerErrorCode =
   | 'session_fork_failed'
   | 'session_rename_failed'
   | 'session_delete_failed'
-  /** The session belongs to a runtime that has no native rename/fork/delete yet. */
+  | 'session_relocate_running'
+  | 'session_relocate_same_project'
+  | 'session_relocate_failed'
+  /** The session belongs to a runtime that has no native rename/fork/delete/relocate yet. */
   | 'session_backend_unsupported'
   | 'session_archived'
   | 'section_missing'

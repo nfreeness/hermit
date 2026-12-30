@@ -2203,6 +2203,12 @@ export async function applySidebarCommand(
         break;
       }
       case 'create-section': {
+        const moveSessionId =
+          typeof command.sessionId === 'string' && command.sessionId.length > 0 ? command.sessionId : null;
+        if (command.sessionId !== undefined && !moveSessionId) {
+          error = 'request_malformed';
+          break;
+        }
         const name = normalizeSectionName(command.name);
         if (!name) {
           error = 'section_name_required';
@@ -2215,6 +2221,15 @@ export async function applySidebarCommand(
         if (sections.some((item) => sameSectionName(item.name, name))) {
           error = 'section_duplicate';
           break;
+        }
+        if (moveSessionId) {
+          let detached = false;
+          sections = sections.map((item) => {
+            if (!item.sessionIds.includes(moveSessionId)) return item;
+            detached = true;
+            return { ...item, sessionIds: item.sessionIds.filter((id) => id !== moveSessionId) };
+          });
+          if (detached) changed = true;
         }
         // A client may propose the id of a section it optimistically inserted,
         // so the confirmed row keeps the same identity. Accept only a simple
@@ -2231,7 +2246,7 @@ export async function applySidebarCommand(
           !blocks.includes(requestedId);
         let id = requestedUsable && typeof requestedId === 'string' ? requestedId : randomUUID();
         while (sections.some((item) => item.id === id)) id = randomUUID();
-        sections.push({ id, name, sessionIds: [] });
+        sections.push({ id, name, sessionIds: moveSessionId ? [moveSessionId] : [] });
         // New sections land after the last existing section, just above 项目
         // when the user has not moved the project group. `null` means there is
         // no section at all — distinct from "the last block is a section",
@@ -2366,11 +2381,8 @@ export async function applySidebarCommand(
           if (!before || !sameOrder(item.sessionIds, before.sessionIds)) changed = true;
         });
         sections = nextSections;
-        const nextPinned = pinned.filter((id) => id !== command.sessionId);
-        if (nextPinned.length !== pinned.length) {
-          pinned = nextPinned;
-          changed = true;
-        }
+        // Pin is an independent state; section membership never edits the
+        // pinned rank or the session's pinnedAt.
         break;
       }
       case 'move-session-to-project': {
@@ -2383,11 +2395,6 @@ export async function applySidebarCommand(
           if (!before || !sameOrder(item.sessionIds, before.sessionIds)) changed = true;
         });
         sections = nextSections;
-        const nextPinned = pinned.filter((id) => id !== command.sessionId);
-        if (nextPinned.length !== pinned.length) {
-          pinned = nextPinned;
-          changed = true;
-        }
         break;
       }
       default: {

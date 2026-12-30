@@ -91,6 +91,15 @@ export const FEATURE_CONTRACT: Record<BackendFeature, FeatureContract> = {
       codex: { file: 'server/src/codex/driver/thread-ops.ts', marker: "'thread/delete'" },
     },
   },
+  relocate: {
+    consumer: {
+      file: 'web/src/components/SessionMenu.tsx',
+      marker: "supportsFeature(backends, session.backend, 'relocate')",
+    },
+    implementations: {
+      'claude-code': { file: 'server/src/claude/session-actions.ts', marker: 'setCwd(' },
+    },
+  },
   archive: {
     consumer: {
       file: 'web/src/components/SessionMenu.tsx',

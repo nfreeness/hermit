@@ -122,7 +122,7 @@
 4. 事件去重：按 `(source, id)` 取 token 总量更大的一份（严格大于；平局保留先遇到的），胜出者留在自己的会话。
 5. 计价与汇总。
 
-项目身份在**建立记录时**由该会话第一个主文件决定（`cwd` 优先，否则 Claude Code 的编码目录名）。会话被复制/移动到别的项目目录后，后出现的副本不会改变归属。分组时先把 linked worktree 自动归到主仓库根，再应用手动项目合并（`config.projectMerges`）：只有汇总与筛选的分组键改变，会话明细行仍保留真实 `cwd` 与名称；端点为 worktree 的旧合并条目会被忽略。分组与筛选直接读合并配置，不依赖可见项目集合或当前周期扫到哪些文件。归并与 canonical 规则见 [ARCHITECTURE.md §6](ARCHITECTURE.md#6-会话读取)。
+项目身份在**建立记录时**由该会话第一个主文件决定（`cwd` 优先，否则 Claude Code 的编码目录名）。此后隐含的项目目录副本、追加了不同 `cwd` 的文件都不会改变归属；只有运行时显式写下的 `relocated` 行（`relocatedCwd`）会更新归属：扫描保留最新的 `relocatedCwd` 并标 `projectRelocated`，合并时只让带该标记的事实改写已保存的 `project_path`，没有该标记的副本仍不改变归属。历史行本身保持原 `cwd`。分组时先把 linked worktree 自动归到主仓库根，再应用手动项目合并（`config.projectMerges`）：只有汇总与筛选的分组键改变，会话明细行仍保留真实 `cwd` 与名称；端点为 worktree 的旧合并条目会被忽略。分组与筛选直接读合并配置，不依赖可见项目集合或当前周期扫到哪些文件。归并与 canonical 规则见 [ARCHITECTURE.md §6](ARCHITECTURE.md#6-会话读取)。
 
 ## 3. 金额从哪里来
 

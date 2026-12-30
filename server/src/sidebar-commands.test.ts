@@ -106,9 +106,9 @@ test('restoring a project sort removes the snapshot and restores the mode', asyn
   assert.equal(Object.hasOwn(preferences.projectSessionOrder ?? {}, projectPath), false);
 });
 
-test('moving a session into a section removes it from other sections and pinned', async () => {
+test('moving a session into a section removes it from other sections and keeps pin state', async () => {
   reset({
-    pinnedOrder: ['s1'],
+    pinnedOrder: ['s1', 's2'],
     sidebarSections: [
       { id: 'one', name: 'One', sessionIds: ['s1', 's2'] },
       { id: 'two', name: 'Two', sessionIds: ['s3'] },
@@ -121,14 +121,14 @@ test('moving a session into a section removes it from other sections and pinned'
   });
   assert.equal(result.ok, true);
   const preferences = getPreferences();
-  assert.deepEqual(preferences.pinnedOrder, ['s1']);
+  assert.deepEqual(preferences.pinnedOrder, ['s1', 's2']);
   assert.deepEqual(
     preferences.sidebarSections?.map((section) => section.sessionIds),
     [['s1'], ['s2', 's3']],
   );
 });
 
-test('moving a session back to its project leaves every section', async () => {
+test('moving a session back to its project leaves every section and keeps pin state', async () => {
   reset({
     pinnedOrder: ['s1', 's2'],
     sidebarSections: [{ id: 'one', name: 'One', sessionIds: ['s1', 's2'] }],
@@ -136,8 +136,49 @@ test('moving a session back to its project leaves every section', async () => {
   const result = await applySidebarCommand({ type: 'move-session-to-project', sessionId: 's1' });
   assert.equal(result.ok, true);
   const preferences = getPreferences();
-  assert.deepEqual(preferences.pinnedOrder, ['s2']);
+  assert.deepEqual(preferences.pinnedOrder, ['s1', 's2']);
   assert.deepEqual(preferences.sidebarSections?.[0]?.sessionIds, ['s2']);
+});
+
+test('creating a section with a session places it there atomically and keeps pin state', async () => {
+  reset({
+    pinnedOrder: ['s1'],
+    sidebarSections: [{ id: 'one', name: 'One', sessionIds: ['s1', 's2'] }],
+    sidebarBlockOrder: [SIDEBAR_BLOCK_PINNED, 'one', SIDEBAR_BLOCK_PROJECTS],
+  });
+  const result = await applySidebarCommand({
+    type: 'create-section',
+    name: 'Fresh',
+    id: 'fresh',
+    sessionId: 's1',
+  });
+  assert.equal(result.ok, true);
+  const preferences = getPreferences();
+  assert.deepEqual(preferences.pinnedOrder, ['s1']);
+  assert.deepEqual(
+    preferences.sidebarSections?.map((section) => [section.id, section.sessionIds]),
+    [
+      ['one', ['s2']],
+      ['fresh', ['s1']],
+    ],
+  );
+  assert.deepEqual(preferences.sidebarBlockOrder, [SIDEBAR_BLOCK_PINNED, 'one', 'fresh', SIDEBAR_BLOCK_PROJECTS]);
+});
+
+test('a rejected create-section with a session leaves membership untouched', async () => {
+  reset({ sidebarSections: [{ id: 'one', name: 'One', sessionIds: ['s1'] }] });
+  assert.deepEqual(await applySidebarCommand({ type: 'create-section', name: 'one', sessionId: 's1' }), {
+    ok: false,
+    error: 'section_duplicate',
+  });
+  assert.deepEqual(await applySidebarCommand({ type: 'create-section', name: 'Two', sessionId: '' }), {
+    ok: false,
+    error: 'request_malformed',
+  });
+  assert.deepEqual(
+    getPreferences().sidebarSections?.map((section) => [section.name, section.sessionIds]),
+    [['One', ['s1']]],
+  );
 });
 
 test('reordering a section keeps current-only members and drops stale submissions', async () => {
