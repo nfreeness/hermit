@@ -11,7 +11,6 @@ import {
   Binary,
   Bot,
   Brain,
-  Blocks,
   CalendarDays,
   ChartColumn,
   ChartLine,
@@ -53,6 +52,7 @@ import {
   Keyboard,
   Layers,
   LayoutDashboard,
+  LayoutGrid,
   List,
   LoaderCircle,
   Lock,
@@ -193,7 +193,7 @@ export const ChartLineIcon = wrap(ChartLine);
 export const CalendarIcon = wrap(CalendarDays);
 export const ClockIcon = wrap(Clock);
 export const CompassIcon = wrap(Compass);
-export const ExtensionsIcon = wrap(Blocks);
+export const LayoutGridIcon = wrap(LayoutGrid);
 export const SettingsIcon = wrap(Settings);
 export const ChevronsUpDown = wrap(ChevronsUpDownGlyph);
 export const ChevronsDownUp = wrap(ChevronsDownUpGlyph);
