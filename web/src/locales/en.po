@@ -1458,6 +1458,10 @@ msgid "不是目录"
 msgstr "Not a folder"
 
 #: src/components/settings/claude-code/schema.ts
+msgid "不检查也不安装 Claude Code 更新"
+msgstr "Do not check for or install Claude Code updates"
+
+#: src/components/settings/claude-code/schema.ts
 msgid "不注册 claude-cli:// 协议"
 msgstr "Don't register the claude-cli:// protocol"
 
@@ -2167,6 +2171,10 @@ msgstr "Value"
 msgid "停止 {0} 个运行"
 msgstr "Stopped {0, plural, one {# run} other {# runs}}"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "停止事件日志与组织指标上报；配置和策略请求仍会发送"
+msgstr "Stop event logs and organization metrics; configuration and policy requests are still sent"
+
 #: src/utils/sessionControl.ts
 msgid "停止任务"
 msgstr "Stop job"
@@ -2188,9 +2196,17 @@ msgstr "Stop the job to continue here."
 msgid "停止任务失败"
 msgstr "Could not stop the task"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "停止向 Sentry 发送崩溃与错误报告"
+msgstr "Stop sending crash and error reports to Sentry"
+
 #: src/components/Composer.tsx
 msgid "停止当前运行"
 msgstr "Stop current run"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "停止拉取 GrowthBook 特性开关与实验"
+msgstr "Stop fetching GrowthBook feature flags and experiments"
 
 #: src/components/settings/DiagnosticsSection.tsx
 msgid "停止诊断日志"
@@ -2280,6 +2296,10 @@ msgstr "Allow sending Apple Events (macOS)"
 #: src/components/extensions/shared.tsx
 msgid "允许后运行时才能连接"
 msgstr "The runtime can connect after you allow it"
+
+#: src/components/settings/CodexSection.tsx
+msgid "允许向 OpenAI 发送使用分析数据；默认关闭"
+msgstr "Allow sending usage analytics to OpenAI; off by default"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "允许嵌套 user namespace（Linux）"
@@ -2564,6 +2584,10 @@ msgstr "Close find bar"
 msgid "关闭标签页"
 msgstr "Close tab"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭特性拉取"
+msgstr "Disable feature fetching"
+
 #: src/components/terminal/TerminalPanel.tsx
 msgid "关闭终端标签（终止终端）"
 msgstr "Close terminal tab (ends terminal)"
@@ -2573,8 +2597,28 @@ msgid "关闭自动换行"
 msgstr "Disable word wrap"
 
 #: src/components/settings/claude-code/schema.ts
+msgid "关闭自动更新"
+msgstr "Disable auto-updates"
+
+#: src/components/settings/claude-code/schema.ts
 msgid "关闭输入框里的 emoji 短码补全"
 msgstr "Disable emoji shortcode completion in the input box"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭遥测、特性拉取、错误上报与自动更新。模型请求里的身份字段仍会发送"
+msgstr "Disable telemetry, feature fetching, error reporting, and auto-updates. Model requests still include identity fields."
+
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭遥测与非必要请求"
+msgstr "Disable telemetry and nonessential requests"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭遥测事件"
+msgstr "Disable telemetry events"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭错误上报"
+msgstr "Disable error reporting"
 
 #: src/components/preview/ImageLightbox.tsx
 msgid "关闭预览"
@@ -2797,6 +2841,14 @@ msgstr "Fork to continue"
 #: src/components/settings/claude-code/schema.ts
 msgid "分平台托管脚本"
 msgstr "Per-platform managed scripts"
+
+#: src/components/settings/CodexSection.tsx
+msgid "分析数据上报"
+msgstr "Analytics reporting"
+
+#: src/components/settings/CodexSection.tsx
+msgid "分析数据上报与启动更新检查。"
+msgstr "Analytics reporting and startup update checks."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "分类器可见的环境说明，可写 $defaults"
@@ -3546,10 +3598,6 @@ msgstr "Back"
 #: src/utils/processActivity.ts
 msgid "向你提出了问题"
 msgstr "Asked you questions"
-
-#: src/components/settings/CodexSection.tsx
-msgid "启动与更新行为。"
-msgstr "Startup and update behavior."
 
 #: src/components/extensions/shared.tsx
 msgid "启动中"
@@ -4464,6 +4512,10 @@ msgstr "Forked session created"
 msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
 msgstr "Created a forked session, but its prompt binding was not written; the new session may keep the original session's prompt."
 
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "已包含"
+msgstr "Included"
+
 #: src/utils/processActivity.ts
 msgid "已协调子代理"
 msgstr "Coordinated subagents"
@@ -4660,6 +4712,11 @@ msgstr "Cleared the damaged prompt binding. You can send again."
 #: src/components/ContextRing.tsx
 msgid "已用"
 msgstr "Used"
+
+#. placeholder {0}: FIELD_LABELS.get(field.coveredBy ?? '') ?? field.coveredBy ?? ''
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "已由“{0}”统一关闭"
+msgstr "Turned off by “{0}”"
 
 #: src/utils/processActivity.ts
 msgid "已监视"

@@ -266,8 +266,14 @@ test('writable fields are the scalar settings the page already shows', () => {
   assert.equal(config.version, 'sha256:base');
   const fields = new Map(config.fields.map((field) => [field.key, field]));
   assert.deepEqual(fields.get('model'), { key: 'model', value: 'gpt-5', type: 'string' });
+  assert.deepEqual(fields.get('analytics.enabled'), { key: 'analytics.enabled', value: false, type: 'boolean' });
   assert.deepEqual(fields.get('check_for_update_on_startup'), {
     key: 'check_for_update_on_startup',
+    value: false,
+    type: 'boolean',
+  });
+  assert.deepEqual(fields.get('analytics.enabled'), {
+    key: 'analytics.enabled',
     value: false,
     type: 'boolean',
   });
@@ -279,6 +285,36 @@ test('writable fields are the scalar settings the page already shows', () => {
   assert.equal(fields.has('instructions'), false);
 });
 
+test('a nested analytics switch reads the explicit value and defaults off when unset', () => {
+  const enabled = mapCodexConfig({ config: { analytics: { enabled: true } } });
+  assert.deepEqual(
+    enabled.fields.find((field) => field.key === 'analytics.enabled'),
+    {
+      key: 'analytics.enabled',
+      value: true,
+      type: 'boolean',
+    },
+  );
+  const disabled = mapCodexConfig({ config: { analytics: { enabled: false } } });
+  assert.deepEqual(
+    disabled.fields.find((field) => field.key === 'analytics.enabled'),
+    {
+      key: 'analytics.enabled',
+      value: false,
+      type: 'boolean',
+    },
+  );
+  const unset = mapCodexConfig({ config: { analytics: null } });
+  assert.deepEqual(
+    unset.fields.find((field) => field.key === 'analytics.enabled'),
+    {
+      key: 'analytics.enabled',
+      value: false,
+      type: 'boolean',
+    },
+  );
+});
+
 test('config edits only accept known scalar keys with primitives', () => {
   assert.deepEqual(normalizeConfigEdits([{ key: ' model ', value: 'gpt-5-mini' }]), [
     { key: 'model', value: 'gpt-5-mini' },
@@ -287,11 +323,13 @@ test('config edits only accept known scalar keys with primitives', () => {
     normalizeConfigEdits([
       { key: 'model', value: 'gpt-5' },
       { key: 'sandbox_mode', value: 'read-only' },
+      { key: 'analytics.enabled', value: false },
       { key: 'check_for_update_on_startup', value: true },
     ]),
     [
       { key: 'model', value: 'gpt-5' },
       { key: 'sandbox_mode', value: 'read-only' },
+      { key: 'analytics.enabled', value: false },
       { key: 'check_for_update_on_startup', value: true },
     ],
   );

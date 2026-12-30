@@ -70,6 +70,17 @@ export interface Field {
    * default it cannot know.
    */
   defaultDynamic?: boolean;
+  /**
+   * A switch stored as one `env` entry (`env.<NAME>`). Turning it on writes
+   * `"1"` and off writes `""`, which is false for both CLI checks and overrides
+   * a lower scope; clearing the field removes the entry to restore inheritance.
+   */
+  env?: 'nonempty' | 'truthy';
+  /**
+   * Dotted key of a master switch that also turns this field on. The control
+   * follows the effective value and stays read-only while covered.
+   */
+  coveredBy?: string;
 }
 
 interface Group {
@@ -124,6 +135,7 @@ export const COMMON_KEYS = new Set([
   'prefersReducedMotion',
   'autoScrollEnabled',
   'autoUpdatesChannel',
+  'env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
   'skipWebFetchPreflight',
   'autoUploadSessions',
   'inputNeededNotifEnabled',
@@ -1726,6 +1738,45 @@ function buildGroups(): Group[] {
       icon: GlobeIcon,
       fields: [
         {
+          key: 'env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+          label: t`关闭遥测与非必要请求`,
+          desc: t`关闭遥测、特性拉取、错误上报与自动更新。模型请求里的身份字段仍会发送`,
+          type: 'switch',
+          env: 'nonempty',
+        },
+        {
+          key: 'env.DISABLE_TELEMETRY',
+          label: t`关闭遥测事件`,
+          desc: t`停止事件日志与组织指标上报；配置和策略请求仍会发送`,
+          type: 'switch',
+          env: 'nonempty',
+          coveredBy: 'env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+        },
+        {
+          key: 'env.DISABLE_GROWTHBOOK',
+          label: t`关闭特性拉取`,
+          desc: t`停止拉取 GrowthBook 特性开关与实验`,
+          type: 'switch',
+          env: 'truthy',
+          coveredBy: 'env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+        },
+        {
+          key: 'env.DISABLE_ERROR_REPORTING',
+          label: t`关闭错误上报`,
+          desc: t`停止向 Sentry 发送崩溃与错误报告`,
+          type: 'switch',
+          env: 'nonempty',
+          coveredBy: 'env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+        },
+        {
+          key: 'env.DISABLE_AUTOUPDATER',
+          label: t`关闭自动更新`,
+          desc: t`不检查也不安装 Claude Code 更新`,
+          type: 'switch',
+          env: 'truthy',
+          coveredBy: 'env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+        },
+        {
           key: 'skipWebFetchPreflight',
           label: t`跳过 WebFetch 预检`,
           desc: t`企业受限网络下可跳过域名黑名单检查`,
@@ -2013,9 +2064,14 @@ function buildGroups(): Group[] {
   ];
 }
 
+/** Dotted key -> field, for resolving dependencies between fields. */
+function buildFieldIndex(): Map<string, Field> {
+  return new Map(GROUPS.flatMap((group) => group.fields).map((field) => [field.key, field]));
+}
+
 /** Dotted key -> label, for naming a field another one depends on. */
 function buildFieldLabels(): Map<string, string> {
-  return new Map(GROUPS.flatMap((group) => group.fields).map((field) => [field.key, field.label]));
+  return new Map([...buildFieldIndex().values()].map((field) => [field.key, field.label]));
 }
 
 function buildScopes(): { id: ClaudeSettingsScope; label: string; hint: string }[] {
@@ -2040,12 +2096,14 @@ function buildEnvGroupText(): string {
 }
 
 export let GROUPS = buildGroups();
+export let FIELDS_BY_KEY = buildFieldIndex();
 export let FIELD_LABELS = buildFieldLabels();
 export let SCOPES = buildScopes();
 export let VIEWS = buildViews();
 export let ENV_GROUP_TEXT = buildEnvGroupText();
 i18n.on('change', () => {
   GROUPS = buildGroups();
+  FIELDS_BY_KEY = buildFieldIndex();
   FIELD_LABELS = buildFieldLabels();
   SCOPES = buildScopes();
   VIEWS = buildViews();

@@ -21,12 +21,25 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Whether a switch is on, including switches stored as an `env` string.
+ * Matches the CLI's own checks: `nonempty` is `Boolean(value)`, `truthy` is
+ * 1/true/yes/on after trimming and lowercasing.
+ */
+export function isSwitchOn(field: Field, value: unknown): boolean {
+  if (field.type !== 'switch') return false;
+  if (!field.env) return value === true;
+  if (typeof value !== 'string') return false;
+  if (field.env === 'truthy') return ['1', 'true', 'yes', 'on'].includes(value.toLowerCase().trim());
+  return value.length > 0;
+}
+
 export function labelFor(value: unknown, field: Field): string {
   if (value === undefined || value === null) {
     if (field.type === 'switch') return switchUnsetLabel(field);
     return t`未设置`;
   }
-  if (field.type === 'switch') return value ? t`开启` : t`关闭`;
+  if (field.type === 'switch') return isSwitchOn(field, value) ? t`开启` : t`关闭`;
   if (field.type === 'list' || field.type === 'lines') {
     const items = Array.isArray(value) ? value : [value];
     return t`${items.length} 项`;
