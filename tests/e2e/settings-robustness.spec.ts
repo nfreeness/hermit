@@ -228,6 +228,61 @@ test('the settings dropdown escapes the card and Escape only dismisses it', asyn
   }
 });
 
+test('telemetry switches write env flags, preserve siblings, and follow the master switch', async ({
+  page,
+  request,
+}) => {
+  const dir = tempProject();
+  fs.writeFileSync(localFile(dir), '{"model":"base","env":{"FOO":"bar"}}\n');
+  const id = await createProject(request, dir);
+  try {
+    await openSettingsFor(page, projectName(dir));
+    const search = page.getByRole('textbox', { name: '搜索 Claude Code 设置' });
+    const local = () => JSON.parse(fs.readFileSync(localFile(dir), 'utf8'));
+    const rowFor = (text: string) => page.locator('.settings-row').filter({ hasText: text }).first();
+
+    await search.fill('关闭遥测与非必要请求');
+    const masterRow = rowFor('关闭遥测与非必要请求');
+    const master = masterRow.locator('.hm-switch');
+    await expect(master).toHaveAttribute('aria-checked', 'false');
+    await master.click();
+    await expect.poll(() => local().env).toEqual({ FOO: 'bar', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' });
+
+    // Covered fine switches show their effective state and cannot be edited
+    // until the master is off.
+    await search.fill('关闭特性拉取');
+    const childRow = rowFor('关闭特性拉取');
+    const child = childRow.locator('.hm-switch');
+    await expect(child).toHaveAttribute('aria-checked', 'true');
+    await expect(childRow).toContainText('已包含');
+    await expect(childRow).toContainText('已由“关闭遥测与非必要请求”统一关闭');
+    expect(await childRow.locator('.cs-control-inner').evaluate((node) => (node as HTMLElement).inert)).toBe(true);
+
+    await search.fill('关闭遥测与非必要请求');
+    const masterRowAgain = rowFor('关闭遥测与非必要请求');
+    await masterRowAgain.locator('.hm-switch').click();
+    // Off writes an explicit empty value so it can override a lower scope;
+    // clearing the field removes the key and restores inheritance.
+    await expect.poll(() => local().env).toEqual({ FOO: 'bar', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '' });
+    await masterRowAgain.getByRole('button', { name: '清除 关闭遥测与非必要请求' }).click();
+    await expect.poll(() => local().env).toEqual({ FOO: 'bar' });
+
+    await search.fill('关闭特性拉取');
+    const unlockedRow = rowFor('关闭特性拉取');
+    const unlocked = unlockedRow.locator('.hm-switch');
+    await expect(unlocked).toHaveAttribute('aria-checked', 'false');
+    expect(await unlockedRow.locator('.cs-control-inner').evaluate((node) => (node as HTMLElement).inert)).toBe(false);
+
+    await unlocked.click();
+    await expect.poll(() => local().env).toEqual({ FOO: 'bar', DISABLE_GROWTHBOOK: '1' });
+    await unlocked.click();
+    await expect.poll(() => local().env).toEqual({ FOO: 'bar', DISABLE_GROWTHBOOK: '' });
+  } finally {
+    await request.delete(`/api/projects/${id}`, { headers });
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('an unset switch shows the CLI default instead of looking off', async ({ page, request }) => {
   const dir = tempProject();
   fs.writeFileSync(localFile(dir), '{"model":"base"}\n');

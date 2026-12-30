@@ -19,6 +19,18 @@ let config: Record<string, unknown> = {
 };
 let version = 'sha256:v1';
 
+function setConfigPath(target: Record<string, unknown>, keyPath: string, value: unknown): void {
+  const parts = keyPath.split('.');
+  let current = target;
+  for (const part of parts.slice(0, -1)) {
+    const next = current[part];
+    current[part] =
+      typeof next === 'object' && next !== null && !Array.isArray(next) ? (next as Record<string, unknown>) : {};
+    current = current[part] as Record<string, unknown>;
+  }
+  current[parts.at(-1) ?? keyPath] = value;
+}
+
 const client = {
   async request<T>(method: string, params: Record<string, unknown>): Promise<T> {
     calls.push({ method, params });
@@ -30,7 +42,7 @@ const client = {
     }
     if (method === 'config/batchWrite') {
       for (const edit of params.edits as { keyPath: string; value: unknown }[]) {
-        config = { ...config, [edit.keyPath]: edit.value };
+        setConfigPath(config, edit.keyPath, edit.value);
       }
       version = 'sha256:v2';
       return { status: 'ok' } as T;
@@ -80,6 +92,30 @@ test('a save is one batch with the read version and every edit', async () => {
   // The answer is the fresh read, not the values the client sent.
   assert.equal(result?.config.config?.version, 'sha256:v2');
   assert.equal(result?.config.config?.entries.find((entry) => entry.key === 'model')?.value, 'gpt-5-mini');
+});
+
+test('the nested analytics switch is written by dotted keyPath and read back', async () => {
+  calls.length = 0;
+  config = { model: 'gpt-5' };
+  version = 'sha256:v1';
+  const result = await codexExtensionProvider.configWrite?.({
+    backend: 'codex',
+    cwd: null,
+    expectedVersion: 'sha256:v1',
+    edits: [{ key: 'analytics.enabled', value: true }],
+  });
+  assert.equal(result?.ok, true);
+  const writes = calls.filter((call) => call.method === 'config/batchWrite');
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0]?.params.edits, [{ keyPath: 'analytics.enabled', value: true, mergeStrategy: 'replace' }]);
+  assert.deepEqual(
+    result?.config.config?.fields.find((field) => field.key === 'analytics.enabled'),
+    {
+      key: 'analytics.enabled',
+      value: true,
+      type: 'boolean',
+    },
+  );
 });
 
 test('a moved version is a conflict and sends no write', async () => {

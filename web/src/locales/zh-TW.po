@@ -1458,6 +1458,10 @@ msgid "不是目录"
 msgstr "不是資料夾"
 
 #: src/components/settings/claude-code/schema.ts
+msgid "不检查也不安装 Claude Code 更新"
+msgstr "不檢查也不安裝 Claude Code 更新"
+
+#: src/components/settings/claude-code/schema.ts
 msgid "不注册 claude-cli:// 协议"
 msgstr "不註冊 claude-cli:// 協定"
 
@@ -2167,6 +2171,10 @@ msgstr "值"
 msgid "停止 {0} 个运行"
 msgstr "停止 {0} 個執行"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "停止事件日志与组织指标上报；配置和策略请求仍会发送"
+msgstr "停止事件日誌與組織指標回報；設定與策略請求仍會傳送"
+
 #: src/utils/sessionControl.ts
 msgid "停止任务"
 msgstr "停止任務"
@@ -2188,9 +2196,17 @@ msgstr "停止任務後就能在這裡繼續輸入。"
 msgid "停止任务失败"
 msgstr "停止任務失敗"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "停止向 Sentry 发送崩溃与错误报告"
+msgstr "停止向 Sentry 傳送崩潰與錯誤報告"
+
 #: src/components/Composer.tsx
 msgid "停止当前运行"
 msgstr "停止目前執行"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "停止拉取 GrowthBook 特性开关与实验"
+msgstr "停止拉取 GrowthBook 特性開關與實驗"
 
 #: src/components/settings/DiagnosticsSection.tsx
 msgid "停止诊断日志"
@@ -2280,6 +2296,10 @@ msgstr "允許傳送 Apple Events（macOS）"
 #: src/components/extensions/shared.tsx
 msgid "允许后运行时才能连接"
 msgstr "允許後執行階段才能連線"
+
+#: src/components/settings/CodexSection.tsx
+msgid "允许向 OpenAI 发送使用分析数据；默认关闭"
+msgstr "允許向 OpenAI 傳送使用分析資料；預設關閉"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "允许嵌套 user namespace（Linux）"
@@ -2564,6 +2584,10 @@ msgstr "關閉尋找列"
 msgid "关闭标签页"
 msgstr "關閉分頁"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭特性拉取"
+msgstr "關閉特性拉取"
+
 #: src/components/terminal/TerminalPanel.tsx
 msgid "关闭终端标签（终止终端）"
 msgstr "關閉終端機分頁（終止終端機）"
@@ -2573,8 +2597,28 @@ msgid "关闭自动换行"
 msgstr "關閉自動換行"
 
 #: src/components/settings/claude-code/schema.ts
+msgid "关闭自动更新"
+msgstr "關閉自動更新"
+
+#: src/components/settings/claude-code/schema.ts
 msgid "关闭输入框里的 emoji 短码补全"
 msgstr "關閉輸入框裡的 emoji 簡碼補全"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭遥测、特性拉取、错误上报与自动更新。模型请求里的身份字段仍会发送"
+msgstr "關閉遙測、特性拉取、錯誤回報與自動更新。模型請求裡的身分欄位仍會傳送"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭遥测与非必要请求"
+msgstr "關閉遙測與非必要請求"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭遥测事件"
+msgstr "關閉遙測事件"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "关闭错误上报"
+msgstr "關閉錯誤回報"
 
 #: src/components/preview/ImageLightbox.tsx
 msgid "关闭预览"
@@ -2797,6 +2841,14 @@ msgstr "分岔繼續"
 #: src/components/settings/claude-code/schema.ts
 msgid "分平台托管脚本"
 msgstr "依平台區分的受管理指令碼"
+
+#: src/components/settings/CodexSection.tsx
+msgid "分析数据上报"
+msgstr "分析資料回報"
+
+#: src/components/settings/CodexSection.tsx
+msgid "分析数据上报与启动更新检查。"
+msgstr "分析資料回報與啟動更新檢查。"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "分类器可见的环境说明，可写 $defaults"
@@ -3546,10 +3598,6 @@ msgstr "後退"
 #: src/utils/processActivity.ts
 msgid "向你提出了问题"
 msgstr "向你提出了問題"
-
-#: src/components/settings/CodexSection.tsx
-msgid "启动与更新行为。"
-msgstr "啟動與更新行為。"
 
 #: src/components/extensions/shared.tsx
 msgid "启动中"
@@ -4464,6 +4512,10 @@ msgstr "已建立分岔工作階段"
 msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
 msgstr "已建立分叉工作階段，但提示詞繫結未寫入；新工作階段可能沿用原工作階段的提示詞。"
 
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "已包含"
+msgstr "已包含"
+
 #: src/utils/processActivity.ts
 msgid "已协调子代理"
 msgstr "已協調子代理"
@@ -4660,6 +4712,11 @@ msgstr "已清除損壞的提示詞綁定，可以重新傳送"
 #: src/components/ContextRing.tsx
 msgid "已用"
 msgstr "已用"
+
+#. placeholder {0}: FIELD_LABELS.get(field.coveredBy ?? '') ?? field.coveredBy ?? ''
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "已由“{0}”统一关闭"
+msgstr "已由「{0}」統一關閉"
 
 #: src/utils/processActivity.ts
 msgid "已监视"

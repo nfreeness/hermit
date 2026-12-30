@@ -178,9 +178,10 @@ function renderConfigValue(value: unknown): string {
 
 /**
  * The scalar settings the Codex settings page may write. This is the page's
- * existing surface, not a TOML editor: only top-level values Hermit already
- * shows, and only kinds a plain control can express. Everything else stays in
- * the read-only entry list.
+ * existing surface, not a TOML editor: only values Hermit already shows, and
+ * only kinds a plain control can express. A dotted key reaches one nested
+ * table (`analytics.enabled`); everything else stays in the read-only entry
+ * list.
  */
 const EDITABLE_CONFIG_KEYS = [
   'model',
@@ -197,11 +198,21 @@ const EDITABLE_CONFIG_KEYS = [
   'model_context_window',
   'model_auto_compact_token_limit',
   'tool_output_token_limit',
+  'analytics.enabled',
   'check_for_update_on_startup',
   'include_environment_context',
 ] as const;
 
 const EDITABLE_CONFIG_KEY_SET = new Set<string>(EDITABLE_CONFIG_KEYS);
+
+/**
+ * Values the runtime leaves out of `config/read` when the key is unset, but
+ * that the page still shows as a switch. `analytics` is disabled by default
+ * for app-server unless the runtime is started with `--analytics-default-enabled`.
+ */
+const CONFIG_FIELD_DEFAULTS: Record<string, string | number | boolean> = {
+  'analytics.enabled': false,
+};
 
 /** Closed vocabularies the runtime documents; other keys are free strings. */
 const CONFIG_FIELD_OPTIONS: Record<string, string[]> = {
@@ -211,10 +222,21 @@ const CONFIG_FIELD_OPTIONS: Record<string, string[]> = {
   model_reasoning_summary: ['auto', 'concise', 'detailed', 'none'],
 };
 
+function configValueAt(config: Record<string, unknown>, key: string): unknown {
+  let value: unknown = config;
+  for (const part of key.split('.')) {
+    const object = asObject(value);
+    if (!object) return undefined;
+    value = object[part];
+  }
+  return value;
+}
+
 function configFieldsOf(config: Record<string, unknown>): CodexConfigField[] {
   const fields: CodexConfigField[] = [];
   for (const key of EDITABLE_CONFIG_KEYS) {
-    const value = config[key];
+    const raw = configValueAt(config, key);
+    const value = raw === null || raw === undefined ? CONFIG_FIELD_DEFAULTS[key] : raw;
     if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') continue;
     if (typeof value === 'number' && !Number.isFinite(value)) continue;
     if (isSecretConfigKey(key)) continue;

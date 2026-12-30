@@ -439,9 +439,9 @@ export interface CodexConfigEntry {
 export type CodexConfigFieldType = 'string' | 'number' | 'boolean';
 
 /**
- * One top-level scalar the settings page may write. Only keys Hermit already
- * surfaces are listed; objects, arrays and credential-shaped keys stay
- * read-only in `entries`.
+ * One scalar the settings page may write, keyed by its dotted path in the
+ * config (`analytics.enabled`). Only keys Hermit already surfaces are listed;
+ * objects, arrays and credential-shaped keys stay read-only in `entries`.
  */
 export interface CodexConfigField {
   key: string;
@@ -454,7 +454,7 @@ export interface CodexConfigField {
 export interface CodexConfigView {
   layers: CodexConfigLayer[];
   entries: CodexConfigEntry[];
-  /** Effective top-level scalars the page can edit, with their current value. */
+  /** Effective editable scalars the page can edit, with their current value. */
   fields: CodexConfigField[];
   /** Version of the user layer these edits target; null when it cannot be read. */
   version: string | null;

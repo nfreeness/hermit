@@ -47,6 +47,7 @@ const FIELD_META: Record<string, FieldMeta> = {
   tool_output_token_limit: { label: t`工具输出上限`, desc: t`单次工具结果保留的 Token` },
   web_search: { label: t`网页搜索`, desc: t`是否允许模型搜索网页` },
   include_environment_context: { label: t`环境上下文`, desc: t`把环境信息一并发送给模型` },
+  'analytics.enabled': { label: t`分析数据上报`, desc: t`允许向 OpenAI 发送使用分析数据；默认关闭` },
   check_for_update_on_startup: { label: t`启动时检查更新`, desc: t`启动时向 Codex 查询新版本` },
 };
 
@@ -98,9 +99,9 @@ const FIELD_GROUPS: FieldGroup[] = [
   {
     id: 'app',
     title: t`应用`,
-    desc: t`启动与更新行为。`,
+    desc: t`分析数据上报与启动更新检查。`,
     icon: SettingsIcon,
-    keys: ['check_for_update_on_startup'],
+    keys: ['analytics.enabled', 'check_for_update_on_startup'],
   },
 ];
 

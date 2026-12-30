@@ -22,6 +22,7 @@ import {
   DEPRECATED_KEYS,
   ENV_GROUP_TEXT,
   FIELD_LABELS,
+  FIELDS_BY_KEY,
   GROUPS,
   MANAGED_KEYS,
   SCOPES,
@@ -29,7 +30,15 @@ import {
   type Field,
   type SettingsView,
 } from './claude-code/schema';
-import { EMPTY_PROVENANCE, EMPTY_SETTINGS, isPlainObject, labelFor, patchValue, readPath } from './claude-code/values';
+import {
+  EMPTY_PROVENANCE,
+  EMPTY_SETTINGS,
+  isPlainObject,
+  isSwitchOn,
+  labelFor,
+  patchValue,
+  readPath,
+} from './claude-code/values';
 import { LinesField, NumberField, SelectField, TextField } from './claude-code/fields';
 
 /* -------------------------------- section ------------------------------- */
@@ -250,6 +259,14 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
 
   const commitField = useCallback(
     (field: Field, raw: unknown) => {
+      // Env-backed switches store a string: "1" for on and "" for off. The
+      // empty string is false for both CLI checks and, unlike deleting the key,
+      // overrides a lower scope that turned the same flag on. Clearing the
+      // field's × removes the entry and restores inheritance.
+      if (field.type === 'switch' && field.env) {
+        void applyPatch({ [field.key]: raw ? '1' : '' });
+        return;
+      }
       let value: unknown = raw;
       if (field.type === 'list' && Array.isArray(raw)) {
         value = raw.length > 0 ? raw : null;
@@ -726,9 +743,11 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
                       (parentValue === undefined || parentValue === null || parentValue === '');
                     const managed = MANAGED_KEYS.has(field.key);
                     const deprecated = DEPRECATED_KEYS.has(field.key);
+                    const coverField = field.coveredBy ? FIELDS_BY_KEY.get(field.coveredBy) : undefined;
+                    const covered = coverField ? isSwitchOn(coverField, readPath(effective, coverField.key)) : false;
                     // A managed-only key written here is dropped by the CLI, so
                     // the control is read-only instead of silently doing nothing.
-                    const disabled = blocked || managed;
+                    const disabled = blocked || managed || covered;
                     const source = provenance[field.key.split('.')[0]]?.source;
                     // Provenance is per top-level key, so a sibling key in the same
                     // object would otherwise look inherited. Only claim it when the
@@ -756,17 +775,19 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
                     // stays off and the badge says the key is unset.
                     const unset = own === undefined && inherited === undefined;
                     const defaultState = field.type === 'switch' ? switchDefault(field) : 'off';
-                    const showDefault = field.type === 'switch' && unset && !blocked;
-                    const checked = value === true || (unset && defaultState === 'on');
+                    const showDefault = field.type === 'switch' && unset && !blocked && !covered;
+                    const checked = isSwitchOn(field, value) || covered || (unset && defaultState === 'on');
                     const badge = managed
                       ? t`仅托管`
                       : deprecated
                         ? t`已废弃`
-                        : fromOther && sourceLabel
-                          ? t`来自${sourceLabel}`
-                          : showDefault
-                            ? switchDefaultLabel(defaultState)
-                            : '';
+                        : covered
+                          ? t`已包含`
+                          : fromOther && sourceLabel
+                            ? t`来自${sourceLabel}`
+                            : showDefault
+                              ? switchDefaultLabel(defaultState)
+                              : '';
                     return (
                       <div className="settings-row cs-row" key={field.key}>
                         <div className="settings-row-label">
@@ -780,7 +801,13 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
                               ) : (
                                 <span
                                   className={`cs-badge${
-                                    managed ? ' managed' : deprecated ? ' deprecated' : fromOther ? ' inherited' : ''
+                                    managed
+                                      ? ' managed'
+                                      : deprecated
+                                        ? ' deprecated'
+                                        : fromOther || covered
+                                          ? ' inherited'
+                                          : ''
                                   }`}
                                 >
                                   {badge}
@@ -788,6 +815,11 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
                               ))}
                           </div>
                           {field.desc && <p>{field.desc}</p>}
+                          {covered && (
+                            <p className="cs-inherit">
+                              {t`已由“${FIELD_LABELS.get(field.coveredBy ?? '') ?? field.coveredBy ?? ''}”统一关闭`}
+                            </p>
+                          )}
                           {blocked && (
                             <p className="cs-inherit">
                               {t`这里还没有“`}
