@@ -152,7 +152,9 @@ export function FilePreviewOverlay({ target, onClose, onOpenImage, onOpenInRight
             <FileSearchIcon size={15} />
           </span>
           <Tip text={target.path} side="top" wide>
-            <span className="file-preview-path">{target.path}</span>
+            <span className="file-preview-path">
+              <bdi dir="ltr">{target.path}</bdi>
+            </span>
           </Tip>
           {file && <span className="file-preview-meta">{language(file.path)}</span>}
           <div className="file-preview-actions">

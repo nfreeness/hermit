@@ -219,6 +219,8 @@
   color: var(--text-primary);
   font-family: var(--mono);
   font-size: var(--text-sm);
+  /* RTL truncates from the left so the filename stays visible; the isolated
+     LTR child keeps leading `/`, `~/` and segment order intact. */
   direction: rtl;
   text-align: left;
 }
