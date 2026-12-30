@@ -4,133 +4,178 @@ import {
   commitNavigation,
   initNavigation,
   moveNavigation,
+  navigationKey,
+  readCurrentNavigation,
   readNavigationStatus,
   reconcileNavigation,
-  registerNavigationTab,
+  registerNavigationAdapter,
   replaceNavigation,
   resetNavigationForTests,
+  type WorkspaceNavigationState,
 } from '../../web/src/state/navigation.ts';
 
-interface ChatState {
-  sessionId: string | null;
-}
+let activated: WorkspaceNavigationState[] = [];
 
-let activated: (string | null)[] = [];
-
-function useChatTab() {
-  resetNavigationForTests('chat');
+function useTrail() {
+  resetNavigationForTests();
   activated = [];
-  registerNavigationTab<ChatState>('chat', {
-    keyOf: (state) => state.sessionId ?? '',
-    activate: (state) => activated.push(state.sessionId),
+  registerNavigationAdapter({
+    keyOf: navigationKey,
+    activate: (state) => activated.push(state),
   });
 }
 
-function chat(sessionId: string | null): ChatState {
-  return { sessionId };
+function chat(sessionId: string | null): WorkspaceNavigationState {
+  return { kind: 'chat', sessionId };
 }
 
-test('a fresh tab has nowhere to go', () => {
-  useChatTab();
-  initNavigation('chat', chat('a'));
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: false, canForward: false });
+function view(name: 'extensions' | 'costs' | 'remote'): WorkspaceNavigationState {
+  return { kind: 'view', view: name };
+}
+
+test('a fresh trail has nowhere to go', () => {
+  useTrail();
+  initNavigation(chat('a'));
+  assert.deepEqual(readNavigationStatus(), { canBack: false, canForward: false });
+  assert.deepEqual(readCurrentNavigation(), chat('a'));
 });
 
 test('commits stack, back/forward walks the stack and activates the target', () => {
-  useChatTab();
-  initNavigation('chat', chat('a'));
-  commitNavigation('chat', chat('b'));
-  commitNavigation('chat', chat('c'));
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: true, canForward: false });
+  useTrail();
+  initNavigation(chat('a'));
+  commitNavigation(chat('b'));
+  commitNavigation(chat('c'));
+  assert.deepEqual(readNavigationStatus(), { canBack: true, canForward: false });
 
-  assert.equal(moveNavigation('chat', 'back'), true);
-  assert.deepEqual(activated, ['b']);
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: true, canForward: true });
+  assert.equal(moveNavigation('back'), true);
+  assert.deepEqual(activated, [chat('b')]);
+  assert.deepEqual(readNavigationStatus(), { canBack: true, canForward: true });
 
-  assert.equal(moveNavigation('chat', 'forward'), true);
-  assert.deepEqual(activated, ['b', 'c']);
-  assert.equal(moveNavigation('chat', 'forward'), false);
+  assert.equal(moveNavigation('forward'), true);
+  assert.deepEqual(activated, [chat('b'), chat('c')]);
+  assert.equal(moveNavigation('forward'), false);
 });
 
-test('the trailing ends stop the walk', () => {
-  useChatTab();
-  initNavigation('chat', chat('a'));
-  assert.equal(moveNavigation('chat', 'back'), false);
-  assert.equal(moveNavigation('chat', 'forward'), false);
-  assert.deepEqual(activated, []);
+test('destinations share the conversation trail', () => {
+  useTrail();
+  initNavigation(chat('a'));
+  commitNavigation(view('extensions'));
+  commitNavigation(view('costs'));
+  commitNavigation(chat('b'));
+  assert.equal(navigationKey(view('extensions')), 'view:extensions');
+  assert.notEqual(navigationKey(view('extensions')), navigationKey(chat(null)));
+
+  moveNavigation('back');
+  moveNavigation('back');
+  assert.deepEqual(
+    activated.map((state) => (state.kind === 'view' ? state.view : state.sessionId)),
+    ['costs', 'extensions'],
+  );
+  assert.deepEqual(readCurrentNavigation(), view('extensions'));
+  assert.deepEqual(readNavigationStatus(), { canBack: true, canForward: true });
 });
 
 test('recording the place already on screen adds no step', () => {
-  useChatTab();
-  initNavigation('chat', chat('a'));
-  commitNavigation('chat', chat('a'));
-  commitNavigation('chat', chat('a'));
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: false, canForward: false });
+  useTrail();
+  initNavigation(chat('a'));
+  commitNavigation(chat('a'));
+  commitNavigation(chat('a'));
+  assert.deepEqual(readNavigationStatus(), { canBack: false, canForward: false });
+
+  commitNavigation(view('extensions'));
+  commitNavigation(view('extensions'));
+  assert.deepEqual(readNavigationStatus(), { canBack: true, canForward: false });
 });
 
 test('a new commit after going back drops the forward trail', () => {
-  useChatTab();
-  initNavigation('chat', chat('a'));
-  commitNavigation('chat', chat('b'));
-  commitNavigation('chat', chat('c'));
-  moveNavigation('chat', 'back');
-  commitNavigation('chat', chat('d'));
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: true, canForward: false });
-  moveNavigation('chat', 'back');
-  assert.deepEqual(activated, ['b', 'b']);
-  moveNavigation('chat', 'forward');
-  assert.deepEqual(activated, ['b', 'b', 'd']);
+  useTrail();
+  initNavigation(chat('a'));
+  commitNavigation(chat('b'));
+  commitNavigation(chat('c'));
+  moveNavigation('back');
+  commitNavigation(chat('d'));
+  assert.deepEqual(readNavigationStatus(), { canBack: true, canForward: false });
+  moveNavigation('back');
+  assert.deepEqual(activated, [chat('b'), chat('b')]);
+  moveNavigation('forward');
+  assert.deepEqual(activated, [chat('b'), chat('b'), chat('d')]);
 });
 
 test('replace keeps the step and moves the cursor with it', () => {
-  useChatTab();
-  initNavigation('chat', chat(null));
-  replaceNavigation('chat', chat('fresh'));
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: false, canForward: false });
-  commitNavigation('chat', chat('next'));
-  moveNavigation('chat', 'back');
-  assert.deepEqual(activated, ['fresh']);
+  useTrail();
+  initNavigation(chat(null));
+  replaceNavigation(chat('fresh'));
+  assert.deepEqual(readNavigationStatus(), { canBack: false, canForward: false });
+  commitNavigation(chat('next'));
+  moveNavigation('back');
+  assert.deepEqual(activated, [chat('fresh')]);
+});
+
+test('replacing a view entry does not require it to be a conversation', () => {
+  useTrail();
+  initNavigation(view('remote'));
+  commitNavigation(chat('a'));
+  moveNavigation('back');
+  replaceNavigation(view('extensions'));
+  assert.deepEqual(readCurrentNavigation(), view('extensions'));
+  assert.deepEqual(readNavigationStatus(), { canBack: false, canForward: true });
+  moveNavigation('forward');
+  assert.deepEqual(activated.at(-1), chat('a'));
 });
 
 test('the draft is its own state', () => {
-  useChatTab();
-  initNavigation('chat', chat(null));
-  commitNavigation('chat', chat('a'));
-  moveNavigation('chat', 'back');
-  assert.deepEqual(activated, [null]);
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: false, canForward: true });
+  useTrail();
+  initNavigation(chat(null));
+  commitNavigation(chat('a'));
+  moveNavigation('back');
+  assert.deepEqual(activated, [chat(null)]);
+  assert.deepEqual(readNavigationStatus(), { canBack: false, canForward: true });
 });
 
 test('reconcile follows a browser step between repeated states', () => {
-  useChatTab();
-  initNavigation('chat', chat('a'));
-  commitNavigation('chat', chat('b'));
-  commitNavigation('chat', chat('a'));
+  useTrail();
+  initNavigation(chat('a'));
+  commitNavigation(chat('b'));
+  commitNavigation(chat('a'));
   // The browser went back one step from the second "a"; that step is "b".
-  reconcileNavigation('chat', chat('b'));
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: true, canForward: true });
+  reconcileNavigation(chat('b'));
+  assert.deepEqual(readNavigationStatus(), { canBack: true, canForward: true });
   assert.deepEqual(activated, []);
-  moveNavigation('chat', 'forward');
-  assert.deepEqual(activated, ['a']);
+  moveNavigation('forward');
+  assert.deepEqual(activated, [chat('a')]);
+});
+
+test('reconcile aligns a browser step that landed on a destination', () => {
+  useTrail();
+  initNavigation(chat('a'));
+  commitNavigation(view('costs'));
+  moveNavigation('back');
+  activated = [];
+  reconcileNavigation(view('costs'));
+  assert.deepEqual(readCurrentNavigation(), view('costs'));
+  assert.deepEqual(readNavigationStatus(), { canBack: true, canForward: false });
+  assert.deepEqual(activated, []);
 });
 
 test('reconcile records a state the trail never saw', () => {
-  useChatTab();
-  initNavigation('chat', chat('a'));
-  reconcileNavigation('chat', chat('stranger'));
-  assert.deepEqual(readNavigationStatus('chat'), { canBack: true, canForward: false });
-  moveNavigation('chat', 'back');
-  assert.deepEqual(activated, ['a']);
+  useTrail();
+  initNavigation(chat('a'));
+  reconcileNavigation(chat('stranger'));
+  assert.deepEqual(readNavigationStatus(), { canBack: true, canForward: false });
+  moveNavigation('back');
+  assert.deepEqual(activated, [chat('a')]);
 });
 
 test('the trail stops growing at its cap', () => {
-  useChatTab();
-  initNavigation('chat', chat('s0'));
-  for (let index = 1; index <= 45; index += 1) commitNavigation('chat', chat(`s${index}`));
+  useTrail();
+  initNavigation(chat('s0'));
+  for (let index = 1; index <= 45; index += 1) commitNavigation(chat(`s${index}`));
   let steps = 0;
-  while (moveNavigation('chat', 'back')) steps += 1;
+  while (moveNavigation('back')) steps += 1;
   assert.equal(steps, 39);
   // The oldest steps were dropped, the newest 40 remain.
-  assert.equal(activated[0], 's44');
-  assert.equal(activated.at(-1), 's6');
+  const first = activated[0];
+  const last = activated.at(-1);
+  assert.equal(first?.kind === 'chat' ? first.sessionId : null, 's44');
+  assert.equal(last?.kind === 'chat' ? last.sessionId : null, 's6');
 });

@@ -147,9 +147,12 @@ import {
   commitNavigation,
   initNavigation,
   moveNavigation,
+  navigationKey,
+  readCurrentNavigation,
   reconcileNavigation,
-  registerNavigationTab,
+  registerNavigationAdapter,
   replaceNavigation,
+  type ChatNavigationState,
 } from './state/navigation';
 import { useHistoryMouseButtons } from './state/useNavigationHistory';
 import { isDialogOpen } from './components/ui/Dialog';
@@ -477,6 +480,13 @@ function SettingsEntry(props: ComponentProps<typeof SettingsView>) {
   // Pick the path once per mount: flipping to the preloaded component after a
   // lazy mount would replace the root and discard drafts and scroll position.
   const [Ready] = useState(() => preloadedView('settings'));
+  // Settings is outside the workspace trail: the mouse's back button is its
+  // own back control, and forward is consumed with no action. Only the page
+  // mounts this handler, so leaving settings removes it and the workspace
+  // handler resumes.
+  useHistoryMouseButtons(!props.mobile, (direction) => {
+    if (direction === 'back') props.onBack();
+  });
   return (
     <LazyBoundary
       fallback={
@@ -1066,20 +1076,6 @@ type ConfirmState =
   | { kind: 'clear-goal' }
   | { kind: 'open-web-document'; path: string }
   | null;
-
-/**
- * One place in the 会话 tab's trail. A conversation is identified by its id; a
- * draft carries the project it was started in, or restoring it would follow
- * whichever project happens to be active at that moment and send the first
- * message somewhere else.
- */
-type ChatNavigationState = {
-  sessionId: string | null;
-  projectPath?: string;
-  fallback?: NewChatFallback;
-};
-
-const chatNavigationKey = (state: ChatNavigationState): string => state.sessionId ?? `draft:${state.projectPath ?? ''}`;
 
 /**
  * `command`: Hermit sends a local CLI command on the user's behalf (the context
@@ -9120,7 +9116,7 @@ export default function App() {
     applySession(session, source);
     // The 会话 tab's trail is desktop-only: a phone's own back gesture walks
     // the pages it pushed, and its rail replaces entries instead of stacking.
-    if (!isMobile) commitNavigation('chat', { sessionId: session.id });
+    if (!isMobile) commitNavigation({ kind: 'chat', sessionId: session.id });
   };
 
   /**
@@ -9163,7 +9159,10 @@ export default function App() {
     if (!transcriptVisibleRef.current) {
       // The conversation stays the same; only bring its pane back without
       // re-applying the draft or pushing a second copy of its URL.
-      if (viewRef.current !== 'chat') setView('chat');
+      if (viewRef.current !== 'chat') {
+        setView('chat');
+        if (!isMobile) commitNavigation({ kind: 'chat', sessionId: id });
+      }
       if (isMobile) setMobileChatOpen(true);
       pushSessionPath(id);
       return;
@@ -9209,7 +9208,7 @@ export default function App() {
     }
     applyUnknownSession(id);
     pushSessionPath(id);
-    if (!isMobile) commitNavigation('chat', { sessionId: id });
+    if (!isMobile) commitNavigation({ kind: 'chat', sessionId: id });
   };
 
   /**
@@ -9571,10 +9570,10 @@ export default function App() {
     // with no usable project keeps the previous memory instead of erasing it.
     if (projectPath) saveNewChatProjectPath(projectPath);
     applyNewChat(projectPath, { fallback });
-    // The draft is a page of its own in the conversation tab's trail, so 后退
-    // returns to the conversation it was started from.
-    if (!isMobile && projectPath) {
-      commitNavigation('chat', { sessionId: null, projectPath, fallback });
+    // The draft is a page of its own in the trail, so 后退 returns to the
+    // view it was started from; a draft without a project is still a page.
+    if (!isMobile) {
+      commitNavigation({ kind: 'chat', sessionId: null, projectPath: projectPath || undefined, fallback });
     }
   };
 
@@ -9622,26 +9621,55 @@ export default function App() {
   // gesture already walks the pages it pushed; its rail replaces entries.
   useEffect(() => {
     if (isMobile) return;
-    registerNavigationTab<ChatNavigationState>('chat', {
-      keyOf: chatNavigationKey,
-      activate: (state) => applyChatNavigationRef.current(state),
+    registerNavigationAdapter({
+      keyOf: navigationKey,
+      activate: (state) => {
+        if (state.kind === 'view') {
+          setView(state.view);
+          // A trail move owns the page; the address bar follows without
+          // pushing a new browser step, like the chat restore below.
+          pushViewPath(state.view, true);
+          return;
+        }
+        applyChatNavigationRef.current(state);
+      },
     });
-    initNavigation('chat', {
-      sessionId: activeSessionRef.current,
-      projectPath: activeSessionRef.current === null ? (activeProjectRef.current ?? undefined) : undefined,
-      fallback: activeSessionRef.current === null ? (newChatFallbackRef.current ?? undefined) : undefined,
-    });
+    const initialView = viewRef.current;
+    initNavigation(
+      initialView === 'extensions' || initialView === 'costs' || initialView === 'remote'
+        ? { kind: 'view', view: initialView }
+        : {
+            kind: 'chat',
+            sessionId: activeSessionRef.current,
+            projectPath: activeSessionRef.current === null ? (activeProjectRef.current ?? undefined) : undefined,
+            fallback: activeSessionRef.current === null ? (newChatFallbackRef.current ?? undefined) : undefined,
+          },
+    );
   }, [isMobile]);
 
-  useHistoryMouseButtons('chat', !isMobile && view === 'chat', !layout.rightMaximized);
+  // The maximized workbench owns the screen only inside the chat view; a
+  // full-page destination swaps the workspace out, so its trail stays active
+  // and the workbench flag just waits for the return to chat.
+  const workbenchOwnsHistory = view === 'chat' && layout.rightMaximized;
 
-  // Automatic transitions (initial load, draft promotion, a fork, a deletion)
-  // change the active conversation without a user navigation. The tab's
-  // current entry follows it; a trail move or a sidebar click has already put
-  // the cursor on the matching entry, so this is a no-op there.
+  // Mouse side buttons drive the workspace trail. Settings mounts its own
+  // handler (SettingsEntry), so the two are never active at the same time and
+  // the workspace hook stays where it was before settings gained the buttons.
+  useHistoryMouseButtons(!isMobile && view !== 'settings', (direction) => {
+    if (workbenchOwnsHistory) return;
+    moveNavigation(direction);
+  });
+
+  // Automatic transitions (initial load, draft promotion, a deletion) change
+  // the active conversation without a user navigation. The current entry
+  // follows it when the cursor is on a conversation; a full-page destination
+  // must not be overwritten by background session changes.
   useEffect(() => {
     if (isMobile) return;
-    replaceNavigation('chat', {
+    const current = readCurrentNavigation();
+    if (current?.kind !== 'chat') return;
+    replaceNavigation({
+      kind: 'chat',
       sessionId: activeSessionId,
       projectPath: activeSessionId === null ? (activeProjectRef.current ?? undefined) : undefined,
       fallback: activeSessionId === null ? (newChatFallbackRef.current ?? undefined) : undefined,
@@ -9716,6 +9744,10 @@ export default function App() {
             page !== 'codex' || backendsRef.current === null || hasAvailableBackend(backendsRef.current, 'codex');
           setMobileSettingsPage(reachable ? page : null);
           if (page) setSettingsTab(reachable ? page : 'general');
+        } else if (shellView !== 'settings') {
+          // A browser back/forward to a full-page destination aligns the
+          // trail; settings is outside it and leaves the cursor untouched.
+          reconcileNavigation({ kind: 'view', view: shellView });
         }
         return;
       }
@@ -9731,14 +9763,14 @@ export default function App() {
         // entry the trail recorded and would truncate the forward path.
         if (!isMobile) {
           reconcileNavigation(
-            'chat',
             id === null
               ? {
+                  kind: 'chat',
                   sessionId: null,
                   projectPath: activeProjectRef.current ?? undefined,
                   fallback: newChatFallbackRef.current ?? undefined,
                 }
-              : { sessionId: id },
+              : { kind: 'chat', sessionId: id },
           );
         }
         // The address bar can leave the conversation while the transcript
@@ -9764,7 +9796,8 @@ export default function App() {
           updateUrl: false,
           fallback: target.fallback,
         });
-        reconcileNavigation('chat', {
+        reconcileNavigation({
+          kind: 'chat',
           sessionId: null,
           projectPath: target.path,
           fallback: target.fallback,
@@ -9775,7 +9808,7 @@ export default function App() {
       const session = findSession(id);
       if (session) {
         applySession(session);
-        if (!isMobile) reconcileNavigation('chat', { sessionId: id });
+        if (!isMobile) reconcileNavigation({ kind: 'chat', sessionId: id });
         return;
       }
       // Deep links can arrive before the list does; let the normal detail
@@ -9801,7 +9834,7 @@ export default function App() {
       composerDirtyRef.current = false;
       stickRef.current = true;
       pendingBottomRef.current = true;
-      if (!isMobile) reconcileNavigation('chat', { sessionId: id });
+      if (!isMobile) reconcileNavigation({ kind: 'chat', sessionId: id });
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -9819,7 +9852,9 @@ export default function App() {
       return;
     }
     const pathId = sessionIdFromPath();
-    if (pathId === activeSessionId) return;
+    // Both a draft and a full-page path yield no session id, so compare the
+    // path kind too: returning from a view to a draft must rewrite the URL.
+    if (pathId === activeSessionId && viewFromPath() === null) return;
     // Sidebar/back-forward actions write their own history entry; this only
     // corrects automatic transitions (initial load, draft promotion, delete).
     pushSessionPath(activeSessionId, true);
@@ -10019,17 +10054,20 @@ export default function App() {
     preloadViewOnIntent('remote');
     setView('remote');
     pushViewPath('remote');
-  }, []);
+    if (!isMobile) commitNavigation({ kind: 'view', view: 'remote' });
+  }, [isMobile]);
 
   const openCosts = useCallback(() => {
     setView('costs');
     pushViewPath('costs');
-  }, []);
+    if (!isMobile) commitNavigation({ kind: 'view', view: 'costs' });
+  }, [isMobile]);
 
   const openExtensions = useCallback(() => {
     setView('extensions');
     pushViewPath('extensions');
-  }, []);
+    if (!isMobile) commitNavigation({ kind: 'view', view: 'extensions' });
+  }, [isMobile]);
 
   // 远程连接 lives inside settings on a phone; the desktop rail opens it
   // directly. Either way the address bar names the page.
@@ -10263,6 +10301,7 @@ export default function App() {
         clearImages();
         composerDirtyRef.current = false;
         setView('chat');
+        if (!isMobile) commitNavigation({ kind: 'chat', sessionId: result.sessionId });
         stickRef.current = true;
         pendingBottomRef.current = true;
         setToast(
@@ -10291,7 +10330,7 @@ export default function App() {
         });
       }
     },
-    [promptRepairActions, refreshList, refreshDetail, persistComposerDraft],
+    [promptRepairActions, refreshList, refreshDetail, persistComposerDraft, isMobile],
   );
 
   const forkSession = (session: SessionSummary, title?: string) => {
@@ -11426,18 +11465,24 @@ export default function App() {
 
   // The browser's navigation keys move through the tab's own trail, not the
   // window's linear history. On Windows/Linux Ctrl+[ is ESC in a terminal, so
-  // the terminal keeps it. A dialog or a maximized workbench owns the screen
-  // and the trail stays put, but the key is still consumed: declining it would
-  // run the browser's history behind them.
+  // the terminal keeps it. Settings sits outside the trail: there back is the
+  // settings back control and forward is a no-op, matching the mouse's side
+  // buttons (some mice emit these chords). A dialog or a maximized workbench
+  // owns the screen and the trail stays put, but the key is still consumed:
+  // declining it would run the browser's history behind them.
   useAppShortcut(
     'history-back',
     (event) => {
       if (terminalOwnsKey(event)) return false;
-      if (isMobile || view !== 'chat') return false;
-      if (isDialogOpen() || layout.rightMaximized) return true;
+      if (isMobile) return false;
+      if (view === 'settings') {
+        if (!isDialogOpen()) closeSettings();
+        return true;
+      }
+      if (isDialogOpen() || workbenchOwnsHistory) return true;
       // At the trail's ends the key is still ours: declining it would hand ⌘[
-      // to the browser's window history and leave the conversation tab.
-      moveNavigation('chat', 'back');
+      // to the browser's window history and leave the app's trail.
+      moveNavigation('back');
       return true;
     },
     { allowInDialog: true },
@@ -11447,9 +11492,10 @@ export default function App() {
     'history-forward',
     (event) => {
       if (terminalOwnsKey(event)) return false;
-      if (isMobile || view !== 'chat') return false;
-      if (isDialogOpen() || layout.rightMaximized) return true;
-      moveNavigation('chat', 'forward');
+      if (isMobile) return false;
+      if (view === 'settings') return true;
+      if (isDialogOpen() || workbenchOwnsHistory) return true;
+      moveNavigation('forward');
       return true;
     },
     { allowInDialog: true },
@@ -11964,7 +12010,7 @@ export default function App() {
       }}
       onToggleSidebar={toggleSidebar}
       collapsed={!leftColumnOpen}
-      showHistory={!isMobile && view === 'chat' && !layout.rightMaximized}
+      showHistory={!isMobile && view !== 'settings' && !workbenchOwnsHistory}
       onPointerEnter={onPeekPanelEnter}
       onPointerLeave={onPeekPanelLeave}
       onOpenSearch={openSearch}
@@ -13073,6 +13119,7 @@ export default function App() {
             <>
               <WorkspacePageHeader
                 sidebarCollapsed={!leftColumnOpen}
+                showHistory={!isMobile}
                 onToggleSidebar={toggleSidebar}
                 onSidebarPeekEnter={!isMobile && leftAutoCollapsed ? onTitlePeekEnter : undefined}
                 onSidebarPeekLeave={!isMobile && leftAutoCollapsed ? onTitlePeekLeave : undefined}
