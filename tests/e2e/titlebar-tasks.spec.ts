@@ -84,7 +84,7 @@ test('desktop title bar count opens the tasks tab', async ({ page }) => {
   await pill.click();
   const sidebar = page.locator('.right-sidebar');
   await expect(sidebar).toBeVisible();
-  const tabStrip = page.locator('.app-titlebar-panel .rsb-tabbar');
+  const tabStrip = page.locator('.right-sidebar > .rsb-tabbar');
   await expect(tabStrip.locator('.rsb-tab.active')).toContainText('后台任务');
   await expect(sidebar).toContainText('pnpm --filter server test');
   // The trigger stays put even with only the tasks tab in the panel.

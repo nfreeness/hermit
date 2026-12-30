@@ -46,6 +46,7 @@ import {
   Folders,
   GitBranch,
   Globe,
+  GripVertical,
   Hand,
   Image,
   Info,
@@ -142,6 +143,7 @@ export const BrainIcon = wrap(Brain);
 export const BinaryIcon = wrap(Binary);
 export const TrashIcon = wrap(Trash2);
 export const CheckIcon = wrap(Check);
+export const GripVerticalIcon = wrap(GripVertical);
 export const QuestionIcon = wrap(CircleHelp);
 export const EllipsisIcon = wrap(MoreHorizontal);
 export const MenuIcon = wrap(Menu);

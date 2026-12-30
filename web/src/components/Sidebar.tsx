@@ -42,7 +42,10 @@ import {
   SearchIcon,
   SlidersHorizontalIcon,
   SquarePenIcon,
+  SettingsIcon,
+  DownloadIcon,
 } from './Icons';
+import { SidebarNav, type SidebarNavItem } from './sidebar/SidebarNav';
 import { EngineMark } from './EngineMark';
 import { ProjectMenu } from './ProjectMenu';
 import { Collapse } from './ui/Collapse';
@@ -85,6 +88,8 @@ import { abbreviateHome, hasMergedSources, projectForPath, projectMembership } f
 import type { SidebarMode } from './sidebar/mode';
 import { Brand } from './Brand';
 import { MobileRootHeader } from './mobile/MobileShell';
+import { HistoryControls } from './layout/HistoryControls';
+import { SidebarToggle } from './layout/SidebarToggle';
 import { useOverlayBack } from '../utils/overlayBack';
 import { writeSessionDrag } from '../utils/sessionDrag';
 import { formatSessionListTime } from '../utils/time';
@@ -373,6 +378,12 @@ interface Props {
   renameRequest?: number;
   open: boolean;
   onClose: () => void;
+  /** Dock/undock the main sidebar from its own top bar. */
+  onToggleSidebar?: () => void;
+  /** The docked column is currently collapsed to zero width. */
+  collapsed?: boolean;
+  /** Back/forward for the chat surface while the sidebar column is docked. */
+  showHistory?: boolean;
   /** Hover intent for the title bar peek; only set while the peek sheet is open. */
   onPointerEnter?: () => void;
   onPointerLeave?: () => void;
@@ -418,6 +429,23 @@ interface Props {
   onFork: (session: SessionSummary) => void;
   onExportMarkdown: (session: SessionSummary) => void;
   onExportHtml: (session: SessionSummary) => void;
+  /** Configurable top-level destinations (扩展 / 用量 / 远程连接). */
+  /** Whether the conversation row for the active session is highlighted. */
+  highlightActiveSession?: boolean;
+  navItems?: readonly SidebarNavItem[];
+  navOrder?: readonly string[];
+  navHidden?: ReadonlySet<string>;
+  onSaveNav?: (order: string[], hidden: string[]) => void;
+  settingsActive?: boolean;
+  onOpenSettings?: () => void;
+  onOpenSettingsPreload?: () => void;
+  /** Bottom-right update action, present only while the shell has an update. */
+  updateAction?: {
+    label: string;
+    tone?: 'accent' | 'success' | 'danger';
+    progress?: number;
+    onClick: () => void;
+  } | null;
 }
 
 /**
@@ -472,6 +500,9 @@ export function Sidebar({
   renameRequest = 0,
   open,
   onClose,
+  onToggleSidebar,
+  collapsed = false,
+  showHistory = false,
   onPointerEnter,
   onPointerLeave,
   page = false,
@@ -508,6 +539,15 @@ export function Sidebar({
   onFork,
   onExportMarkdown,
   onExportHtml,
+  highlightActiveSession = true,
+  navItems = [],
+  navOrder = [],
+  navHidden = new Set<string>(),
+  onSaveNav,
+  settingsActive = false,
+  onOpenSettings,
+  onOpenSettingsPreload,
+  updateAction = null,
 }: Props) {
   // Read through a ref inside callbacks so a mount-time effect cleanup does
   // not keep the first render's session list reachable. The array comes from
@@ -1905,7 +1945,7 @@ export function Sidebar({
       unread: unreadSessionIds.has(session.id),
     });
     const unread = status === 'unread';
-    const active = activeSessionId === session.id;
+    const active = highlightActiveSession && activeSessionId === session.id;
     // A phone keeps the last conversation applied under the list. Its draft
     // must stay visible there; only the composer actually on screen hides the
     // pencil, so the same draft cannot appear and vanish as sessions switch.
@@ -2221,6 +2261,8 @@ export function Sidebar({
         className="session-card-shell"
         content={cardContent}
         disabled={menu?.session.id === session.id || drag !== null}
+        delayMs={0}
+        gap={2}
         grouped
         describedByTarget=".session-row"
       >
@@ -2379,6 +2421,8 @@ export function Sidebar({
             />
           }
           disabled={projectMenu?.project.path === project.path || drag !== null}
+          delayMs={0}
+          gap={2}
           grouped
           describedByTarget=".project-toggle"
         >
@@ -2845,63 +2889,73 @@ export function Sidebar({
             }
           />
         ) : (
-          <div className="sidebar-head">
-            {/* The wordmark sits in the conversation sidebar, not in the rail.
+          <>
+            {!open && !collapsed && onToggleSidebar && (
+              <div className="sidebar-topbar">
+                <TipGroup>
+                  <SidebarToggle collapsed={false} onToggle={onToggleSidebar} />
+                  {showHistory && <HistoryControls />}
+                </TipGroup>
+              </div>
+            )}
+            <div className="sidebar-head">
+              {/* The wordmark sits in the conversation sidebar, not in the rail.
                 It is a static label: the "新会话" action below owns starting a
                 chat, so the mark carries no click target and no tooltip. */}
-            <div className="sidebar-brand">{brand}</div>
-            <div className="sidebar-head-actions">
-              <TipGroup>
-                <TipItem
-                  text={
-                    <>
-                      {mode === 'activity' ? t`返回项目视图` : t`查看最近活动`}
-                      {activityShortcut ? (
-                        <>
-                          {' '}
-                          <Kbd>{activityShortcut}</Kbd>
-                        </>
-                      ) : null}
-                    </>
-                  }
-                  side="bottom"
-                >
-                  <button
-                    className={`btn-icon view-toggle${mode === 'activity' ? ' active' : ''}`}
-                    aria-label={mode === 'activity' ? t`返回项目视图` : t`查看最近活动`}
-                    aria-pressed={mode === 'activity'}
-                    onClick={onToggleMode}
-                  >
-                    <CompassIcon size={17} />
-                  </button>
-                </TipItem>
-                <TipItem
-                  text={
-                    searchShortcut ? (
+              <div className="sidebar-brand">{brand}</div>
+              <div className="sidebar-head-actions">
+                <TipGroup>
+                  <TipItem
+                    text={
                       <>
-                        {t`搜索会话`} <Kbd>{searchShortcut}</Kbd>
+                        {mode === 'activity' ? t`返回项目视图` : t`查看最近活动`}
+                        {activityShortcut ? (
+                          <>
+                            {' '}
+                            <Kbd>{activityShortcut}</Kbd>
+                          </>
+                        ) : null}
                       </>
-                    ) : (
-                      t`搜索会话`
-                    )
-                  }
-                  side="bottom"
-                >
-                  <button
-                    className="btn-icon"
-                    aria-label={t`搜索会话`}
-                    onClick={() => {
-                      // The drawer covers the palette on a phone.
-                      onClose();
-                      onOpenSearch();
-                    }}
+                    }
+                    side="bottom"
                   >
-                    <SearchIcon size={17} />
-                  </button>
-                </TipItem>
-              </TipGroup>
+                    <button
+                      className={`btn-icon view-toggle${mode === 'activity' ? ' active' : ''}`}
+                      aria-label={mode === 'activity' ? t`返回项目视图` : t`查看最近活动`}
+                      aria-pressed={mode === 'activity'}
+                      onClick={onToggleMode}
+                    >
+                      <CompassIcon size={17} />
+                    </button>
+                  </TipItem>
+                  <TipItem
+                    text={
+                      searchShortcut ? (
+                        <>
+                          {t`搜索会话`} <Kbd>{searchShortcut}</Kbd>
+                        </>
+                      ) : (
+                        t`搜索会话`
+                      )
+                    }
+                    side="bottom"
+                  >
+                    <button
+                      className="btn-icon"
+                      aria-label={t`搜索会话`}
+                      onClick={() => {
+                        // The drawer covers the palette on a phone.
+                        onClose();
+                        onOpenSearch();
+                      }}
+                    >
+                      <SearchIcon size={17} />
+                    </button>
+                  </TipItem>
+                </TipGroup>
+              </div>
             </div>
-          </div>
+          </>
         )}
 
         {!page && (
@@ -2916,6 +2970,15 @@ export function Sidebar({
               <SquarePenIcon size={14} />
               <span>{t`新会话`}</span>
             </button>
+            {navItems.length > 0 && onSaveNav && (
+              <SidebarNav
+                items={navItems}
+                order={navOrder}
+                hidden={navHidden}
+                onSave={onSaveNav}
+                onNavigate={onClose}
+              />
+            )}
           </nav>
         )}
 
@@ -2990,6 +3053,54 @@ export function Sidebar({
             )}
           </HoverCardGroupProvider>
         </div>
+
+        {!page && (onOpenSettings || updateAction) && (
+          <div className="sidebar-foot">
+            {onOpenSettings && (
+              <button
+                type="button"
+                className={`settings-entry${settingsActive ? ' active' : ''}`}
+                data-nav-id="settings"
+                aria-label={t`设置`}
+                aria-current={settingsActive ? 'page' : undefined}
+                onPointerEnter={onOpenSettingsPreload}
+                onClick={() => {
+                  onOpenSettings();
+                  onClose();
+                }}
+              >
+                <SettingsIcon size={16} />
+                <span>{t`设置`}</span>
+              </button>
+            )}
+            {updateAction && (
+              <Tip text={updateAction.label} side="top">
+                <button
+                  type="button"
+                  className="sidebar-update-btn"
+                  aria-label={updateAction.label}
+                  onClick={updateAction.onClick}
+                >
+                  <DownloadIcon size={16} />
+                  {updateAction.progress !== undefined && (
+                    <svg className="sidebar-update-progress" viewBox="0 0 24 24" aria-hidden>
+                      <circle className="sidebar-update-progress-track" cx="12" cy="12" r="10" />
+                      <circle
+                        className="sidebar-update-progress-value"
+                        cx="12"
+                        cy="12"
+                        r="10"
+                        pathLength={100}
+                        strokeDasharray={`${Math.max(0, Math.min(100, updateAction.progress))} 100`}
+                      />
+                    </svg>
+                  )}
+                  {updateAction.tone && <span className="sidebar-update-badge" data-tone={updateAction.tone} />}
+                </button>
+              </Tip>
+            )}
+          </div>
+        )}
       </aside>
 
       {page &&

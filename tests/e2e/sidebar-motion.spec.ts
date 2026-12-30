@@ -947,12 +947,40 @@ test('show-all animates only the newly rendered rows, does not replay, and colla
   expect(afterIds.slice(0, 5)).toEqual(beforeIds);
   const addedIds = afterIds.filter((id) => !beforeIds.includes(id));
   expect(addedIds.length).toBe(total - 5);
+  // The sidebar navigates above the list, so the expanded group can extend
+  // below the scroll viewport; only the newly revealed visible rows animate.
+  const visibleAddedIds = await page.evaluate(
+    ({ projectPath, previousIds }) => {
+      const scroller = document.querySelector<HTMLElement>('.sidebar-scroll');
+      const group = document.querySelector<HTMLElement>(
+        `.project-group[data-project-path="${CSS.escape(projectPath)}"]`,
+      );
+      if (!scroller || !group) return [];
+      const view = scroller.getBoundingClientRect();
+      return Array.from(group.querySelectorAll<HTMLElement>('.session-row-wrap'))
+        .filter((wrap) => {
+          const rect = wrap.getBoundingClientRect();
+          return (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            rect.bottom > view.top &&
+            rect.top < view.bottom &&
+            rect.right > view.left &&
+            rect.left < view.right
+          );
+        })
+        .map((wrap) => wrap.querySelector<HTMLElement>('.session-row')?.dataset.sessionId ?? '')
+        .filter((id) => id.length > 0 && !previousIds.includes(id));
+    },
+    { projectPath: paths.hermit, previousIds: beforeIds },
+  );
+  expect(visibleAddedIds.length).toBeGreaterThan(0);
 
   await waitForProbe(page, (probe) => {
     const rows = arrivalAdds(probe, 'row').filter((event) => event.animationName.includes('sidebar-row-in'));
     const ids = new Set(rows.map((event) => event.sessionId));
     return (
-      addedIds.every((id) => ids.has(id)) &&
+      visibleAddedIds.every((id) => ids.has(id)) &&
       rows.every((event) => event.sessionId !== null && !beforeIds.includes(event.sessionId))
     );
   });
@@ -1898,7 +1926,7 @@ test('restoring an archived conversation from settings stays instant', async ({ 
     await setArchived(request, target.id, true);
     archived = true;
     await openApp(page);
-    await page.locator('.app-rail button[aria-label="设置"]').click();
+    await page.locator('.sidebar [data-nav-id="settings"]').click();
     await expect(page.locator('.settings-nav')).toBeVisible();
     await page.locator('.settings-nav-item').filter({ hasText: '归档' }).click();
     const archivedRow = page
@@ -1924,6 +1952,22 @@ test('restoring an archived conversation from settings stays instant', async ({ 
 /* Cleanup and remount                                                   */
 /* --------------------------------------------------------------------- */
 
+test('settings opens full screen with a top-left back control', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await openApp(page);
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
+  await expect(page.locator('.settings-view')).toBeVisible();
+  await expect(page.locator('.settings-topbar')).toBeVisible();
+  await expect(page.locator('.settings-topbar button[aria-label="返回"]')).toBeVisible();
+  await expect(page.locator('.sidebar')).toHaveCount(0);
+
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
+  await expect(page.locator('.settings-view')).toHaveCount(0);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
 test('sidebar unmount clears closing and ghost work, and remounting keeps one ghost per action', async ({
   page,
   request,
@@ -1947,7 +1991,7 @@ test('sidebar unmount clears closing and ghost work, and remounting keeps one gh
       const wrap = document.querySelector<HTMLElement>('.project-group .session-row-wrap')!;
       wrap.querySelector<HTMLButtonElement>('button[aria-label^="置顶："]')!.click();
       const ghostCreated = document.querySelectorAll('.sidebar-leave-ghost').length;
-      document.querySelector<HTMLButtonElement>('.app-rail button[aria-label="设置"]')!.click();
+      document.querySelector<HTMLButtonElement>('.sidebar [data-nav-id="settings"]')!.click();
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       await new Promise((resolve) => setTimeout(resolve, 60));
       return {
@@ -1966,7 +2010,7 @@ test('sidebar unmount clears closing and ghost work, and remounting keeps one gh
 
     // Return to chat: the remounted sidebar still works, emits exactly one
     // ghost, and cleans it up.
-    await page.locator('.app-rail button[aria-label="会话"]').click();
+    await page.locator('.settings-topbar button[aria-label="返回"]').click();
     await expect(page.locator('.sidebar')).toBeVisible();
     await ensureProjectOpen(page, paths.hermit);
     await ensurePinnedOpen(page);

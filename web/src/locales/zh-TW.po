@@ -1572,10 +1572,6 @@ msgstr "主模型過載時依序嘗試，以逗號分隔"
 msgid "主线程代理"
 msgstr "主執行緒代理"
 
-#: src/components/layout/Rail.tsx
-msgid "主菜单"
-msgstr "主選單"
-
 #: src/components/settings/AppearanceSection.tsx
 msgid "主题"
 msgstr "主題"
@@ -4236,6 +4232,10 @@ msgstr "安裝更新失敗，點擊重試。"
 msgid "安装更新失败，请重试。"
 msgstr "安裝更新失敗，請重試。"
 
+#: src/components/sidebar/SidebarNav.tsx
+msgid "完成"
+msgstr "完成"
+
 #: src/components/settings/NotificationsSection.tsx
 msgid "完成、需要回答、失败各有不同的短音。"
 msgstr "完成、需要回答、失敗各有不同的短音。"
@@ -4362,7 +4362,7 @@ msgstr "螢幕閱讀器友善輸出"
 msgid "展开 {hidden} 行"
 msgstr "展開 {hidden} 行"
 
-#: src/components/layout/WorkspaceHeader.tsx
+#: src/components/layout/SidebarToggle.tsx
 msgid "展开主侧栏"
 msgstr "展開主側邊欄"
 
@@ -5148,6 +5148,10 @@ msgstr "還原失敗：{detail}"
 msgid "恢复提问"
 msgstr "恢復提問"
 
+#: src/components/sidebar/SidebarNav.tsx
+msgid "恢复默认"
+msgstr "恢復預設"
+
 #: src/components/TokenGate.tsx
 msgid "或者，已经有令牌了："
 msgstr "或者，已經有權杖了："
@@ -5412,6 +5416,11 @@ msgstr "拒絕 sideload 啟動參數"
 #: src/components/ApprovalCards.tsx
 msgid "拒绝原因（可选）"
 msgstr "拒絕原因（選填）"
+
+#. placeholder {0}: item.label
+#: src/components/sidebar/SidebarNav.tsx
+msgid "拖动排序：{0}"
+msgstr "拖曳排序：{0}"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "拼写检查器"
@@ -5802,7 +5811,7 @@ msgstr "支援 fast mode 的模型會以更快速度輸出。"
 msgid "收起"
 msgstr "收起"
 
-#: src/components/layout/WorkspaceHeader.tsx
+#: src/components/layout/SidebarToggle.tsx
 msgid "收起主侧栏"
 msgstr "收合主側邊欄"
 
@@ -6453,6 +6462,10 @@ msgstr "暫時無法取得模型清單，請檢查 {0} 是否可用"
 #: src/i18n/server-errors.ts
 msgid "暂时读不到推理等级状态，请稍后重试"
 msgstr "暫時讀不到推理等級狀態，請稍後重試"
+
+#: src/components/sidebar/SidebarNav.tsx
+msgid "更多"
+msgstr "更多"
 
 #: src/components/costs/PlanUsageCard.tsx
 msgid "更多 {overflow} 项"
@@ -8759,6 +8772,10 @@ msgstr "自訂 @ 提及的檔案候選來源（\"type\": \"command\"）"
 msgid "自定义 /model 里列出的模型与标签"
 msgstr "自訂 /model 裡列出的模型與標籤"
 
+#: src/components/sidebar/SidebarNav.tsx
+msgid "自定义侧栏"
+msgstr "自訂側欄"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "自定义加载提示"
 msgstr "自訂載入提示"
@@ -8912,6 +8929,7 @@ msgstr "裝置數量已達上限，請先在電腦上解除不用的裝置"
 #: src/components/mobile/MobileShell.tsx
 #: src/components/settings/SettingsSkeleton.tsx
 #: src/components/settings/SettingsView.tsx
+#: src/components/Sidebar.tsx
 #: src/shortcuts/registry.ts
 msgid "设置"
 msgstr "設定"

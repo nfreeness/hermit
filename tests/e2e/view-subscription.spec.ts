@@ -481,7 +481,7 @@ test('a hidden turn_end still settles the active conversation in a non-chat view
       .toBe(true);
 
     // Keep the conversation active while the chat view is not on screen.
-    await page.locator('.app-rail button[aria-label="设置"]').click();
+    await page.locator('.sidebar [data-nav-id="settings"]').click();
     await expect(page.locator('.message-list')).toBeHidden({ timeout: 5_000 });
     await page.evaluate(() => {
       (window as unknown as { __setPageState: (visible: boolean, focused: boolean) => void }).__setPageState(

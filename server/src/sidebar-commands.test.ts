@@ -409,3 +409,65 @@ test('removing an absent pinned rank skips the locked config write; a present on
   assert.equal(await removePinnedOrderEntry('pin-1'), false);
   assert.deepEqual(getPreferences().pinnedOrder, ['pin-2']);
 });
+
+test('navigation preferences default to remote hidden and save as one set', async () => {
+  reset();
+  const initial = getPreferences();
+  assert.deepEqual(initial.sidebarNavOrder, []);
+  assert.deepEqual(initial.sidebarNavHidden, ['remote']);
+
+  const saved = await applySidebarCommand({
+    type: 'set-nav',
+    order: ['remote', 'costs', 'extensions'],
+    hidden: [],
+  });
+  assert.equal(saved.ok, true);
+  if (saved.ok) {
+    assert.deepEqual(saved.preferences.sidebarNavOrder, ['remote', 'costs', 'extensions']);
+    assert.deepEqual(saved.preferences.sidebarNavHidden, []);
+  }
+
+  // Repeating the same set keeps the revision.
+  const revision = getPreferences().preferencesRevision;
+  const same = await applySidebarCommand({
+    type: 'set-nav',
+    order: ['remote', 'costs', 'extensions'],
+    hidden: [],
+  });
+  assert.deepEqual(same, { ok: true, preferences: getPreferences(), changed: false });
+  assert.equal(getPreferences().preferencesRevision, revision);
+
+  // Saving the defaults restores the default order and hidden set.
+  const resetResult = await applySidebarCommand({
+    type: 'set-nav',
+    order: ['extensions', 'costs', 'remote'],
+    hidden: ['remote'],
+  });
+  assert.equal(resetResult.ok, true);
+  if (resetResult.ok) {
+    assert.deepEqual(resetResult.preferences.sidebarNavOrder, ['extensions', 'costs', 'remote']);
+    assert.deepEqual(resetResult.preferences.sidebarNavHidden, ['remote']);
+  }
+});
+
+test('navigation commands reject malformed input and sanitize ids', async () => {
+  reset();
+  assert.deepEqual(await applySidebarCommand({ type: 'set-nav', order: null as unknown as string[], hidden: [] }), {
+    ok: false,
+    error: 'request_malformed',
+  });
+  assert.deepEqual(await applySidebarCommand({ type: 'set-nav', order: [], hidden: null as unknown as string[] }), {
+    ok: false,
+    error: 'request_malformed',
+  });
+  const result = await applySidebarCommand({
+    type: 'set-nav',
+    order: [' costs ', 'extensions', 'x'.repeat(65), 'costs'],
+    hidden: [' extensions ', 'x'.repeat(65), 'remote'],
+  });
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.deepEqual(result.preferences.sidebarNavOrder, ['costs', 'extensions', 'remote']);
+    assert.deepEqual(result.preferences.sidebarNavHidden, ['extensions', 'remote']);
+  }
+});

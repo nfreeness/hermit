@@ -2,19 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { AgentBackendInfo, SessionSummary } from '@hermit/protocol';
 import { SessionMenu } from '../SessionMenu';
 import { HistoryControls } from './HistoryControls';
+import { SidebarToggle } from './SidebarToggle';
 import { Kbd } from '../ui/Kbd';
 import { useShortcutLabel } from '../../shortcuts/useShortcut';
 import { Tip } from '../ui/Tooltip';
 import { RunningRing } from '../ui/RunningRing';
 import { TipGroup, TipItem } from '../ui/TooltipGroup';
-import {
-  EllipsisIcon,
-  FileSearchIcon,
-  PanelLeftIcon,
-  PanelRightIcon,
-  SquareActivityIcon,
-  SquarePenIcon,
-} from '../Icons';
+import { EllipsisIcon, FileSearchIcon, PanelRightIcon, SquareActivityIcon, SquarePenIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
 
 interface Props {
@@ -33,8 +27,6 @@ interface Props {
   /** The new-chat draft has no conversation for a workbench, so it carries no
       entry; a shortcut can still open the panel. */
   hideRightToggle?: boolean;
-  /** Settings has no conversation sidebar, so it carries no trigger. */
-  hideSidebarToggle?: boolean;
   /** Back/forward, only while the surface they move through is on screen. */
   showHistory?: boolean;
   /** Settings draws its own title in the navigation column. */
@@ -73,7 +65,6 @@ export function WorkspaceHeader({
   sidebarCollapsed,
   hidePanelControls = false,
   hideRightToggle = false,
-  hideSidebarToggle = false,
   hideTitle = false,
   showHistory = false,
   onToggleSidebar,
@@ -95,7 +86,6 @@ export function WorkspaceHeader({
   onToggleArchive,
   onDelete,
 }: Props) {
-  const sidebarShortcut = useShortcutLabel('toggle-sidebar');
   const rightShortcut = useShortcutLabel('toggle-right');
   const findShortcut = useShortcutLabel('find-in-conversation');
   const [menu, setMenu] = useState<{ x: number; y: number; alignRight: boolean } | null>(null);
@@ -171,78 +161,34 @@ export function WorkspaceHeader({
     else setValue(title);
   };
 
-  const hasLead = !hideSidebarToggle || (sidebarCollapsed && !!onNewChat) || showHistory;
-  const hasNewChat = sidebarCollapsed && !!onNewChat;
-
   return (
-    <header
-      className={`workspace-header${hasLead ? ' has-lead' : ''}${hasNewChat ? ' has-new-chat' : ''}${
-        showHistory ? ' has-history' : ''
-      }`}
-    >
-      {/* The window controls stay in the bar's left corner. While the
-          conversation sidebar is open the lead spans that column, so the title
-          starts at the sidebar's right edge instead of following the window
-          controls; only a collapsed sidebar lets the title come back left. */}
-      <div className="titlebar-lead">
-        {/* The bar's own controls share one tip: collapsed they sit as one
-            group, and expanded the trail's pair is still adjacent, so moving
-            between them slides the bubble instead of popping a second one. */}
-        <TipGroup>
-          {/* The sidebar trigger always lives in the title bar. While the
-              sidebar is open it collapses; while collapsed it expands, and a
-              new-chat button joins it on the left. */}
-          {!hideSidebarToggle && (
-            <TipItem
-              text={
-                sidebarCollapsed ? (
-                  sidebarShortcut ? (
-                    <>
-                      {t`展开主侧栏`} <Kbd>{sidebarShortcut}</Kbd>
-                    </>
-                  ) : (
-                    t`展开主侧栏`
-                  )
-                ) : sidebarShortcut ? (
-                  <>
-                    {t`收起主侧栏`} <Kbd>{sidebarShortcut}</Kbd>
-                  </>
-                ) : (
-                  t`收起主侧栏`
-                )
-              }
-              side="bottom"
-            >
-              <button
-                className="btn-icon sidebar-toggle"
-                onClick={onToggleSidebar}
-                onPointerEnter={(event) => {
-                  if (event.pointerType === 'mouse') onSidebarPeekEnter?.();
-                }}
-                onPointerLeave={(event) => {
-                  if (event.pointerType === 'mouse') onSidebarPeekLeave?.();
-                }}
-                aria-label={sidebarCollapsed ? t`展开主侧栏` : t`收起主侧栏`}
-              >
-                <PanelLeftIcon size={17} />
-              </button>
-            </TipItem>
-          )}
-
-          {/* Expanded, the trail sits at the sidebar column's right edge; the
-              lead's width pushes it there, so it stays at the end of the column
-              instead of next to the window controls. */}
-          {showHistory && <HistoryControls />}
-
-          {sidebarCollapsed && onNewChat && (
-            <TipItem text={t`新会话`} side="bottom">
-              <button className="btn-icon" onClick={onNewChat} aria-label={t`新会话`}>
-                <SquarePenIcon size={17} />
-              </button>
-            </TipItem>
-          )}
-        </TipGroup>
-      </div>
+    <header className="workspace-header">
+      {/* The header belongs to the conversation column. While the sidebar is
+          docked its own top bar carries the sidebar toggle and history, so the
+          conversation title starts at the column's leading edge. A collapsed
+          sidebar moves those controls into this row; the native window
+          controls (desktop CSS) push them right instead of tracking a second
+          column width in JS. */}
+      {sidebarCollapsed && (
+        <div className="header-lead">
+          <TipGroup>
+            <SidebarToggle
+              collapsed
+              onToggle={onToggleSidebar}
+              onPeekEnter={onSidebarPeekEnter}
+              onPeekLeave={onSidebarPeekLeave}
+            />
+            {showHistory && <HistoryControls />}
+            {onNewChat && (
+              <TipItem text={t`新会话`} side="bottom">
+                <button className="btn-icon" onClick={onNewChat} aria-label={t`新会话`}>
+                  <SquarePenIcon size={17} />
+                </button>
+              </TipItem>
+            )}
+          </TipGroup>
+        </div>
+      )}
 
       {!hideTitle && (
         <div className="head-titles">
@@ -429,6 +375,42 @@ export function WorkspaceHeader({
           }}
         />
       )}
+    </header>
+  );
+}
+
+/**
+ * Header for a full-page destination (extensions, costs, remote, settings)
+ * rendered inside the workspace. It keeps the sidebar toggle reachable when the
+ * sidebar is collapsed and gives the desktop shell a drag region across the
+ * window's top edge.
+ */
+export function WorkspacePageHeader({
+  sidebarCollapsed,
+  onToggleSidebar,
+  onSidebarPeekEnter,
+  onSidebarPeekLeave,
+}: {
+  sidebarCollapsed: boolean;
+  onToggleSidebar: () => void;
+  onSidebarPeekEnter?: () => void;
+  onSidebarPeekLeave?: () => void;
+}) {
+  return (
+    <header className="workspace-header page-header">
+      {sidebarCollapsed && (
+        <div className="header-lead">
+          <TipGroup>
+            <SidebarToggle
+              collapsed
+              onToggle={onToggleSidebar}
+              onPeekEnter={onSidebarPeekEnter}
+              onPeekLeave={onSidebarPeekLeave}
+            />
+          </TipGroup>
+        </div>
+      )}
+      <div className="head-right" />
     </header>
   );
 }

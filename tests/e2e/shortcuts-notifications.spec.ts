@@ -17,7 +17,7 @@ async function openApp(page: Page) {
 }
 
 async function openShortcutSettings(page: Page) {
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await page.locator('.settings-nav-item').filter({ hasText: '快捷键' }).click();
   await expect(page.locator('.shortcut-row').first()).toBeVisible();
 }
@@ -153,9 +153,9 @@ test.describe('shortcuts', () => {
       await expect(keyButton).toHaveText('⌘Y');
 
       // The live handler reads the same table: no reload needed. Leave through
-      // the rail, not Escape: this test is about the binding, and the Escape
-      // path out of settings is covered by settings-robustness.spec.ts.
-      await page.locator('.app-rail button[aria-label="会话"]').click();
+      // the top-left back control, not Escape: this test is about the binding,
+      // and the Escape path out of settings is covered by settings-robustness.spec.ts.
+      await page.locator('.settings-topbar button[aria-label="返回"]').click();
       await expect(page.locator('.app-shell')).toBeVisible();
       const shell = page.locator('.app-shell');
       const collapsed = await shell.evaluate((node) => node.classList.contains('sidebar-collapsed'));
@@ -237,7 +237,7 @@ test.describe('shortcuts', () => {
       const other = await second.newPage();
       await other.goto(`/?token=${encodeURIComponent(token)}`);
       await expect(other.locator('.sidebar')).toBeVisible();
-      await other.locator('.app-rail button[aria-label="设置"]').click();
+      await other.locator('.sidebar [data-nav-id="settings"]').click();
       await other.locator('.settings-nav-item').filter({ hasText: '快捷键' }).click();
       await expect(
         other.locator('.shortcut-row').filter({ hasText: '主侧栏' }).first().locator('.shortcut-key').first(),
@@ -277,7 +277,7 @@ test.describe('shortcuts', () => {
       await row.locator('.shortcut-key').first().click();
       await page.keyboard.press('Backspace');
       await expect(row.locator('.shortcut-key').first()).toHaveText('未绑定');
-      await page.locator('.app-rail button[aria-label="会话"]').click();
+      await page.locator('.settings-topbar button[aria-label="返回"]').click();
       await expect(page.locator('.app-shell')).toBeVisible();
 
       const shell = page.locator('.app-shell');
@@ -363,7 +363,7 @@ test.describe('notifications', () => {
         data: { notifications: { ...before.notifications, system: false } },
       });
       await openApp(page);
-      await page.locator('.app-rail button[aria-label="设置"]').click();
+      await page.locator('.sidebar [data-nav-id="settings"]').click();
       await page.locator('.settings-nav-item').filter({ hasText: '通知' }).click();
       const toggle = page.getByRole('switch', { name: '系统通知' });
       await expect(toggle).toHaveAttribute('aria-checked', 'false');
@@ -377,7 +377,7 @@ test.describe('notifications', () => {
 
   test('the notification page exposes every event switch', async ({ page }) => {
     await openApp(page);
-    await page.locator('.app-rail button[aria-label="设置"]').click();
+    await page.locator('.sidebar [data-nav-id="settings"]').click();
     await page.locator('.settings-nav-item').filter({ hasText: '通知' }).click();
     await expect(page.getByRole('switch', { name: '提示音' })).toBeVisible();
     await expect(page.getByRole('switch', { name: '系统通知' })).toBeVisible();

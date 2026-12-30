@@ -1466,10 +1466,18 @@ test.describe('with motion', () => {
       expect(layout.buttonScrollWidth, String(width)).toBeLessThanOrEqual(layout.buttonClientWidth);
       expect(layout.docScrollWidth, String(width)).toBeLessThanOrEqual(layout.viewportWidth);
       const clipped = await textClipping(button);
-      expect(
-        clipped.some((entry) => entry.scrollWidth > entry.clientWidth + 0.5),
-        `width ${width} should truncate at least one status segment`,
-      ).toBe(true);
+      if (width === 390) {
+        // Without the old rail the 390px chat keeps the whole status row.
+        expect(
+          clipped.every((entry) => entry.scrollWidth <= entry.clientWidth + 0.5),
+          `width ${width} should fit every status segment`,
+        ).toBe(true);
+      } else {
+        expect(
+          clipped.some((entry) => entry.scrollWidth > entry.clientWidth + 0.5),
+          `width ${width} should truncate at least one status segment`,
+        ).toBe(true);
+      }
     }
 
     await button.evaluate((node) => {
@@ -1862,7 +1870,7 @@ test.describe('with motion', () => {
     // Switching to another right-sidebar tab unmounts TasksTab; switching back
     // mounts it again and must not replay settle on the same terminal rows.
     await resetMotion(page);
-    const tabStrip = page.locator('.app-titlebar-panel .rsb-tabbar');
+    const tabStrip = page.locator('.right-sidebar > .rsb-tabbar');
     await tabStrip.getByRole('button', { name: '新建标签页' }).click();
     await page.locator('.rsb-new-item').filter({ hasText: '变更' }).click();
     await expect(tabStrip.locator('.rsb-tab.active')).toContainText('变更');

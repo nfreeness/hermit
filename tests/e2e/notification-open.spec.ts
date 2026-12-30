@@ -393,7 +393,7 @@ test('a web notification brings the conversation back from settings at the newes
   await openLongSession(page);
   await scrollUpFromBottom(page);
 
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page.locator('.settings-view')).toBeVisible();
   await expect(page.locator('.messages')).toHaveCount(0);
 

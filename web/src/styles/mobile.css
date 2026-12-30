@@ -23,7 +23,7 @@
     display: none;
   }
 
-  .app-card > .sidebar {
+  .app-shell > .sidebar {
     position: fixed;
     /* The drawer starts under the app bar, so its 收起主侧栏 toggle (the only
        close control besides the scrim) stays clickable while it is open. */
@@ -40,26 +40,9 @@
     box-shadow: none;
   }
 
-  .app-card > .sidebar.open {
+  .app-shell > .sidebar.open {
     transform: translateX(0);
     box-shadow: var(--shadow);
-  }
-
-  /* A phone has no fixed sidebar column to line the title up with, and the
-     card fills the window, so the bar keeps its controls and title together. */
-  .app-shell:not(.sidebar-collapsed) .workspace-header {
-    padding-left: 12px;
-  }
-
-  .app-shell:not(.sidebar-collapsed) .workspace-header.has-lead > .titlebar-lead {
-    width: auto;
-    /* A phone has no fixed column to line the trail up with, so the lead keeps
-       its flow width and the title follows it directly. */
-    margin-right: 0;
-  }
-
-  .titlebar-edge {
-    display: none;
   }
 
   .drawer-scrim {
@@ -93,7 +76,7 @@
 
   /* The drawer and the full-screen panes are fixed to the viewport, so they
      do not inherit the shell's padding and need their own. */
-  .app-card > .sidebar {
+  .app-shell > .sidebar {
     padding-left: max(6px, var(--safe-left));
     padding-right: var(--safe-right);
     padding-bottom: calc(6px + var(--safe-bottom));
@@ -104,36 +87,6 @@
   .settings-view {
     padding-left: var(--safe-left);
     padding-right: var(--safe-right);
-  }
-
-  /* The rail keeps every destination reachable on phones too; the card takes
-     the rest of the window with no gutter or rounding. The phone-specific
-     bottom bar is a separate redesign. */
-  .app-card {
-    margin: 0;
-    border-radius: 0;
-    /* The card fills the window on a phone, so there is no shell under it to
-       cast a shadow onto. */
-    box-shadow: none;
-  }
-
-  .app-titlebar {
-    height: calc(var(--titlebar-height) + var(--safe-top));
-    flex-basis: calc(var(--titlebar-height) + var(--safe-top));
-    min-height: calc(var(--titlebar-height) + var(--safe-top));
-    padding-top: var(--safe-top);
-  }
-
-  /* A bar with nothing in it is window chrome and drag space. A phone has
-     neither, so a page that brings its own heading keeps only the notch inset
-     instead of paying 44px of a small screen for an empty row. The desktop
-     shell keeps the bar even when its window is zoomed narrow: that strip is
-     the only place the window can be dragged. */
-  html:not(.desktop-shell) .app-titlebar.is-empty {
-    height: var(--safe-top);
-    flex-basis: var(--safe-top);
-    min-height: var(--safe-top);
-    padding-top: 0;
   }
 
   .workspace {
@@ -418,13 +371,15 @@
   /* Chrome icons stay visually compact (38px header, 36px rail, 30px tab
      strip), but the touch target is the 44px Apple/Android minimum. */
   .workspace-header .btn-icon,
-  .rail-item,
+  .sidebar-nav-row,
+  .sidebar-more-item,
   .rsb-new {
     position: relative;
   }
 
   .workspace-header .btn-icon::after,
-  .rail-item::after,
+  .sidebar-nav-row::after,
+  .sidebar-more-item::after,
   .rsb-new::after {
     content: '';
     position: absolute;

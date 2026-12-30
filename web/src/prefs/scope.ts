@@ -68,6 +68,8 @@ export const PREFERENCE_SCOPES: readonly ScopeEntry[] = [
   },
   { key: 'sidebarSections', part: 'default', scope: 'account', section: 'general', migrated: false },
   { key: 'sidebarBlockOrder', part: 'default', scope: 'account', section: 'general', migrated: false },
+  { key: 'sidebarNavOrder', part: 'default', scope: 'account', section: 'general', migrated: false },
+  { key: 'sidebarNavHidden', part: 'default', scope: 'account', section: 'general', migrated: false },
   {
     key: 'preferencesRevision',
     part: 'default',

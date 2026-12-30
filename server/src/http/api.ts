@@ -1757,7 +1757,9 @@ export function apiRouter(deps: ApiDeps): Router {
         'sessionSortMode' in (req.body ?? {}) ||
         'projectSessionOrder' in (req.body ?? {}) ||
         'sidebarSections' in (req.body ?? {}) ||
-        'sidebarBlockOrder' in (req.body ?? {})
+        'sidebarBlockOrder' in (req.body ?? {}) ||
+        'sidebarNavOrder' in (req.body ?? {}) ||
+        'sidebarNavHidden' in (req.body ?? {})
       ) {
         return sendError(res, 400, 'request_malformed', '侧栏排序与分区只能通过 /api/preferences/sidebar 修改');
       }

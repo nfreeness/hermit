@@ -149,7 +149,7 @@ pnpm -C web tokens
 `tokens.css` 的 `--line-width` 是所有中性实线边框与填充式分割线的唯一宽度：
 1x 屏为 1px，2x 及以上为 0.5px。组件写 `var(--line-width) solid var(--border-*)`，不写 `1px`。
 
-- 用填充盒画的分割线（菜单分隔、标题栏接缝、Markdown `hr`、竖向轨道）尺寸也用
+- 用填充盒画的分割线（菜单分隔、面板接缝、Markdown `hr`、竖向轨道）尺寸也用
   `--line-width`。
 - 虚线示能、状态色边框（`danger` / `warning` / `accent` 混色）与 spinner 圆环保持 1px。
 - 焦点环沿用既有的 `outline` 宽度（1px 或 2px），不跟这条线。
@@ -226,7 +226,7 @@ CSS 约定：
 
 | 作用域 | 含义 | 存储 |
 | --- | --- | --- |
-| account | 换设备应该一样：项目、会话、权限模式、快捷键、排序 | `~/.hermit-ai/config.json`，经 WebSocket 广播 |
+| account | 换设备应该一样：项目、会话、权限模式、快捷键、排序、主侧栏目的地顺序与显隐 | `~/.hermit-ai/config.json`，经 WebSocket 广播 |
 | device | 这台设备怎么用：语言、外观、工作步骤展示、通知、数字键目标 | 各端 `localStorage` 单键 `hermit.prefs.v1` |
 | window | 这个窗口正在看什么：当前会话、滚动、面板、终端 | `sessionStorage` / 内存 |
 
@@ -371,7 +371,7 @@ CSS 约定：
   设计上限取 `min()`：面板只会缩、不会越出 `.app-shell`，放不下的列表在面板内部
   滚动。`--app-view-height` 同时覆盖手机键盘，因此不能用 `100vh` 做上限。
   上下文用量面板（`.context-popover`）也在这组契约里：分类行再多也只在面板内滚动，
-  不会被 `.app-card` 的 `overflow: hidden` 从上方裁掉。
+  不会被 `.app-shell` 的 `overflow: hidden` 从上方裁掉。
 - 浮层不再各自写 `window.innerHeight` 钳制或固定 `max-height`；新浮层只声明设计
   上限（`maxWidth` / `maxHeight`），需要“至少和触发器一样宽”时传
   `minWidthFromAnchor`，需要整宽时传 `matchAnchorWidth`。手机现有的贴底规则保留：
@@ -384,7 +384,7 @@ CSS 约定：
   26px / 13px，其余（面板、hover、快捷键层级）仍是共享契约。改共享值会影响所有下拉，
   所以这类密度差异只能加在 `.is-compact` 上。
 - 菜单是入口的补充，不是按钮的镜像：同一动作在当前端已有常驻可见按钮时不进菜单
-  （桌面的「在对话中查找」留在标题栏按钮和 `⌘F`，桌面会话菜单不再重复；手机没有该按钮，
+  （桌面的「在对话中查找」留在会话头部按钮和 `⌘F`，桌面会话菜单不再重复；手机没有该按钮，
   底部动作面板保留）。行内 hover 快捷按钮不算常驻入口。会话菜单固定分四组
   「会话与位置 → 打开与引用 → 派生 → 生命周期」，各端只按能力删行、不重排；
   分组与顺序由 `web/src/components/sessionMenuGroups.ts` 单点定义，分隔符从非空组派生。
@@ -410,7 +410,7 @@ CSS 约定：
 - `.hm-scroll` 默认 `overscroll-behavior: contain`：浮层滚到底不带动后面的内容。
   嵌在内容流里的截断滚动框（如对话里折叠的过程体、计划正文）加 `.hm-scroll-chain`，
   回到 `auto`，滚到边界后把滚轮交还给外层对话区。
-- 需要隐藏滚动条的容器（右栏/终端标签条、rail、手机用量分段条）统一带 `.hm-scroll-hidden`；
+- 需要隐藏滚动条的容器（右栏/终端标签条、主侧栏导航、手机用量分段条）统一带 `.hm-scroll-hidden`；
   它只隐藏滚动条，不声明槽位。
 - 菜单共享面板使用初始值 `auto`，不声明槽位；边输入边过滤的 `.slash-palette`、`.mention-panel`
   和模型弹层的内层列表也用 `auto`，没有溢出时不占固定 8px，行宽随滚动条出现而移动。
@@ -433,14 +433,15 @@ CSS 约定：
 
 窗口骨架现状：
 
-- `.app-titlebar` / `.app-rail` / `.app-card` 在 `styles/layout.css`：标题栏横跨整宽，rail 只放主菜单，卡片承载侧栏、聊天、右栏和终端。面板不再自画 header 行，会话标题、侧栏开关与面板开关都注册进标题栏。
-- `styles/desktop.css` 只处理窗口 chrome：拖拽区、红绿灯/标题按钮留白、`no-drag`；`styles/mobile.css` 处理触控设备（≤860px 且 `pointer: coarse`）上的全屏工作台；终端在工作台里，没有单独的底部抽屉。`styles/mobile-shell.css` 承载手机壳本身：底部 tab bar、根页 44px 三栏导航条、推入页头部、设置索引、安全区、对话推入/退出动画，以及手机上的扁平列表。窄桌面窗口保留桌面壳，由 `layout.css` 的浮动侧栏与右栏最大化承接。页面和面板不重复声明这些位置。
+- `.app-shell` / `.workspace` 在 `styles/layout.css`：三栏结构是主侧栏、分隔条与主内容区；主内容区再分 `.workspace-body`（`.chat-pane` + `.right-shell`）和下方 `.terminal-shell`。没有全局标题栏、独立 rail 或 `.app-card`；各列自己铺背景和分隔边。主侧栏顶栏 `.sidebar-topbar`、品牌行 `.sidebar-head`、会话列 header 与右栏 tab bar 各自是 44px 行；展开时顶栏承载侧栏开关与聊天后退/前进，会话/页面 header 不重复这些控件。右栏最大化隐藏 `.chat-pane` 并让右栏撑满 `.workspace-body`，终端让出高度；主侧栏保持自己的列。
+- 主侧栏导航（`sidebar.css` 的 `.sidebar-views` / `.sidebar-nav-*`）：固定「新会话」在顶，可配置目的地按 `sidebarNavOrder` / `sidebarNavHidden` 渲染；「更多」触发面板（`.sidebar-more-menu`）列出隐藏目的地与「自定义侧栏」，悬停打开后首次点击保持打开、再次点击关闭；其表面与层级走 `styles/menus.css` 共享菜单契约（`var(--pop-z, var(--z-menu))`），不写局部 `z-index`。自定义态以 `Dialog` 模态卡片（`.sidebar-nav-customize` + `.sidebar-nav-customize-scrim`）浮在可配置区上方，卡片位置与宽度按渲染出的 `.sidebar-views` 测量，保留背后的「新会话」；卡片走 `.hm-dialog` 共享表面，提供圆形复选显隐、拖拽插入线、可聚焦手柄上的上下方向键排序与「恢复默认」，遮罩盖住其余区域并阻止操作；底部 `.sidebar-foot` 左右分列设置与更新按钮，与列表之间不画分割线，由列表底部遮罩渐隐衔接。浮层与行高按现有控件和 token 约束绘制。
+- `styles/desktop.css` 只处理窗口 chrome：侧栏顶栏与品牌行、会话/页面 header、右栏 tab bar 的拖拽区，macOS 红绿灯与 Windows 标题按钮留白，`no-drag`；`styles/mobile.css` 处理触控设备（≤860px 且 `pointer: coarse`）上的全屏工作台；终端在工作台里，没有单独的底部抽屉。`styles/mobile-shell.css` 承载手机壳本身：底部 tab bar、根页 44px 三栏导航条、推入页头部、设置索引、安全区、对话推入/退出动画，以及手机上的扁平列表。窄桌面窗口保留桌面壳，由 `layout.css` 的浮动侧栏与右栏最大化承接。页面和面板不重复声明这些位置。
 - 平台样式分层：`layout.css` 管桌面壳骨架，`desktop.css` 只管 macOS 窗口 chrome，`mobile.css` 与 `mobile-shell.css` 管手机布局。原生 App 与手机浏览器共用后两层，不要为 iOS/Android 各写一套；原生注入的系统栏尺寸只通过 `--hermit-inset-*` 进入 CSS。
 - 手机壳的根页面是会话列表、扩展、用量、设置；对话、设置分区和远程连接是推入页并隐藏底栏。设置索引与远程页复用现有 section 组件，只把卡片表面换成扁平行；远程页在手机上强制只读（`RemoteView phoneView`），不出现配对、重命名或撤销其他设备；App 里只有「更换服务器」与「退出这台设备」。用量与扩展的宽表在手机上渲染为 `.costs-list` / `.ext-hooks` 行，时间范围条横向滚动并由 `SegmentedTabs` 把选中项滚入视野；技能详情复用 `Dialog` 铺满可视视口。
 - 会话动作面板（`.session-sheet`）只负责容器：单一 `--bg` 背景、顶部圆角、行间发丝分隔、无外框和嵌套浮层；动作行由共享的 `SessionMenu` 渲染，手机端用 `sheet` 变体；项目面板复用同一个 `ui/Sheet.tsx` 外壳。长按会话行、项目行的判定阈值与点击抑制在 `Sidebar.tsx`，不在原生壳里做第二套手势；手机列表不渲染行尾操作按钮。列表加号菜单是挂到 `body` 的 `.mobile-plus-layer` / `.mobile-plus-menu`，避开导航条的 `backdrop-filter` 堆叠上下文；深色表面取 `--tooltip-bg`，箭头按加号中心定位。
 - 手机右栏面板顶端复用 44px `.mobile-nav-head`，导航条里直接放标签条和加号、右侧是收起按钮；标签条加 `is-phone` 隐藏桌面全屏/收起按钮，收起按钮与对话页工作台按钮落在同一像素，展开前后不跳位。
-- `App.tsx` 按窗口宽度派生面板可见性：≤960px 自动收右栏、≤720px 自动收左侧栏，且不写持久化的开合 flags。窄窗手动打开右栏直接进入最大化，退出最大化即收起，不再保留紧凑浮层；左侧手动打开仍是浮动层，浮动（`.sidebar-floating`）的定位、遮罩与动画在 `layout.css`。左侧 hover 浮层与窄窗钉住的浮层都是覆盖层，不参与标题栏的开合状态；右栏停靠时 tab strip 注册在 titlebar，最大化时留在面板内。浮层关闭时侧栏列直接落到零宽（`sidebar-snap`），不会从浮层宽度动画收缩而推动对话区。会话视图里 rail 的「会话」按钮是当前目的地，不提供浮层预览；整页目的地（费用 / 扩展 / 远程 / 设置）本身没有侧栏列，hover 这个按钮直接挂载浮层，离开即卸载，点击进入会话视图前也会清掉预览。窄窗聊天页的预览挂在标题栏「展开主侧栏」按钮上（点击只能钉住浮层），宽带下该按钮仍是停靠开关、不触发预览。浮层在左、上、下各内缩 4px，带圆角与投影，以便和卡片表面区分；内缩由 padding 和首个子项的负 margin 吸收，所以浮层里的文字、列表和滚动区与停靠列落在同一坐标。从整页目的地回到会话、侧栏由浮层落回停靠时，只是边缘收放、投影消失并露出分割线，内容不位移。
-- 桌面壳里没有内容的标题栏（费用、扩展、远程这三个自带页面标题的整页视图，以及控件全部隐藏的设置页）只提供拖拽区；桌面窗口被缩放变窄时保留，见 `html:not(.desktop-shell)`。手机壳不渲染 `.app-titlebar`，根页面和推入页都用 44px 导航条并各自处理 `safe-area-inset-top`；非会话页的标题放在等宽左右栏之间的中栏，确保视觉居中。触控目标统一按 `(pointer: coarse)` 的 44px 命中区补足，视觉尺寸不变。
+- `App.tsx` 按窗口宽度派生面板可见性：≤960px 自动收右栏、≤720px 自动收左侧栏，且不写持久化的开合 flags。窄窗手动打开右栏直接进入最大化，退出最大化即收起，不再保留紧凑浮层；左侧手动打开是浮动层（`.sidebar-floating`），定位、遮罩与动画在 `layout.css`。浮层从 pane header 下方开始（`top: calc(var(--titlebar-height) + 4px)`，左/下各内缩 4px，带圆角与投影），header 上的展开按钮始终可见可点；hover 预览，点击钉住，点外部或 `Esc` 关闭。浮层关闭时侧栏列直接落到零宽（`sidebar-snap`），不会从浮层宽度动画收缩而推动对话区。会话页与扩展 / 用量 / 远程整页目的地都共享同一主侧栏列，整页视图不再有独立的 rail 预览逻辑；设置页全屏且不挂载主侧栏；右栏停靠时 tab strip 留在右栏内，最大化时仍由右栏承载。浮层不显示侧栏顶栏，从品牌行开始；文字、列表和滚动区与停靠列水平对齐，竖直位置相对品牌行对齐。
+- 桌面壳的整页视图（扩展、用量、远程）保留主侧栏，并在主内容区顶部渲染 `WorkspacePageHeader`（侧栏展开时为空白拖拽行，收起时显示展开开关），桌面窗口被缩放变窄时保留，见 `html:not(.desktop-shell)`；设置页是独立的全屏 `.settings-page`（通顶左侧导航列 + 内容区），`.settings-topbar` 在导航列顶部、44px 标题栏带下方放整行可点击的返回行（返回图标与标题），不挂载主侧栏。手机壳不渲染桌面主侧栏，根页面和推入页都用 44px 导航条并各自处理 `safe-area-inset-top`；非会话页的标题放在等宽左右栏之间的中栏，确保视觉居中。触控目标统一按 `(pointer: coarse)` 的 44px 命中区补足，视觉尺寸不变。
 
 新增样式写进 `styles/` 下的分层全局 CSS，不使用 CSS Modules（未分层样式会绕过层序与 token 约束）。旧全局类名保留，新增类名必须带语义前缀（`hm-` 或组件域前缀）。
 

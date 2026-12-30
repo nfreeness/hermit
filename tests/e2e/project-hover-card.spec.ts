@@ -94,7 +94,7 @@ async function setDevicePrefs(page: Page, values: unknown) {
   );
 }
 
-test('project hover card shows visible count, home path, shared dwell and layering', async ({ page, request }) => {
+test('project hover card shows visible count, home path, immediate open and layering', async ({ page, request }) => {
   const errors = watchErrors(page);
   const temp = await createTempProject(request, 'hover-card-other');
   try {
@@ -120,8 +120,7 @@ test('project hover card shows visible count, home path, shared dwell and layeri
     const otherRow = otherGroup.locator('.project-row');
 
     await hermitRow.hover();
-    await page.waitForTimeout(300);
-    await expect(card).toHaveCount(0);
+    await page.waitForTimeout(150);
     await expect(card).toBeVisible();
     await expect(card.locator('.project-card-title span')).toHaveText('Hermit');
     await expect(card.locator('.project-card-count span')).toHaveText(`${hermitCount} 个会话`);
@@ -161,16 +160,14 @@ test('project hover card shows visible count, home path, shared dwell and layeri
     await page.mouse.move(1000, 850);
     await page.waitForTimeout(300);
 
-    // A tip opens before the card and stays above it. The action strip only
-    // accepts pointer events while the row is hovered, so enter the row first.
+    // A tip stays above the card. The action strip only accepts pointer events
+    // while the row is hovered, so enter the row first.
     const action = hermitRow.locator('.project-action[aria-label^="项目操作"]');
     await hermitRow.hover();
     await action.hover();
     const tip = page.locator('.ui-tip-group[data-show="true"]');
     await expect(tip).toBeVisible();
-    await expect(card).toHaveCount(0);
     await expect(card).toBeVisible();
-    await expect(tip).toBeVisible();
     const zTip = Number(await tip.evaluate((element) => getComputedStyle(element).zIndex));
     const zCard = Number(await card.evaluate((element) => getComputedStyle(element).zIndex));
     expect(zTip).toBeGreaterThan(zCard);
@@ -223,17 +220,17 @@ test('project cards stay inside the viewport near the bottom edge', async ({ pag
     });
     await page.mouse.move(1000, 300);
 
-    const viewport = page.viewportSize();
-    if (!viewport) throw new Error('missing viewport');
     const card = page.locator('.ui-hover-card');
     const assertInside = async (row: Locator) => {
+      const viewport = page.viewportSize();
+      if (!viewport) throw new Error('missing viewport');
       const box = await card.boundingBox();
       const rowBox = await row.boundingBox();
       if (!box || !rowBox) throw new Error('missing card or row box');
       // Near the bottom edge the card stays beside the row (same horizontal
       // position) and only slides up to stay inside the viewport.
-      expect(box.x).toBeGreaterThanOrEqual(rowBox.x + rowBox.width + 7);
-      expect(box.x).toBeLessThanOrEqual(rowBox.x + rowBox.width + 9);
+      expect(box.x).toBeGreaterThanOrEqual(rowBox.x + rowBox.width + 1);
+      expect(box.x).toBeLessThanOrEqual(rowBox.x + rowBox.width + 3);
       expect(box.y).toBeGreaterThanOrEqual(7.5);
       expect(box.x + box.width).toBeLessThanOrEqual(viewport.width - 7.5);
       expect(box.y + box.height).toBeLessThanOrEqual(viewport.height - 7.5);
@@ -250,6 +247,14 @@ test('project cards stay inside the viewport near the bottom edge', async ({ pag
     await page.waitForTimeout(300);
     const lastSession = page.locator('.sidebar-scroll .session-row').last();
     await expect(lastSession).toBeVisible();
+    // Trailing project rows can follow the last session row, so shrink the
+    // window until that row itself sits near the bottom edge.
+    const lastSessionBox = await lastSession.boundingBox();
+    if (!lastSessionBox) throw new Error('missing last session box');
+    await page.setViewportSize({
+      width: 1440,
+      height: Math.max(320, Math.round(lastSessionBox.y + lastSessionBox.height + 60)),
+    });
     await lastSession.hover();
     await expect(card.locator('.session-card-title')).toBeVisible();
     await assertInside(lastSession);
@@ -412,7 +417,7 @@ test('releasing a project drag does not reopen the hover card at the pointer', a
     await page.mouse.up();
     await expect(page.locator('.sidebar-drag-ghost')).toHaveCount(0);
     // Chromium re-dispatches pointerover/pointerenter after dragend; that
-    // synthetic event must not arm the dwell for the row under the pointer.
+    // synthetic event must not open the card for the row under the pointer.
     await page.waitForTimeout(1100);
     await expect(page.locator('.ui-hover-card')).toHaveCount(0);
   } finally {

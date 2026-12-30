@@ -50,7 +50,7 @@ test('desktop usage paints its skeleton, not a loading hint, while the chunk is 
   await delayModule(page, MODULE.costs);
   await openApp(page);
 
-  await page.locator('.app-rail button[aria-label="用量"]').click();
+  await page.locator('.sidebar [data-nav-id="costs"]').click();
   await expect(page.locator('.costs-page-skeleton')).toBeVisible();
   await expect(page.getByText('正在加载…', { exact: true })).toHaveCount(0);
 
@@ -64,7 +64,7 @@ test('desktop settings paints its skeleton while the chunk is delayed', async ({
   await delayModule(page, MODULE.settings);
   await openApp(page);
 
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page.locator('.settings-skeleton')).toBeVisible();
   await expect(page.getByText('正在加载…', { exact: true })).toHaveCount(0);
   await expect(page.locator('.settings-skeleton')).toHaveCount(0, { timeout: 20_000 });
@@ -85,7 +85,7 @@ test('Escape leaves a desktop settings skeleton before the chunk lands', async (
   await openApp(page);
 
   const settingsChunk = page.waitForResponse((response) => MODULE.settings.test(response.url()));
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page.locator('.settings-skeleton')).toBeVisible();
   await expect(page.locator('.settings-view:not(.settings-skeleton)')).toHaveCount(0);
 
@@ -130,7 +130,7 @@ test('desktop warms settings at idle so opening it paints the real page directly
     observer.observe(document.body, { childList: true, subtree: true });
   });
 
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page.locator('.settings-view:not(.settings-skeleton)')).toBeVisible();
   expect(
     await page.evaluate(

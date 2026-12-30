@@ -28,8 +28,8 @@ function updateErrorText(code: DesktopUpdateErrorCode | undefined): string {
   }
 }
 
-/** The rail tooltip: one line that says what the next click will do. */
-export function updateRailLabel(state: DesktopUpdateState): string {
+/** The sidebar update button tooltip: what the next click will do. */
+export function updateButtonLabel(state: DesktopUpdateState): string {
   switch (state.phase) {
     case 'available':
       return t`发现新版本 v${state.version ?? ''}`;

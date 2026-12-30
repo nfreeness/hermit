@@ -17,7 +17,12 @@ async function openApp(page: Page) {
 }
 
 async function openSettings(page: Page, section: string) {
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  // Settings is full screen and has no main sidebar, so a call made while it
+  // is already open only switches sections.
+  if ((await page.locator('.settings-topbar').count()) === 0) {
+    await page.locator('.sidebar [data-nav-id="settings"]').click();
+  }
+  await expect(page.locator('.settings-topbar')).toBeVisible();
   await page.locator('.settings-nav-item').filter({ hasText: section }).click();
 }
 

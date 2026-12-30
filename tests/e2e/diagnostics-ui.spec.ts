@@ -19,7 +19,7 @@ async function openApp(page: Page) {
 
 async function openDiagnostics(page: Page) {
   await openApp(page);
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await page.locator('.settings-nav-item').filter({ hasText: '诊断' }).click();
   await expect(page.locator('.diagnostics-section')).toBeVisible();
 }

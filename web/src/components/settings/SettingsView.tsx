@@ -1,4 +1,5 @@
 import { useLayoutEffect } from 'react';
+import type { ReactNode } from 'react';
 import type {
   AgentBackend,
   AgentBackendInfo,
@@ -108,6 +109,8 @@ interface Props {
   onRestoreSession: (session: SessionSummary) => void;
   onDeleteSession: (session: SessionSummary) => void;
   onBack: () => void;
+  /** Desktop back control and title, rendered at the top of the nav column. */
+  topbar?: ReactNode;
   /** Phone layout: an index page, then one pushed section page at a time. */
   mobile?: boolean;
   mobilePage?: SettingsTab | null;
@@ -223,6 +226,7 @@ export function SettingsView({
   onRestoreSession,
   onDeleteSession,
   onBack,
+  topbar = null,
   mobile = false,
   mobilePage = null,
   onMobilePageChange,
@@ -390,9 +394,7 @@ export function SettingsView({
   return (
     <div className="settings-view">
       <aside className="settings-nav">
-        <div className="settings-nav-head">
-          <h1>{t`设置`}</h1>
-        </div>
+        {topbar}
         <nav aria-label={t`设置分类`}>
           {visibleGroups.map((group) => (
             <div key={group.id} className="settings-nav-group">

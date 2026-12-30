@@ -1031,13 +1031,13 @@ test.describe('detail refresh catch-up', () => {
     // changed when it comes back on screen.
     await appendAndWaitBroadcast(page, frames, fixture, [userRow(fixture, '搜索跳转追问一')]);
     await expect.poll(() => deltaRequests).toBe(1);
-    await page.locator('.app-rail button[aria-label="设置"]').click();
+    await page.locator('.sidebar [data-nav-id="settings"]').click();
     await appendAndWaitBroadcast(page, frames, fixture, [userRow(fixture, '搜索跳转追问二')]);
     await expect.poll(() => deltaRequests).toBe(1);
 
     // Reopening the pending conversation makes the armed search jump ask for
     // the full transcript. loadFull supersedes the delta flight.
-    await page.locator('.app-rail button[aria-label="会话"]').click();
+    await page.keyboard.press('Escape');
     await expect.poll(() => fullRequests, { timeout: 20_000 }).toBe(1);
 
     // Releasing the superseded delta must not start another catch-up and must
