@@ -91,57 +91,6 @@ interface Group {
   fields: Field[];
 }
 
-export type SettingsView = 'common' | 'all' | 'managed';
-
-/**
- * The everyday surface. Everything else stays one click away in 全部 or behind
- * the search box, which always searches every field.
- */
-export const COMMON_KEYS = new Set([
-  'model',
-  'fallbackModel',
-  'effortLevel',
-  'alwaysThinkingEnabled',
-  'fastMode',
-  'permissions.defaultMode',
-  'permissions.additionalDirectories',
-  'permissions.blockReadsOutsideWorkingDirectories',
-  'sandbox.enabled',
-  'sandbox.autoAllowBashIfSandboxed',
-  'autoCompactEnabled',
-  'autoMemoryEnabled',
-  'fileCheckpointingEnabled',
-  'cleanupPeriodDays',
-  'respectGitignore',
-  'disableAllHooks',
-  'enableWorkflows',
-  'todoFeatureEnabled',
-  'enableAllProjectMcpServers',
-  'enabledMcpjsonServers',
-  'disabledMcpjsonServers',
-  'remoteControlAtStartup',
-  'defaultShell',
-  'respondToBashCommands',
-  'attribution.commit',
-  'attribution.pr',
-  'attribution.sessionUrl',
-  'outputStyle',
-  'language',
-  'editorMode',
-  'verbose',
-  'showThinkingSummaries',
-  'showTurnDuration',
-  'promptSuggestionEnabled',
-  'prefersReducedMotion',
-  'autoScrollEnabled',
-  'autoUpdatesChannel',
-  'env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
-  'skipWebFetchPreflight',
-  'autoUploadSessions',
-  'inputNeededNotifEnabled',
-  'apiKeyHelper',
-]);
-
 /** Only the managed policy layer supplies these; a write here is ignored. */
 export const MANAGED_KEYS = new Set([
   'availableModelsMatch',
@@ -1740,7 +1689,7 @@ function buildGroups(): Group[] {
         {
           key: 'env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
           label: t`关闭遥测与非必要请求`,
-          desc: t`关闭遥测、特性拉取、错误上报与自动更新。模型请求里的身份字段仍会发送`,
+          desc: t`关闭遥测、特性拉取、错误上报与自动更新，并停用 AI 标题生成、插件下载及云端功能。模型请求里的身份字段仍会发送`,
           type: 'switch',
           env: 'nonempty',
         },
@@ -2076,17 +2025,9 @@ function buildFieldLabels(): Map<string, string> {
 
 function buildScopes(): { id: ClaudeSettingsScope; label: string; hint: string }[] {
   return [
-    { id: 'user', label: t`全局`, hint: t`对所有项目生效（~/.claude/settings.json）` },
-    { id: 'project', label: t`项目`, hint: t`只影响选中的项目，随仓库共享（.claude/settings.json）` },
-    { id: 'local', label: t`本机`, hint: t`只影响选中的项目和这台机器，通常不入库（.claude/settings.local.json）` },
-  ];
-}
-
-function buildViews(): { id: SettingsView; label: string }[] {
-  return [
-    { id: 'common', label: t`常用` },
-    { id: 'all', label: t`全部` },
-    { id: 'managed', label: t`组织托管` },
+    { id: 'user', label: t`全局`, hint: t`对所有项目生效` },
+    { id: 'project', label: t`项目`, hint: t`只影响选中的项目，随仓库共享` },
+    { id: 'local', label: t`本机`, hint: t`只影响选中的项目和这台机器，通常不入库` },
   ];
 }
 
@@ -2099,13 +2040,11 @@ export let GROUPS = buildGroups();
 export let FIELDS_BY_KEY = buildFieldIndex();
 export let FIELD_LABELS = buildFieldLabels();
 export let SCOPES = buildScopes();
-export let VIEWS = buildViews();
 export let ENV_GROUP_TEXT = buildEnvGroupText();
 i18n.on('change', () => {
   GROUPS = buildGroups();
   FIELDS_BY_KEY = buildFieldIndex();
   FIELD_LABELS = buildFieldLabels();
   SCOPES = buildScopes();
-  VIEWS = buildViews();
   ENV_GROUP_TEXT = buildEnvGroupText();
 });

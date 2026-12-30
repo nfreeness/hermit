@@ -18,7 +18,6 @@ import { switchDefault, switchDefaultLabel, switchDefaultTip } from './switch-de
 import { t } from '@lingui/core/macro';
 import { useLocale } from '../../i18n/LocaleProvider';
 import {
-  COMMON_KEYS,
   DEPRECATED_KEYS,
   ENV_GROUP_TEXT,
   FIELD_LABELS,
@@ -26,9 +25,7 @@ import {
   GROUPS,
   MANAGED_KEYS,
   SCOPES,
-  VIEWS,
   type Field,
-  type SettingsView,
 } from './claude-code/schema';
 import {
   EMPTY_PROVENANCE,
@@ -77,7 +74,6 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
    * the sidebar selection moves.
    */
   const [pickedProject, setPickedProject] = useState<string | null>(null);
-  const [view, setView] = useState<SettingsView>('common');
   const [snapshot, setSnapshot] = useState<ClaudeSettingsSnapshot | null>(null);
   /**
    * The target directory `snapshot` was read for. A failed switch must not let
@@ -504,40 +500,26 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
     [projects],
   );
 
-  // A query always searches every field, whichever view is open, so moving a
-  // managed or deprecated key out of 常用 never makes it unreachable. Without a
-  // query the view decides: 常用 is the curated subset, 全部 drops the fields
-  // that cannot be written here, and 组织托管 shows exactly those.
+  // Managed policy keys stay in the same list: they render read-only with the
+  // 仅托管 badge so a machine with policies can see why a setting cannot be
+  // edited here.
   const visibleGroups = useMemo(() => {
     const needle = query.trim().toLowerCase();
+    if (!needle) return GROUPS;
     const kindOf = (field: Field): string =>
       MANAGED_KEYS.has(field.key) ? t`仅托管` : DEPRECATED_KEYS.has(field.key) ? t`已废弃` : '';
     const matches = (field: Field): boolean =>
       `${field.label} ${field.key} ${field.desc ?? ''} ${kindOf(field)}`.toLowerCase().includes(needle);
-    if (needle) {
-      return GROUPS.flatMap((group) => {
-        const heading = `${group.title} ${group.desc}`.toLowerCase();
-        if (heading.includes(needle)) return [group];
-        const fields = group.fields.filter(matches);
-        return fields.length > 0 ? [{ ...group, fields }] : [];
-      });
-    }
     return GROUPS.flatMap((group) => {
-      const fields = group.fields.filter((field) => {
-        if (view === 'managed') return MANAGED_KEYS.has(field.key);
-        if (view === 'all') return !MANAGED_KEYS.has(field.key);
-        return COMMON_KEYS.has(field.key);
-      });
-      // An empty group is noise: the view is about the fields, not the schema.
+      const heading = `${group.title} ${group.desc}`.toLowerCase();
+      if (heading.includes(needle)) return [group];
+      const fields = group.fields.filter(matches);
       return fields.length > 0 ? [{ ...group, fields }] : [];
     });
-  }, [query, locale, view]);
+  }, [query, locale]);
 
   const searching = query.trim().length > 0;
-  // The env editor is not part of the managed policy layer, so it stays out of
-  // that view. A search is global and may still match it.
-  const envMatches =
-    (searching || view !== 'managed') && (!searching || ENV_GROUP_TEXT.includes(query.trim().toLowerCase()));
+  const envMatches = !searching || ENV_GROUP_TEXT.includes(query.trim().toLowerCase());
   const noResults = searching && visibleGroups.length === 0 && !envMatches;
   // Nothing below the empty/loading placeholder may render from a stale
   // snapshot: the project tier has no file to edit without a project.
@@ -557,7 +539,7 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
       <div className="cs-toolbar">
         <div className="cs-toolbar-main">
           <SegmentedTabs
-            items={SCOPES.map((item) => ({ id: item.id, label: item.label, tip: item.hint }))}
+            items={SCOPES.map((item) => ({ id: item.id, label: item.label }))}
             value={scope}
             onChange={changeScope}
             label={t`设置范围`}
@@ -602,6 +584,8 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
 
       {contentReady && scopeFile && (
         <p className="cs-scope-hint">
+          <span>{SCOPES.find((item) => item.id === scope)?.hint}</span>
+          <span>·</span>
           <code className="cs-scope-path">{scopeFile.path}</code>
           {!scopeFile.exists && (
             <>
@@ -610,21 +594,6 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
             </>
           )}
         </p>
-      )}
-
-      {contentReady && (
-        <div className="cs-view">
-          <SegmentedTabs items={VIEWS} value={view} onChange={setView} label={t`显示`} />
-          <span className="cs-view-note">
-            {searching
-              ? t`搜索覆盖全部设置。`
-              : view === 'common'
-                ? t`日常项；搜索可找到全部。`
-                : view === 'managed'
-                  ? t`只在组织托管层生效，不能在这里修改。`
-                  : t`全部可编辑项。`}
-          </span>
-        </div>
       )}
 
       {error && currentSnapshot && (
@@ -827,9 +796,7 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
                               {t`”。先在当前范围填好它，才能修改这一项`}
                             </p>
                           )}
-                          {managed && (searching || view !== 'managed') && (
-                            <p className="cs-inherit">{t`只能由组织托管层下发，在这里修改不会生效。`}</p>
-                          )}
+                          {managed && <p className="cs-inherit">{t`只能由组织托管层下发，在这里修改不会生效。`}</p>}
                         </div>
                         <div className={`cs-control ${disabled ? 'cs-control-blocked' : ''}`}>
                           <div
