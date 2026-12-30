@@ -1,28 +1,41 @@
 /**
- * Per-tab navigation history.
+ * The window's desktop navigation history.
  *
- * The browser keeps one linear timeline for the whole window, but a rail tab
- * is its own surface: 会话 and 费用 have nothing to do with each other's
- * back/forward. Each tab therefore owns a stack here, and the title bar's
- * buttons, the keyboard and the mouse side buttons all move through it.
+ * Every non-settings surface shares one linear trail: conversations, new-chat
+ * drafts and the full-page destinations (extensions, costs, remote). Back and
+ * forward therefore walk across destinations the way a browser does — e.g. a
+ * conversation → 扩展 → 用量, then back twice. Settings is full-screen and keeps
+ * its own back control, so it never records a step here.
  *
- * The address bar still mirrors the conversation (deep links, reload, phones);
- * it is not the source of truth for this store. A tab's state is a value the
- * tab's adapter knows how to apply, so a new tab only registers its own
- * `keyOf` + `activate`.
+ * The address bar still mirrors the active surface (deep links, reload, and
+ * the phone's own history); it is not the source of truth for this store. The
+ * store keeps a state value the adapter knows how to apply.
  */
+import type { NewChatFallback } from '../utils/projectPaths';
 
-/** Rail tabs that keep their own history. Only 会话 has one today. */
-const NAVIGATION_TABS = ['chat'] as const;
-export type NavigationTabId = (typeof NAVIGATION_TABS)[number];
+export type NavigationView = 'extensions' | 'costs' | 'remote';
+
+export type ChatNavigationState = {
+  kind: 'chat';
+  sessionId: string | null;
+  projectPath?: string;
+  fallback?: NewChatFallback;
+};
+
+export type ViewNavigationState = {
+  kind: 'view';
+  view: NavigationView;
+};
+
+export type WorkspaceNavigationState = ChatNavigationState | ViewNavigationState;
 
 type NavigationDirection = 'back' | 'forward';
 
-interface NavigationAdapter<T> {
-  /** Identity of a state within this tab; equal keys are the same place. */
-  keyOf(state: T): string;
+export interface NavigationAdapter {
+  /** Identity of a state within the trail; equal keys are the same place. */
+  keyOf(state: WorkspaceNavigationState): string;
   /** Show the state; called after the cursor has already moved. */
-  activate(state: T): void;
+  activate(state: WorkspaceNavigationState): void;
 }
 
 export interface NavigationStatus {
@@ -32,28 +45,23 @@ export interface NavigationStatus {
 
 interface Entry {
   key: string;
-  state: unknown;
-}
-
-interface Stack {
-  entries: Entry[];
-  cursor: number;
+  state: WorkspaceNavigationState;
 }
 
 /**
- * A tab's stack is this sitting's trail, not an archive. The browser caps
+ * The trail is this sitting's history, not an archive. The browser caps
  * same-document entries at ~50; staying below that keeps a long session from
  * growing without bound while still covering any real back/forward trail.
  */
 const MAX_ENTRIES = 40;
 
-const stacks = new Map<NavigationTabId, Stack>();
-const adapters = new Map<NavigationTabId, NavigationAdapter<unknown>>();
+let stack: { entries: Entry[]; cursor: number } | null = null;
+let adapter: NavigationAdapter | null = null;
 const listeners = new Set<() => void>();
-const statuses = new Map<NavigationTabId, NavigationStatus>();
+let cachedStatus: NavigationStatus | null = null;
 
 function emit(): void {
-  statuses.clear();
+  cachedStatus = null;
   for (const listener of listeners) listener();
 }
 
@@ -65,36 +73,43 @@ export function subscribeNavigation(listener: () => void): () => void {
 }
 
 /**
- * Register how a tab restores a state. A re-registration (hot reload, a
+ * A conversation is identified by its id; a draft carries the project it was
+ * started in, or restoring it would follow whichever project happens to be
+ * active at that moment and send the first message somewhere else. View keys
+ * are namespaced so they can never collide with a session id.
+ */
+export function navigationKey(state: WorkspaceNavigationState): string {
+  if (state.kind === 'view') return `view:${state.view}`;
+  return state.sessionId !== null ? `chat:${state.sessionId}` : `draft:${state.projectPath ?? ''}`;
+}
+
+/**
+ * Register how the shell restores a state. A re-registration (hot reload, a
  * desktop/mobile layout switch) keeps the stack: the history outlives the
  * component that draws it.
  */
-export function registerNavigationTab<T>(tab: NavigationTabId, adapter: NavigationAdapter<T>): void {
-  adapters.set(tab, adapter as NavigationAdapter<unknown>);
+export function registerNavigationAdapter(next: NavigationAdapter): void {
+  adapter = next;
 }
 
-/** Start a tab's history at `state`; existing history is left alone. */
-export function initNavigation<T>(tab: NavigationTabId, state: T): void {
-  if (stacks.has(tab)) return;
-  const adapter = adapters.get(tab);
+/** Start the trail at `state`; existing history is left alone. */
+export function initNavigation(state: WorkspaceNavigationState): void {
+  if (stack) return;
   if (!adapter) return;
-  stacks.set(tab, { entries: [{ key: adapter.keyOf(state), state }], cursor: 0 });
+  stack = { entries: [{ key: adapter.keyOf(state), state }], cursor: 0 };
   emit();
 }
 
 /**
  * Record a user navigation. Re-recording the current place (a second click on
- * the open conversation) is not a new step; anything else truncates the
- * forward trail, exactly like a fresh browser navigation.
+ * the open destination) is not a new step; anything else truncates the forward
+ * trail, exactly like a fresh browser navigation.
  */
-export function commitNavigation<T>(tab: NavigationTabId, state: T): void {
-  const adapter = adapters.get(tab);
+export function commitNavigation(state: WorkspaceNavigationState): void {
   if (!adapter) return;
   const key = adapter.keyOf(state);
-  let stack = stacks.get(tab);
   if (!stack) {
     stack = { entries: [{ key, state }], cursor: 0 };
-    stacks.set(tab, stack);
     emit();
     return;
   }
@@ -119,13 +134,11 @@ export function commitNavigation<T>(tab: NavigationTabId, state: T): void {
  * first session, a deleted conversation) are not new steps: the address bar
  * replaces, and so does the trail.
  */
-export function replaceNavigation<T>(tab: NavigationTabId, state: T): void {
-  const adapter = adapters.get(tab);
+export function replaceNavigation(state: WorkspaceNavigationState): void {
   if (!adapter) return;
   const key = adapter.keyOf(state);
-  const stack = stacks.get(tab);
   if (!stack) {
-    stacks.set(tab, { entries: [{ key, state }], cursor: 0 });
+    stack = { entries: [{ key, state }], cursor: 0 };
     emit();
     return;
   }
@@ -140,10 +153,13 @@ export function replaceNavigation<T>(tab: NavigationTabId, state: T): void {
   emit();
 }
 
-/** Move the cursor one step; the tab's adapter restores the target. */
-export function moveNavigation(tab: NavigationTabId, direction: NavigationDirection): boolean {
-  const stack = stacks.get(tab);
-  const adapter = adapters.get(tab);
+/** The state the cursor currently sits on, or null before initialization. */
+export function readCurrentNavigation(): WorkspaceNavigationState | null {
+  return stack?.entries[stack.cursor]?.state ?? null;
+}
+
+/** Move the cursor one step; the adapter restores the target. */
+export function moveNavigation(direction: NavigationDirection): boolean {
   if (!stack || !adapter) return false;
   const next = stack.cursor + (direction === 'back' ? -1 : 1);
   const entry = stack.entries[next];
@@ -162,9 +178,7 @@ export function moveNavigation(tab: NavigationTabId, direction: NavigationDirect
  * one that browser step most likely meant. A state the trail never recorded is
  * appended as the new current entry.
  */
-export function reconcileNavigation<T>(tab: NavigationTabId, state: T): void {
-  const adapter = adapters.get(tab);
-  const stack = stacks.get(tab);
+export function reconcileNavigation(state: WorkspaceNavigationState): void {
   if (!adapter || !stack) return;
   const key = adapter.keyOf(state);
   const current = stack.entries[stack.cursor];
@@ -184,25 +198,23 @@ export function reconcileNavigation<T>(tab: NavigationTabId, state: T): void {
     emit();
     return;
   }
-  commitNavigation(tab, state);
+  commitNavigation(state);
 }
 
 /** Cached so `useSyncExternalStore` sees one object until the stack moves. */
-export function readNavigationStatus(tab: NavigationTabId): NavigationStatus {
-  let status = statuses.get(tab);
-  if (!status) {
-    const stack = stacks.get(tab);
-    status = {
+export function readNavigationStatus(): NavigationStatus {
+  if (!cachedStatus) {
+    cachedStatus = {
       canBack: Boolean(stack && stack.cursor > 0),
       canForward: Boolean(stack && stack.cursor < stack.entries.length - 1),
     };
-    statuses.set(tab, status);
   }
-  return status;
+  return cachedStatus;
 }
 
-/** Test hook: the module's stacks outlive one test case, so each starts empty. */
-export function resetNavigationForTests(tab: NavigationTabId): void {
-  if (!stacks.delete(tab)) return;
+/** Test hook: the module's stack outlives one test case, so each starts empty. */
+export function resetNavigationForTests(): void {
+  if (!stack) return;
+  stack = null;
   emit();
 }

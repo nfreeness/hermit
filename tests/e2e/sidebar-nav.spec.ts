@@ -5,6 +5,7 @@ import { SESSION_IDS } from './corpus';
 import { readToken } from './token';
 
 const token = readToken();
+const MOD = process.platform === 'darwin' ? 'Meta' : 'Control';
 const headers = { authorization: `Bearer ${token}` };
 const artifacts = path.join(process.cwd(), 'artifacts');
 fs.mkdirSync(artifacts, { recursive: true });
@@ -294,17 +295,151 @@ test('the docked sidebar top bar carries sidebar toggle and chat history, not th
   await expect(page.locator('.sidebar-topbar .sidebar-toggle')).toBeVisible();
   await expect(page.locator('.workspace-header .sidebar-toggle')).toHaveCount(0);
 
-  // Full-page destinations leave the content header blank while the sidebar is
-  // docked; the sidebar keeps only its toggle because there is no chat history.
+  // Full-page destinations share the trail. While the sidebar is docked its top
+  // bar keeps the history buttons; collapsed, the page header receives both the
+  // sidebar toggle and the history pair.
   await page.locator('.sidebar [data-nav-id="extensions"]').click();
   await expect(page.locator('.extensions-view')).toBeVisible();
   await expect(page.locator('.workspace-header.page-header')).toBeVisible();
   await expect(page.locator('.workspace-header.page-header .sidebar-toggle')).toHaveCount(0);
   await expect(page.locator('.sidebar-topbar .sidebar-toggle')).toBeVisible();
-  await expect(page.locator('.sidebar-topbar .titlebar-history')).toHaveCount(0);
+  await expect(page.locator('.sidebar-topbar .titlebar-history')).toBeVisible();
 
   await page.locator('.sidebar-topbar .sidebar-toggle').click();
   await expect(page.locator('.workspace-header.page-header .sidebar-toggle')).toBeVisible();
+  await expect(page.locator('.workspace-header.page-header .titlebar-history')).toBeVisible();
+});
+
+test('back and forward walk across destinations and conversations, excluding settings', async ({ page }) => {
+  const pathname = () => new URL(page.url()).pathname;
+  const history = page.locator('.sidebar-topbar .titlebar-history');
+  await page.goto(`/session/${SESSION_IDS.short}?token=${encodeURIComponent(token)}`);
+  await expect(page.locator('.messages')).toBeVisible();
+  await expect(history.locator('button[aria-label="后退"]')).toBeDisabled();
+
+  await page.locator('.sidebar [data-nav-id="extensions"]').click();
+  await expect(page.locator('.extensions-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/extensions');
+  await expect(history.locator('button[aria-label="后退"]')).toBeEnabled();
+
+  await page.locator('.sidebar [data-nav-id="costs"]').click();
+  await expect(page.locator('.costs-view')).toBeVisible();
+  await page.locator('.sidebar [data-nav-id="more"]').hover();
+  await page.locator('.sidebar-more-menu [data-nav-id="remote"]').click();
+  await expect(page.locator('.remote-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/remote');
+
+  // Settings is full-screen and outside the trail: entering and returning does
+  // not add a step or move the cursor.
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
+  await expect(page.locator('.settings-page')).toBeVisible();
+  await expect(page.locator('.titlebar-history')).toHaveCount(0);
+  // The history keys also feed the settings page (mice that map their side
+  // buttons to Cmd/Ctrl+[ / ]): forward does nothing, back returns.
+  await page.keyboard.press(`${MOD}+BracketRight`);
+  await expect(page.locator('.settings-page')).toBeVisible();
+  await page.keyboard.press(`${MOD}+BracketLeft`);
+  await expect(page.locator('.remote-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/remote');
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
+  await expect(page.locator('.settings-page')).toBeVisible();
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
+  await expect(page.locator('.remote-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/remote');
+
+  await history.locator('button[aria-label="后退"]').click();
+  await expect(page.locator('.costs-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/costs');
+  await history.locator('button[aria-label="后退"]').click();
+  await expect(page.locator('.extensions-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/extensions');
+  await history.locator('button[aria-label="后退"]').click();
+  await expect(page.locator('.messages')).toBeVisible();
+  await expect.poll(pathname).toBe(`/session/${SESSION_IDS.short}`);
+  await expect(history.locator('button[aria-label="后退"]')).toBeDisabled();
+
+  await history.locator('button[aria-label="前进"]').click();
+  await expect(page.locator('.extensions-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/extensions');
+  await history.locator('button[aria-label="前进"]').click();
+  await expect(page.locator('.costs-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/costs');
+  await history.locator('button[aria-label="前进"]').click();
+  await expect(page.locator('.remote-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/remote');
+  await expect(history.locator('button[aria-label="前进"]')).toBeDisabled();
+});
+
+test('back from a destination to a new-chat draft restores the draft URL', async ({ page }) => {
+  const pathname = () => new URL(page.url()).pathname;
+  await expect(page.locator('.composer-input')).toBeVisible();
+  const history = page.locator('.sidebar-topbar .titlebar-history');
+  await page.locator('.sidebar [data-nav-id="extensions"]').click();
+  await expect(page.locator('.extensions-view')).toBeVisible();
+  await expect.poll(pathname).toBe('/extensions');
+
+  await history.locator('button[aria-label="后退"]').click();
+  await expect(page.locator('.extensions-view')).toHaveCount(0);
+  await expect(page.locator('.composer-input')).toBeVisible();
+  await expect.poll(pathname).toBe('/');
+  // Reloading the draft keeps it on the draft page instead of reopening the view.
+  await page.reload();
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await expect(page.locator('.composer-input')).toBeVisible();
+  await expect(page.locator('.extensions-view')).toHaveCount(0);
+  await expect.poll(pathname).toBe('/');
+});
+
+test('a full-page destination keeps the trail usable while the workbench is maximized', async ({ page }) => {
+  const pathname = () => new URL(page.url()).pathname;
+  await page.goto(`/session/${SESSION_IDS.short}?token=${encodeURIComponent(token)}`);
+  await expect(page.locator('.messages')).toBeVisible();
+  await page.getByRole('button', { name: '展开辅助侧栏' }).click();
+  await expect(page.locator('.right-shell')).toHaveClass(/open/);
+  await page.locator('.rsb-maximize').click();
+  await expect(page.locator('.right-sidebar')).toHaveClass(/maximized/);
+
+  await page.locator('.sidebar [data-nav-id="extensions"]').click();
+  await expect(page.locator('.extensions-view')).toBeVisible();
+  const back = page.locator('.sidebar-topbar .titlebar-history button[aria-label="后退"]');
+  await expect(back).toBeVisible();
+  await expect(back).toBeEnabled();
+  await back.click();
+  await expect(page.locator('.extensions-view')).toHaveCount(0);
+  await expect.poll(pathname).toBe(`/session/${SESSION_IDS.short}`);
+
+  await page.locator('.sidebar [data-nav-id="extensions"]').click();
+  await expect(page.locator('.extensions-view')).toBeVisible();
+  await page.keyboard.press(`${MOD}+BracketLeft`);
+  await expect(page.locator('.extensions-view')).toHaveCount(0);
+  await expect.poll(pathname).toBe(`/session/${SESSION_IDS.short}`);
+});
+
+test('forking from a destination records the fork on the shared trail', async ({ page, request }) => {
+  const pathname = () => new URL(page.url()).pathname;
+  await page.goto(`/session/${SESSION_IDS.pinnedOne}?token=${encodeURIComponent(token)}`);
+  await expect(page.locator('.messages')).toBeVisible();
+  await page.locator('.sidebar [data-nav-id="extensions"]').click();
+  await expect(page.locator('.extensions-view')).toBeVisible();
+
+  await page.locator(`.session-row[data-session-id="${SESSION_IDS.pinnedOne}"]`).click({ button: 'right' });
+  await page.getByRole('menuitem', { name: '分叉会话' }).click();
+  await expect(page.locator('.extensions-view')).toHaveCount(0);
+  await expect(page.locator('.messages')).toBeVisible();
+  await expect.poll(pathname).not.toBe('/extensions');
+  const forkedPath = pathname();
+  const forkedId = decodeURIComponent(forkedPath.split('/').filter(Boolean).pop() ?? '');
+  const history = page.locator('.sidebar-topbar .titlebar-history');
+  try {
+    await history.locator('button[aria-label="后退"]').click();
+    await expect(page.locator('.extensions-view')).toBeVisible();
+    await expect.poll(pathname).toBe('/extensions');
+    await history.locator('button[aria-label="前进"]').click();
+    await expect(page.locator('.messages')).toBeVisible();
+    await expect.poll(pathname).toBe(forkedPath);
+  } finally {
+    if (forkedId) await request.delete(`/api/sessions/${encodeURIComponent(forkedId)}`, { headers });
+  }
 });
 
 test('the More menu stays above a maximized workbench', async ({ page }) => {

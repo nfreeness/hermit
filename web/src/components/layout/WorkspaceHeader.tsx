@@ -387,11 +387,14 @@ export function WorkspaceHeader({
  */
 export function WorkspacePageHeader({
   sidebarCollapsed,
+  showHistory = false,
   onToggleSidebar,
   onSidebarPeekEnter,
   onSidebarPeekLeave,
 }: {
   sidebarCollapsed: boolean;
+  /** Back/forward, only while the surface they move through is on screen. */
+  showHistory?: boolean;
   onToggleSidebar: () => void;
   onSidebarPeekEnter?: () => void;
   onSidebarPeekLeave?: () => void;
@@ -407,6 +410,7 @@ export function WorkspacePageHeader({
               onPeekEnter={onSidebarPeekEnter}
               onPeekLeave={onSidebarPeekLeave}
             />
+            {showHistory && <HistoryControls />}
           </TipGroup>
         </div>
       )}

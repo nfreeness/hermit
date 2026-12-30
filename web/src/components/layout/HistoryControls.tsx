@@ -7,14 +7,14 @@ import { moveNavigation } from '../../state/navigation';
 import { useNavigationStatus } from '../../state/useNavigationHistory';
 
 /**
- * Back and forward for the 会话 tab. While the sidebar is docked the pair sits
- * at the right edge of the sidebar's top bar; collapsed, it follows the
- * expand toggle in the conversation or page header. The buttons join the
- * surrounding `TipGroup`, so the tip slides between them instead of popping a
- * second bubble.
+ * Back and forward for the window's non-settings trail. While the sidebar is
+ * docked the pair sits at the right edge of the sidebar's top bar; collapsed,
+ * it follows the expand toggle in the conversation or page header. The buttons
+ * join the surrounding `TipGroup`, so the tip slides between them instead of
+ * popping a second bubble.
  */
 export function HistoryControls() {
-  const { canBack, canForward } = useNavigationStatus('chat');
+  const { canBack, canForward } = useNavigationStatus();
   const backShortcut = useShortcutLabel('history-back');
   const forwardShortcut = useShortcutLabel('history-forward');
 
@@ -32,12 +32,7 @@ export function HistoryControls() {
         }
         side="bottom"
       >
-        <button
-          className="btn-icon"
-          disabled={!canBack}
-          onClick={() => moveNavigation('chat', 'back')}
-          aria-label={t`后退`}
-        >
+        <button className="btn-icon" disabled={!canBack} onClick={() => moveNavigation('back')} aria-label={t`后退`}>
           <ChevronLeftIcon size={17} />
         </button>
       </TipItem>
@@ -56,7 +51,7 @@ export function HistoryControls() {
         <button
           className="btn-icon"
           disabled={!canForward}
-          onClick={() => moveNavigation('chat', 'forward')}
+          onClick={() => moveNavigation('forward')}
           aria-label={t`前进`}
         >
           <ChevronRight size={17} />
