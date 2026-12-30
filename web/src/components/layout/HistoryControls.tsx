@@ -7,11 +7,11 @@ import { moveNavigation } from '../../state/navigation';
 import { useNavigationStatus } from '../../state/useNavigationHistory';
 
 /**
- * Back and forward for the 会话 tab, in the title bar. Expanded, the pair sits
- * at the end of the conversation column so it lines up with the sidebar
- * header's activity and search buttons; collapsed, it follows the sidebar
- * toggle. The buttons join the lead's `TipGroup`, so the tip slides between
- * them instead of popping a second bubble.
+ * Back and forward for the 会话 tab. While the sidebar is docked the pair sits
+ * at the right edge of the sidebar's top bar; collapsed, it follows the
+ * expand toggle in the conversation or page header. The buttons join the
+ * surrounding `TipGroup`, so the tip slides between them instead of popping a
+ * second bubble.
  */
 export function HistoryControls() {
   const { canBack, canForward } = useNavigationStatus('chat');

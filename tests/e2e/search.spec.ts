@@ -130,7 +130,7 @@ test('a palette hit from settings returns to the conversation', async ({ page, r
   await openSessionWithText(page, request);
   const query = await sampleWord(page, 6);
 
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page.locator('.settings-view')).toBeVisible();
 
   await page.keyboard.press(`${MOD}+KeyK`);

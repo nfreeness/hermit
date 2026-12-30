@@ -2010,6 +2010,18 @@ export interface Preferences {
    * Missing ids append in the default order; unknown ids are dropped.
    */
   sidebarBlockOrder?: string[];
+  /**
+   * Shared order of configurable sidebar destinations, including ones tucked
+   * under More. Unknown ids are ignored and missing ones append in registry
+   * order, so adding a destination later needs no migration.
+   */
+  sidebarNavOrder?: string[];
+  /**
+   * Destination ids hidden from the sidebar and reachable from More. Absent
+   * means the registry default (远程连接 tucked under More); `[]` is an explicit
+   * all-visible choice.
+   */
+  sidebarNavHidden?: string[];
   /** Server-maintained snapshot revision; clients discard older snapshots. */
   preferencesRevision?: number;
   /** Server-process identity; a change means a new authoritative source. */
@@ -2034,6 +2046,7 @@ export interface Preferences {
 /** Bounds a sidebar layout; a human cannot curate anywhere near this many. */
 export const SIDEBAR_LIMITS = {
   sections: 100,
+  navItems: 32,
   sectionName: 120,
   sectionSessions: 5000,
   projectOrderKeys: 200,
@@ -2042,6 +2055,38 @@ export const SIDEBAR_LIMITS = {
 } as const;
 
 const DANGEROUS_ORDER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Built-in destination order before the user customizes the sidebar. */
+export const DEFAULT_SIDEBAR_NAV_ORDER = ['extensions', 'costs', 'remote'] as const;
+
+/** Destinations hidden under More until the user pins them to the sidebar. */
+export const DEFAULT_SIDEBAR_NAV_HIDDEN = ['remote'] as const;
+
+function normalizeSidebarNavIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const id = item.trim();
+    if (!id || id.length > 64 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= SIDEBAR_LIMITS.navItems) break;
+  }
+  return out;
+}
+
+/** Shared destination order; absent keeps the client registry's default order. */
+export function normalizeSidebarNavOrder(value: unknown): string[] {
+  return normalizeSidebarNavIds(value);
+}
+
+/** Effective hidden destination ids; absent keeps the built-in More default. */
+export function normalizeSidebarNavHidden(value: unknown): string[] {
+  if (!Array.isArray(value)) return [...DEFAULT_SIDEBAR_NAV_HIDDEN];
+  return normalizeSidebarNavIds(value);
+}
 
 function uniqueIds(value: unknown, limit: number): string[] {
   if (!Array.isArray(value)) return [];
@@ -2271,6 +2316,7 @@ export type SidebarCommand =
   | { type: 'delete-section'; sectionId: string }
   | { type: 'reorder-sections'; order: string[] }
   | { type: 'reorder-blocks'; order: string[] }
+  | { type: 'set-nav'; order: string[]; hidden: string[] }
   | { type: 'move-session-to-section'; sessionId: string; sectionId: string }
   | { type: 'move-session-to-project'; sessionId: string };
 

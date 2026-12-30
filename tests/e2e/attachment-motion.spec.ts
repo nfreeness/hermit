@@ -568,7 +568,7 @@ test('send clear, scope change and unmount cancel a stretched delete ghost immed
   await resetProbe(page);
   await page.locator('.attachment-strip .image-chip .image-remove').click();
   await expect(page.locator('.overlay-ghost.image-chip-ghost')).toHaveCount(1);
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page.locator('.settings-view')).toBeVisible();
   await expect(page.locator('.overlay-ghost.image-chip-ghost')).toHaveCount(0, { timeout: 800 });
 });

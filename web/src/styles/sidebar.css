@@ -25,7 +25,7 @@
      while still reading lighter than the shell around it. Rows are transparent
      at rest, so overlays that must match the list (the number hint) use the
      same token. */
-  --sidebar-surface: color-mix(in oklab, var(--surface) 50%, var(--sidebar-bg));
+  --sidebar-surface: var(--sidebar-bg);
   background: var(--sidebar-surface);
   /* Same hairline as every other pane boundary; see --hairline in layout.css. */
   border-right: var(--line-width) solid var(--hairline);
@@ -33,9 +33,27 @@
   z-index: 30;
 }
 
-/* The sidebar's own header row: the wordmark, search and (on phones) the
-   drawer controls. All three share one vertical centre line so the mark, the
-   wordmark text and the search button read as a single band. */
+/* The sidebar's first row: dock/undock and chat back/forward. It shares the
+   window's top band with the conversation header and the workbench tab strip
+   so all three columns start on one line. Hidden for the floating narrow sheet,
+   whose host header already carries those controls. */
+.sidebar-topbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--titlebar-height);
+  flex: 0 0 var(--titlebar-height);
+  min-width: 0;
+  padding: 0 6px 0 8px;
+}
+
+.sidebar-topbar .titlebar-history {
+  margin-left: auto;
+}
+
+/* The sidebar's brand row: the wordmark, activity view and search. All share
+   one vertical centre line so the mark, the wordmark text and the search
+   button read as a single band. */
 .sidebar-head {
   display: flex;
   align-items: center;
@@ -46,6 +64,12 @@
   /* 品牌行与下面的分组同属一档间距：品牌、新建会话、置顶、项目四段等距。
      flex 列已贡献 6px，这里只补差额。 */
   margin-bottom: calc(var(--sidebar-group-gap) - 6px);
+}
+
+/* The top bar and brand row stack without the sidebar's regular row gap; the
+   brand row keeps its own top inset. */
+.sidebar-topbar + .sidebar-head {
+  margin-top: calc(-1 * 6px);
 }
 
 .brand {
@@ -227,8 +251,8 @@ img.brand-mark {
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
 }
 
-/* Mirror the top fade at the bottom edge: rows dissolve under the footer
-   divider while there is still list below. */
+/* Mirror the top fade at the bottom edge: rows dissolve into the footer
+   surface while there is still list below. */
 .sidebar-scroll.more-below {
   mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
@@ -1189,6 +1213,14 @@ img.brand-mark {
   width: 244px;
 }
 
+/* Sidebar cards sit against the row edge; clip the shadow at their left edge
+   so it neither darkens the rows nor merges with their hover background. */
+.session-card-shell,
+.project-card-shell,
+.sidebar-more-menu {
+  clip-path: inset(-16px -16px -16px 0);
+}
+
 .project-card {
   display: flex;
   flex-direction: column;
@@ -1975,4 +2007,418 @@ img.brand-mark {
   .project-row.sidebar-title-arriving .project-name {
     animation: none;
   }
+}
+
+
+/* ------------------------- top-level navigation ------------------------- */
+
+/* Configurable destinations share the 新建会话 row. 新建会话 itself stays a
+   fixed first row; the destinations follow in the user's order and 更多 closes
+   the group. */
+.sidebar-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  height: var(--sidebar-row-height);
+  margin: 0;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--sidebar-nav-text);
+  font: inherit;
+  font-size: var(--text-md);
+  font-weight: 400;
+  line-height: var(--sidebar-text-line);
+  text-align: left;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.sidebar-nav-row:hover,
+.sidebar-nav-row.open {
+  background: var(--sidebar-item-hover);
+  color: var(--sidebar-nav-text);
+}
+
+.sidebar-nav-row.active {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+.sidebar-nav-row.active:hover {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+.sidebar-nav-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 1.0714em;
+  height: 1.0714em;
+  font-size: inherit;
+}
+
+.sidebar-nav-icon svg {
+  width: 1em;
+  height: 1em;
+}
+
+.sidebar-nav-row > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Overflow menu: hidden destinations and 自定义侧栏. */
+.sidebar-more-menu {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.sidebar-more-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--menu-item-min-height);
+  padding: var(--menu-item-padding);
+  border: 0;
+  border-radius: var(--menu-item-radius);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-md);
+  line-height: 1.4;
+  text-align: left;
+}
+
+.sidebar-more-item:hover,
+.sidebar-more-item:focus-visible {
+  background: var(--surface-hover-soft);
+  color: var(--text-primary);
+}
+
+.sidebar-more-item.active {
+  font-weight: 500;
+}
+
+.sidebar-more-check {
+  margin-left: auto;
+  flex: 0 0 auto;
+  color: var(--accent-text);
+}
+
+.sidebar-more-sep {
+  height: var(--line-width);
+  margin: 2px 4px;
+  background: var(--hairline);
+}
+
+/* Customizer: a dialog card floating over the destination rows it edits.
+   The shared modal scrim blocks every other region until dismissed. */
+.modal-scrim.sidebar-nav-customize-scrim {
+  background: color-mix(in srgb, var(--overlay-modal) 40%, transparent);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.sidebar-nav-customize {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: min(260px, calc(100vw - 16px));
+  padding: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  animation: pop-in 0.14s var(--motion-ease-out);
+}
+
+.sidebar-nav-customize-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 2px 0 6px;
+}
+
+.sidebar-nav-customize-head h2 {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--sidebar-list-muted);
+  font-size: var(--text-md);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-nav-done {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--accent-text);
+  font: inherit;
+  font-size: var(--text-md);
+  font-weight: 500;
+  transition: background var(--motion-fast) var(--motion-ease-move);
+}
+
+.sidebar-nav-done:hover {
+  background: var(--surface-hover-soft);
+  color: var(--accent-text);
+}
+
+.sidebar-nav-customize-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sidebar-nav-customize-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 4px 0 6px;
+  border-radius: var(--radius-control);
+  color: var(--sidebar-nav-text);
+  font-size: var(--text-md);
+  line-height: var(--sidebar-text-line);
+  user-select: none;
+  transition: background var(--motion-fast) var(--motion-ease-move);
+}
+
+.sidebar-nav-customize-row:hover {
+  background: var(--surface-hover-soft);
+}
+
+.sidebar-nav-customize-row:focus {
+  outline: none;
+}
+
+html[data-focus-modality='keyboard'] .sidebar-nav-customize-row:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.sidebar-nav-customize-row.dragging {
+  opacity: 0.45;
+}
+
+.sidebar-nav-customize-row.drop-before::before,
+.sidebar-nav-customize-row.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 4px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.sidebar-nav-customize-row.drop-before::before {
+  top: -2px;
+}
+
+.sidebar-nav-customize-row.drop-after::after {
+  bottom: -2px;
+}
+
+.sidebar-nav-check {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border: var(--line-width) solid color-mix(in srgb, var(--sidebar-nav-text) 35%, transparent);
+  border-radius: var(--radius-circle);
+  background: transparent;
+  color: var(--accent-cta-fg);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move);
+}
+
+.sidebar-nav-customize-row.checked .sidebar-nav-check {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.sidebar-nav-customize-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-nav-grip {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--sidebar-list-muted);
+  cursor: grab;
+}
+
+.sidebar-nav-grip:hover {
+  color: var(--sidebar-nav-text);
+}
+
+.sidebar-nav-grip:active {
+  cursor: grabbing;
+}
+
+.sidebar-nav-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  margin-top: 2px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--sidebar-list-muted);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.sidebar-nav-reset:hover {
+  background: var(--surface-hover-soft);
+  color: var(--sidebar-nav-text);
+}
+
+/* ----------------------------- footer ---------------------------------- */
+
+.sidebar-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -6px -2px 0 -6px;
+  padding: 6px 6px calc(6px + env(safe-area-inset-bottom)) 6px;
+}
+
+.settings-entry {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 8px;
+  height: 34px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--sidebar-nav-text);
+  font: inherit;
+  font-size: var(--text-md);
+  font-weight: 500;
+  text-align: left;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.settings-entry svg {
+  flex: 0 0 auto;
+  width: 1.0714em;
+  height: 1.0714em;
+}
+
+.settings-entry:hover {
+  background: var(--sidebar-item-hover);
+  color: var(--sidebar-nav-text);
+}
+
+.settings-entry.active {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+.sidebar-update-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--sidebar-nav-text);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.sidebar-update-btn:hover {
+  background: var(--sidebar-item-hover);
+  color: var(--sidebar-nav-text);
+}
+
+.sidebar-update-progress {
+  position: absolute;
+  inset: 5px;
+  width: 20px;
+  height: 20px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.sidebar-update-progress-track {
+  fill: none;
+  stroke: color-mix(in srgb, var(--text-secondary) 22%, transparent);
+  stroke-width: 1.5;
+  stroke-dasharray: none;
+}
+
+.sidebar-update-progress-value {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  transition: stroke-dasharray var(--motion-fast) linear;
+}
+
+.sidebar-update-badge {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-circle);
+  box-shadow: 0 0 0 2px var(--sidebar-surface);
+}
+
+.sidebar-update-badge[data-tone='accent'] {
+  background: var(--accent);
+}
+
+.sidebar-update-badge[data-tone='success'] {
+  background: var(--success);
+}
+
+.sidebar-update-badge[data-tone='danger'] {
+  background: var(--danger);
 }

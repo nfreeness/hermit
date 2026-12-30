@@ -1,11 +1,72 @@
-/* Settings inside the content card: a fixed navigation column and a scrollable
-   content pane. The column never collapses; the card's own top-left corner
-   rounds over it. */
+/* Full-screen settings: the main sidebar and workspace shell are not mounted.
+   The navigation column runs the full window height and carries the back
+   control and title below the titlebar strip; beside it the scrollable content
+   pane fills the rest of the window. */
+
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: var(--app-view-height);
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.settings-topbar {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: calc(var(--titlebar-height) + 8px) 0 0;
+}
+
+.settings-topbar-back {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 36px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+  transition: background var(--motion-fast) var(--motion-ease-move);
+}
+
+.settings-topbar-back:hover {
+  background: var(--sidebar-item-hover);
+}
+
+.settings-topbar-back:active {
+  background: var(--sidebar-item-active);
+}
+
+.settings-topbar-back-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+}
+
+.settings-topbar-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--text-lg);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .settings-view {
   --settings-nav-width: 220px;
   display: flex;
-  height: 100%;
+  flex: 1;
   min-height: 0;
   background: transparent;
   color: var(--text-primary);
@@ -17,25 +78,10 @@
   display: flex;
   flex-direction: column;
   gap: 18px;
-  /* 标题贴到卡片顶部，和右侧内容区的第一个标题同一条基线；返回入口是
-     主菜单，这一列不再需要自己的返回箭头。 */
-  padding: 18px 14px 22px;
+  padding: 0 14px 22px;
   /* The same hairline every pane boundary uses; see --hairline in layout.css. */
   border-right: var(--line-width) solid var(--hairline);
   background: color-mix(in oklab, var(--surface) 65%, var(--sidebar-bg));
-}
-
-.settings-nav-head {
-  display: flex;
-  align-items: center;
-  padding: 0 8px;
-}
-
-.settings-nav-head h1 {
-  margin: 0;
-  font-size: var(--text-lg);
-  font-weight: 500;
-  letter-spacing: -0.02em;
 }
 
 .settings-nav nav {
@@ -93,7 +139,7 @@
   flex: 1;
   min-width: 0;
   overflow-y: auto;
-  padding: 18px 40px 80px;
+  padding: calc(var(--titlebar-height) + 18px) 40px 80px;
 }
 
 .settings-content-inner {
@@ -979,7 +1025,7 @@
   .settings-nav {
     flex: 0 0 auto;
     width: 100%;
-    padding: 12px 14px;
+    padding: 0 14px 12px;
     border-right: 0;
     border-bottom: var(--line-width) solid var(--border-default);
     gap: 10px;

@@ -31,6 +31,7 @@ import {
   DEFAULT_APPEARANCE,
   DEFAULT_DISPLAY,
   DEFAULT_NOTIFICATIONS,
+  DEFAULT_SIDEBAR_NAV_ORDER,
   isEffortLevel,
   isKnownEffortLevel,
   isSafeSidebarKey,
@@ -42,6 +43,8 @@ import {
   normalizeProjectSessionOrder,
   normalizeSessionSortMode,
   normalizeSidebarBlockOrder,
+  normalizeSidebarNavHidden,
+  normalizeSidebarNavOrder,
   normalizeSidebarLayout,
   normalizeSidebarSections,
   countSidebarIds,
@@ -183,6 +186,10 @@ export interface AppConfig {
   sidebarSections?: SidebarSection[];
   /** Top-level block order: `@pinned`, `@projects`, and section ids. */
   sidebarBlockOrder?: string[];
+  /** Shared order of configurable sidebar destinations (visible and hidden). */
+  sidebarNavOrder?: string[];
+  /** Destination ids hidden under More; absent means the default set. */
+  sidebarNavHidden?: string[];
   /** Monotonic snapshot revision; clients discard older snapshots. */
   preferencesRevision?: number;
   /** Which projects the sidebar lists; absent means the claimed set only. */
@@ -1901,6 +1908,8 @@ function buildPreferences(config: AppConfig, revision: number): Preferences {
     projectSessionOrder: layout.projectSessionOrder,
     sidebarSections,
     sidebarBlockOrder,
+    sidebarNavOrder: normalizeSidebarNavOrder(config.sidebarNavOrder),
+    sidebarNavHidden: normalizeSidebarNavHidden(config.sidebarNavHidden),
     preferencesRevision: revision,
     preferencesEpoch: PREFERENCES_EPOCH,
     projectVisibility: normalizeProjectVisibility(config.projectVisibility),
@@ -2107,6 +2116,9 @@ export async function applySidebarCommand(
     let pinned = Array.isArray(config.pinnedOrder)
       ? config.pinnedOrder.filter((id): id is string => typeof id === 'string')
       : [];
+    let navOrder = normalizeSidebarNavOrder(config.sidebarNavOrder);
+    let navHidden = normalizeSidebarNavHidden(config.sidebarNavHidden);
+    let navChanged = false;
     let changed = false;
     let error: SidebarCommandError | null = null;
 
@@ -2318,6 +2330,25 @@ export async function applySidebarCommand(
         }
         break;
       }
+      case 'set-nav': {
+        if (!Array.isArray(command.order) || !Array.isArray(command.hidden)) {
+          error = 'request_malformed';
+          break;
+        }
+        // Each customize edit saves the whole order and hidden set at once.
+        // Unknown ids from another device are dropped; unseen destination ids
+        // keep their slots, like the other sidebar order commands.
+        const submitted = uniqueOrder(command.order, SIDEBAR_LIMITS.navItems);
+        const base = navOrder.length > 0 ? navOrder : [...DEFAULT_SIDEBAR_NAV_ORDER];
+        const nextOrder = mergeProjectOrder(base, submitted);
+        const nextHidden = normalizeSidebarNavHidden(command.hidden);
+        if (!sameOrder(nextOrder, base) || !sameOrder(nextHidden, navHidden)) {
+          navOrder = nextOrder;
+          navHidden = nextHidden;
+          navChanged = true;
+        }
+        break;
+      }
       case 'move-session-to-section': {
         if (!sections.some((item) => item.id === command.sectionId)) {
           error = 'section_missing';
@@ -2369,13 +2400,17 @@ export async function applySidebarCommand(
     if (countSidebarIds(projectOrder, sections, pinned) > SIDEBAR_LIMITS.totalSessions) {
       return { error: 'sidebar_limit', changed: false };
     }
-    if (!changed) return { error: null, changed: false };
+    if (!changed && !navChanged) return { error: null, changed: false };
 
     config.sessionSortMode = mode;
     config.projectSessionOrder = projectOrder;
     config.sidebarSections = sections;
     config.sidebarBlockOrder = blocks;
     config.pinnedOrder = pinned;
+    if (navChanged) {
+      config.sidebarNavOrder = navOrder.length > 0 ? navOrder : undefined;
+      config.sidebarNavHidden = navHidden;
+    }
     bumpPreferencesRevision(config);
     return { error: null, changed: true };
   });

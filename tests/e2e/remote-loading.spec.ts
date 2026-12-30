@@ -35,21 +35,31 @@ async function holdRemoteApi(page: Page): Promise<() => Promise<void>> {
   };
 }
 
+async function openRemote(page: Page): Promise<void> {
+  const direct = page.locator('.sidebar [data-nav-id="remote"]');
+  if ((await direct.count()) > 0) {
+    await direct.first().click();
+    return;
+  }
+  await page.locator('.sidebar [data-nav-id="more"]').click();
+  await page.locator('.sidebar-more-menu [data-nav-id="remote"]').click();
+}
+
 test('desktop remote re-entry paints the last layout while fresh reads are pending', async ({ page }) => {
   const errors = watchErrors(page);
   await page.goto(`/${TOKEN_QUERY}`);
   await expect(page.locator('.sidebar')).toBeVisible();
 
-  await page.locator('.app-rail button[aria-label="远程连接"]').click();
+  await openRemote(page);
   await expect(page.locator('.remote-layout')).toBeVisible();
   await expect(page.locator('.remote-skeleton, .remote-page-skeleton')).toHaveCount(0);
 
-  await page.locator('.app-rail button[aria-label="会话"]').click();
-  await expect(page.locator('.sidebar')).toBeVisible();
+  await page.locator('.new-chat-btn').click();
+  await expect(page.locator('.chat-pane')).toBeVisible();
 
   const release = await holdRemoteApi(page);
   try {
-    await page.locator('.app-rail button[aria-label="远程连接"]').click();
+    await openRemote(page);
     await expect(page.locator('.remote-layout')).toBeVisible({ timeout: 1_000 });
     await expect(page.locator('.remote-skeleton, .remote-page-skeleton')).toHaveCount(0);
   } finally {

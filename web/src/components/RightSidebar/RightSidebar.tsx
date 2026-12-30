@@ -1,5 +1,4 @@
-import { lazy, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useRightSidebar } from '../../state/layout';
 import type { RsbTabKind } from '../../state/layout';
@@ -45,7 +44,6 @@ import { Tip } from '../ui/Tooltip';
 import { PopoverLayer } from '../ui/PopoverLayer';
 import { isInsideFloatingLayer } from '../ui/floatingLayers';
 import { useRevealActiveTab } from '../../utils/tabStrip';
-import { TitlebarPanelSlot } from '../layout/titlebarSlots';
 import { TipGroup, TipItem } from '../ui/TooltipGroup';
 import { useTerminalEngine } from '../terminal/TerminalEngine';
 import { ChangesTab } from './ChangesTab';
@@ -729,7 +727,6 @@ export function RightSidebar({
   // A hidden side-chat tab must not keep rendering its composer: fall through
   // to the empty state, which offers the tools this runtime does support.
   const active = rsb.activeTab?.kind === 'sidechat' && !sideQuestionSupported ? null : rsb.activeTab;
-  const panelSlot = useContext(TitlebarPanelSlot);
 
   const tabBar = (
     <TabBar
@@ -756,8 +753,6 @@ export function RightSidebar({
             <PanelRightIcon size={20} />
           </button>
         </header>
-      ) : panelSlot ? (
-        createPortal(tabBar, panelSlot)
       ) : (
         tabBar
       )}

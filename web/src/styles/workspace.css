@@ -2,12 +2,17 @@
 
 /* -------------------------------- header --------------------------------- */
 
-/* The header is the title bar's content, not a row inside the chat pane. It
-   fills the 44px bar and paints nothing of its own. */
+/* Each workspace column owns its header row. The conversation header sits at
+   the top of the chat column, matching the sidebar top bar and the workbench
+   tab strip. It carries the title and right-side actions; sidebar toggle and
+   history appear only while the sidebar column is collapsed. A full-page
+   destination uses the same row as blank drag space until the sidebar
+   collapses, when it gains the expand toggle. */
 .workspace-header {
   position: relative;
-  height: 100%;
-  flex: 1;
+  flex: 0 0 var(--titlebar-height);
+  height: var(--titlebar-height);
+  min-height: var(--titlebar-height);
   min-width: 0;
   display: flex;
   align-items: center;
@@ -15,88 +20,27 @@
   padding: 0 12px;
   background: transparent;
   z-index: 14;
-  /* The window controls are 30px squares with 9px gaps, the same rhythm as
-     the row. The history pair is two of them side by side, 2px apart like the
-     sidebar header's activity/search pair it lines up with; collapsed, the
-     whole lead uses one 5px rhythm, matching the trailing header group. */
+  /* The row's controls share one 5px rhythm; the history pair keeps its own
+     2px gap like the sidebar top bar's controls. */
   --lead-button: 30px;
-  --lead-gap: 9px;
-  --lead-history-gap: 2px;
-  --lead-history: calc(2 * var(--lead-button) + var(--lead-history-gap));
+  --lead-gap: 5px;
 }
 
 .workspace-header .sidebar-toggle {
   flex: 0 0 auto;
 }
 
-/* Window controls and the tab's back/forward pair. Expanded, the lead spans
-   the conversation sidebar's column and stops one gap short of its right edge,
-   so the trail lines up with the sidebar header; collapsed, it shrinks to its
-   controls and the title follows them. */
-.titlebar-lead {
+.header-lead {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: var(--lead-gap);
-  /* The column is width-animated, so the lead must be too; both ends are
-     explicit lengths (see below) for the transition to run in both
-     directions. */
-  transition: width var(--motion-enter) var(--motion-ease-move);
 }
 
 .titlebar-history {
   display: flex;
   align-items: center;
-  /* The 2px rhythm of the sidebar header's activity/search pair: with the pair
-     pushed to the column's right edge, back sits under activity and forward
-     under search. */
-  gap: var(--lead-history-gap);
-  /* Only meaningful while the lead is wider than its controls (expanded
-     sidebar): pushes the pair to the end of the column, before the title. */
-  margin-left: auto;
-}
-
-/* With the conversation sidebar open the lead ends one title gap before the
-   column edge: its trail pair then lands under the sidebar header's
-   activity/search pair. The 12px inset the rest of the bar keeps is added on
-   the lead's right instead, so the title starts 12px past the divider rather
-   than sitting on it. The bar's own left inset — macOS traffic lights — is
-   subtracted because the header box already starts past it. */
-.app-shell:not(.sidebar-collapsed) .workspace-header.has-lead > .titlebar-lead {
-  width: calc(
-    var(--rail-width) + var(--sidebar-width) - var(--traffic-light-inset, 0px) - 12px -
-      var(--lead-gap)
-  );
-  margin-right: 12px;
-}
-
-/* Collapsed, the sidebar trigger, back, forward and new chat read as one
-   group, spaced like the trailing header controls. */
-.app-shell.sidebar-collapsed .workspace-header {
-  --lead-gap: 5px;
-  --lead-history-gap: 5px;
-}
-
-/* Collapsed, the title follows the controls in the bar's left corner. The
-   widths are the controls' own flow width, spelled out so the collapse
-   animates instead of jumping from `auto`. */
-.app-shell.sidebar-collapsed .workspace-header.has-lead > .titlebar-lead {
-  width: var(--lead-button);
-}
-
-.app-shell.sidebar-collapsed .workspace-header.has-lead.has-history > .titlebar-lead {
-  width: calc(var(--lead-button) + var(--lead-gap) + var(--lead-history));
-}
-
-.app-shell.sidebar-collapsed .workspace-header.has-lead.has-new-chat > .titlebar-lead {
-  width: calc(var(--lead-button) + var(--lead-gap) + var(--lead-button));
-}
-
-.app-shell.sidebar-collapsed .workspace-header.has-lead.has-history.has-new-chat > .titlebar-lead {
-  width: calc(
-    var(--lead-button) + var(--lead-gap) + var(--lead-history) + var(--lead-gap) +
-      var(--lead-button)
-  );
+  gap: 2px;
 }
 
 .head-titles {

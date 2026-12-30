@@ -1572,10 +1572,6 @@ msgstr "Fallback models to try in order when the main model is overloaded, comma
 msgid "主线程代理"
 msgstr "Main thread agent"
 
-#: src/components/layout/Rail.tsx
-msgid "主菜单"
-msgstr "Main menu"
-
 #: src/components/settings/AppearanceSection.tsx
 msgid "主题"
 msgstr "Theme"
@@ -4236,6 +4232,10 @@ msgstr "Update install failed. Click to retry."
 msgid "安装更新失败，请重试。"
 msgstr "The update could not be installed. Try again."
 
+#: src/components/sidebar/SidebarNav.tsx
+msgid "完成"
+msgstr "Done"
+
 #: src/components/settings/NotificationsSection.tsx
 msgid "完成、需要回答、失败各有不同的短音。"
 msgstr "Distinct short sounds for done, needs reply, and failure."
@@ -4362,7 +4362,7 @@ msgstr "Screen reader-friendly output"
 msgid "展开 {hidden} 行"
 msgstr "Show {hidden} hidden lines"
 
-#: src/components/layout/WorkspaceHeader.tsx
+#: src/components/layout/SidebarToggle.tsx
 msgid "展开主侧栏"
 msgstr "Expand main sidebar"
 
@@ -5148,6 +5148,10 @@ msgstr "Could not restore: {detail}"
 msgid "恢复提问"
 msgstr "Restore question"
 
+#: src/components/sidebar/SidebarNav.tsx
+msgid "恢复默认"
+msgstr "Reset to default"
+
 #: src/components/TokenGate.tsx
 msgid "或者，已经有令牌了："
 msgstr "Or, if you already have a token:"
@@ -5412,6 +5416,11 @@ msgstr "Reject sideload launch flags"
 #: src/components/ApprovalCards.tsx
 msgid "拒绝原因（可选）"
 msgstr "Reason for rejecting (optional)"
+
+#. placeholder {0}: item.label
+#: src/components/sidebar/SidebarNav.tsx
+msgid "拖动排序：{0}"
+msgstr "Drag to reorder: {0}"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "拼写检查器"
@@ -5802,7 +5811,7 @@ msgstr "Models that support fast mode respond faster."
 msgid "收起"
 msgstr "Collapse"
 
-#: src/components/layout/WorkspaceHeader.tsx
+#: src/components/layout/SidebarToggle.tsx
 msgid "收起主侧栏"
 msgstr "Collapse main sidebar"
 
@@ -6453,6 +6462,10 @@ msgstr "Can't get the model list right now. Check that {0} is available."
 #: src/i18n/server-errors.ts
 msgid "暂时读不到推理等级状态，请稍后重试"
 msgstr "Could not read the effort state; try again shortly"
+
+#: src/components/sidebar/SidebarNav.tsx
+msgid "更多"
+msgstr "More"
 
 #: src/components/costs/PlanUsageCard.tsx
 msgid "更多 {overflow} 项"
@@ -8759,6 +8772,10 @@ msgstr "Custom file candidates for @ mentions (\"type\": \"command\")"
 msgid "自定义 /model 里列出的模型与标签"
 msgstr "Customize the models and labels listed in /model"
 
+#: src/components/sidebar/SidebarNav.tsx
+msgid "自定义侧栏"
+msgstr "Customize sidebar"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "自定义加载提示"
 msgstr "Custom loading tips"
@@ -8912,6 +8929,7 @@ msgstr "Device limit reached. Remove unused devices on the computer first"
 #: src/components/mobile/MobileShell.tsx
 #: src/components/settings/SettingsSkeleton.tsx
 #: src/components/settings/SettingsView.tsx
+#: src/components/Sidebar.tsx
 #: src/shortcuts/registry.ts
 msgid "设置"
 msgstr "Settings"

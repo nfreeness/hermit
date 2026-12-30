@@ -38,7 +38,7 @@ test('shell, sidebar and composer match the target layout', async ({ page }) => 
   await expect(page.locator('.brand-name')).toHaveText('Hermit Dev');
   await expect(page.getByRole('button', { name: '搜索会话' })).toBeVisible();
   await expect(page.locator('.new-chat-btn')).toBeVisible();
-  await expect(page.locator('.app-rail button[aria-label="设置"]')).toBeVisible();
+  await expect(page.locator('.sidebar [data-nav-id="settings"]')).toBeVisible();
   await expect(page.locator('.composer-plus')).toBeVisible();
   await page.screenshot({ path: path.join(artifacts, 'composer-light.png'), fullPage: false });
 
@@ -84,7 +84,7 @@ test('settings page: tabs, dark mode and font sizes', async ({ page, request }) 
     uiFontSize: 14,
     codeFontSize: 14,
   };
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page.locator('.settings-view')).toBeVisible();
   await expect(page.getByRole('button', { name: '外观' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Claude Code' })).toBeVisible();
@@ -137,12 +137,13 @@ test('settings page: tabs, dark mode and font sizes', async ({ page, request }) 
   await page.getByRole('button', { name: '版本与更新' }).click();
   await expect(page.getByText('Hermit', { exact: false }).first()).toBeVisible();
 
-  await page.locator('.app-rail button[aria-label="会话"]').click();
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
   await expect(page.locator('.app-shell')).toBeVisible();
+  await expect(page.locator('.sidebar')).toBeVisible();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
   // restore the user's original preferences for later runs
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await page.getByRole('button', { name: '外观', exact: true }).click();
   const modeLabel = original.themeMode === 'dark' ? '深色' : original.themeMode === 'light' ? '浅色' : '跟随系统';
   await page.getByRole('radio', { name: modeLabel }).click();
@@ -154,21 +155,24 @@ test('settings page: tabs, dark mode and font sizes', async ({ page, request }) 
   // The UI already persists it; this also covers a pending debounce being lost
   // when the page closes, so the shared config stays exactly as we found it.
   await request.patch('/api/preferences', { headers, data: { appearance: original } });
-  await page.locator('.app-rail button[aria-label="会话"]').click();
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
+  await expect(page.locator('.sidebar')).toBeVisible();
 });
 
 test('a shell view owns the address bar until it is left', async ({ page }) => {
   const pathname = () => new URL(page.url()).pathname;
 
-  await page.locator('.app-rail button[aria-label="用量"]').click();
+  await page.locator('.sidebar [data-nav-id="costs"]').click();
   await expect(page.locator('.costs-view')).toBeVisible();
   await expect.poll(pathname).toBe('/costs');
 
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   // The lazy-load skeleton shares `.settings-view`; wait for the real page so
   // Escape lands on a mounted listener rather than on the loading placeholder.
   const settingsView = page.locator('.settings-view:not(.settings-skeleton)');
   await expect(settingsView).toBeVisible();
+  await expect(page.locator('.settings-page')).toBeVisible();
+  await expect(page.locator('.sidebar')).toHaveCount(0);
   await expect.poll(pathname).toBe('/settings');
 
   // The path is the serialized view: a reload must not drop back to the

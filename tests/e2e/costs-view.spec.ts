@@ -160,13 +160,13 @@ async function applyDevicePrefs(page: Page, locale: string, theme: 'light' | 'da
   );
 }
 
-async function openDesktopCosts(page: Page, railLabel = '用量'): Promise<void> {
+async function openDesktopCosts(page: Page): Promise<void> {
   await page.goto(`/${TOKEN_QUERY}`);
   await expect(page.locator('.sidebar')).toBeVisible();
   // Let the initial session sync land so its revision bump does not overlap
   // the request sequence under test.
   await page.waitForLoadState('networkidle');
-  await page.locator(`.app-rail button[aria-label="${railLabel}"]`).click();
+  await page.locator('.sidebar [data-nav-id="costs"]').click();
   await expect(page.locator('.costs-title')).toBeVisible();
 }
 
@@ -705,7 +705,7 @@ test('cold-skeleton and stale copy follow English and Traditional Chinese', asyn
     },
   ] as const;
 
-  await openDesktopCosts(page, 'Usage');
+  await openDesktopCosts(page);
   for (const [index, item] of locales.entries()) {
     if (index > 0) {
       await applyDevicePrefs(page, item.locale, 'light');

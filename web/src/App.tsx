@@ -89,8 +89,7 @@ import { UpdateReadyDialog } from './components/UpdateReadyDialog';
 import { WhatsNewDialog } from './components/WhatsNewDialog';
 import { FsPicker } from './components/FsPicker';
 import { AppShell } from './components/layout/AppShell';
-import { Rail } from './components/layout/Rail';
-import { WorkspaceHeader } from './components/layout/WorkspaceHeader';
+import { WorkspaceHeader, WorkspacePageHeader } from './components/layout/WorkspaceHeader';
 import { MessageItem, TurnMeta, TurnView } from './components/Message';
 import { MessageNav, NAV_JUMP_TOP_OFFSET_PX } from './components/MessageNav';
 import { LogoMark } from './components/LogoMark';
@@ -122,6 +121,8 @@ import {
   orderSidebarBlocks,
 } from './components/sidebar/grouping';
 import { loadSidebarMode, saveSidebarMode, type SidebarMode } from './components/sidebar/mode';
+import { resolveSidebarNavHidden, resolveSidebarNavOrder } from './components/sidebar/navigation';
+import type { SidebarNavItem } from './components/sidebar/SidebarNav';
 import { serverNowMs, serverTimeZone } from './state/serverClock';
 import { notifyEvent, setAttentionBadge, setNotificationOpenHandler } from './notify';
 import {
@@ -355,7 +356,7 @@ import { loadNewChatProjectPath, saveNewChatProjectPath } from './state/newChatP
 import { useWebUpdate } from './state/webUpdate';
 import { isUpdateVisible, runDesktopUpdateAction, useDesktopUpdate } from './state/desktopUpdate';
 import { closeUpdateReadyPrompt, openUpdateReadyPrompt } from './state/updatePrompt';
-import { updateRailLabel } from './i18n/desktop-update';
+import { updateButtonLabel } from './i18n/desktop-update';
 import { buildSessionActivities, type TurnActivity } from './utils/activity';
 import { mergeTasks } from './utils/tasks';
 import { runningBackgroundCount } from './utils/process';
@@ -412,13 +413,11 @@ import {
 import { useSocket, type ConnectionStatus } from './ws';
 import {
   ArrowDownIcon,
+  ArrowLeftIcon,
   CheckIcon,
   CostIcon,
-  DownloadIcon,
   ExtensionsIcon,
-  MessageIcon,
   MonitorSmartphoneIcon,
-  SettingsIcon,
   TrashIcon,
 } from './components/Icons';
 import { ProseLinkProvider } from './components/Markdown';
@@ -484,6 +483,7 @@ function SettingsEntry(props: ComponentProps<typeof SettingsView>) {
         <SettingsSkeleton
           mobile={props.mobile}
           page={props.mobile ? (props.mobilePage ?? null) : null}
+          topbar={props.topbar}
           // Match the real page's Escape semantics: a phone detail page pops
           // first; everything else leaves settings.
           onBack={() => {
@@ -1674,6 +1674,11 @@ export default function App() {
   // instead. This is the row currently showing it.
   const [revealedMessage, setRevealedMessage] = useState<string | null>(null);
   const [view, setView] = useState<'chat' | 'settings' | 'costs' | 'extensions' | 'remote'>(viewFromPath() ?? 'chat');
+  // Settings is entered over another destination. Keep the last one that was
+  // actually on screen so backing out restores it instead of jumping to the
+  // last conversation.
+  const lastViewRef = useRef<'chat' | 'costs' | 'extensions' | 'remote'>(view === 'settings' ? 'chat' : view);
+  if (view !== 'settings') lastViewRef.current = view;
   // Phone navigation is a stack inside the conversation tab: the session list
   // is the root, a conversation is pushed on top. Desktop derives the same
   // state from `activeSessionId`, so this only decides what a phone shows.
@@ -4209,6 +4214,15 @@ export default function App() {
     (order: string[]) => {
       void runSidebarCommand({ type: 'reorder-blocks', order }, (value) =>
         value ? { ...value, sidebarBlockOrder: order } : value,
+      );
+    },
+    [runSidebarCommand],
+  );
+
+  const saveSidebarNav = useCallback(
+    (order: string[], hidden: string[]) => {
+      void runSidebarCommand({ type: 'set-nav', order, hidden }, (value) =>
+        value ? { ...value, sidebarNavOrder: order, sidebarNavHidden: hidden } : value,
       );
     },
     [runSidebarCommand],
@@ -9985,16 +9999,19 @@ export default function App() {
   // Leaving a shell view goes through the address bar too: the path is the
   // serialized view, so a reload must not land back on the page we just left.
   const closeSettings = useCallback(() => {
-    setView('chat');
     // A phone leaves settings for the conversation list, not for whichever
     // transcript happened to be loaded underneath.
     if (isMobile) {
+      setView('chat');
       setMobileChatOpen(false);
       setMobileSettingsPage(null);
       pushSessionPath(null, true);
       return;
     }
-    pushSessionPath(activeSessionRef.current);
+    const target = lastViewRef.current;
+    setView(target);
+    if (target === 'chat') pushSessionPath(activeSessionRef.current, true);
+    else pushViewPath(target, true);
   }, [isMobile]);
 
   const openRemote = useCallback(() => {
@@ -11749,6 +11766,19 @@ export default function App() {
     />
   );
 
+  const settingsTopbar = (
+    <header className="settings-topbar">
+      <button type="button" className="settings-topbar-back" onClick={closeSettings} aria-label={t`返回`}>
+        <span className="settings-topbar-back-icon">
+          <ArrowLeftIcon size={18} />
+        </span>
+        <span className="settings-topbar-title" role="heading" aria-level={1}>
+          {t`设置`}
+        </span>
+      </button>
+    </header>
+  );
+
   const settingsNode = (
     <SettingsEntry
       appearance={appearance.appearance}
@@ -11788,6 +11818,7 @@ export default function App() {
       onRestoreSession={(session) => void setSessionArchived(session, false)}
       onDeleteSession={(session) => setConfirm({ kind: 'delete-session', session })}
       onBack={closeSettings}
+      topbar={settingsTopbar}
       mobile={isMobile}
       mobilePage={effectiveMobileSettingsPage}
       onMobilePageChange={changeMobileSettingsPage}
@@ -11834,6 +11865,69 @@ export default function App() {
   // no pane boundary to draw there.
   const newChatPage = !activeSessionId && !optimisticDraft && rows.length === 0;
   const shellSidebarOpen = isMobile ? true : leftColumnOpen;
+  const sidebarNavOrder = resolveSidebarNavOrder(preferences?.sidebarNavOrder);
+  const sidebarNavHidden = resolveSidebarNavHidden(preferences?.sidebarNavHidden);
+  const sidebarNavItems: SidebarNavItem[] = [
+    {
+      id: 'extensions',
+      label: t`扩展`,
+      icon: <ExtensionsIcon size={15} />,
+      active: view === 'extensions',
+      onClick: openExtensions,
+      onPreload: () => preloadViewOnIntent('extensions'),
+    },
+    {
+      id: 'costs',
+      label: t`用量`,
+      icon: <CostIcon size={15} />,
+      active: view === 'costs',
+      onClick: openCosts,
+      onPreload: () => preloadViewOnIntent('costs'),
+    },
+    {
+      id: 'remote',
+      label: t`远程连接`,
+      icon: <MonitorSmartphoneIcon size={15} />,
+      active: view === 'remote',
+      onClick: openRemote,
+      onPreload: () => preloadViewOnIntent('remote'),
+    },
+  ];
+  const sidebarUpdateAction =
+    desktopUpdate.supported && desktopUpdateState && isUpdateVisible(desktopUpdateState.phase)
+      ? {
+          label: updateButtonLabel(desktopUpdateState),
+          tone:
+            desktopUpdateState.phase === 'ready'
+              ? ('success' as const)
+              : desktopUpdateState.phase === 'error'
+                ? ('danger' as const)
+                : desktopUpdateState.phase === 'available'
+                  ? ('accent' as const)
+                  : undefined,
+          progress:
+            desktopUpdateState.phase === 'downloading'
+              ? (desktopUpdateState.percent ?? 0)
+              : desktopUpdateState.phase === 'verifying'
+                ? 100
+                : undefined,
+          onClick: () => {
+            if (desktopUpdateState.phase === 'available') {
+              void runDesktopUpdateAction('download');
+            } else if (desktopUpdateState.phase === 'ready') {
+              openUpdateReadyPrompt();
+            } else if (desktopUpdateState.phase === 'error') {
+              if (desktopUpdateState.failedOperation === 'install') {
+                void runDesktopUpdateAction('install');
+              } else if (desktopUpdateState.failedOperation === 'download') {
+                void runDesktopUpdateAction('download');
+              } else {
+                void runDesktopUpdateAction('check');
+              }
+            }
+          },
+        }
+      : null;
   const sidebarNode = (
     <Sidebar
       projects={projects}
@@ -11845,6 +11939,7 @@ export default function App() {
       sidebarSections={sidebarSections}
       activeProjectPath={activeProjectGroupPath}
       activeSessionId={activeSessionId}
+      highlightActiveSession={view === 'chat'}
       runningSessionIds={runningSessionIds}
       mode={sidebarMode}
       onToggleMode={toggleSidebarMode}
@@ -11867,6 +11962,9 @@ export default function App() {
         setSidebarPeek(false);
         if (leftPinned) closeSidebar();
       }}
+      onToggleSidebar={toggleSidebar}
+      collapsed={!leftColumnOpen}
+      showHistory={!isMobile && view === 'chat' && !layout.rightMaximized}
       onPointerEnter={onPeekPanelEnter}
       onPointerLeave={onPeekPanelLeave}
       onOpenSearch={openSearch}
@@ -11884,7 +11982,7 @@ export default function App() {
         startNewChat();
       }}
       onAddProject={() => void addProjectFromSystem()}
-      newChatActive={newChatPage && !loading}
+      newChatActive={view === 'chat' && newChatPage && !loading}
       onRemoveProject={(project) => setConfirm({ kind: 'remove-project', project })}
       onRenameProject={(project, name) => void renameProject(project, name)}
       onOpenProject={(project) => void openProjectInFileManager(project)}
@@ -11913,121 +12011,20 @@ export default function App() {
       onFork={(session) => void forkSession(session)}
       onExportMarkdown={(session) => void exportConversation(session, 'markdown')}
       onExportHtml={(session) => void exportConversation(session, 'html')}
+      navItems={sidebarNavItems}
+      navOrder={sidebarNavOrder}
+      navHidden={sidebarNavHidden}
+      onSaveNav={saveSidebarNav}
+      settingsActive={view === 'settings'}
+      onOpenSettings={openSettings}
+      onOpenSettingsPreload={() => preloadViewOnIntent('settings')}
+      updateAction={sidebarUpdateAction}
     />
   );
-  // Full-page destinations have no docked conversation column, so the sidebar
-  // only mounts there while a hover previews it. The chat view keeps it
-  // mounted at zero width so its docked open/close still has a target.
-  const shellSidebar = view === 'chat' || leftFloating ? sidebarNode : null;
-  // The rail's conversation destination only navigates back from another view.
-  // It does not toggle the sidebar when already there: a second click (or a
-  // double click) on a navigation icon is not a panel gesture and read as a
-  // glitch. The title bar button and ⌘B own that toggle. A maximized workbench
-  // hides the chat column, so it steps aside first — otherwise the click would
-  // "arrive" at a conversation nobody can see.
-  const openChat = () => {
-    if (layout.rightMaximized) layoutState.patch({ rightMaximized: false });
-    if (view !== 'chat') {
-      // The preview belongs to the destination we are leaving; arriving at the
-      // conversation must not leave the conversation sheet covering it.
-      clearPeekTimer();
-      setSidebarPeek(false);
-      setLeftOverride(null);
-      setView('chat');
-      pushSessionPath(activeSessionRef.current);
-    }
-  };
-
-  const railNode = (
-    <Rail
-      items={[
-        {
-          id: 'chat',
-          label: t`会话`,
-          icon: <MessageIcon size={18} />,
-          active: view === 'chat',
-          onClick: openChat,
-        },
-        {
-          id: 'extensions',
-          label: t`扩展`,
-          icon: <ExtensionsIcon size={18} />,
-          active: view === 'extensions',
-          onClick: openExtensions,
-          onPreload: () => preloadViewOnIntent('extensions'),
-        },
-        {
-          id: 'costs',
-          label: t`用量`,
-          icon: <CostIcon size={18} />,
-          active: view === 'costs',
-          onClick: openCosts,
-          onPreload: () => preloadViewOnIntent('costs'),
-        },
-      ]}
-      footer={[
-        // Update sits above 远程连接: both are host-level controls. The entry
-        // only exists while there is something to do, so an up-to-date app
-        // keeps the rail unchanged.
-        ...(desktopUpdate.supported && desktopUpdateState && isUpdateVisible(desktopUpdateState.phase)
-          ? [
-              {
-                id: 'update',
-                label: updateRailLabel(desktopUpdateState),
-                icon: <DownloadIcon size={18} />,
-                badge:
-                  desktopUpdateState.phase === 'ready'
-                    ? ('success' as const)
-                    : desktopUpdateState.phase === 'error'
-                      ? ('danger' as const)
-                      : desktopUpdateState.phase === 'available'
-                        ? ('accent' as const)
-                        : undefined,
-                progress:
-                  desktopUpdateState.phase === 'downloading'
-                    ? (desktopUpdateState.percent ?? 0)
-                    : desktopUpdateState.phase === 'verifying'
-                      ? 100
-                      : undefined,
-                onClick: () => {
-                  if (desktopUpdateState.phase === 'available') {
-                    void runDesktopUpdateAction('download');
-                  } else if (desktopUpdateState.phase === 'ready') {
-                    openUpdateReadyPrompt();
-                  } else if (desktopUpdateState.phase === 'error') {
-                    if (desktopUpdateState.failedOperation === 'install') {
-                      void runDesktopUpdateAction('install');
-                    } else if (desktopUpdateState.failedOperation === 'download') {
-                      void runDesktopUpdateAction('download');
-                    } else {
-                      void runDesktopUpdateAction('check');
-                    }
-                  }
-                },
-              },
-            ]
-          : []),
-        {
-          id: 'remote',
-          label: t`远程连接`,
-          icon: <MonitorSmartphoneIcon size={18} />,
-          active: view === 'remote',
-          onClick: openRemote,
-          onPreload: () => preloadViewOnIntent('remote'),
-        },
-        // Settings sits at the very bottom: the least-used destination.
-        {
-          id: 'settings',
-          label: t`设置`,
-          icon: <SettingsIcon size={18} />,
-          active: view === 'settings',
-          onClick: openSettings,
-          onPreload: () => preloadViewOnIntent('settings'),
-        },
-      ]}
-      onDoubleClick={toggleSidebar}
-    />
-  );
+  // The sidebar is the shell's first column on every view. Full-page
+  // destinations keep it mounted and docked so their entries and fixed footer
+  // stay one click away; collapsing still works through the pane header.
+  const shellSidebar = sidebarNode;
 
   const rsbKey = rightSidebarKey(activeSessionId, cwd);
   const pendingQuestions = viewRun && viewRun.questions.length > 0 ? viewRun.questions : null;
@@ -13048,18 +13045,17 @@ export default function App() {
     return (
       <>
         <AppShell
-          // These pages have no right sidebar or terminal. Remounting instead
-          // of reusing the chat shell keeps the panels from animating shut on
-          // the way in; the switch is immediate. They also have no conversation
-          // header: the page heading lives inside the card, so the title bar
-          // above them is only window chrome and drag space.
-          key={view}
-          sidebarOpen={false}
+          // Full-page destinations share the same first sidebar column; only
+          // the workspace content swaps. Their header is a page chrome row with
+          // the sidebar toggle and drag space, not the conversation controls.
+          sidebarOpen={shellSidebarOpen}
           sidebarFloating={leftFloating}
           sidebarPinned={leftPinned}
+          sidebarSnap={sidebarSnap}
           rightOpen={false}
           rightMaximized={false}
           terminalOpen={false}
+          instant={instantLayout}
           sidebarWidth={layout.sidebarWidth}
           rightWidth={layout.rightWidth}
           terminalHeight={layout.terminalHeight}
@@ -13071,36 +13067,44 @@ export default function App() {
           onResetRight={layoutState.resetRight}
           onResetTerminal={layoutState.resetTerminal}
           onSidebarCollapse={closeSidebar}
-          rail={railNode}
+          onSidebarExpand={expandSidebar}
           sidebar={shellSidebar}
           chat={
-            view === 'costs' ? (
-              <LazyBoundary fallback={<CostsPageSkeleton />}>
-                <CostsView
-                  projects={projects}
-                  revision={sessionsRevision}
-                  onOpenSession={selectSession}
-                  onToast={notify}
-                  onMergeProject={(source) => mergeProject({ path: source.projectPath, name: source.projectName })}
-                  active
-                />
-              </LazyBoundary>
-            ) : view === 'remote' ? (
-              <LazyBoundary fallback={<RemotePageSkeleton />}>
-                <RemoteView devicesRevision={devicesRevision} onToast={notify} />
-              </LazyBoundary>
-            ) : (
-              <LazyBoundary fallback={<ExtensionsPageSkeleton />}>
-                <ExtensionsView
-                  backend={capabilitiesBackend}
-                  cwd={cwd}
-                  revision={settingsRevision}
-                  projects={projects}
-                  backends={backends}
-                  onToast={notify}
-                />
-              </LazyBoundary>
-            )
+            <>
+              <WorkspacePageHeader
+                sidebarCollapsed={!leftColumnOpen}
+                onToggleSidebar={toggleSidebar}
+                onSidebarPeekEnter={!isMobile && leftAutoCollapsed ? onTitlePeekEnter : undefined}
+                onSidebarPeekLeave={!isMobile && leftAutoCollapsed ? onTitlePeekLeave : undefined}
+              />
+              {view === 'costs' ? (
+                <LazyBoundary fallback={<CostsPageSkeleton />}>
+                  <CostsView
+                    projects={projects}
+                    revision={sessionsRevision}
+                    onOpenSession={selectSession}
+                    onToast={notify}
+                    onMergeProject={(source) => mergeProject({ path: source.projectPath, name: source.projectName })}
+                    active
+                  />
+                </LazyBoundary>
+              ) : view === 'remote' ? (
+                <LazyBoundary fallback={<RemotePageSkeleton />}>
+                  <RemoteView devicesRevision={devicesRevision} onToast={notify} />
+                </LazyBoundary>
+              ) : (
+                <LazyBoundary fallback={<ExtensionsPageSkeleton />}>
+                  <ExtensionsView
+                    backend={capabilitiesBackend}
+                    cwd={cwd}
+                    revision={settingsRevision}
+                    projects={projects}
+                    backends={backends}
+                    onToast={notify}
+                  />
+                </LazyBoundary>
+              )}
+            </>
           }
           right={null}
           terminal={null}
@@ -13115,17 +13119,54 @@ export default function App() {
     );
   }
 
+  if (view === 'settings') {
+    return (
+      <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notify}>
+        <>
+          <div className="settings-page">{settingsNode}</div>
+          <WorkbenchOverlays
+            pickerOpen={pickerOpen}
+            onClosePicker={() => setPickerOpen(false)}
+            onPickProject={(projectPath) => void addProject(projectPath)}
+            lightbox={lightbox}
+            onCloseLightbox={() => setLightbox(null)}
+            onLightboxIndex={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
+            filePreview={filePreview}
+            onCloseFilePreview={() => setFilePreview(null)}
+            onOpenImage={openImageLightbox}
+            onOpenInRightBar={(path) => {
+              openRight();
+              setRsbIntent({ kind: 'files', nonce: Date.now(), filePath: path, line: filePreview?.line });
+            }}
+            fileLinkMenu={fileLinkMenu}
+            onCloseFileLinkMenu={closeFileLinkMenu}
+            onCopyFilePath={(path) => void copyFileLinkPath(path)}
+            onOpenFileExternally={(path) => openFileExternally(path)}
+            onRevealFilePath={(path) => void revealFileLink(path)}
+            notify={notify}
+          />
+          {searchPaletteNode}
+          {shortcutHelpDialog}
+          {confirmDialog}
+          {recoveryDialogNode}
+          {toastNode}
+          {desktopUpdateDialogs}
+        </>
+      </TerminalEngineProvider>
+    );
+  }
+
   return (
     <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notify}>
       <>
         <AppShell
-          sidebarOpen={view === 'settings' ? false : shellSidebar !== null && shellSidebarOpen}
+          sidebarOpen={shellSidebarOpen}
           sidebarFloating={leftFloating}
           sidebarPinned={leftPinned}
           sidebarSnap={sidebarSnap}
-          rightOpen={view === 'settings' ? false : rightVisible}
-          rightMaximized={view === 'settings' ? false : rightVisible && layout.rightMaximized}
-          terminalOpen={view === 'settings' ? false : layout.terminalOpen}
+          rightOpen={rightVisible}
+          rightMaximized={rightVisible && layout.rightMaximized}
+          terminalOpen={layout.terminalOpen}
           instant={instantLayout}
           sidebarWidth={layout.sidebarWidth}
           rightWidth={layout.rightWidth}
@@ -13144,107 +13185,93 @@ export default function App() {
           onRightExpand={expandRight}
           onTerminalExpand={expandTerminal}
           onRightRestore={restoreRight}
-          rail={railNode}
           sidebar={shellSidebar}
-          // The compact workbench overlays the chat, but its tab strip keeps the
-          // title-bar slot: opening it must not move its controls into the sheet.
-          panelInTitlebar={!isMobile && !layout.rightMaximized}
-          // Settings registers a header whose controls are all hidden; on a phone
-          // that leaves an empty bar, so let the shell collapse it.
-          titlebarEmpty={view === 'settings'}
-          showTitlebarEdge={!newChatPage}
-          titlebar={
-            // A maximized workbench hides the chat column, so the title bar drops
-            // the controls that act on it instead of firing into a hidden pane.
-            <WorkspaceHeader
-              title={view === 'settings' ? t`设置` : headerTitle}
-              hideTitle={view === 'settings' || !headerTitle}
-              hideSidebarToggle={view === 'settings'}
-              hidePanelControls={view === 'settings'}
-              hideRightToggle={newChatPage || optimisticDraft}
-              showHistory={!isMobile && view === 'chat' && !layout.rightMaximized}
-              pendingCount={view === 'settings' ? 0 : totalPendingCount}
-              runningTasks={view === 'chat' ? runningTasks : 0}
-              onOpenTasks={openTasks}
-              rightOpen={rightVisible}
-              session={view === 'settings' ? null : sessionSummary}
-              backends={backends}
-              sidebarCollapsed={!leftColumnOpen}
-              onToggleSidebar={toggleSidebar}
-              // In the narrow band the click can only pin a floating sheet, so
-              // hovering the same button previews it first. A wide-window click
-              // docks the column and gets no hover preview.
-              onSidebarPeekEnter={!isMobile && leftAutoCollapsed ? onTitlePeekEnter : undefined}
-              onSidebarPeekLeave={!isMobile && leftAutoCollapsed ? onTitlePeekLeave : undefined}
-              onToggleRight={toggleRight}
-              onNewChat={view === 'settings' || layout.rightMaximized ? undefined : startNewChat}
-              onFind={view === 'settings' || layout.rightMaximized ? undefined : openFind}
-              onOpenPending={openPending}
-              onRename={(next) => {
-                if (sessionSummary) void renameSession(sessionSummary, next);
-              }}
-              onCopyId={() => {
-                if (sessionSummary) copySessionId(sessionSummary);
-              }}
-              onRevealFile={() => {
-                if (sessionSummary) void revealSessionInFileManager(sessionSummary);
-              }}
-              onOpenInNewWindow={() => openWindow(sessionSummary?.id ?? null)}
-              onFork={() => {
-                if (sessionSummary) void forkSession(sessionSummary);
-              }}
-              onExportMarkdown={() => {
-                if (sessionSummary) void exportConversation(sessionSummary, 'markdown');
-              }}
-              onExportHtml={() => {
-                if (sessionSummary) void exportConversation(sessionSummary, 'html');
-              }}
-              onTogglePin={() => {
-                if (sessionSummary) void togglePin(sessionSummary);
-              }}
-              onToggleUnread={() => {
-                if (sessionSummary) void toggleUnread(sessionSummary);
-              }}
-              onToggleArchive={() => {
-                if (sessionSummary) void toggleArchive(sessionSummary);
-              }}
-              onDelete={() => {
-                if (sessionSummary) setConfirm({ kind: 'delete-session', session: sessionSummary });
-              }}
+          chat={
+            <>
+              <WorkspaceHeader
+                title={headerTitle}
+                hideTitle={!headerTitle}
+                hideRightToggle={newChatPage || optimisticDraft}
+                showHistory={!isMobile && !layout.rightMaximized}
+                pendingCount={totalPendingCount}
+                runningTasks={runningTasks}
+                onOpenTasks={openTasks}
+                rightOpen={rightVisible}
+                session={sessionSummary}
+                backends={backends}
+                sidebarCollapsed={!leftColumnOpen}
+                onToggleSidebar={toggleSidebar}
+                // In the narrow band the click can only pin a floating sheet, so
+                // hovering the same button previews it first. A wide-window click
+                // docks the column and gets no hover preview.
+                onSidebarPeekEnter={!isMobile && leftAutoCollapsed ? onTitlePeekEnter : undefined}
+                onSidebarPeekLeave={!isMobile && leftAutoCollapsed ? onTitlePeekLeave : undefined}
+                onToggleRight={toggleRight}
+                onNewChat={startNewChat}
+                onFind={openFind}
+                onOpenPending={openPending}
+                onRename={(next) => {
+                  if (sessionSummary) void renameSession(sessionSummary, next);
+                }}
+                onCopyId={() => {
+                  if (sessionSummary) copySessionId(sessionSummary);
+                }}
+                onRevealFile={() => {
+                  if (sessionSummary) void revealSessionInFileManager(sessionSummary);
+                }}
+                onOpenInNewWindow={() => openWindow(sessionSummary?.id ?? null)}
+                onFork={() => {
+                  if (sessionSummary) void forkSession(sessionSummary);
+                }}
+                onExportMarkdown={() => {
+                  if (sessionSummary) void exportConversation(sessionSummary, 'markdown');
+                }}
+                onExportHtml={() => {
+                  if (sessionSummary) void exportConversation(sessionSummary, 'html');
+                }}
+                onTogglePin={() => {
+                  if (sessionSummary) void togglePin(sessionSummary);
+                }}
+                onToggleUnread={() => {
+                  if (sessionSummary) void toggleUnread(sessionSummary);
+                }}
+                onToggleArchive={() => {
+                  if (sessionSummary) void toggleArchive(sessionSummary);
+                }}
+                onDelete={() => {
+                  if (sessionSummary) setConfirm({ kind: 'delete-session', session: sessionSummary });
+                }}
+              />
+              {chatPane}
+            </>
+          }
+          right={
+            <WorkbenchPane
+              sidebar={workbenchSidebar}
+              phone={false}
+              // Only a shown workbench may own the window: closing it with the
+              // panel shortcut leaves `rightMaximized` behind, and the fixed sheet
+              // would then fade out over the whole window instead of collapsing.
+              maximized={!isMobile && rightVisible && layout.rightMaximized}
+              open={rightVisible}
+              // The row's menu and the bottom-terminal shortcut open the bottom
+              // panel; the card itself opens a tab inside the workbench.
+              onOpenBottomTerminal={openBottomTerminal}
+              onToggleMaximize={toggleRightMaximized}
+              onClose={closeRight}
+              onToast={notify}
             />
           }
-          chat={view === 'settings' ? settingsNode : chatPane}
-          right={
-            view === 'settings' ? null : (
-              <WorkbenchPane
-                sidebar={workbenchSidebar}
-                phone={false}
-                // Only a shown workbench may own the window: closing it with the
-                // panel shortcut leaves `rightMaximized` behind, and the fixed sheet
-                // would then fade out over the whole window instead of collapsing.
-                maximized={!isMobile && rightVisible && layout.rightMaximized}
-                open={rightVisible}
-                // The row's menu and the bottom-terminal shortcut open the bottom
-                // panel; the card itself opens a tab inside the workbench.
-                onOpenBottomTerminal={openBottomTerminal}
-                onToggleMaximize={toggleRightMaximized}
-                onClose={closeRight}
-                onToast={notify}
-              />
-            )
-          }
           terminal={
-            view === 'settings' ? null : (
-              <TerminalPanel
-                cwd={cwd}
-                sessionId={activeSessionId}
-                open={layout.terminalOpen}
-                resolvedTheme={appearance.resolved}
-                themeFamily={appearance.appearance.themeFamily}
-                codeFontSize={appearance.appearance.codeFontSize}
-                onClose={closeTerminal}
-              />
-            )
+            <TerminalPanel
+              cwd={cwd}
+              sessionId={activeSessionId}
+              open={layout.terminalOpen}
+              resolvedTheme={appearance.resolved}
+              themeFamily={appearance.appearance.themeFamily}
+              codeFontSize={appearance.appearance.codeFontSize}
+              onClose={closeTerminal}
+            />
           }
         />
 

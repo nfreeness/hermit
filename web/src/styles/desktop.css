@@ -1,71 +1,89 @@
 /*
- * Desktop shell (Electron). The window has no native title bar; the app title
- * bar is the window's drag region. macOS paints its traffic lights over that
- * bar's left edge, Windows overlays its caption buttons on the right.
+ * Desktop shell (Electron). The window has no native title bar, so each pane's
+ * top header row — the sidebar top bar, the chat header and the workbench tab
+ * bar — is part of the window's drag region. macOS paints its traffic lights
+ * over the sidebar's top-left corner; Windows overlays its caption buttons on
+ * the top-right of whichever column reaches the right edge.
  */
 
 html.desktop-mac {
-  /* The native traffic lights own the window's top-left corner. The title bar
-     reserves this band so its own controls start to their right. */
+  /* The native traffic lights own the window's top-left corner. */
   --traffic-light-inset: 80px;
 }
 
-/* The full-width title bar is the window's drag region. */
-.desktop-shell .app-titlebar {
+.desktop-shell .sidebar-topbar,
+.desktop-shell .sidebar-head,
+.desktop-shell .workspace-header,
+.desktop-shell .rsb-tabbar {
   -webkit-app-region: drag;
 }
 
-/* Controls stay clickable inside a drag region. The title opts out too, or the
-   system's double-click-to-zoom would swallow its rename gesture. The
-   workbench's tab strip is portaled into this bar, and its tabs are divs with
-   role="tab", so they need their own opt-out. */
-.desktop-shell .app-titlebar button,
-.desktop-shell .app-titlebar input,
-.desktop-shell .app-titlebar a,
-.desktop-shell .app-titlebar [role='tab'],
-.desktop-shell .app-titlebar .head-title {
+/* Controls stay clickable inside a drag region. The title opts out too, so
+   the system's double-click-to-zoom does not swallow its rename gesture. */
+.desktop-shell .sidebar-topbar button,
+.desktop-shell .sidebar-topbar input,
+.desktop-shell .sidebar-topbar a,
+.desktop-shell .sidebar-head button,
+.desktop-shell .sidebar-head input,
+.desktop-shell .sidebar-head a,
+.desktop-shell .workspace-header button,
+.desktop-shell .workspace-header input,
+.desktop-shell .workspace-header a,
+.desktop-shell .workspace-header .head-title,
+.desktop-shell .rsb-tabbar button,
+.desktop-shell .rsb-tabbar a,
+.desktop-shell .rsb-tabbar input,
+.desktop-shell .rsb-tabbar [role='tab'] {
   -webkit-app-region: no-drag;
 }
 
-/* macOS traffic lights own the bar's left corner. */
-html.desktop-mac .app-titlebar {
-  padding-left: var(--traffic-light-inset);
-}
-
-/* The workbench's tab strip lives in the title bar, not in the card, so its
-   empty space drags the window like the rest of the bar. Only the strip (a
-   horizontal scroller) and its trailing controls opt out; the tabs and buttons
-   already opt out above. The maximized rule below is still needed because there
-   the bar is the whole window chrome, not a slice of the title bar. */
 .desktop-shell .rsb-tabs,
-.desktop-shell .rsb-actions {
+.desktop-shell .rsb-actions,
+.desktop-shell .sidebar-more-menu {
   -webkit-app-region: no-drag;
 }
 
-/* A maximized panel covers the window, so its bar is the window's drag region
-   the way .app-titlebar is. Its tabs and buttons stay clickable. */
-.desktop-shell .right-sidebar.maximized .rsb-tabbar {
+/* The settings nav top bar spans the title strip and its drag area. */
+.desktop-shell .settings-topbar {
   -webkit-app-region: drag;
 }
 
-.desktop-shell .right-sidebar.maximized .rsb-tabbar button,
-.desktop-shell .right-sidebar.maximized .rsb-tabbar [role='tab'] {
+.desktop-shell .settings-topbar button {
   -webkit-app-region: no-drag;
 }
 
-/* The rule that separates the window controls from the panel's own buttons:
-   right of the traffic lights, left of the caption buttons. */
-.desktop-mac .panel-bar-divider,
+/* macOS traffic lights stay over the sidebar top bar; its toggle and history
+   controls start to their right. */
+.desktop-mac .sidebar-topbar {
+  padding-left: calc(var(--traffic-light-inset) - 6px);
+}
+
+/* Once the sidebar collapses its hidden rows must not keep swallowing clicks
+   and drags over whatever sits at the window's top-left. The chat header takes
+   over the traffic-light band in that state. */
+.desktop-shell .app-shell.sidebar-collapsed .sidebar-topbar,
+.desktop-shell .app-shell.sidebar-collapsed .sidebar-head {
+  -webkit-app-region: no-drag;
+}
+
+html.desktop-mac .app-shell.sidebar-collapsed .workspace-header {
+  padding-left: calc(var(--traffic-light-inset) + 12px);
+}
+
+html.desktop-mac .app-shell.sidebar-collapsed.right-maximized .rsb-tabbar {
+  padding-left: calc(var(--traffic-light-inset) + 12px);
+}
+
+/* A maximized panel's bar carries the short rule separating the window
+   controls from its own buttons when those controls land in the same pane. */
+.desktop-mac .app-shell.sidebar-collapsed .panel-bar-divider {
+  display: block;
+  left: calc(var(--traffic-light-inset) + 6px);
+}
+
 .desktop-win .panel-bar-divider {
   display: block;
-}
-
-.desktop-mac .panel-bar-divider {
-  left: calc(var(--traffic-light-inset, 0px) + 6px);
-}
-
-.desktop-win .panel-bar-divider {
-  right: calc(var(--titlebar-controls-width, 0px) + 6px);
+  right: calc(var(--titlebar-controls-width) + 6px);
 }
 
 /* Windows: the native caption buttons sit at the window's top-right. The
@@ -75,22 +93,20 @@ html.desktop-mac .app-titlebar {
   --titlebar-controls-width: calc(100vw - env(titlebar-area-width, calc(100vw - 140px)));
 }
 
-/* The workbench's slot is a fixed 380px so its tab strip sits exactly above the
-   pane it controls; padding the bar itself would shift the whole strip left of
-   that pane. Reserve the caption band inside whichever child reaches the
-   window's right edge: the tab strip while the workbench is open, the header
-   while it is closed. */
-.desktop-win .app-shell:not(.right-open) .app-titlebar > .workspace-header {
+/* Whichever column reaches the window's right edge reserves the caption band:
+   the chat/page header while the workbench is closed, the tab strip while it is
+   open (maximized or not). */
+.desktop-win .app-shell:not(.right-open) .workspace-header {
   padding-right: calc(12px + var(--titlebar-controls-width));
 }
 
-.desktop-win .app-titlebar-panel .rsb-tabbar {
+.desktop-win .rsb-tabbar {
   padding-right: calc(14px + var(--titlebar-controls-width));
 }
 
 /* Full-page views (token gate, empty start) replace the shell and have no
-   title bar of their own, so each renders a real drag strip. The strip is out
-   of flow; the page below keeps its normal layout and starts lower. */
+   header of their own, so each renders a real drag strip. The strip is out of
+   flow; the page below keeps its normal layout and starts lower. */
 .desktop-drag-strip {
   display: none;
 }
@@ -116,10 +132,11 @@ html.desktop-mac .app-titlebar {
   padding-top: calc(20px + var(--header-height));
 }
 
-/* Full-screen previews are portalled to the body, so they miss the title
-   bar's own insets: the lightbox title would start under the traffic lights,
-   and its close control would sit under the Windows caption buttons. Both
-   bars keep their normal padding and add the native band on their own side. */
+/* Full-screen previews are portalled to the body, so they miss the pane
+   headers' own insets: the lightbox title would start under the traffic
+   lights, and its close control would sit under the Windows caption buttons.
+   Both bars keep their normal padding and add the native band on their own
+   side. */
 html.desktop-mac .lightbox-top {
   padding-left: var(--traffic-light-inset, 80px);
 }

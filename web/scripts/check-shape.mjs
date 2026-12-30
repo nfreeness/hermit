@@ -60,6 +60,7 @@ const DECORATIVE = [
   { file: 'settings.css', selector: /\.mw-bubble$/, reason: 'appearance mockup' },
   { file: 'composer.css', selector: /\.new-chat-mark$/, reason: 'brand mark' },
   { file: 'search.css', selector: /\.search-row mark$/, reason: 'inline highlight' },
+  { file: 'sidebar.css', selector: /\.sidebar-nav-check$/, reason: 'compact checkbox indicator' },
 ];
 
 function isDecorative(file, selector) {

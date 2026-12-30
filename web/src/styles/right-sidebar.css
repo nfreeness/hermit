@@ -20,8 +20,8 @@
    the two bottom hairlines meet across the divider. Pills get their look from
    .hm-tab (tabs.css); this file only bounds their width. */
 .rsb-tabbar {
-  flex: 0 0 var(--header-height);
-  height: var(--header-height);
+  flex: 0 0 var(--titlebar-height);
+  height: var(--titlebar-height);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -79,19 +79,15 @@
   height: 30px;
 }
 
-/* A maximized workbench is the window, not a column of it: it covers the rail,
-   the title bar and the chat column, and its own tab bar becomes the window
-   chrome. The shell around it is lifted out of the card's stacking context so
-   the sheet paints above the title bar. */
+/* A maximized workbench fills the main workspace right of the conversation
+   sidebar, not the whole window. The sidebar stays visible and interactive;
+   its own column already carries the window controls when present. */
 @media (min-width: 861px), (pointer: fine) {
-  .app-shell.right-maximized .right-shell.open {
-    z-index: 75;
-  }
-
   .right-sidebar.maximized {
-    position: fixed;
-    inset: 0;
-    width: auto;
+    position: relative;
+    inset: auto;
+    flex: 1 1 auto;
+    width: 100%;
     min-width: 0;
     border-left: 0;
   }
@@ -100,11 +96,11 @@
     position: relative;
     flex: 0 0 var(--titlebar-height);
     height: var(--titlebar-height);
-    /* The bar is the window's top edge now, so it keeps the traffic lights'
-       band on macOS and the caption buttons' band on Windows. */
-    padding: 0 calc(var(--titlebar-controls-width, 0px) + 12px) 0
-      calc(var(--traffic-light-inset, 0px) + 12px);
-    background: var(--sidebar-bg);
+    /* Caption buttons stay at the window's right edge while this pane reaches
+       it; desktop.css reserves that band. The traffic-light band is only
+       needed when the sidebar column is collapsed. */
+    padding: 0 calc(var(--titlebar-controls-width, 0px) + 14px) 0 8px;
+    background: transparent;
   }
 }
 

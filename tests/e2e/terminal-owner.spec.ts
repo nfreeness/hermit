@@ -263,7 +263,7 @@ test('closing the last tab closes the panel and reopening starts fresh', async (
   await expect(page.locator('.terminal-shell')).not.toHaveClass(/open/);
   // A closed bottom panel must release the window chrome instead of leaving a
   // zero-height shell over it.
-  await expect(page.locator('.app-titlebar')).toBeVisible();
+  await expect(page.locator('.workspace-header')).toBeVisible();
 
   // It reopens as a normal bottom panel, with a fresh terminal.
   await openTerminalPanel(page);
@@ -296,14 +296,16 @@ test('leaving for settings does not end the terminal lease', async ({ page }) =>
   const id = await ensureTerminalOpen(page);
   const pid = await waitForPid(id);
 
-  // Settings replaces the whole shell, so the terminal panel unmounts. The
-  // window is still open, and the socket (and the shell) must survive it.
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  // Settings takes over the window, so the terminal panel unmounts. The window
+  // is still open, and the socket (and the shell) must survive it.
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page.locator('.settings-view')).toBeVisible();
   await page.waitForTimeout(GRACE_MS + 2_000);
   expect(alive(pid)).toBe(true);
 
-  await page.locator('.app-rail button[aria-label="会话"]').click();
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
+  await expect(page.locator('.app-shell')).toBeVisible();
+  await expect(page.locator('.sidebar')).toBeVisible();
   await expect(page.locator(`[data-terminal-id="${id}"]`)).toBeVisible();
   await expect(page.locator(`[data-terminal-id="${id}"] .term-dot`)).toHaveClass(/on/, {
     timeout: ATTACH_TIMEOUT,

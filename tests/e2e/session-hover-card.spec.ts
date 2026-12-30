@@ -101,10 +101,15 @@ async function revealTargets(page: Page) {
   await expect(toggle).toBeVisible();
   if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
   const showAll = page.locator('.session-show-all');
-  if ((await showAll.count()) > 0) await showAll.first().click();
+  if ((await showAll.count()) > 0) {
+    await showAll.first().click();
+    await expect(showAll).toHaveCount(0);
+  }
   // The click leaves the pointer over whatever row replaced the button; park
-  // it away so hover-only state (actions replace the status slot) stays off.
+  // it away once the rows are mounted so hover-only state (actions and the
+  // immediate hover card) stays off.
   await page.mouse.move(1000, 850);
+  await expect(page.locator('.ui-hover-card')).toHaveCount(0);
   const row = page.locator(`.session-row[data-session-id="${SESSION_IDS.group}"]`);
   await expect(row).toBeVisible();
 }
@@ -154,6 +159,7 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
 
   await pausedRow.hover();
   const card = page.locator('.ui-hover-card');
+  await page.waitForTimeout(150);
   await expect(card).toBeVisible();
   // The cold first card fades in; row handoffs below skip that enter fade.
   await expect(card).not.toHaveAttribute('data-instant', 'true');
@@ -351,7 +357,8 @@ test('hiding sidebar runtime icons collapses the row and keeps the brand mark in
 test('general settings switch hides sidebar runtime icons', async ({ page }) => {
   await page.goto(`/?token=${encodeURIComponent(token)}`);
   await expect(page.locator('.sidebar')).toBeVisible();
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
+  await expect(page.locator('.settings-view:not(.settings-skeleton)')).toBeVisible();
   await page.locator('.settings-nav-item').filter({ hasText: '通用' }).click();
   await expect(page.locator('.settings-subhead').filter({ hasText: '主侧栏' })).toBeVisible();
 
@@ -375,7 +382,8 @@ test('general settings switch hides sidebar runtime icons', async ({ page }) => 
     )
     .toBe(false);
 
-  await page.locator('.app-rail button[aria-label="会话"]').click();
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
+  await expect(page.locator('.sidebar')).toBeVisible();
   await revealTargets(page);
   await expect(row(page, SESSION_IDS.group).locator('.session-engine-slot')).toHaveCount(0);
   await page.screenshot({ path: path.join(artifacts, 'sidebar-runtime-icons-hidden.png') });

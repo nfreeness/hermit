@@ -43,7 +43,7 @@ async function openSettingsFor(page: Page, name: string): Promise<void> {
   await group.hover();
   // Activating the project is what gives the settings page its cwd.
   await group.getByRole('button', { name: `在 ${name} 新建会话` }).click();
-  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await page.getByRole('button', { name: 'Claude Code' }).click();
   await expect(page.getByRole('tab', { name: '全局' })).toBeVisible();
   await page.getByRole('tab', { name: '本机' }).click();

@@ -291,7 +291,7 @@ async function skipWithoutOlderPages(page: Page): Promise<void> {
  * comes back; a memory keyed only on `activeSessionId` used to reopen at the
  * newest row.
  */
-test('returning from another tab restores the reading position', async ({ page }) => {
+test('returning from settings restores the reading position', async ({ page }) => {
   await openLongSession(page);
 
   await scrollTranscriptUp(page);
@@ -302,11 +302,11 @@ test('returning from another tab restores the reading position', async ({ page }
   const anchor = await visibleRows(page);
   expect(anchor.length).toBeGreaterThan(0);
 
-  await page.getByRole('button', { name: '设置', exact: true }).click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page).toHaveURL(/\/settings/);
   await expect(page.locator('.messages')).toHaveCount(0);
 
-  await page.getByRole('button', { name: '会话', exact: true }).click();
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
   await expect(page).toHaveURL(new RegExp(`/session/${LONG_SESSION}`));
   await expect(page.locator('.messages')).toBeVisible();
 
@@ -322,12 +322,12 @@ test('returning from another tab restores the reading position', async ({ page }
  * position, so coming back must land on the newest row instead of reviving a
  * stale offset.
  */
-test('returning from another tab keeps following the newest row', async ({ page }) => {
+test('returning from settings keeps following the newest row', async ({ page }) => {
   await openLongSession(page);
 
-  await page.getByRole('button', { name: '设置', exact: true }).click();
+  await page.locator('.sidebar [data-nav-id="settings"]').click();
   await expect(page).toHaveURL(/\/settings/);
-  await page.getByRole('button', { name: '会话', exact: true }).click();
+  await page.locator('.settings-topbar button[aria-label="返回"]').click();
   await expect(page).toHaveURL(new RegExp(`/session/${LONG_SESSION}`));
   await expect(page.locator('.messages')).toBeVisible();
 

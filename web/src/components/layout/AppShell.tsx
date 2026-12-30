@@ -1,7 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { ResizeHandle } from './ResizeHandle';
-import { TitlebarPanelSlot } from './titlebarSlots';
 import { useResizablePanel } from './useResizablePanel';
 import {
   CHAT_MIN,
@@ -15,12 +14,8 @@ import {
 import { t } from '@lingui/core/macro';
 
 interface Props {
-  /** The window-level bar across the full width. Every pane's header row is
-      registered into it instead of drawing its own. */
-  titlebar?: ReactNode;
-  /** Fixed navigation rail left of the content card. */
-  rail?: ReactNode;
   sidebar: ReactNode;
+  /** Main column: the conversation (with its header) or a full-page view. */
   chat: ReactNode;
   right: ReactNode;
   terminal: ReactNode;
@@ -34,16 +29,6 @@ interface Props {
   sidebarSnap?: boolean;
   rightOpen: boolean;
   rightMaximized: boolean;
-  /** The open workbench draws its tab strip in the title bar. A maximized or
-      phone-sized workbench has no fixed width to line that slot up with, so it
-      keeps the tab strip inside the pane. */
-  panelInTitlebar?: boolean;
-  /** The rule between the sidebar and the chat column in the title bar. The
-      new-chat page has no conversation column to separate, so it drops it. */
-  showTitlebarEdge?: boolean;
-  /** The view registers a header that renders nothing (settings); a phone
-      collapses the bar instead of paying for an empty row. */
-  titlebarEmpty?: boolean;
   terminalOpen: boolean;
   /** Switching conversations swaps every panel at once; skip their transitions. */
   instant?: boolean;
@@ -70,8 +55,6 @@ interface Props {
 }
 
 export function AppShell({
-  titlebar,
-  rail,
   sidebar,
   chat,
   right,
@@ -82,9 +65,6 @@ export function AppShell({
   sidebarSnap = false,
   rightOpen,
   rightMaximized,
-  panelInTitlebar = true,
-  showTitlebarEdge = true,
-  titlebarEmpty = false,
   terminalOpen,
   instant = false,
   sidebarWidth,
@@ -107,7 +87,6 @@ export function AppShell({
 }: Props) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [bodyWidth, setBodyWidth] = useState(0);
-  const [panelSlot, setPanelSlot] = useState<HTMLElement | null>(null);
 
   // The workbench's ceiling comes from the space it actually shares with the
   // chat column, so it follows the window and the left sidebar.
@@ -181,90 +160,68 @@ export function AppShell({
       } ${sidebarSnap ? 'sidebar-snap' : ''} ${instant ? 'layout-instant' : ''}`}
       style={style}
     >
-      {/* The title bar owns the window chrome: traffic lights on macOS, the
-          window-controls overlay on Windows, and every pane's actions. A bar
-          with nothing to show is only drag space; phones have no window to
-          drag, so `mobile.css` collapses it. */}
-      <div
-        className={`app-titlebar${titlebarEmpty || (!titlebar && !(panelInTitlebar && rightOpen)) ? ' is-empty' : ''}`}
-      >
-        {/* The bar is divided where the panes below are: one rule on the
-            conversation sidebar's right edge, one on the workbench's left
-            edge (the slot's own border). Both track a resize, and both slide
-            with their pane when it opens or closes. */}
-        {showTitlebarEdge && <span className="titlebar-edge" aria-hidden />}
-        {titlebar}
-        {panelInTitlebar && <div className={`app-titlebar-panel${rightOpen ? ' open' : ''}`} ref={setPanelSlot} />}
-      </div>
-      <div className="app-shell-row">
-        {rail}
-        <div className="app-card">
-          {sidebarPinned && <div className="sidebar-scrim" aria-hidden onClick={onSidebarCollapse} />}
-          {sidebar}
-          {sidebarOpen && (
+      {sidebarPinned && <div className="sidebar-scrim" aria-hidden onClick={onSidebarCollapse} />}
+      {sidebar}
+      {sidebarOpen && (
+        <ResizeHandle
+          orientation="vertical"
+          label={t`调整主侧栏宽度`}
+          value={sidebarWidth}
+          min={220}
+          max={SIDEBAR_MAX}
+          dragging={sidebarResize.dragging}
+          onPointerDown={sidebarResize.onPointerDown}
+          onKeyDown={sidebarResize.onKeyDown}
+          onDoubleClick={sidebarResize.onDoubleClick}
+          className="sidebar-resizer"
+        />
+      )}
+
+      <div className="workspace">
+        <div className="workspace-body" ref={bodyRef}>
+          <div className="chat-pane">{chat}</div>
+          <div
+            className={`right-shell ${rightOpen ? 'open' : ''}`}
+            aria-hidden={!rightOpen}
+            inert={!rightOpen ? true : undefined}
+          >
+            {rightOpen && !rightMaximized && (
+              <ResizeHandle
+                orientation="vertical"
+                label={t`调整辅助侧栏宽度`}
+                value={shownRightWidth}
+                min={RIGHT_MIN}
+                max={Math.round(rightMax)}
+                dragging={rightResize.dragging}
+                onPointerDown={rightResize.onPointerDown}
+                onKeyDown={rightResize.onKeyDown}
+                onDoubleClick={rightResize.onDoubleClick}
+                className="right-resizer"
+              />
+            )}
+            {right}
+          </div>
+        </div>
+        <div
+          className={`terminal-shell ${terminalOpen ? 'open' : ''}`}
+          aria-hidden={!terminalOpen}
+          inert={!terminalOpen ? true : undefined}
+        >
+          {terminalOpen && (
             <ResizeHandle
-              orientation="vertical"
-              label={t`调整主侧栏宽度`}
-              value={sidebarWidth}
-              min={220}
-              max={SIDEBAR_MAX}
-              dragging={sidebarResize.dragging}
-              onPointerDown={sidebarResize.onPointerDown}
-              onKeyDown={sidebarResize.onKeyDown}
-              onDoubleClick={sidebarResize.onDoubleClick}
-              className="sidebar-resizer"
+              orientation="horizontal"
+              label={t`调整终端高度`}
+              value={terminalHeight}
+              min={TERMINAL_MIN}
+              max={TERMINAL_MAX}
+              dragging={terminalResize.dragging}
+              onPointerDown={terminalResize.onPointerDown}
+              onKeyDown={terminalResize.onKeyDown}
+              onDoubleClick={terminalResize.onDoubleClick}
+              className="terminal-resizer"
             />
           )}
-
-          <TitlebarPanelSlot.Provider value={rightOpen ? panelSlot : null}>
-            <div className="workspace">
-              <div className="workspace-body" ref={bodyRef}>
-                <div className="chat-pane">{chat}</div>
-                <div
-                  className={`right-shell ${rightOpen ? 'open' : ''}`}
-                  aria-hidden={!rightOpen}
-                  inert={!rightOpen ? true : undefined}
-                >
-                  {rightOpen && !rightMaximized && (
-                    <ResizeHandle
-                      orientation="vertical"
-                      label={t`调整辅助侧栏宽度`}
-                      value={shownRightWidth}
-                      min={RIGHT_MIN}
-                      max={Math.round(rightMax)}
-                      dragging={rightResize.dragging}
-                      onPointerDown={rightResize.onPointerDown}
-                      onKeyDown={rightResize.onKeyDown}
-                      onDoubleClick={rightResize.onDoubleClick}
-                      className="right-resizer"
-                    />
-                  )}
-                  {right}
-                </div>
-              </div>
-              <div
-                className={`terminal-shell ${terminalOpen ? 'open' : ''}`}
-                aria-hidden={!terminalOpen}
-                inert={!terminalOpen ? true : undefined}
-              >
-                {terminalOpen && (
-                  <ResizeHandle
-                    orientation="horizontal"
-                    label={t`调整终端高度`}
-                    value={terminalHeight}
-                    min={TERMINAL_MIN}
-                    max={TERMINAL_MAX}
-                    dragging={terminalResize.dragging}
-                    onPointerDown={terminalResize.onPointerDown}
-                    onKeyDown={terminalResize.onKeyDown}
-                    onDoubleClick={terminalResize.onDoubleClick}
-                    className="terminal-resizer"
-                  />
-                )}
-                {terminal}
-              </div>
-            </div>
-          </TitlebarPanelSlot.Provider>
+          {terminal}
         </div>
       </div>
     </div>

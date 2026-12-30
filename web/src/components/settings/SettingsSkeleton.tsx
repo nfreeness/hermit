@@ -1,4 +1,5 @@
 import { useLayoutEffect } from 'react';
+import type { ReactNode } from 'react';
 import { MobileRootHeader } from '../mobile/MobileShell';
 import { ChevronLeftIcon } from '../Icons';
 import { Skeleton } from '../ui/Skeleton';
@@ -48,11 +49,14 @@ export function SettingsSkeleton({
   mobile = false,
   page = null,
   onBack,
+  topbar = null,
 }: {
   mobile?: boolean;
   page?: string | null;
   /** The detail skeleton keeps the real back button so a cold push can leave. */
   onBack?: () => void;
+  /** Desktop back control and title, rendered at the top of the nav column. */
+  topbar?: ReactNode;
 }) {
   // Same timing as the real page: the skeleton is already visible to the user
   // and to automation, so a passive effect can lose an Escape from this frame.
@@ -119,9 +123,7 @@ export function SettingsSkeleton({
   return (
     <div className="settings-view settings-skeleton" aria-busy="true">
       <aside className="settings-nav">
-        <div className="settings-nav-head">
-          <Skeleton width={48} height={20} />
-        </div>
+        {topbar}
         <nav aria-label={t`设置分类`}>
           {[0, 1].map((group) => (
             <div className="settings-nav-group" key={group}>

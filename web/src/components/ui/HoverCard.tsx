@@ -29,6 +29,8 @@ interface Props {
   children: ReactElement;
   /** Hover dwell before the first card; keyboard focus opens immediately. */
   delayMs?: number;
+  /** Gap between the trigger edge and the card. */
+  gap?: number;
   className?: string;
   /** Suppress opening and dismiss immediately while a menu, drag or rename owns the row. */
   disabled?: boolean;
@@ -77,14 +79,16 @@ function isNode(value: unknown): value is Node {
 
 /**
  * A large hover card anchored beside its trigger, separate from `Tip`: it is
- * a multi-line surface that opens after a shared 800ms dwell, can be entered
- * to read or scroll, repositions with the trigger and stays inside the
- * viewport. It wraps its child without adding a DOM node.
+ * a multi-line surface that opens after its configured dwell (callers pass 0
+ * for an immediate card), can be entered to read or scroll, repositions with
+ * the trigger and stays inside the viewport. It wraps its child without adding
+ * a DOM node.
  */
 export function HoverCard({
   content,
   children,
   delayMs = HOVER_CARD_OPEN_DELAY_MS,
+  gap = 8,
   className,
   disabled = false,
   grouped = false,
@@ -138,14 +142,14 @@ export function HoverCard({
 
   const middleware = useMemo(
     () => [
-      offset({ mainAxis: 8, alignmentAxis: 0 }),
+      offset({ mainAxis: gap, alignmentAxis: 0 }),
       // Keep the card on the row's side: only flip horizontally when that side
       // lacks room. Vertical overflow is handled by shift so the card slides
       // up/down beside the list instead of jumping over the anchor.
       flip({ fallbackPlacements: ['left-start'], crossAxis: false, padding: 8 }),
       shift({ padding: 8, mainAxis: true, crossAxis: true }),
     ],
-    [],
+    [gap],
   );
 
   const open = phase !== 'closed';
