@@ -101,6 +101,25 @@ test('worktree copies under .claude are not suffix candidates', () => {
   }
 });
 
+test('a path with a folder resolves literally instead of searching nested copies', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'hermit-files-'));
+  mkdirSync(path.join(root, 'reference', 'a', 'public'), { recursive: true });
+  mkdirSync(path.join(root, 'reference', 'b', 'public'), { recursive: true });
+  writeFileSync(path.join(root, 'reference', 'a', 'public', 'favicon.svg'), '');
+  writeFileSync(path.join(root, 'reference', 'b', 'public', 'favicon.svg'), '');
+  try {
+    assert.deepEqual(resolveFileTarget(root, 'public/favicon.svg'), {
+      error: { status: 404, code: 'file_missing', message: '文件不存在' },
+    });
+    mkdirSync(path.join(root, 'public'), { recursive: true });
+    const literal = path.join(root, 'public', 'favicon.svg');
+    writeFileSync(literal, '');
+    assert.deepEqual(resolveFileTarget(root, 'public/favicon.svg'), { target: realpathSync(literal) });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a bare word without an extension is not searched', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'hermit-files-'));
   mkdirSync(path.join(root, 'docs'), { recursive: true });

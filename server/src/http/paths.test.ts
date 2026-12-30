@@ -9,6 +9,7 @@ process.env.HERMIT_STATE_DIR = mkdtempSync(path.join(tmpdir(), 'hermit-paths-'))
 
 const { HOME } = await import('../config.js');
 const {
+  projectRootAsync,
   registeredProjectPath,
   registeredProjectPathAsync,
   resolveFileRequest,
@@ -171,6 +172,43 @@ test('async relative file resolution falls back to the main checkout in a linked
     assert.equal(await resolveFileRequestAsync(worktree, 'artifacts/shot.png'), realpathSync(localShot));
     rmSync(localShot);
     assert.equal(await resolveFileRequestAsync(worktree, 'artifacts/missing.png'), null);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('project roots accept a linked worktree of a configured project', async () => {
+  const repo = mkdtempSync(path.join(tmpdir(), 'hermit-repo-root-'));
+  const worktree = path.join(repo, '.claude', 'worktrees', 'feature');
+  mkdirSync(path.join(repo, '.git', 'worktrees', 'feature'), { recursive: true });
+  mkdirSync(worktree, { recursive: true });
+  writeFileSync(path.join(worktree, '.git'), `gitdir: ${path.join(repo, '.git', 'worktrees', 'feature')}\n`);
+
+  const otherRepo = mkdtempSync(path.join(tmpdir(), 'hermit-other-repo-'));
+  const otherWorktree = path.join(otherRepo, '.claude', 'worktrees', 'feature');
+  mkdirSync(path.join(otherRepo, '.git', 'worktrees', 'feature'), { recursive: true });
+  mkdirSync(otherWorktree, { recursive: true });
+  writeFileSync(path.join(otherWorktree, '.git'), `gitdir: ${path.join(otherRepo, '.git', 'worktrees', 'feature')}\n`);
+  try {
+    const known = () => new Set([repo]);
+    // The worktree stays the root so its own files win over the main checkout.
+    assert.equal(await projectRootAsync(worktree, known), realpathSync(worktree));
+    assert.equal(await projectRootAsync(otherWorktree, known), null);
+    assert.equal(await projectRootAsync(workDir, known), null);
+    assert.equal(await projectRootAsync('', known), null);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(otherRepo, { recursive: true, force: true });
+  }
+});
+
+test('a removed worktree falls back to its registered main checkout', async () => {
+  const repo = mkdtempSync(path.join(tmpdir(), 'hermit-repo-gone-'));
+  mkdirSync(path.join(repo, '.git'), { recursive: true });
+  try {
+    const removed = path.join(repo, '.claude', 'worktrees', 'gone');
+    assert.equal(await projectRootAsync(removed, () => new Set([repo])), repo);
+    assert.equal(await projectRootAsync(removed, () => new Set()), null);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

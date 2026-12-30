@@ -141,16 +141,20 @@ function suffixCandidates(root: string, value: string): string[] {
 }
 
 /**
- * Resolve a reference that missed its root by suffix, the way a reader reads
- * "同目录 `2-hover.png`": model output drops the leading directories, and the
- * file is often in a subdirectory. One match names the file; several matches
- * are reported instead of guessed, because opening the wrong file is worse than
- * asking for the full path. A worktree also searches its main checkout, where
- * ignored output such as `artifacts/` lives.
+ * Resolve a bare reference that missed its root by suffix, the way a reader
+ * reads "同目录 `2-hover.png`": model output drops the leading directories, and
+ * the file is often in a subdirectory. Only a single name is searched; a path
+ * with a folder is explicit and resolves literally, so nested copies such as
+ * vendored checkouts can never turn a missing path into an ambiguity. One
+ * match names the file; several matches are reported instead of guessed,
+ * because opening the wrong file is worse than asking for the full path. A
+ * worktree also searches its main checkout, where ignored output such as
+ * `artifacts/` lives.
  */
 function resolveBySuffix(root: string, requested: string): string | 'ambiguous' | null {
   const value = requested.trim().replace(/^\.\//, '');
   if (!value || path.isAbsolute(value) || value.startsWith('~') || value.startsWith('..')) return null;
+  if (value.includes('/') || value.includes('\\')) return null;
   if (!RELATIVE_FILE_SUFFIX.test(value)) return null;
   const roots = [root];
   const main = worktrees.rootOf(root);
@@ -209,6 +213,7 @@ async function resolveBySuffixAsync(
 ): Promise<string | 'ambiguous' | null> {
   const value = requested.trim().replace(/^\.\//, '');
   if (!value || path.isAbsolute(value) || value.startsWith('~') || value.startsWith('..')) return null;
+  if (value.includes('/') || value.includes('\\')) return null;
   if (!RELATIVE_FILE_SUFFIX.test(value)) return null;
   const roots = [root];
   const main = await worktrees.rootOfAsync(root);

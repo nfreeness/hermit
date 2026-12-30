@@ -80,9 +80,23 @@ export async function resolveWithinAsync(root: string, input: string): Promise<s
   return real;
 }
 
-/** Async main-thread counterpart of {@link registeredProjectPath}. */
+/**
+ * Resolve the project root for a request cwd. A session can run in a linked
+ * worktree of a configured project, and the transcript keeps that worktree
+ * path after the worktree is removed. An existing worktree stays the root so
+ * its files win; a missing one falls back to the registered main checkout.
+ */
 export async function projectRootAsync(raw: unknown, known: () => Set<string>): Promise<string | null> {
-  return registeredProjectPathAsync(raw, known);
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const target = resolveUserPath(raw);
+  const direct = await registeredProjectPathAsync(target, known);
+  if (direct) return direct;
+  const targetCanonical = await canonicalPathAsync(target);
+  const mainRoot = await worktrees.rootOfFreshAsync(target);
+  if (mainRoot === targetCanonical) return null;
+  const project = await registeredProjectPathAsync(mainRoot, known);
+  if (!project) return null;
+  return (await directoryExistsAsync(target)) ? targetCanonical : project;
 }
 
 /** The target's real path, or null when it does not exist. */
