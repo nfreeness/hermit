@@ -8,10 +8,13 @@ import {
   cleanupResidualApis,
   handoffCandidateOf,
   terminateVerifiedProcess,
+  validateApiHello,
   verifyRoleProcess,
   type ProcessIdentityLike,
   type ProcessOps,
+  type RecoveredApiIdentity,
 } from './startup.js';
+import type { IpcHello } from '../ipc/auth.js';
 import type { SupervisorState } from './schema.js';
 
 const API_COMMAND = 'node --import tsx /release/server/src/roles/api-main.ts --role=api';
@@ -314,4 +317,105 @@ test('P1-1 terminate confirmation: unkillable process reports exited:false and c
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+function apiHello(overrides: Partial<IpcHello> = {}): IpcHello {
+  return {
+    type: 'hello',
+    role: 'api',
+    bootId: 'api-boot-1',
+    supervisorBootId: 'sup-boot-1',
+    pid: 500,
+    proof: 'proof',
+    apiSocketPath: 'run/api-api-boot-1.sock',
+    apiMode: 'active',
+    ...overrides,
+  };
+}
+
+test('P1-1 validateApiHello rejects non-recovered active APIs when no spawned API pid is expected', () => {
+  const recovered = new Map<string, RecoveredApiIdentity>();
+  assert.deepEqual(
+    validateApiHello(apiHello(), { trialExpectedPid: null, recoveredApis: recovered, expectedPid: null }),
+    {
+      ok: false,
+      reason: 'bad_pid',
+    },
+  );
+  assert.deepEqual(
+    validateApiHello(apiHello({ apiMode: undefined }), {
+      trialExpectedPid: null,
+      recoveredApis: recovered,
+      expectedPid: null,
+    }),
+    { ok: false, reason: 'bad_pid' },
+    'omitted apiMode is treated as active',
+  );
+  assert.deepEqual(
+    validateApiHello(apiHello(), { trialExpectedPid: null, recoveredApis: recovered, expectedPid: 500 }),
+    {
+      ok: true,
+    },
+  );
+  assert.deepEqual(
+    validateApiHello(apiHello({ pid: 501 }), {
+      trialExpectedPid: null,
+      recoveredApis: recovered,
+      expectedPid: 500,
+    }),
+    { ok: false, reason: 'bad_pid' },
+  );
+  assert.deepEqual(
+    validateApiHello(apiHello({ role: 'runner' as IpcHello['role'] }), {
+      trialExpectedPid: null,
+      recoveredApis: recovered,
+      expectedPid: 500,
+    }),
+    { ok: false, reason: 'bad_role' },
+  );
+  assert.deepEqual(
+    validateApiHello(apiHello({ apiSocketPath: undefined }), {
+      trialExpectedPid: null,
+      recoveredApis: recovered,
+      expectedPid: 500,
+    }),
+    { ok: false, reason: 'bad_hello' },
+  );
+});
+
+test('P1-1 validateApiHello matches recovered APIs by bootId, pid, processStart and buildKey', () => {
+  const recovered = new Map<string, RecoveredApiIdentity>([
+    ['api-boot-1', { pid: 500, processStart: 'start-500', buildKey: 'build-1' }],
+  ]);
+  const ctx = { trialExpectedPid: null, recoveredApis: recovered, expectedPid: null };
+  assert.deepEqual(validateApiHello(apiHello({ processStart: 'start-500', buildKey: 'build-1' }), ctx), { ok: true });
+  assert.deepEqual(validateApiHello(apiHello({ bootId: 'api-other', processStart: 'start-500' }), ctx), {
+    ok: false,
+    reason: 'bad_pid',
+  });
+  assert.deepEqual(validateApiHello(apiHello({ pid: 501, processStart: 'start-500' }), ctx), {
+    ok: false,
+    reason: 'bad_pid',
+  });
+  assert.deepEqual(validateApiHello(apiHello({ processStart: 'start-forged', buildKey: 'build-1' }), ctx), {
+    ok: false,
+    reason: 'bad_pid',
+  });
+  assert.deepEqual(validateApiHello(apiHello({ processStart: 'start-500', buildKey: 'build-forged' }), ctx), {
+    ok: false,
+    reason: 'bad_hello',
+  });
+});
+
+test('P1-1 validateApiHello only accepts the spawned trial pid', () => {
+  const ctx = { trialExpectedPid: 700, recoveredApis: new Map<string, RecoveredApiIdentity>(), expectedPid: null };
+  assert.deepEqual(validateApiHello(apiHello({ apiMode: 'trial', pid: 700 }), ctx), { ok: true });
+  assert.deepEqual(validateApiHello(apiHello({ apiMode: 'trial', pid: 701 }), ctx), {
+    ok: false,
+    reason: 'bad_pid',
+  });
+  assert.deepEqual(validateApiHello(apiHello({ apiMode: 'trial', pid: 700 }), { ...ctx, trialExpectedPid: null }), {
+    ok: false,
+    reason: 'bad_pid',
+  });
 });

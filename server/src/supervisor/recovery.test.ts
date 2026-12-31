@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { SupervisorApiRecord, WriteLease } from './schema.js';
+import { IpcClient } from '../ipc/client.js';
 
 const serverRoot = path.resolve(import.meta.dirname, '../..');
 const TOKEN = 'unit-b3-lifecycle-token';
@@ -389,6 +390,50 @@ test('P1-1 identity mismatch: a recorded API pid whose command/identity does not
     } catch {
       /* ignore */
     }
+    await cleanupSupervisor(sup2, stateDir);
+    await cleanupSupervisor(sup1, stateDir);
+  }
+});
+
+test('P1-1 recovery handshake rejects an active API that is not the recovered target when no spawned API pid is expected', {
+  timeout: 90_000,
+}, async () => {
+  const stateDir = tempStateDir('recovery-reject-intruder');
+  writeLegacy(stateDir);
+  const port = await freePort();
+  let sup1: RealSupervisor | null = spawnRealSupervisor(stateDir, port);
+  let sup2: RealSupervisor | null = null;
+  try {
+    await waitSupervisorReady(stateDir, port);
+    await killSupervisorHard(sup1);
+    sup1 = null;
+    sup2 = spawnRealSupervisor(stateDir, port);
+    const after = await waitSupervisorReady(stateDir, port);
+    const state = readStateFile(stateDir);
+
+    let connected: IpcClient | null = null;
+    let rejected: unknown = null;
+    try {
+      connected = await IpcClient.connect({
+        stateDir,
+        supervisorBootId: after.owner.bootId,
+        role: 'api',
+        bootId: 'api-intruder',
+        pid: process.pid,
+        socketPath: state.ipcSocketPath,
+        buildKey: 'intruder-build',
+        apiSocketPath: 'run/api-intruder.sock',
+        apiMode: 'active',
+        connectTimeoutMs: 3_000,
+        handshakeTimeoutMs: 3_000,
+      });
+    } catch (error) {
+      rejected = error;
+    }
+    connected?.close();
+    assert.ok(rejected, 'a non-recovered active API must be rejected while the Supervisor expects no spawned API');
+    assert.equal((rejected as NodeJS.ErrnoException).code, 'ipc_handshake_rejected');
+  } finally {
     await cleanupSupervisor(sup2, stateDir);
     await cleanupSupervisor(sup1, stateDir);
   }

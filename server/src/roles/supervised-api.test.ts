@@ -25,6 +25,9 @@ const { checkHttpAccess, checkPairAccess, clearAuthSecurityOverlay, setOriginRej
 );
 const { resetPublicStateForTests } = await import('../state/public-access.js');
 const { SupervisorSecurity } = await import('../supervisor/security.js');
+const { canWritePersistentState, getWriterLease, installWriterGate, resetWriterGateForTests } = await import(
+  '../supervisor/writer-gate.js'
+);
 
 test.beforeEach(() => {
   clearAuthSecurityOverlay();
@@ -44,6 +47,41 @@ function fakeClient(sent: unknown[], onMessage?: (message: unknown) => void): Ip
     request: () => Promise.resolve(null),
     close: () => undefined,
   } as unknown as IpcClient;
+}
+
+function controlledClient(sent: unknown[]): {
+  client: IpcClient;
+  deliver: (message: unknown) => void;
+  drop: () => void;
+  closed: () => boolean;
+} {
+  let onMessage: ((message: unknown) => void) | null = null;
+  let onClose: (() => void) | null = null;
+  let isClosed = false;
+  const client = {
+    onMessage: (callback: (message: unknown) => void) => {
+      onMessage = callback;
+      return () => undefined;
+    },
+    onClose: (callback: () => void) => {
+      onClose = callback;
+      return () => undefined;
+    },
+    send: (message: unknown) => {
+      sent.push(message);
+      return true;
+    },
+    request: () => Promise.resolve(null),
+    close: () => {
+      isClosed = true;
+    },
+  } as unknown as IpcClient;
+  return {
+    client,
+    deliver: (message) => onMessage?.(message),
+    drop: () => onClose?.(),
+    closed: () => isClosed,
+  };
 }
 
 function forwardedRequest(extraHeaders: Record<string, string>): Request {
@@ -186,5 +224,84 @@ test('direct and forwarded rejections share the Supervisor 5s window', async () 
     security.stop();
     Date.now = originalNow;
     setOriginRejectedHandler(null);
+  }
+});
+
+test('connection loss before handler registration stays lost and reconnectUntil does not short-circuit', async () => {
+  const sent: unknown[] = [];
+  const controlled = controlledClient(sent);
+  const emptyStateDir = fs.mkdtempSync(path.join(stateDir, 'reconnect-none-'));
+  const bridge = new ApiBridge(controlled.client, 'run/api-early.sock', 4242, {
+    reconnect: {
+      stateDir: emptyStateDir,
+      supervisorBootId: 'sup-old',
+      buildKey: 'test-build-key',
+      processStart: 'start-early',
+      protocolEpoch: 0,
+      capabilities: [],
+      apiSocketPath: 'run/api-early.sock',
+      apiMode: 'active',
+    },
+  });
+  try {
+    installWriterGate(bridge.apiBootId);
+    // The Supervisor connection closes during boot, before server-boot has
+    // installed any handlers on the bridge.
+    controlled.drop();
+    let lostCalls = 0;
+    bridge.setSupervisorLostHandler(() => {
+      lostCalls += 1;
+    });
+    assert.equal(lostCalls, 1, 'late handler is invoked for the already-lost connection');
+    assert.equal(bridge.isLost(), true, 'registering the lost handler must not clear the lost state');
+
+    const started = Date.now();
+    const reconnected = await bridge.reconnectUntil(Date.now() + 120, () => false);
+    assert.equal(reconnected, false);
+    assert.ok(Date.now() - started >= 80, 'reconnect poll waits for the deadline instead of returning immediately');
+  } finally {
+    bridge.close();
+    resetWriterGateForTests();
+  }
+});
+
+test('pending grant received before loss is not activated when the grant handler registers while disconnected', async () => {
+  const sent: unknown[] = [];
+  const controlled = controlledClient(sent);
+  const emptyStateDir = fs.mkdtempSync(path.join(stateDir, 'reconnect-none-grant-'));
+  const bridge = new ApiBridge(controlled.client, 'run/api-grant.sock', 4242, {
+    reconnect: {
+      stateDir: emptyStateDir,
+      supervisorBootId: 'sup-old',
+      buildKey: 'test-build-key',
+      processStart: 'start-grant',
+      protocolEpoch: 0,
+      capabilities: [],
+      apiSocketPath: 'run/api-grant.sock',
+      apiMode: 'active',
+    },
+  });
+  try {
+    installWriterGate(bridge.apiBootId);
+    controlled.deliver({ type: 'api.grantWrite', epoch: 7 });
+    assert.equal(getWriterLease()?.state, 'granted');
+    controlled.drop();
+
+    let lostCalls = 0;
+    bridge.setSupervisorLostHandler(() => {
+      lostCalls += 1;
+    });
+    let grantCalls = 0;
+    bridge.setWriteGrantHandler(async () => {
+      grantCalls += 1;
+    });
+    await flush();
+    assert.equal(lostCalls, 1);
+    assert.equal(grantCalls, 0, 'grant handler must not run while disconnected');
+    assert.equal(canWritePersistentState(), false, 'a disconnected API must not become writable');
+    assert.equal(bridge.isLost(), true);
+  } finally {
+    bridge.close();
+    resetWriterGateForTests();
   }
 });

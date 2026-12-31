@@ -21,6 +21,8 @@ export interface SupervisedApiBridge {
   bindCountsSource(getter: () => ApiCounts): void;
   setShutdownHandler(handler: (reason: string) => void): void;
   setSupervisorLostHandler(handler: () => void): void;
+  /** S-e: bounded reconnect to a new Supervisor keeping apiBootId/pid/role. */
+  reconnectUntil?(deadlineMs: number, shouldStop?: () => boolean): Promise<boolean>;
   reportEndpoint(recordedSocketPath: string): void;
   /** Last applied Supervisor security snapshot, or null before the first one. */
   securityState(): SecurityStateSnapshot | null;

@@ -48,6 +48,7 @@ import {
   probeApiHealthOverSocket,
   recordedApiSocketPath,
   terminateVerifiedProcess,
+  validateApiHello,
   verifyRoleProcess,
 } from './startup.js';
 import {
@@ -548,6 +549,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     reject: (error: Error) => void;
   } | null = null;
   let recoverySessionListener: ((session: IpcClientSession) => void) | null = null;
+  let recoveryReplayHandler: ((session: IpcClientSession) => void) | null = null;
 
   function envNumber(name: string, fallback: number): number {
     const raw = process.env[name];
@@ -1723,6 +1725,15 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       });
       return;
     }
+    if (raw.type === 'api.reconnected') {
+      // Only a recovery-table API may re-announce itself; a spawned API that
+      // never lost its Supervisor and any non-recovered bootId are ignored.
+      const recovered = recoveredApis.get(bootId);
+      if (!recovered || recovered.pid !== pid) return;
+      session.connection.send({ type: 'security.state', snapshot: security.currentSnapshot() });
+      session.connection.send(writeLeasePush(leaseManager.current));
+      recoveryReplayHandler?.(session);
+    }
   }
 
   async function runRecoveryApi(plan: RecoveryPlan): Promise<void> {
@@ -1757,6 +1768,19 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         state: leaseManager.current.state,
         result: 'connected',
       });
+    };
+    recoveryReplayHandler = (session) => {
+      if (session.hello.bootId !== targetId || session.hello.pid !== target.pid) return;
+      const current = leaseManager.current;
+      if (plan.action === 'resume_granted') {
+        void leaseManager.resendGrant();
+      } else if (plan.action === 'resume_releasing') {
+        if (current.state === 'releasing' && current.holder?.apiBootId === targetId) {
+          session.connection.send({ type: 'api.drainWrite', epoch: current.epoch });
+        }
+      } else if (plan.action === 'regrant_active') {
+        if (current.state === 'free') void leaseManager.grant(holder, 'recovery');
+      }
     };
     const deadline = Date.now() + timeoutMs;
     const waitUntil = async (predicate: () => boolean, label: string): Promise<void> => {
@@ -1816,6 +1840,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       apiReady = true;
       lastApiStatsAt = Date.now();
       recoverySessionListener = null;
+      recoveryReplayHandler = null;
       log.logAlways('info', 'api_recovered', {
         action: plan.action,
         apiBootId: targetId,
@@ -1836,6 +1861,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       // Recovery timeout/failure: confirm every surviving verified API exited
       // before releasing the lease and spawning a fresh API.
       recoverySessionListener = null;
+      recoveryReplayHandler = null;
       for (const api of liveApis) {
         if (!api.alive || !api.identityMatches) continue;
         if (api.apiBootId !== targetId && !recoveredApis.has(api.apiBootId)) continue;
@@ -2212,29 +2238,12 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       bootId: BOOT_ID,
       log,
       allowedRoles: ['api'],
-      validateHello: (hello) => {
-        if (hello.role !== 'api') return { ok: false, reason: 'bad_role' };
-        if (hello.apiMode === 'trial') {
-          if (trialExpectedPid === null || hello.pid !== trialExpectedPid) {
-            return { ok: false, reason: 'bad_pid' };
-          }
-        } else {
-          const recovered = recoveredApis.get(hello.bootId);
-          if (recovered) {
-            if (hello.pid !== recovered.pid) return { ok: false, reason: 'bad_pid' };
-            if (recovered.processStart && hello.processStart !== recovered.processStart) {
-              return { ok: false, reason: 'bad_pid' };
-            }
-            if (recovered.buildKey && hello.buildKey && hello.buildKey !== recovered.buildKey) {
-              return { ok: false, reason: 'bad_hello' };
-            }
-          } else if (expectedPidRef.pid !== null && hello.pid !== expectedPidRef.pid) {
-            return { ok: false, reason: 'bad_pid' };
-          }
-        }
-        if (!hello.apiSocketPath) return { ok: false, reason: 'bad_hello' };
-        return { ok: true };
-      },
+      validateHello: (hello) =>
+        validateApiHello(hello, {
+          trialExpectedPid,
+          recoveredApis,
+          expectedPid: expectedPidRef.pid,
+        }),
     });
     state.ipcSocketPath = ipcServer.recordedPath;
 

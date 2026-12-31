@@ -14,9 +14,58 @@ import http from 'node:http';
 import path from 'node:path';
 import { isHermitRoleCommand, isHermitSupervisorCommand, processIdentityOfAsync } from '@hermit/platform';
 import { supervisorMetaHeaders } from '../http/auth.js';
+import type { IpcHandshakeFailureReason, IpcHello } from '../ipc/auth.js';
 import { cleanupStaleIpcSocket, resolveRecordedIpcSocketPath } from '../ipc/paths.js';
 import { host } from '../process/tree.js';
 import type { HandoffRecord, SupervisorOwner, SupervisorState } from './schema.js';
+
+export interface RecoveredApiIdentity {
+  pid: number;
+  processStart?: string;
+  buildKey?: string;
+}
+
+export interface ApiHelloValidationContext {
+  /** Pid of the trial API this Supervisor spawned, if a trial is running. */
+  trialExpectedPid: number | null;
+  /** Surviving APIs the recovery plan allows to reconnect (target + old active). */
+  recoveredApis: ReadonlyMap<string, RecoveredApiIdentity>;
+  /** Pid of the active API this Supervisor spawned, or null before spawn/recovery. */
+  expectedPid: number | null;
+}
+
+/**
+ * Validate an API IPC hello against the Supervisor's expected process identity.
+ * Active APIs are accepted only when they match a recovery-table entry or the
+ * pid this Supervisor spawned; when no spawned API is expected (recovery
+ * window unsettled), only recovery-table entries are accepted.
+ */
+export function validateApiHello(
+  hello: IpcHello,
+  context: ApiHelloValidationContext,
+): { ok: true } | { ok: false; reason: IpcHandshakeFailureReason } {
+  if (hello.role !== 'api') return { ok: false, reason: 'bad_role' };
+  if (hello.apiMode === 'trial') {
+    if (context.trialExpectedPid === null || hello.pid !== context.trialExpectedPid) {
+      return { ok: false, reason: 'bad_pid' };
+    }
+  } else {
+    const recovered = context.recoveredApis.get(hello.bootId);
+    if (recovered) {
+      if (hello.pid !== recovered.pid) return { ok: false, reason: 'bad_pid' };
+      if (recovered.processStart && hello.processStart !== recovered.processStart) {
+        return { ok: false, reason: 'bad_pid' };
+      }
+      if (recovered.buildKey && hello.buildKey && hello.buildKey !== recovered.buildKey) {
+        return { ok: false, reason: 'bad_hello' };
+      }
+    } else if (context.expectedPid === null || hello.pid !== context.expectedPid) {
+      return { ok: false, reason: 'bad_pid' };
+    }
+  }
+  if (!hello.apiSocketPath) return { ok: false, reason: 'bad_hello' };
+  return { ok: true };
+}
 
 export interface ProcessIdentityLike {
   startToken: string;

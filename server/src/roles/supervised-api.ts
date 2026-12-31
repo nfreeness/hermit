@@ -43,6 +43,29 @@ export interface SupervisedApiOptions {
   trial?: boolean;
 }
 
+export interface ApiReconnectOptions {
+  stateDir: string;
+  supervisorBootId: string;
+  buildKey: string;
+  processStart?: string;
+  protocolEpoch: number;
+  capabilities: string[];
+  apiSocketPath: string;
+  apiMode: 'active' | 'trial';
+}
+
+/**
+ * API-side Supervisor connection lifecycle:
+ * - `connecting`: before the initial IPC client is bound;
+ * - `connected`: initial Supervisor channel is live;
+ * - `lost`: connection closed and no reconnect is in flight (lost handler runs);
+ * - `reconnecting`: bounded reconnect poll against a new Supervisor owner;
+ * - `recovered`: a new Supervisor handshake succeeded (write activation still
+ *   waits for the replayed lease/grant);
+ * - `exiting`: process is closing.
+ */
+export type ApiConnectionState = 'connecting' | 'connected' | 'lost' | 'reconnecting' | 'recovered' | 'exiting';
+
 const AUDIT_QUEUE_MAX_LINES = 2048;
 const AUDIT_QUEUE_MAX_BYTES = 2 * 1024 * 1024;
 const AUDIT_REQUEST_TIMEOUT_MS = 2000;
@@ -77,8 +100,13 @@ function parseLeaseMessage(raw: Record<string, unknown>): WriteLease | null {
 
 export class ApiBridge implements SupervisedApiBridge, AuditSink {
   readonly apiBootId = BOOT_ID;
-  readonly supervisorPid: number | null;
+  private currentSupervisorPid: number | null;
   private readonly trial: boolean;
+  private client: IpcClient;
+  private readonly reconnectOptions: ApiReconnectOptions | null;
+  private currentSupervisorBootId: string;
+  private connectionStateValue: ApiConnectionState = 'connecting';
+  private reconnecting: Promise<boolean> | null = null;
   private countsGetter: (() => ApiCounts) | null = null;
   private shutdownHandler: ((reason: string) => void) | null = null;
   private pendingShutdown: string[] = [];
@@ -112,26 +140,174 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   private heldNotifiedEpoch: number | null = null;
 
   constructor(
-    private readonly client: IpcClient,
+    client: IpcClient,
     socketPath: string,
     supervisorPid: number | null,
-    options: { trial?: boolean } = {},
+    options: { trial?: boolean; reconnect?: ApiReconnectOptions } = {},
   ) {
+    this.client = client;
     this.recordedSocketPath = socketPath;
-    this.supervisorPid = supervisorPid;
+    this.currentSupervisorPid = supervisorPid;
     this.trial = options.trial === true || process.env.HERMIT_API_MODE === 'trial';
+    this.reconnectOptions = options.reconnect ?? null;
+    this.currentSupervisorBootId = options.reconnect?.supervisorBootId ?? '';
     // Until the first Supervisor snapshot arrives, only loopback is trusted
     // and public mode stays on.
     applyFailClosedAuthOverlay();
     // Forwarded requests are checked in this process; report rejections back
     // so the Supervisor can re-probe instead of waiting for its periodic timer.
     setOriginRejectedHandler(() => this.handleOriginRejected());
-    client.onMessage((raw) => this.onMessage(raw));
+    this.connectionStateValue = 'connected';
+    this.bindClient(client);
+  }
+
+  private bindClient(client: IpcClient): void {
+    client.onMessage((raw) => {
+      if (this.client !== client) return;
+      this.onMessage(raw);
+    });
     client.onClose(() => {
-      this.dropAuditQueue();
-      if (this.closed) return;
-      this.lost = true;
-      this.lostHandler?.();
+      if (this.client !== client) return;
+      this.onClientClosed();
+    });
+  }
+
+  private isOnline(): boolean {
+    return (
+      !this.closed &&
+      !this.lost &&
+      (this.connectionStateValue === 'connected' || this.connectionStateValue === 'recovered')
+    );
+  }
+
+  private onClientClosed(): void {
+    this.dropAuditQueue();
+    if (this.closed) return;
+    const wasLost = this.lost;
+    this.lost = true;
+    this.connectionStateValue = 'lost';
+    // A grant that arrived just before the disconnect must never become an
+    // activation window while detached; the new Supervisor must replay it.
+    clearGrantAcceptance();
+    this.pendingGrantEpoch = null;
+    this.pendingDrainEpoch = null;
+    if (!wasLost) this.lostHandler?.();
+  }
+
+  isLost(): boolean {
+    return this.lost;
+  }
+
+  connectionState(): ApiConnectionState {
+    return this.connectionStateValue;
+  }
+
+  get supervisorPid(): number | null {
+    return this.currentSupervisorPid;
+  }
+
+  /**
+   * S-e bounded reconnect: while detached, poll `runtime/supervisor.json` for
+   * a new owner bootId + IPC socket, then complete a fresh HMAC handshake
+   * keeping this process's apiBootId/pid/role/mode. The new connection stays
+   * read-only until that Supervisor replays the lease/grant.
+   */
+  reconnectUntil(deadlineMs: number, shouldStop?: () => boolean): Promise<boolean> {
+    const opts = this.reconnectOptions;
+    if (!opts || this.closed) return Promise.resolve(false);
+    if (this.isOnline()) return Promise.resolve(true);
+    if (this.reconnecting) return this.reconnecting;
+    this.connectionStateValue = 'reconnecting';
+    const attempt = async (): Promise<boolean> => {
+      const retryMs = Math.max(20, Number(process.env.HERMIT_SE_RETRY_MS ?? 200) || 200);
+      while (!this.closed && !(shouldStop?.() ?? false)) {
+        if (this.isOnline()) {
+          this.connectionStateValue = 'recovered';
+          return true;
+        }
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) break;
+        let state: Awaited<ReturnType<typeof readSupervisorState>> = null;
+        try {
+          state = await readSupervisorState(opts.stateDir);
+        } catch {
+          state = null;
+        }
+        if (state?.owner?.bootId && state.ipcSocketPath) {
+          const targetBootId = state.owner.bootId;
+          if (targetBootId !== this.currentSupervisorBootId) {
+            try {
+              const next = await IpcClient.connect({
+                stateDir: opts.stateDir,
+                supervisorBootId: targetBootId,
+                role: 'api',
+                bootId: this.apiBootId,
+                pid: process.pid,
+                socketPath: state.ipcSocketPath,
+                ...(opts.processStart ? { processStart: opts.processStart } : {}),
+                buildKey: opts.buildKey,
+                protocolEpoch: opts.protocolEpoch,
+                capabilities: opts.capabilities,
+                apiSocketPath: opts.apiSocketPath,
+                apiMode: opts.apiMode,
+                connectTimeoutMs: Math.max(50, Math.min(500, remaining)),
+                connectRetryMs: 30,
+                handshakeTimeoutMs: Math.max(100, Math.min(3_000, remaining)),
+              });
+              if (this.closed || shouldStop?.()) {
+                next.close();
+                return false;
+              }
+              const previous = this.client;
+              this.client = next;
+              this.currentSupervisorBootId = targetBootId;
+              this.currentSupervisorPid = state.owner.pid ?? this.currentSupervisorPid;
+              this.lost = false;
+              this.connectionStateValue = 'recovered';
+              this.auditClosed = false;
+              this.auditInflight = false;
+              // Tell the new Supervisor this is a recovered API before the
+              // buffered security/lease snapshot triggers any write activation.
+              next.send({ type: 'api.reconnected', apiBootId: this.apiBootId, pid: process.pid });
+              this.bindClient(next);
+              try {
+                previous.close();
+              } catch {
+                /* already closed */
+              }
+              if (this.ready) this.reportReadyAfterReconnect();
+              return true;
+            } catch {
+              /* new Supervisor not accepting yet; retry until deadline */
+            }
+          }
+        }
+        const wait = deadlineMs - Date.now();
+        if (wait <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(retryMs, wait)));
+      }
+      if (this.closed) {
+        this.connectionStateValue = 'exiting';
+        return false;
+      }
+      if (this.lost) this.connectionStateValue = 'lost';
+      return this.isOnline();
+    };
+    const pending = attempt().finally(() => {
+      if (this.reconnecting === pending) this.reconnecting = null;
+    });
+    this.reconnecting = pending;
+    return pending;
+  }
+
+  private reportReadyAfterReconnect(): void {
+    if (!this.isOnline() || this.trial) return;
+    this.sendStats();
+    this.client.send({
+      type: 'api.ready',
+      apiBootId: this.apiBootId,
+      pid: process.pid,
+      socketPath: this.recordedSocketPath,
     });
   }
 
@@ -151,6 +327,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
 
   setWriteGrantHandler(handler: (epoch: number) => Promise<void>): void {
     this.grantHandler = handler;
+    if (!this.isOnline()) return;
     const pending = this.pendingGrantEpoch;
     this.pendingGrantEpoch = null;
     if (pending !== null) void this.runGrant(pending);
@@ -158,6 +335,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
 
   setWriteDrainHandler(handler: (epoch: number) => Promise<void>): void {
     this.drainHandler = handler;
+    if (!this.isOnline()) return;
     const pending = this.pendingDrainEpoch;
     this.pendingDrainEpoch = null;
     if (pending !== null) void this.runDrain(pending);
@@ -165,7 +343,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
 
   setWriteHeldHandler(handler: (epoch: number) => void): void {
     this.heldHandler = handler;
-    if (this.heldNotifiedEpoch !== null) handler(this.heldNotifiedEpoch);
+    if (this.heldNotifiedEpoch !== null && this.isOnline()) handler(this.heldNotifiedEpoch);
   }
 
   private handleOriginRejected(): void {
@@ -297,6 +475,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   private onMessage(raw: unknown): void {
+    if (this.closed || this.lost || !this.isOnline()) return;
     if (!isRecord(raw)) return;
     if (isSecurityStateMessage(raw)) {
       this.applySecurity(raw.snapshot);
@@ -367,7 +546,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   private ensureGrant(epoch: number): void {
-    if (this.trial) return;
+    if (this.trial || this.closed || this.lost || !this.isOnline()) return;
     if (this.grantedEpochRunning === epoch) return;
     if (!this.grantHandler) {
       this.pendingGrantEpoch = epoch;
@@ -377,7 +556,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   private async runGrant(epoch: number): Promise<void> {
-    if (this.trial) return;
+    if (this.trial || this.closed || this.lost || !this.isOnline()) return;
     if (this.grantedEpochRunning === epoch) return;
     const alreadyActivated = this.activatedEpoch === epoch;
     this.grantedEpochRunning = epoch;
@@ -421,7 +600,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   private ensureDrain(epoch: number): void {
-    if (this.trial) return;
+    if (this.trial || this.closed || this.lost || !this.isOnline()) return;
     if (this.drainEpochRunning === epoch) return;
     if (!this.drainHandler) {
       this.pendingDrainEpoch = epoch;
@@ -431,7 +610,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   private async runDrain(epoch: number): Promise<void> {
-    if (this.trial) return;
+    if (this.trial || this.closed || this.lost || !this.isOnline()) return;
     if (this.drainRun?.epoch === epoch) {
       // Duplicate while the first drain is still flushing: wait for it, then
       // re-send the idempotent release reply (never release ahead of flush).
@@ -516,10 +695,9 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
 
   setSupervisorLostHandler(handler: () => void): void {
     this.lostHandler = handler;
-    if (this.lost) {
-      this.lost = false;
-      handler();
-    }
+    // Only a real connection event or a successful reconnect clears `lost`;
+    // late registration just observes the existing lost state.
+    if (this.lost && !this.closed) handler();
   }
 
   reportEndpoint(recordedSocketPath: string): void {
@@ -564,6 +742,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.connectionStateValue = 'exiting';
     setOriginRejectedHandler(null);
     this.dropAuditQueue();
     if (this.statsTimer) {
@@ -640,7 +819,19 @@ export async function runSupervisedApi(options: SupervisedApiOptions = {}): Prom
     apiSocketPath: apiSocket.recorded,
     apiMode: trial ? 'trial' : 'active',
   });
-  const bridge = new ApiBridge(client, apiSocket.recorded, state.owner.pid ?? null, { trial });
+  const bridge = new ApiBridge(client, apiSocket.recorded, state.owner.pid ?? null, {
+    trial,
+    reconnect: {
+      stateDir,
+      supervisorBootId,
+      buildKey,
+      ...(processStart ? { processStart } : {}),
+      protocolEpoch: epoch,
+      capabilities,
+      apiSocketPath: apiSocket.recorded,
+      apiMode: trial ? 'trial' : 'active',
+    },
+  });
   setSupervisedApiBridge(bridge);
   // The Supervisor owns `audit.log`; this API forwards audit events over IPC.
   setAuditSink(bridge);

@@ -200,7 +200,12 @@ import { evaluateLegacyEntryGate, MigrationError, runStartupMigration } from './
 import { getSupervisedApiBridge } from './roles/api-context.js';
 import { listenWithIpcFallback } from './ipc/paths.js';
 import { classifySupervisorLost } from './supervisor/api-lifecycle.js';
-import { getWriterLease, isWriterGateDraining, writerGateDeniedCode } from './supervisor/writer-gate.js';
+import {
+  clearGrantAcceptance,
+  getWriterLease,
+  isWriterGateDraining,
+  writerGateDeniedCode,
+} from './supervisor/writer-gate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const supervised = getSupervisedApiBridge();
@@ -368,6 +373,10 @@ let outboxDrainScheduled = false;
 let outboxRetryTimer: NodeJS.Timeout | null = null;
 let outboxRetryDelayMs = 1000;
 const outboxBootGate = new OutboxBootGate();
+/** Guards one-shot async warmups across same-process writer re-activation. */
+let capabilityWarmTimer: NodeJS.Timeout | null = null;
+let readModelWarmupGeneration = 0;
+let readModelWarmupScheduled = false;
 
 function scheduleOutboxRetry(): void {
   if (outboxRetryTimer) return;
@@ -2196,7 +2205,7 @@ function startRuntimeWorkers(): void {
   // initialization and the read model are in place.
   outboxConsumer = null;
   outboxBootGate.start(() => {
-    if (!runnerDomain) return;
+    if (!runnerDomain || outboxConsumer) return;
     outboxConsumer = createRunnerOutboxConsumer(runnerDomain);
     scheduleOutboxDrain();
   });
@@ -2207,16 +2216,24 @@ function startRuntimeWorkers(): void {
 
   // The ledger catches up in the background too, but only after the read
   // model's first pass and its parked workers are gone: both indexers running
-  // at once doubles the parse workers and the process's peak memory.
-  void whenReadModelInitialPassDone()
-    .then(async () => {
-      await trimIdleScanPool();
-      scheduleCostsWarmStart(0);
-      await reconcileUnreadOnStartup().catch((error: unknown) => {
-        console.warn('[unread] 启动对账失败', error);
-      });
-    })
-    .catch(() => undefined);
+  // at once doubles the parse workers and the process's peak memory. A
+  // same-process re-activation restarts the read model; a stale hook from the
+  // previous activation must not run after it was replaced.
+  if (!readModelWarmupScheduled) {
+    readModelWarmupScheduled = true;
+    const generation = readModelWarmupGeneration;
+    void whenReadModelInitialPassDone()
+      .then(async () => {
+        if (generation !== readModelWarmupGeneration) return;
+        await trimIdleScanPool();
+        if (generation !== readModelWarmupGeneration) return;
+        scheduleCostsWarmStart(0);
+        await reconcileUnreadOnStartup().catch((error: unknown) => {
+          console.warn('[unread] 启动对账失败', error);
+        });
+      })
+      .catch(() => undefined);
+  }
 
   // Watchers rebuild themselves with backoff if the directory is missing or
   // the underlying handle is lost.
@@ -2225,19 +2242,24 @@ function startRuntimeWorkers(): void {
   // Warm every registered runtime's model/command list for configured
   // projects, one at a time, so the new-conversation picker is ready before
   // the first run. The loop lives in the capability store and goes through the
-  // harness registry: a third backend needs no change here.
-  setTimeout(() => {
-    void warmAllCapabilities(loadConfig().projects.map((project) => project.path)).catch(() => {
-      // Startup warm-up is best effort; the picker retries on its own request.
-    });
-    // The skill/command projections are read by both the extension page and
-    // the composer; warming them here means a page visit paints the last list
-    // instead of spawning a runtime. It scans the same project set the
-    // extension page asks for, so the warm snapshot is not for another scope.
-    void warmInventories([...knownProjectPaths()]).catch(() => {
-      // A warm-up failure leaves the previous projection; the first read retries.
-    });
-  }, 600).unref?.();
+  // harness registry: a third backend needs no change here. At most one timer
+  // is pending per activation window.
+  if (!capabilityWarmTimer) {
+    capabilityWarmTimer = setTimeout(() => {
+      capabilityWarmTimer = null;
+      void warmAllCapabilities(loadConfig().projects.map((project) => project.path)).catch(() => {
+        // Startup warm-up is best effort; the picker retries on its own request.
+      });
+      // The skill/command projections are read by both the extension page and
+      // the composer; warming them here means a page visit paints the last list
+      // instead of spawning a runtime. It scans the same project set the
+      // extension page asks for, so the warm snapshot is not for another scope.
+      void warmInventories([...knownProjectPaths()]).catch(() => {
+        // A warm-up failure leaves the previous projection; the first read retries.
+      });
+    }, 600);
+    capabilityWarmTimer.unref?.();
+  }
 }
 
 function onListening(options: { startWorkers?: boolean } = {}): void {
@@ -2306,6 +2328,12 @@ function onListening(options: { startWorkers?: boolean } = {}): void {
  * API drains; HTTP writes are refused by the writer gate.
  */
 async function deactivateSupervisedWriters(): Promise<void> {
+  if (capabilityWarmTimer) {
+    clearTimeout(capabilityWarmTimer);
+    capabilityWarmTimer = null;
+  }
+  readModelWarmupGeneration += 1;
+  readModelWarmupScheduled = false;
   try {
     await flushAppState();
   } catch {
@@ -2376,19 +2404,34 @@ async function handleSupervisorLost(): Promise<void> {
     draining: isWriterGateDraining(),
   });
   if (action === 'retry_exit') {
-    // Trial / draining non-holder: finite retries then exit.
-    setTimeout(() => void shutdown('ipc_disconnect', 1), retryMs * retryAttempts);
+    // Trial / draining non-holder: finite retries then exit. A new Supervisor
+    // never recovers these roles, so exiting frees the slot for a fresh API.
+    setTimeout(() => {
+      if (!shuttingDown) void shutdown('ipc_disconnect', 1);
+    }, retryMs * retryAttempts);
     return;
   }
-  // S-e: holder (held/releasing/granted) and free active APIs stay alive and
-  // do not self-downgrade / self-activate; wait bounded for a new Supervisor.
-  const state = lease?.state ?? null;
-  setTimeout(() => {
-    void (async () => {
-      if (state === 'releasing' || state === 'held') await drainSupervisedWriters();
-      await shutdown('ipc_disconnect', 1);
-    })();
-  }, waitMs);
+  if (lease?.state === 'granted') {
+    // S-e: stay waiting for activation; never self-activate while detached.
+    clearGrantAcceptance();
+  }
+  // Active holder / free API: wait bounded for the same Supervisor to be
+  // replaced, reconnecting in place with the same apiBootId/pid/role. The new
+  // Supervisor validates us against its recovery table and replays the lease
+  // and grant/drain action; nothing is written until that replay arrives.
+  const deadlineMs = Date.now() + waitMs;
+  void (async () => {
+    let reconnected = false;
+    try {
+      reconnected = (await supervised?.reconnectUntil?.(deadlineMs, () => shuttingDown)) ?? false;
+    } catch {
+      reconnected = false;
+    }
+    if (reconnected || shuttingDown) return;
+    const latestState = getWriterLease()?.state ?? null;
+    if (latestState === 'releasing' || latestState === 'held') await drainSupervisedWriters();
+    if (!shuttingDown) await shutdown('ipc_disconnect', 1);
+  })();
 }
 
 if (supervised) {

@@ -256,6 +256,34 @@ function spawnApi(
   });
 }
 
+function armEarlyLossGrant(
+  harness: FakeHarness,
+  options: { keepConnection?: boolean; closeDelayMs?: number } = {},
+): { getLease: () => WriteLease | null } {
+  let granted: WriteLease | null = null;
+  harness.ipc.onClient((session) => {
+    if (session.hello.role !== 'api' || session.hello.apiMode === 'trial') return;
+    if (granted) return;
+    granted = {
+      epoch: 1,
+      state: 'granted',
+      holder: { apiBootId: session.hello.bootId, pid: session.hello.pid, buildKey: 'test-build-key' },
+    };
+    harness.leases.push(granted);
+    session.connection.send({ ...writeLeasePush(granted) });
+    session.connection.send({ type: 'api.grantWrite', epoch: granted.epoch });
+    if (options.keepConnection) return;
+    const delay = options.closeDelayMs ?? 0;
+    if (delay <= 0) {
+      session.connection.close();
+      return;
+    }
+    const timer = setTimeout(() => session.connection.close(), delay);
+    timer.unref?.();
+  });
+  return { getLease: () => granted };
+}
+
 function writeLegacy(stateDir: string): void {
   const writeJson = (file: string, value: unknown): void => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1590,5 +1618,111 @@ test('P1-2 run-spool cleanup requires write ownership: read-only startup keeps o
   } finally {
     await stopChild(spawned);
     await harness.close();
+  }
+});
+
+test('P1-B early supervisor loss with a pending grant never write-activates and exits after the bounded wait', {
+  timeout: 60_000,
+}, async () => {
+  const stateDir = tempStateDir('early-loss-exit');
+  writeLegacy(stateDir);
+  const port = await freePort();
+  const harness = await startHarness(stateDir, port);
+  const armed = armEarlyLossGrant(harness, { closeDelayMs: 80 });
+  const spawned = spawnApi(stateDir, port, harness, 'active', {
+    HERMIT_SE_RETRY_MS: '80',
+    HERMIT_SE_RETRY_ATTEMPTS: '2',
+    HERMIT_SE_WAIT_MS: '1200',
+  });
+  const marker = path.join(stateDir, 'logs', 'last-run.json');
+  try {
+    await waitFor(() => armed.getLease() !== null, 20_000, 'early grant sent');
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(fs.existsSync(marker), false, 'disconnected API must not activate writers for a pending grant');
+    await waitFor(() => !isAlive(spawned.pid), 6_000, 'API exits after the bounded wait');
+    assert.equal(spawned.child.exitCode, 1);
+    assert.equal(fs.existsSync(marker), false);
+  } finally {
+    await stopChild(spawned);
+    await harness.close();
+  }
+});
+
+test('P1-B early supervisor loss reconnects to a new Supervisor and activates only after the replay', {
+  timeout: 60_000,
+}, async () => {
+  const stateDir = tempStateDir('early-loss-reconnect');
+  writeLegacy(stateDir);
+  const port = await freePort();
+  const harness1 = await startHarness(stateDir, port);
+  const armed = armEarlyLossGrant(harness1, { closeDelayMs: 80 });
+  const spawned = spawnApi(stateDir, port, harness1, 'active', {
+    HERMIT_SE_RETRY_MS: '60',
+    HERMIT_SE_RETRY_ATTEMPTS: '2',
+    HERMIT_SE_WAIT_MS: '8000',
+  });
+  const marker = path.join(stateDir, 'logs', 'last-run.json');
+  let harness2: FakeHarness | null = null;
+  try {
+    await waitFor(() => armed.getLease() !== null, 20_000, 'early grant sent');
+    const initialLease = armed.getLease();
+    assert.ok(initialLease);
+    assert.ok(initialLease.holder);
+    const firstHello = harness1.sessions[0]?.hello;
+    assert.ok(firstHello);
+    const apiBootId = initialLease.holder.apiBootId;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(isAlive(spawned.pid), true, 'API waits for a new Supervisor');
+    assert.equal(fs.existsSync(marker), false, 'lost API must not activate writers before reconnect');
+    await harness1.close();
+
+    harness2 = await startHarness(stateDir, port);
+    const harness = harness2;
+    harness.onRequest = (session, request) => {
+      const params = (request.params ?? {}) as Record<string, unknown>;
+      if (request.method === 'api.activateWriter' && params.ok !== false) {
+        const lease: WriteLease = {
+          epoch: Number(params.writeEpoch ?? 1),
+          state: 'held',
+          holder: { apiBootId, pid: spawned.pid, buildKey: 'test-build-key' },
+        };
+        harness.pushRaw({ ...writeLeasePush(lease) });
+        sendIpcResult(session.connection, request.id, { ok: true, lease });
+        return true;
+      }
+      return false;
+    };
+    await waitFor(
+      () => harness.messages.some((m) => m.raw.type === 'api.reconnected'),
+      15_000,
+      'api.reconnected on the new Supervisor',
+    );
+    const reconnected = harness.messages.find((m) => m.raw.type === 'api.reconnected');
+    assert.equal(reconnected?.raw.apiBootId, apiBootId);
+    assert.equal(reconnected?.raw.pid, spawned.pid);
+    const session = harness.sessions[0];
+    assert.ok(session);
+    assert.equal(session.hello.bootId, apiBootId, 'reconnect keeps the same apiBootId');
+    assert.equal(session.hello.pid, spawned.pid, 'reconnect keeps the same pid');
+    assert.equal(session.hello.role, 'api');
+    assert.equal(session.hello.apiMode, 'active');
+    assert.equal(
+      session.hello.apiSocketPath,
+      firstHello.apiSocketPath,
+      'reconnect preserves the recorded API socket path',
+    );
+    assert.equal(session.hello.buildKey, firstHello.buildKey, 'reconnect preserves the build key');
+    assert.equal(session.hello.processStart, firstHello.processStart, 'reconnect preserves the process start token');
+
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(fs.existsSync(marker), false, 'write activation waits for the replayed grant');
+    harness.sendLease({ ...initialLease, state: 'granted' }, 'grant');
+    await waitFor(() => harness.messages.some((m) => m.raw.type === 'api.ready'), 20_000, 'api.ready after replay');
+    assert.equal(isAlive(spawned.pid), true);
+    assert.equal(fs.existsSync(marker), true, 'writer activates after the new Supervisor replays the grant');
+  } finally {
+    await stopChild(spawned);
+    await harness2?.close().catch(() => undefined);
+    await harness1.close().catch(() => undefined);
   }
 });
