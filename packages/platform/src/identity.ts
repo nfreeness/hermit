@@ -127,19 +127,82 @@ function normalizeLstart(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim();
 }
 
+function normalizedCommand(command: string): string {
+  return String(command ?? '')
+    .replace(/\s+/g, ' ')
+    .replace(/\\/g, '/');
+}
+
+/** Role value from `--role=<value>` or `--role <value>`, when present. */
+export function parseCommandRole(command: string): string | null {
+  const match = /(?:^|\s)--role(?:=|\s+)([^\s]+)/.exec(normalizedCommand(command));
+  return match?.[1] ?? null;
+}
+
+function namesRoleEntry(normalized: string, role: 'api' | 'runner'): boolean {
+  return new RegExp(`(?:^|\\s)(?:\\S*\\/)?roles\\/${role}-main\\.ts(?:\\s|$)`).test(normalized);
+}
+
+function namesServerIndex(normalized: string): boolean {
+  return /(?:^|\s)(?:\S*\/)?src\/index\.ts(?:\s|$)/.test(normalized);
+}
+
 /**
  * Whether a command line belongs to a Hermit server process. Accepts `/` and
  * `\` separators (Windows `node.exe --import tsx ...\server\src\index.ts`),
- * the relative `pnpm dev|start` form and the packaged Electron form.
+ * the relative `pnpm dev|start` form, the packaged Electron form, and the
+ * supervised role entries `roles/api-main.ts` / `roles/runner-main.ts`.
  */
 export function isHermitServerCommand(command: string): boolean {
-  const normalized = String(command ?? '')
-    .replace(/\s+/g, ' ')
-    .replace(/\\/g, '/');
-  const namesServerEntry = /(?:^|\s)(?:\S*\/)?src\/index\.ts(?:\s|$)/.test(normalized);
-  if (!namesServerEntry) return false;
-  if (/\btsx\b/.test(normalized)) return true;
-  return /(?:^|\/)server\/src\/index\.ts(?:\s|$)/.test(normalized) && /hermit/i.test(normalized);
+  const normalized = normalizedCommand(command);
+  if (namesServerIndex(normalized)) {
+    if (/\btsx\b/.test(normalized)) return true;
+    return /(?:^|\/)server\/src\/index\.ts(?:\s|$)/.test(normalized) && /hermit/i.test(normalized);
+  }
+  for (const role of ['api', 'runner'] as const) {
+    if (!namesRoleEntry(normalized, role)) continue;
+    if (/\btsx\b/.test(normalized)) return true;
+    if (
+      new RegExp(`(?:^|/)server/src/roles/${role}-main\\.ts(?:\\s|$)`).test(normalized) &&
+      (/hermit/i.test(normalized) || new RegExp(`--role(?:=|\\s+)${role}(?:\\s|$)`).test(normalized))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether a command line is the anchor entry acting as Supervisor: `src/index.ts`
+ * with `--role=supervisor` or without any role. Role entries (`--role=api|runner`)
+ * and `roles/*-main.ts` are not Supervisor commands.
+ */
+export function isHermitSupervisorCommand(command: string): boolean {
+  const normalized = normalizedCommand(command);
+  if (!isHermitServerCommand(normalized)) return false;
+  if (namesRoleEntry(normalized, 'api') || namesRoleEntry(normalized, 'runner')) return false;
+  if (!namesServerIndex(normalized)) return false;
+  const role = parseCommandRole(normalized);
+  return role === null || role === 'supervisor';
+}
+
+/** Whether a command line is one of the API/Runner role process forms. */
+export function isHermitRoleCommand(command: string, role?: 'api' | 'runner'): boolean {
+  const normalized = normalizedCommand(command);
+  if (isHermitServerCommand(normalized)) {
+    const explicit = parseCommandRole(normalized);
+    const namedRole = namesRoleEntry(normalized, 'api')
+      ? 'api'
+      : namesRoleEntry(normalized, 'runner')
+        ? 'runner'
+        : null;
+    const effective = namedRole ?? (explicit === 'api' || explicit === 'runner' ? explicit : null);
+    if (effective !== null) return role === undefined || effective === role;
+  }
+  if (role !== undefined) {
+    return isHermitServerCommand(normalized) && parseCommandRole(normalized) === role;
+  }
+  return false;
 }
 
 function psEnv(platform: HostPlatform, env: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {

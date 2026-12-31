@@ -4,9 +4,12 @@ import {
   IDENTITY_START_SLACK_MS,
   WINDOWS_CIM_TIMEOUT_MS,
   createIdentityOps,
+  isHermitRoleCommand,
   isHermitServerCommand,
+  isHermitSupervisorCommand,
   isLegacyLstartToken,
   linuxIdentityFromProc,
+  parseCommandRole,
   parseLinuxBootTime,
   parseLinuxProcStat,
   parsePsSnapshot,
@@ -218,6 +221,56 @@ test('command recognition accepts Windows backslashes and rejects unrelated line
   assert.equal(isHermitServerCommand('C:\\Users\\x\\hermit\\server\\src\\index.ts'), true);
   assert.equal(isHermitServerCommand('node C:\\repo\\other\\src\\index.ts'), false);
   assert.equal(isHermitServerCommand('node -e setInterval(()=>{},1000)'), false);
+});
+
+test('command recognition keeps the legacy index.ts rule and adds role entries', () => {
+  assert.equal(isHermitServerCommand('tsx src/index.ts'), true);
+  assert.equal(isHermitServerCommand('node --import tsx /app/server/src/index.ts'), true);
+  assert.equal(isHermitServerCommand('/app/hermit/server/src/index.ts'), true);
+  assert.equal(isHermitServerCommand('node /app/other/src/index.ts'), false);
+
+  assert.equal(isHermitServerCommand('node --import tsx /app/server/src/roles/api-main.ts --role=api'), true);
+  assert.equal(isHermitServerCommand('tsx /srv/hermit/server/src/roles/runner-main.ts --role=runner'), true);
+  assert.equal(
+    isHermitServerCommand('node.exe --import tsx C:\\hermit\\server\\src\\roles\\api-main.ts --role=api'),
+    true,
+  );
+  assert.equal(isHermitServerCommand('node /srv/hermit/server/src/roles/api-main.ts --role=api'), true);
+  assert.equal(isHermitServerCommand('node /app/server/src/roles/api-main.ts --role=api'), true);
+  assert.equal(isHermitServerCommand('node /other/roles/api-main.ts --role=api'), false);
+  assert.equal(isHermitServerCommand('node /srv/hermit/server/src/roles/other-main.ts --role=api'), false);
+});
+
+test('parseCommandRole reads both role argument forms', () => {
+  assert.equal(parseCommandRole('node /app/server/src/index.ts --role=supervisor'), 'supervisor');
+  assert.equal(parseCommandRole('node /app/server/src/index.ts --role api'), 'api');
+  assert.equal(parseCommandRole('node /app/server/src/roles/api-main.ts --role=api --role=runner'), 'api');
+  assert.equal(parseCommandRole('node /app/server/src/index.ts'), null);
+});
+
+test('supervisor and role predicates classify anchor vs role entries', () => {
+  const supervisorNoRole = 'node --import tsx /app/server/src/index.ts';
+  const supervisorRole = 'node --import tsx /app/server/src/index.ts --role=supervisor';
+  const apiOnAnchor = 'node --import tsx /app/server/src/index.ts --role=api';
+  const apiEntry = 'node --import tsx /app/server/src/roles/api-main.ts --role=api';
+  const runnerEntry = 'node --import tsx /app/server/src/roles/runner-main.ts --role=runner';
+
+  assert.equal(isHermitSupervisorCommand(supervisorNoRole), true);
+  assert.equal(isHermitSupervisorCommand(supervisorRole), true);
+  assert.equal(isHermitSupervisorCommand(apiOnAnchor), false);
+  assert.equal(isHermitSupervisorCommand(apiEntry), false);
+  assert.equal(isHermitSupervisorCommand('node /app/other/src/index.ts'), false);
+
+  assert.equal(isHermitRoleCommand(apiEntry), true);
+  assert.equal(isHermitRoleCommand(apiEntry, 'api'), true);
+  assert.equal(isHermitRoleCommand(apiEntry, 'runner'), false);
+  assert.equal(isHermitRoleCommand(runnerEntry), true);
+  assert.equal(isHermitRoleCommand(runnerEntry, 'runner'), true);
+  assert.equal(isHermitRoleCommand(apiOnAnchor), true);
+  assert.equal(isHermitRoleCommand(apiOnAnchor, 'api'), true);
+  assert.equal(isHermitRoleCommand(supervisorNoRole), false);
+  assert.equal(isHermitRoleCommand(supervisorRole), false);
+  assert.equal(isHermitRoleCommand('node /app/other/server/src/roles/api-main.ts --role=api'), true);
 });
 
 test('legacy lstart tokens bridge only to new formats within the start-time slack', () => {
