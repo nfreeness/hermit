@@ -182,7 +182,7 @@ import { OutboxConsumer, createCoreOutboxHandlers, type OutboxHandler } from './
 import { errorReason } from './runner/outbox.js';
 import { OutboxBootGate } from './runner/startup.js';
 import { ExportActivity } from './runner/idle.js';
-import { evaluateLegacyEntryGate, MigrationError, probeLiveInstance, runStartupMigration } from './runner/migration.js';
+import { evaluateLegacyEntryGate, MigrationError, runStartupMigration } from './runner/migration.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST = path.resolve(__dirname, '../../web/dist');
@@ -385,42 +385,47 @@ function scheduleOutboxDrain(): void {
 
 const exportActivity = new ExportActivity();
 
-// P1b: legacy entry gate (F1 off) and first-boot migration (F1 on). Both run
-// before RunnerDomain/RunManager read queue/runs/spool. A live instance is
-// left to the regular single-instance guard below; the guard stays the only
-// writer of the ownership files.
-async function ownStateDirLive(): Promise<boolean> {
-  try {
-    return (await probeLiveInstance(STATE_DIR)).live;
-  } catch {
-    // Unverifiable ownership is treated as live so nothing is migrated.
-    return true;
-  }
+// One server owns a STATE_DIR. The guard takes the exclusive instance lock
+// before anything touches the run marker, logs, or `server.jsonl`; until it
+// passes, nothing reads or writes the migration files either. A rejected
+// second instance exits 75 with all files intact.
+const bootIdentity = { pid: process.pid, bootId: BOOT_ID, startedAt: runtime.startedAt };
+await assertNoLiveInstance(bootIdentity);
+if (!ownsInstanceLock(bootIdentity)) {
+  if (!isServiceManaged()) releaseInstanceLock();
+  exitInstanceBusy(
+    'instance_lock_not_owned',
+    '[hermit] 已有实例在运行（实例锁已不属于本进程）。同一个状态目录只能跑一个 server。',
+  );
 }
-if (!(await ownStateDirLive())) {
-  if (runnerStorage) {
-    try {
-      await runStartupMigration({
-        stateDir: STATE_DIR,
-        dataDir: DATA_DIR,
-        generation: runnerGenerationNumber,
-        log: runnerLog,
-      });
-    } catch (error) {
-      const code = error instanceof MigrationError ? error.code : 'state_migration_failed';
-      const message = error instanceof Error ? error.message : '迁移失败';
-      console.error(`[hermit] ${code}: ${message}`);
-      await flushLogs();
-      process.exit(1);
-    }
-  } else {
-    const gate = await evaluateLegacyEntryGate(STATE_DIR, { dataDir: DATA_DIR });
-    if (!gate.allowed) {
-      console.error(
-        `[hermit] ${gate.code ?? 'state_migration_committed'}: ${gate.message ?? '旧布局已迁移，拒绝启动'}`,
-      );
-      process.exit(1);
-    }
+
+// P1b: legacy entry gate (F1 off) and first-boot migration (F1 on). Both run
+// after this process owns instance.lock (so export-legacy sees a live server
+// and refuses under ops.lock) and before RunnerDomain/RunManager read
+// queue/runs/spool.
+if (runnerStorage) {
+  try {
+    await runStartupMigration({
+      stateDir: STATE_DIR,
+      dataDir: DATA_DIR,
+      generation: runnerGenerationNumber,
+      selfPid: process.pid,
+      log: runnerLog,
+    });
+  } catch (error) {
+    const code = error instanceof MigrationError ? error.code : 'state_migration_failed';
+    const message = error instanceof Error ? error.message : '迁移失败';
+    console.error(`[hermit] ${code}: ${message}`);
+    releaseInstanceLock();
+    await flushLogs();
+    process.exit(1);
+  }
+} else {
+  const gate = await evaluateLegacyEntryGate(STATE_DIR, { dataDir: DATA_DIR });
+  if (!gate.allowed) {
+    console.error(`[hermit] ${gate.code ?? 'state_migration_committed'}: ${gate.message ?? '旧布局已迁移，拒绝启动'}`);
+    releaseInstanceLock();
+    process.exit(1);
   }
 }
 
@@ -2015,22 +2020,10 @@ server.on('error', (error: NodeJS.ErrnoException) => {
   void flushDiagnostics().then(() => process.exit(1));
 });
 
-// One server owns a STATE_DIR. The guard also takes the exclusive lock before
-// anything touches the run marker or `server.jsonl`; the claim and orphan
-// sweep must both happen before listen: sweeping a live instance's children
-// would kill its runs. Until the guard passes, nothing reads or writes the run
-// marker, logs, or `server.jsonl`; the rejected second instance exits 75 with
-// all files intact.
-const bootIdentity = { pid: process.pid, bootId: BOOT_ID, startedAt: runtime.startedAt };
-await assertNoLiveInstance(bootIdentity);
+// The instance guard already ran and took the exclusive lock above (before the
+// migration/gate). The orphan sweep must happen before listen: sweeping a live
+// instance's children would kill its runs.
 await sweepOrphans();
-if (!ownsInstanceLock(bootIdentity)) {
-  if (!isServiceManaged()) releaseInstanceLock();
-  exitInstanceBusy(
-    'instance_lock_not_owned',
-    '[hermit] 已有实例在运行（实例锁已不属于本进程）。同一个状态目录只能跑一个 server。',
-  );
-}
 // Read the previous run's marker and last log line before this boot writes
 // anything new, then commit: boot_unclean -> log_config_invalid -> new marker
 // -> bootCommitted -> server_started. Only after commit may exit handlers run.

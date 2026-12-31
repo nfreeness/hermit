@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createHostAdapter } from '@hermit/platform';
+import { createHostAdapter, processIdentityOf } from '@hermit/platform';
 import { acquireRuntimeOpsLock } from '@hermit/runtime/gc';
 import type { ProcessSnapshot } from '../process/tree.js';
 import type { MigrationOptions } from './migration.js';
@@ -375,20 +375,72 @@ test('invalid task-inventory content fails after prepared and leaves prepared fo
   assert.equal(gate.allowed, true);
   assert.equal(gate.state, 'prepared');
 
-  // Rerunning a prepared state with invalid content fails identically and
-  // keeps the prepared record for diagnostics or export.
+  // Rerunning with the corrected content re-prepares from the current layout
+  // instead of reusing the stale backup.
   fs.writeFileSync(path.join(dataDir, 'task-inventory', 'broken.json'), JSON.stringify({ tasks: [] }));
-  const retry = baseOptions(stateDir, dataDir);
-  await assert.rejects(runStartupMigration(retry.options), (error: unknown) => {
-    assert.ok(error instanceof MigrationError);
-    assert.equal(error.reason, 'invalid_content');
-    return true;
-  });
-  assert.equal(readState(stateDir).state, 'prepared');
+  const retry = baseOptions(stateDir, dataDir, { now: () => Date.parse('2026-07-01T00:00:00.000Z') });
+  const outcome = await runStartupMigration(retry.options);
+  assert.equal(outcome.status, 'migrated');
+  const committed = readState(stateDir);
+  assert.equal(committed.state, 'committed');
+  assert.notEqual(committed.stamp, record.stamp);
+  const genInventory = JSON.parse(
+    fs.readFileSync(pathOf(stateDir, 'runner', '1', 'task-inventory', 'broken.json'), 'utf8'),
+  ) as Record<string, unknown>;
+  assert.deepEqual(genInventory, { tasks: [] });
+  const stampedBackups = fs.readdirSync(pathOf(stateDir, 'backups'));
+  assert.deepEqual(stampedBackups, [`state-migration-${String(committed.stamp)}`]);
 });
 
-test('source changed after preparation is rejected without touching old files', async () => {
+test('source changed after backup re-prepares from the current layout instead of reusing the stale snapshot', async () => {
   const stateDir = tempDir('source-changed');
+  legacyFixture(stateDir, stateDir);
+  await assert.rejects(
+    runStartupMigration(
+      baseOptions(stateDir, stateDir, {
+        hooks: {
+          afterBuildVerified: () => {
+            throw injected();
+          },
+        },
+      }).options,
+    ),
+  );
+  const prepared = readState(stateDir);
+  assert.equal(prepared.state, 'prepared');
+  const oldBackupDir = String(prepared.backupDir);
+  const oldStamp = String(prepared.stamp);
+  assert.equal(fs.existsSync(pathOf(stateDir, oldBackupDir, 'queue.json')), true);
+
+  // A legacy entry (allowed during prepared) writes new data after the old
+  // snapshot was captured.
+  const changedQueue = JSON.stringify({ queues: [{ sessionId: 'changed', items: [{ id: 'm1' }] }] });
+  fs.writeFileSync(path.join(stateDir, 'queue.json'), changedQueue);
+
+  const retry = baseOptions(stateDir, stateDir, { now: () => Date.parse('2026-07-01T00:00:00.000Z') });
+  const outcome = await runStartupMigration(retry.options);
+  assert.equal(outcome.status, 'migrated');
+  const committed = readState(stateDir);
+  assert.equal(committed.state, 'committed');
+  assert.notEqual(committed.stamp, oldStamp);
+  assert.notEqual(committed.backupDir, oldBackupDir);
+  assert.equal(fs.existsSync(pathOf(stateDir, oldBackupDir)), false, 'stale backup is dropped');
+  const genDir = pathOf(stateDir, 'runner', '1');
+  assert.equal(fs.existsSync(genDir), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(genDir, 'queue.json'), 'utf8')), JSON.parse(changedQueue));
+  const newBackupDir = String(committed.backupDir);
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(pathOf(stateDir, newBackupDir, 'queue.json'), 'utf8')),
+    JSON.parse(changedQueue),
+  );
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(pathOf(stateDir, 'migrated-legacy', String(committed.stamp), 'queue.json'), 'utf8')),
+    JSON.parse(changedQueue),
+  );
+});
+
+test('a legacy change between resume scan and commit never enters committed', async () => {
+  const stateDir = tempDir('source-changed-before-commit');
   legacyFixture(stateDir, stateDir);
   await assert.rejects(
     runStartupMigration(
@@ -401,20 +453,52 @@ test('source changed after preparation is rejected without touching old files', 
       }).options,
     ),
   );
-  const original = fs.readFileSync(path.join(stateDir, 'queue.json'), 'utf8');
-  fs.writeFileSync(path.join(stateDir, 'queue.json'), JSON.stringify({ queues: [{ sessionId: 'changed' }] }));
-  const retry = baseOptions(stateDir, stateDir);
-  await assert.rejects(runStartupMigration(retry.options), (error: unknown) => {
-    assert.ok(error instanceof MigrationError);
-    assert.equal(error.reason, 'source_changed');
-    assert.equal(error.state, 'prepared');
-    return true;
-  });
+  const prepared = readState(stateDir);
+  assert.equal(prepared.state, 'prepared');
+  const changedQueue = JSON.stringify({ queues: [{ sessionId: 'late', items: [] }] });
+  let mutated = false;
+  await assert.rejects(
+    runStartupMigration(
+      baseOptions(stateDir, stateDir, {
+        now: () => Date.parse('2026-07-01T00:00:00.000Z'),
+        hooks: {
+          duringBuild: () => {
+            if (mutated) return;
+            mutated = true;
+            fs.writeFileSync(path.join(stateDir, 'queue.json'), changedQueue);
+          },
+        },
+      }).options,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof MigrationError);
+      assert.equal(error.reason, 'source_changed');
+      assert.equal(error.state, 'prepared');
+      return true;
+    },
+  );
   assert.equal(readState(stateDir).state, 'prepared');
-  assert.equal(fs.existsSync(pathOf(stateDir, 'backups')), false);
-  // Restoring the original lets the rerun proceed.
-  fs.writeFileSync(path.join(stateDir, 'queue.json'), original);
-  assert.equal((await runStartupMigration(baseOptions(stateDir, stateDir).options)).status, 'migrated');
+  assert.equal(readState(stateDir).stamp, prepared.stamp);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'queue.json'), 'utf8')), JSON.parse(changedQueue));
+  assert.equal(fs.existsSync(pathOf(stateDir, 'migrated-legacy')), false);
+
+  // The next run sees the changed layout, drops the stale snapshot and
+  // re-prepares from the current files.
+  const retry = await runStartupMigration(
+    baseOptions(stateDir, stateDir, { now: () => Date.parse('2026-07-02T00:00:00.000Z') }).options,
+  );
+  assert.equal(retry.status, 'migrated');
+  const committed = readState(stateDir);
+  assert.equal(committed.state, 'committed');
+  assert.notEqual(committed.stamp, prepared.stamp);
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(pathOf(stateDir, 'runner', '1', 'queue.json'), 'utf8')),
+    JSON.parse(changedQueue),
+  );
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(pathOf(stateDir, 'migrated-legacy', String(committed.stamp), 'queue.json'), 'utf8')),
+    JSON.parse(changedQueue),
+  );
 });
 
 test('crash after generation rename reuses a verified generation on prepared rerun', async () => {
@@ -699,4 +783,101 @@ test('legacy entry gate allows absent/prepared/rolled_back and rejects committed
   const rolledGate = await evaluateLegacyEntryGate(rolledDir);
   assert.equal(rolledGate.allowed, true);
   assert.equal(rolledGate.state, 'rolled_back');
+});
+
+function writeLiveInstanceLock(stateDir: string): void {
+  const identity = processIdentityOf(process.pid);
+  assert.ok(identity, 'test requires process identity');
+  writeJson(path.join(stateDir, 'instance.lock'), {
+    pid: process.pid,
+    bootId: 'boot-live-test',
+    startedAt: new Date().toISOString(),
+    processStart: identity.startToken,
+  });
+}
+
+test('a live instance lock blocks prepared and committed migration without moving or changing files', async () => {
+  // Prepared with a valid backup and generation already built.
+  const preparedDir = tempDir('live-prepared');
+  legacyFixture(preparedDir, preparedDir);
+  await assert.rejects(
+    runStartupMigration(
+      baseOptions(preparedDir, preparedDir, {
+        hooks: {
+          afterBuildVerified: () => {
+            throw injected();
+          },
+        },
+      }).options,
+    ),
+  );
+  const preparedStateBefore = fs.readFileSync(stateMigrationFilePath(preparedDir), 'utf8');
+  const preparedQueueBefore = fs.readFileSync(path.join(preparedDir, 'queue.json'), 'utf8');
+  const preparedGenBefore = fs.readFileSync(pathOf(preparedDir, 'runner', '1', 'queue.json'), 'utf8');
+  const preparedBackupsBefore = fs.readdirSync(pathOf(preparedDir, 'backups')).sort();
+  writeLiveInstanceLock(preparedDir);
+  await assert.rejects(runStartupMigration(baseOptions(preparedDir, preparedDir).options), (error: unknown) => {
+    assert.ok(error instanceof MigrationError);
+    assert.equal(error.reason, 'instance_running');
+    assert.equal(error.state, 'prepared');
+    return true;
+  });
+  assert.equal(fs.readFileSync(stateMigrationFilePath(preparedDir), 'utf8'), preparedStateBefore);
+  assert.equal(fs.readFileSync(path.join(preparedDir, 'queue.json'), 'utf8'), preparedQueueBefore);
+  assert.equal(fs.readFileSync(pathOf(preparedDir, 'runner', '1', 'queue.json'), 'utf8'), preparedGenBefore);
+  assert.deepEqual(fs.readdirSync(pathOf(preparedDir, 'backups')).sort(), preparedBackupsBefore);
+  assert.equal(fs.existsSync(pathOf(preparedDir, 'migrated-legacy')), false);
+  // Once the lock is gone the prepared migration resumes and completes.
+  fs.rmSync(path.join(preparedDir, 'instance.lock'));
+  assert.equal((await runStartupMigration(baseOptions(preparedDir, preparedDir).options)).status, 'migrated');
+
+  // Committed half state: one entry moved, the rest still at legacy paths.
+  const committedDir = tempDir('live-committed');
+  legacyFixture(committedDir, committedDir);
+  await assert.rejects(
+    runStartupMigration(
+      baseOptions(committedDir, committedDir, {
+        hooks: {
+          afterMoveEntry: (entry: string) => {
+            if (entry === 'queue.json') throw injected();
+          },
+        },
+      }).options,
+    ),
+  );
+  const halfStateBefore = fs.readFileSync(stateMigrationFilePath(committedDir), 'utf8');
+  const halfRunsBefore = fs.readFileSync(path.join(committedDir, 'runs.json'), 'utf8');
+  const halfMovedBefore = findFiles(pathOf(committedDir, 'migrated-legacy')).sort();
+  writeLiveInstanceLock(committedDir);
+  await assert.rejects(runStartupMigration(baseOptions(committedDir, committedDir).options), (error: unknown) => {
+    assert.ok(error instanceof MigrationError);
+    assert.equal(error.reason, 'instance_running');
+    assert.equal(error.state, 'committed');
+    return true;
+  });
+  assert.equal(fs.readFileSync(stateMigrationFilePath(committedDir), 'utf8'), halfStateBefore);
+  assert.equal(fs.readFileSync(path.join(committedDir, 'runs.json'), 'utf8'), halfRunsBefore);
+  assert.deepEqual(findFiles(pathOf(committedDir, 'migrated-legacy')).sort(), halfMovedBefore);
+  assert.equal(
+    fs.existsSync(pathOf(committedDir, 'migrated-legacy', String(readState(committedDir).stamp), 'runs.json')),
+    false,
+  );
+  fs.rmSync(path.join(committedDir, 'instance.lock'));
+  assert.equal((await runStartupMigration(baseOptions(committedDir, committedDir).options)).status, 'migrated');
+
+  // Committed complete state: a live instance still blocks the silent path.
+  writeLiveInstanceLock(committedDir);
+  const completeStateBefore = fs.readFileSync(stateMigrationFilePath(committedDir), 'utf8');
+  const completeGenBefore = fs.readFileSync(pathOf(committedDir, 'runner', '1', 'runs.json'), 'utf8');
+  await assert.rejects(runStartupMigration(baseOptions(committedDir, committedDir).options), (error: unknown) => {
+    assert.ok(error instanceof MigrationError);
+    assert.equal(error.reason, 'instance_running');
+    assert.equal(error.state, 'committed');
+    return true;
+  });
+  assert.equal(fs.readFileSync(stateMigrationFilePath(committedDir), 'utf8'), completeStateBefore);
+  assert.equal(fs.readFileSync(pathOf(committedDir, 'runner', '1', 'runs.json'), 'utf8'), completeGenBefore);
+  fs.rmSync(path.join(committedDir, 'instance.lock'));
+  const quiet = await runStartupMigration(baseOptions(committedDir, committedDir).options);
+  assert.equal(quiet.status, 'already_committed');
 });

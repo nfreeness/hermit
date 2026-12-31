@@ -513,3 +513,98 @@ test('export-legacy CLI validates usage and missing state-dir value', async () =
   assert.equal(missing.code, 64);
   assert.match(missing.stderr.join('\n'), /参数缺少值/);
 });
+
+test('export refuses to overwrite a legacy target that changed after migration', async () => {
+  const stateDir = tempDir('target-changed');
+  await migrateIdle(stateDir);
+  const legacyWrite = { queues: [{ sessionId: 'legacy-writer', items: [{ id: 'new' }] }] };
+  writeJson(path.join(stateDir, 'queue.json'), legacyWrite);
+  const events: Array<{ msg: string; data?: Record<string, unknown> }> = [];
+  await assert.rejects(
+    exportLegacy({
+      stateDir,
+      generation: 1,
+      lookup: deadLookup(),
+      lockWaitMs: 50,
+      log: {
+        info: (msg, data) => events.push({ msg, data }),
+        warn: (msg, data) => events.push({ msg, data }),
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof MigrationError);
+      assert.equal(error.code, 'export_legacy_failed');
+      assert.equal(error.reason, 'legacy_target_changed');
+      assert.equal(error.state, 'committed');
+      assert.equal(error.details?.entry, 'queue.json');
+      return true;
+    },
+  );
+  assert.equal(stateOf(stateDir).state, 'committed');
+  assert.equal(fs.existsSync(genDirOf(stateDir)), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'queue.json'), 'utf8')), legacyWrite);
+  assert.ok(
+    events.some((event) => event.msg === 'state_migration_failed' && event.data?.reason === 'legacy_target_changed'),
+  );
+});
+
+test('export replaces a legacy target that still holds the migration snapshot with newer generation data', async () => {
+  const stateDir = tempDir('target-snapshot');
+  const stamp = await migrateIdle(stateDir);
+  const newerQueue = { queues: [], revision: 2 };
+  writeJson(path.join(genDirOf(stateDir), 'queue.json'), newerQueue);
+  // The target holds the original migrated snapshot (record checksum).
+  const snapshot = path.join(stateDir, 'migrated-legacy', stamp, 'queue.json');
+  fs.copyFileSync(snapshot, path.join(stateDir, 'queue.json'));
+  const result = await exportLegacy({ stateDir, generation: 1, lookup: deadLookup(), lockWaitMs: 50 });
+  assert.equal(result.result, 'exported');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(stateDir, 'queue.json'), 'utf8')), newerQueue);
+});
+
+test('startup migration waits for ops.lock while an export is mid-flight (no unlocked committed fast path)', async () => {
+  const stateDir = tempDir('export-lock-race');
+  await migrateIdle(stateDir);
+  let releaseExport!: () => void;
+  const exportGate = new Promise<void>((resolve) => {
+    releaseExport = resolve;
+  });
+  let markEntered!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+  const exportPromise = exportLegacy({
+    stateDir,
+    generation: 1,
+    lookup: deadLookup(),
+    lockWaitMs: 50,
+    hooks: {
+      beforeStateWrite: async () => {
+        markEntered();
+        await exportGate;
+      },
+    },
+  });
+  await entered; // export holds ops.lock mid-flight
+  await assert.rejects(
+    runStartupMigration({
+      stateDir,
+      dataDir: stateDir,
+      generation: 1,
+      lookup: deadLookup(),
+      lockWaitMs: 50,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof MigrationError);
+      assert.equal(error.code, 'state_migration_failed');
+      assert.equal(error.reason, 'ops_lock_busy');
+      return true;
+    },
+  );
+  assert.equal(stateOf(stateDir).state, 'committed');
+  assert.equal(fs.existsSync(genDirOf(stateDir)), true);
+  releaseExport();
+  const result = await exportPromise;
+  assert.equal(result.result, 'exported');
+  assert.equal(fs.existsSync(genDirOf(stateDir)), false);
+  assert.equal(stateOf(stateDir).state, 'rolled_back');
+});

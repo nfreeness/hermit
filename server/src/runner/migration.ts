@@ -114,6 +114,8 @@ export interface MigrationOptions {
   now?: () => number;
   lockWaitMs?: number;
   lookup?: ProcessLookup;
+  /** pid of the server that already owns `instance.lock` and runs this migration. */
+  selfPid?: number;
   activeWork?: MigrationActiveWork;
   hooks?: MigrationHooks;
 }
@@ -311,6 +313,9 @@ export function parseMigrationRecord(raw: unknown): MigrationRecord | null {
   if (value.state !== 'prepared' && value.state !== 'committed' && value.state !== 'rolled_back') return null;
   if (typeof value.backupDir !== 'string' || value.backupDir.length === 0) return null;
   if (path.isAbsolute(value.backupDir) || value.backupDir.split(/[\\/]/).includes('..')) return null;
+  // The backup directory is always derived from the stamp; anything else could
+  // point cleanup (rm -rf) at unrelated state files.
+  if (value.backupDir !== path.join(BACKUPS_DIR, `${MIGRATION_BACKUP_PREFIX}${value.stamp}`)) return null;
   if (!Array.isArray(value.entries)) return null;
   const entries: LegacyEntry[] = [];
   for (const item of value.entries) {
@@ -407,6 +412,69 @@ async function validateTaskInventory(dir: string): Promise<string | null> {
     }
   }
   return null;
+}
+
+interface LegacyLayoutScan {
+  entries: LegacyEntry[];
+  checksums: Record<string, string>;
+}
+
+/**
+ * Scan the current legacy layout: which entries exist, their checksums and
+ * content shape. Used both to prepare a fresh migration and to verify that a
+ * prepared record still describes the current old files.
+ */
+async function scanLegacyLayout(dirs: MigrationDirs, state: MigrationState | 'none'): Promise<LegacyLayoutScan> {
+  const entries: LegacyEntry[] = [];
+  const checksums: Record<string, string> = {};
+  for (const entry of LEGACY_ENTRIES) {
+    const source = legacyEntryPath(entry, dirs.stateDir, dirs.dataDir);
+    const stat = await lstatOrNull(source);
+    if (!stat) continue;
+    if (isFileEntry(entry)) {
+      if (!stat.isFile()) {
+        throw new MigrationError('state_migration_failed', `旧条目类型不符（${entry}）`, {
+          reason: 'invalid_content',
+          state,
+          details: { entry },
+        });
+      }
+      const text = await readFile(source, 'utf8');
+      const contentReason = validateLegacyContent(entry, text);
+      if (contentReason) {
+        throw new MigrationError('state_migration_failed', `旧内容无法解析（${entry}: ${contentReason}）`, {
+          reason: 'invalid_content',
+          state,
+          details: { entry, contentReason },
+        });
+      }
+      entries.push(entry);
+      checksums[entry] = await checksumPath(source);
+    } else {
+      if (!stat.isDirectory()) {
+        throw new MigrationError('state_migration_failed', `旧条目类型不符（${entry}）`, {
+          reason: 'invalid_content',
+          state,
+          details: { entry },
+        });
+      }
+      const nameCount = (await readdir(source)).length;
+      if (nameCount === 0) continue;
+      entries.push(entry);
+      checksums[entry] = await checksumPath(source);
+    }
+  }
+  return { entries, checksums };
+}
+
+function layoutMatchesRecord(layout: LegacyLayoutScan, record: MigrationRecord): boolean {
+  if (layout.entries.length !== record.entries.length) return false;
+  for (let index = 0; index < layout.entries.length; index += 1) {
+    const entry = layout.entries[index];
+    if (entry !== record.entries[index]) return false;
+    if (layout.checksums[entry] !== record.checksums[entry]) return false;
+  }
+  return true;
 }
 
 interface MigrationDirs {
@@ -569,13 +637,17 @@ export interface LiveInstanceResult {
  * Read-only liveness probe for the legacy single-process ownership files.
  * Used before startup migration so a second instance never starts migrating.
  */
-export async function probeLiveInstance(stateDir: string, lookup?: ClaimLookup): Promise<LiveInstanceResult> {
+export async function probeLiveInstance(
+  stateDir: string,
+  lookup?: ClaimLookup,
+  ignorePid?: number,
+): Promise<LiveInstanceResult> {
   let lockLive = false;
   const lockText = await readFileIfExists(path.join(stateDir, 'instance.lock'));
   if (lockText !== null) {
     try {
       const lock = parseInstanceLock(JSON.parse(lockText));
-      if (lock) {
+      if (lock && lock.pid !== ignorePid) {
         const status = recordedProcessStatus(lock, { requireHermitCommand: !lock.processStart }, lookup);
         lockLive = status !== 'stale';
       }
@@ -595,6 +667,7 @@ export async function probeLiveInstance(stateDir: string, lookup?: ClaimLookup):
         typeof raw.pid === 'number' &&
         Number.isInteger(raw.pid) &&
         raw.pid > 0 &&
+        raw.pid !== ignorePid &&
         typeof raw.startedAt === 'string'
       ) {
         const status = recordedProcessStatus(
@@ -651,13 +724,11 @@ async function verifyBackup(record: MigrationRecord, stateDir: string): Promise<
   return stat?.isDirectory() ?? false;
 }
 
-async function ensureBackup(options: MigrationOptions, record: MigrationRecord, dirs: MigrationDirs): Promise<void> {
-  if (await verifyBackup(record, dirs.stateDir)) return;
-  // Sources must still match the checksums recorded at preparation.
+async function assertSourcesMatchRecord(record: MigrationRecord, dirs: MigrationDirs): Promise<void> {
   for (const entry of record.entries) {
     const source = legacyEntryPath(entry, dirs.stateDir, dirs.dataDir);
     if ((await lstatOrNull(source)) === null) {
-      throw new MigrationError('state_migration_failed', `旧文件缺失，无法重建备份（${entry}）`, {
+      throw new MigrationError('state_migration_failed', `旧文件缺失，无法继续迁移（${entry}）`, {
         reason: 'source_missing',
         state: 'prepared',
         details: { entry },
@@ -672,6 +743,13 @@ async function ensureBackup(options: MigrationOptions, record: MigrationRecord, 
       });
     }
   }
+}
+
+async function ensureBackup(options: MigrationOptions, record: MigrationRecord, dirs: MigrationDirs): Promise<void> {
+  // A valid backup never excuses a stale source: sources must still match the
+  // preparation checksums before the backup can be reused or rebuilt.
+  await assertSourcesMatchRecord(record, dirs);
+  if (await verifyBackup(record, dirs.stateDir)) return;
   const backupsRoot = path.join(dirs.stateDir, BACKUPS_DIR);
   await mkdir(backupsRoot, { recursive: true, mode: 0o700 });
   const backupTarget = path.join(dirs.stateDir, record.backupDir);
@@ -1035,6 +1113,14 @@ async function commitAndMove(
   const sourceProcesses = legacyEntryPath('processes.json', dirs.stateDir, dirs.dataDir);
   await assertNoLiveProcesses(sourceProcesses, options, box.state);
   assertNoActiveWork(options);
+  // Never commit to a snapshot that no longer matches the legacy layout.
+  const current = await scanLegacyLayout(dirs, 'prepared');
+  if (!layoutMatchesRecord(current, record)) {
+    throw new MigrationError('state_migration_failed', '旧布局在提交前发生变化，等待重新准备', {
+      reason: 'source_changed',
+      state: 'prepared',
+    });
+  }
 
   const committed: MigrationRecord = { ...record, state: 'committed' };
   await atomicWriteJson(stateMigrationFilePath(dirs.stateDir), committed);
@@ -1061,50 +1147,17 @@ async function freshMigration(
   dirs: MigrationDirs,
   log: MigrationLog,
   box: StateBox,
+  scanState: MigrationState | 'none' = 'none',
 ): Promise<MigrationOutcome> {
   assertNoActiveWork(options);
   await cleanupTempGenerationDirs(dirs.stateDir, dirs.generation);
   await cleanupTempBackupDirs(dirs.stateDir);
-  const entries: LegacyEntry[] = [];
-  const checksums: Record<string, string> = {};
-  for (const entry of LEGACY_ENTRIES) {
-    const source = legacyEntryPath(entry, dirs.stateDir, dirs.dataDir);
-    const stat = await lstatOrNull(source);
-    if (!stat) continue;
-    if (isFileEntry(entry)) {
-      if (!stat.isFile()) {
-        throw new MigrationError('state_migration_failed', `旧条目类型不符（${entry}）`, {
-          reason: 'invalid_content',
-          state: 'none',
-          details: { entry },
-        });
-      }
-      const text = await readFile(source, 'utf8');
-      const contentReason = validateLegacyContent(entry, text);
-      if (contentReason) {
-        throw new MigrationError('state_migration_failed', `旧内容无法解析（${entry}: ${contentReason}）`, {
-          reason: 'invalid_content',
-          state: 'none',
-          details: { entry, contentReason },
-        });
-      }
-      entries.push(entry);
-      checksums[entry] = await checksumPath(source);
-    } else {
-      if (!stat.isDirectory()) {
-        throw new MigrationError('state_migration_failed', `旧条目类型不符（${entry}）`, {
-          reason: 'invalid_content',
-          state: 'none',
-          details: { entry },
-        });
-      }
-      const nameCount = (await readdir(source)).length;
-      if (nameCount === 0) continue;
-      entries.push(entry);
-      checksums[entry] = await checksumPath(source);
-    }
-  }
-  await assertNoLiveProcesses(legacyEntryPath('processes.json', dirs.stateDir, dirs.dataDir), options, 'none');
+  const { entries, checksums } = await scanLegacyLayout(dirs, scanState);
+  await assertNoLiveProcesses(
+    legacyEntryPath('processes.json', dirs.stateDir, dirs.dataDir),
+    options,
+    scanState === 'prepared' ? 'prepared' : 'none',
+  );
 
   const stamp = await newMigrationStamp(dirs.stateDir, (options.now ?? Date.now)());
   const record: MigrationRecord = {
@@ -1134,6 +1187,17 @@ async function resumePrepared(
 ): Promise<MigrationOutcome> {
   await cleanupTempGenerationDirs(dirs.stateDir, dirs.generation);
   await cleanupTempBackupDirs(dirs.stateDir);
+  // The saved prepared record describes a snapshot taken earlier. A legacy
+  // entry may have written while prepared (for example a legacy task-inventory
+  // fix or a queue update), leaving the backup stale. Re-scan the current
+  // layout before trusting the snapshot; on any difference drop the stale
+  // backup/temp generation and re-prepare from the current files.
+  const current = await scanLegacyLayout(dirs, 'prepared');
+  if (!layoutMatchesRecord(current, record)) {
+    await rmrfIfExists(generationDirPath(dirs.stateDir, dirs.generation)).catch(() => {});
+    await rmrfIfExists(path.join(dirs.stateDir, record.backupDir)).catch(() => {});
+    return freshMigration(options, dirs, log, box, 'prepared');
+  }
   await ensureBackup(options, record, dirs);
   await validateBackupContent(record, dirs.stateDir);
   await buildGeneration(options, record, dirs);
@@ -1194,58 +1258,65 @@ export async function runStartupMigration(options: MigrationOptions): Promise<Mi
   const dirs = dirsOf(options);
   const log = options.log ?? NOOP_LOG;
   const box: StateBox = { state: 'none' };
-  const initial = await readMigrationRecord(dirs.stateDir);
-  if (initial.kind === 'invalid') {
-    logStarted(log, 'migrate', dirs.generation, 'none', false);
-    logFailed(log, 'migrate', dirs.generation, 'none', 'state_file_invalid');
-    throw new MigrationError('state_migration_failed', `迁移状态文件无效（${initial.reason}）`, {
-      reason: 'state_file_invalid',
-      state: 'none',
-    });
-  }
-  if (initial.kind === 'ok' && initial.record.state === 'committed') {
-    const genDir = generationDirPath(dirs.stateDir, dirs.generation);
-    if ((await lstatOrNull(genDir)) !== null) {
-      const inspection = await inspectCommittedMoves(dirs.stateDir, dirs.dataDir, initial.record);
-      if (inspection.classification === 'complete') {
-        return {
-          status: 'already_committed',
-          state: 'committed',
-          generation: dirs.generation,
-          entries: initial.record.entries.length,
-          migratedNow: false,
-        };
-      }
-    }
-  }
-  const fromState: MigrationState | 'none' = initial.kind === 'ok' ? initial.record.state : 'none';
-  box.state = fromState;
-  logStarted(log, 'migrate', dirs.generation, fromState, fromState === 'prepared' || fromState === 'committed');
+  // Every decision (already committed, prepared resume, committed resume,
+  // fresh/rolled_back) is made while holding ops.lock, so a concurrent
+  // export-legacy or legacy cleanup can never race a stale read.
   const lock = await acquireOpsLock(options, dirs.stateDir);
   if (!lock) {
-    logFailed(log, 'migrate', dirs.generation, fromState, 'ops_lock_busy');
+    const initial = await readMigrationRecord(dirs.stateDir);
+    const state: MigrationState | 'none' = initial.kind === 'ok' ? initial.record.state : 'none';
+    box.state = state;
+    logStarted(log, 'migrate', dirs.generation, state, state === 'prepared' || state === 'committed');
+    logFailed(log, 'migrate', dirs.generation, state, 'ops_lock_busy');
     throw new MigrationError('state_migration_failed', '迁移未执行：ops.lock 被占用', {
       reason: 'ops_lock_busy',
-      state: fromState,
+      state,
     });
   }
   try {
     const current = await readMigrationRecord(dirs.stateDir);
     if (current.kind === 'invalid') {
+      logStarted(log, 'migrate', dirs.generation, 'none', false);
       throw new MigrationError('state_migration_failed', `迁移状态文件无效（${current.reason}）`, {
         reason: 'state_file_invalid',
-        state: box.state,
+        state: 'none',
       });
     }
-    box.state = current.kind === 'ok' ? current.record.state : 'none';
+    const state: MigrationState | 'none' = current.kind === 'ok' ? current.record.state : 'none';
+    box.state = state;
+    const resume = state === 'prepared' || state === 'committed';
+    const live = await probeLiveInstance(dirs.stateDir, undefined, options.selfPid);
+    if (live.live) {
+      logStarted(log, 'migrate', dirs.generation, state, resume);
+      throw new MigrationError('state_migration_failed', '存在运行中的实例，迁移中止', {
+        reason: 'instance_running',
+        state,
+      });
+    }
     if (current.kind === 'ok' && current.record.state === 'committed') {
+      const genDir = generationDirPath(dirs.stateDir, dirs.generation);
+      if ((await lstatOrNull(genDir)) !== null) {
+        const inspection = await inspectCommittedMoves(dirs.stateDir, dirs.dataDir, current.record);
+        if (inspection.classification === 'complete') {
+          return {
+            status: 'already_committed',
+            state: 'committed',
+            generation: dirs.generation,
+            entries: current.record.entries.length,
+            migratedNow: false,
+          };
+        }
+      }
+      logStarted(log, 'migrate', dirs.generation, 'committed', true);
       return await resumeCommitted(options, current.record, dirs, log);
     }
     if (current.kind === 'ok' && current.record.state === 'prepared') {
+      logStarted(log, 'migrate', dirs.generation, 'prepared', true);
       return await resumePrepared(options, current.record, dirs, log, box);
     }
     // absent or rolled_back: a fresh migration (rolled_back means the old
     // layout was exported back and the feature is being enabled again).
+    logStarted(log, 'migrate', dirs.generation, state, false);
     return await freshMigration(options, dirs, log, box);
   } catch (error) {
     const reason = error instanceof MigrationError ? error.reason : errorReason(error, 'migration_failed');

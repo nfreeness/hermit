@@ -291,6 +291,18 @@ async function exportCommitted(
       const target = legacyEntryPath(entry, stateDir, dataDir);
       const sourceChecksum = await checksumPath(source).catch(() => null);
       if (!sourceChecksum) fail('export_failed', `读取待导出条目失败（${entry}）`, 'committed', { entry });
+      // A legacy target must be absent, hold the same content as the exported
+      // source, or still hold the migration snapshot (idempotent move). Any
+      // other content belongs to a legacy entry that wrote after preparation;
+      // overwriting it silently would lose that data.
+      if (await lstatOrNull(target)) {
+        const targetChecksum = await checksumPath(target).catch(() => null);
+        if (targetChecksum !== sourceChecksum && targetChecksum !== record.checksums[entry]) {
+          fail('legacy_target_changed', `旧目标已存在且内容与迁移快照不同（${entry}），拒绝覆盖`, 'committed', {
+            entry,
+          });
+        }
+      }
       const temp = `${target}.export-${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       try {
         await copyEntry(source, temp);
@@ -379,97 +391,81 @@ export async function exportLegacy(options: ExportLegacyOptions): Promise<Export
       cleanedGeneration: false,
     };
   }
-  if (reading.record.state === 'rolled_back') {
-    const genDir = generationDirPath(stateDir, generation);
-    const genStat = await lstatOrNull(genDir);
-    if (!genStat) {
+  const genDir = generationDirPath(stateDir, generation);
+  if (reading.record.state === 'rolled_back' && !(await lstatOrNull(genDir))) {
+    return {
+      ok: true,
+      result: 'already_rolled_back',
+      state: 'rolled_back',
+      generation,
+      exported: [],
+      cleanedGeneration: false,
+    };
+  }
+
+  // Every decision that writes legacy files, changes state, or deletes the new
+  // generation happens under ops.lock after re-reading the state record.
+  const lock = await acquireOpsLock(options, stateDir);
+  if (!lock) {
+    const state = reading.record.state;
+    logStarted(log, generation, state);
+    logFailed(log, generation, state, 'ops_lock_busy');
+    throw new MigrationError('export_legacy_failed', '导出回退未执行：ops.lock 被占用', {
+      reason: 'ops_lock_busy',
+      state,
+    });
+  }
+  let handedOff = false;
+  try {
+    const latest = await readMigrationRecord(stateDir);
+    if (latest.kind === 'invalid') {
+      logFailed(log, generation, reading.record.state, 'state_file_invalid');
+      throw new MigrationError('export_legacy_failed', `迁移状态文件无效（${latest.reason}）`, {
+        reason: 'state_file_invalid',
+        state: reading.record.state,
+      });
+    }
+    if (latest.kind === 'absent' || latest.record.state === 'prepared') {
+      return {
+        ok: true,
+        result: 'no_export_needed',
+        state: latest.kind === 'absent' ? 'none' : latest.record.state,
+        generation,
+        exported: [],
+        cleanedGeneration: false,
+      };
+    }
+    if (latest.record.state === 'rolled_back') {
+      let cleanedGeneration = false;
+      try {
+        if (await lstatOrNull(genDir)) {
+          await rmrfIfExists(genDir);
+          cleanedGeneration = true;
+        }
+      } catch (error) {
+        logFailed(log, generation, 'rolled_back', 'cleanup_failed');
+        throw new MigrationError(
+          'export_legacy_failed',
+          `清理残留新代目录失败（${errorReason(error, 'cleanup_failed')}）`,
+          {
+            reason: 'cleanup_failed',
+            state: 'rolled_back',
+          },
+        );
+      }
       return {
         ok: true,
         result: 'already_rolled_back',
         state: 'rolled_back',
         generation,
         exported: [],
-        cleanedGeneration: false,
+        cleanedGeneration,
       };
     }
-    const lock = await acquireOpsLock(options, stateDir);
-    if (!lock) {
-      logFailed(log, generation, 'rolled_back', 'ops_lock_busy');
-      throw new MigrationError('export_legacy_failed', '回退清理未执行：ops.lock 被占用', {
-        reason: 'ops_lock_busy',
-        state: 'rolled_back',
-      });
-    }
-    try {
-      await rmrfIfExists(genDir);
-    } catch (error) {
-      logFailed(log, generation, 'rolled_back', 'cleanup_failed');
-      throw new MigrationError(
-        'export_legacy_failed',
-        `清理残留新代目录失败（${errorReason(error, 'cleanup_failed')}）`,
-        {
-          reason: 'cleanup_failed',
-          state: 'rolled_back',
-        },
-      );
-    } finally {
-      lock.release();
-    }
-    return {
-      ok: true,
-      result: 'already_rolled_back',
-      state: 'rolled_back',
-      generation,
-      exported: [],
-      cleanedGeneration: true,
-    };
+    logStarted(log, generation, 'committed');
+    handedOff = true;
+    return await exportCommitted(options, latest.record, stateDir, dataDir, generation, log, lock);
+  } finally {
+    if (!handedOff) lock.release();
   }
-
-  logStarted(log, generation, 'committed');
-  const lock = await acquireOpsLock(options, stateDir);
-  if (!lock) {
-    logFailed(log, generation, 'committed', 'ops_lock_busy');
-    throw new MigrationError('export_legacy_failed', '导出回退未执行：ops.lock 被占用', {
-      reason: 'ops_lock_busy',
-      state: 'committed',
-    });
-  }
-  const latest = await readMigrationRecord(stateDir);
-  if (latest.kind === 'invalid') {
-    lock.release();
-    logFailed(log, generation, 'committed', 'state_file_invalid');
-    throw new MigrationError('export_legacy_failed', `迁移状态文件无效（${latest.reason}）`, {
-      reason: 'state_file_invalid',
-      state: 'committed',
-    });
-  }
-  if (latest.kind === 'absent' || latest.record.state === 'prepared') {
-    lock.release();
-    return {
-      ok: true,
-      result: 'no_export_needed',
-      state: latest.kind === 'absent' ? 'none' : latest.record.state,
-      generation,
-      exported: [],
-      cleanedGeneration: false,
-    };
-  }
-  if (latest.record.state === 'rolled_back') {
-    // Another process finished the export while we waited for the lock.
-    try {
-      const genDir = generationDirPath(stateDir, generation);
-      if (await lstatOrNull(genDir)) await rmrfIfExists(genDir);
-    } finally {
-      lock.release();
-    }
-    return {
-      ok: true,
-      result: 'already_rolled_back',
-      state: 'rolled_back',
-      generation,
-      exported: [],
-      cleanedGeneration: true,
-    };
-  }
-  return exportCommitted(options, latest.record, stateDir, dataDir, generation, log, lock);
 }

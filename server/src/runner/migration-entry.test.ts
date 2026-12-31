@@ -226,3 +226,39 @@ test('F1: first start migrates legacy files, then the legacy entry refuses', { t
   assert.equal(rejected.code, 1, rejected.stderr);
   assert.match(rejected.stderr, /state_migration_committed/);
 });
+
+test('F1: the single-instance guard rejects before migration reads or writes anything', {
+  timeout: 60_000,
+}, async () => {
+  const stateDir = tempDir('guard-before-migration');
+  writeLegacy(stateDir);
+  const fakeHealthy = createServer((req, res) => {
+    if (req.url?.startsWith('/api/health')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ app: 'hermit' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    fakeHealthy.once('error', reject);
+    fakeHealthy.listen(0, '127.0.0.1', () => resolve((fakeHealthy.address() as AddressInfo).port));
+  });
+  try {
+    const result = await spawnRejected(stateDir, { HERMIT_RUNNER_STORAGE: '1', PORT: String(port) });
+    assert.equal(result.code, 75, result.stderr);
+  } finally {
+    await new Promise<void>((resolve) => fakeHealthy.close(() => resolve()));
+  }
+  assert.equal(fs.existsSync(stateMigrationFilePath(stateDir)), false);
+  for (const name of ['queue.json', 'runs.json', 'processes.json', 'task-inventory']) {
+    assert.equal(fs.existsSync(path.join(stateDir, name)), true, `${name} must remain untouched`);
+  }
+  assert.equal(fs.existsSync(path.join(stateDir, 'migrated-legacy')), false);
+  assert.equal(fs.existsSync(path.join(stateDir, 'backups')), false);
+  assert.equal(fs.existsSync(path.join(stateDir, 'runner')), false);
+  const logFile = path.join(stateDir, 'logs', 'server.jsonl');
+  const logText = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
+  assert.doesNotMatch(logText, /state_migration_(started|completed|failed)/);
+});
