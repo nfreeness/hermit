@@ -168,8 +168,8 @@ export class SupervisorSecurity {
     if (this.closed) return this.currentSnapshot();
     // The API may have rotated the owner token since the last probe; the HTTPS
     // self-probe authenticates with the current file token.
-    syncTokenCacheFromFile();
-    syncActiveTokenFromFile();
+    await syncTokenCacheFromFile();
+    await syncActiveTokenFromFile();
     let status: TailscaleStatus | null = null;
     let failed = false;
     try {
@@ -223,8 +223,8 @@ export class SupervisorSecurity {
       }
       return this.serialize(async () => {
         if (this.closed) return this.currentSnapshot();
-        syncTokenCacheFromFile();
-        syncActiveTokenFromFile();
+        await syncTokenCacheFromFile();
+        await syncActiveTokenFromFile();
         const targetPort = port ?? this.options.port;
         const status = await this.remoteStatusImpl(owner, targetPort, force === true);
         const snapshot = this.publishLatest();

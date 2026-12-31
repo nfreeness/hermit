@@ -136,7 +136,7 @@ export async function handleStopRequest(
   const audit = deps.audit ?? defaultAudit;
   // A token rotation performed by the API process updates the token file; the
   // Supervisor must accept the current owner key immediately.
-  syncActiveTokenFromFile();
+  await syncActiveTokenFromFile();
   const access = await checkApiRequestAccess(req, 'POST', '/server/stop', queryRecord(url));
   if (!access.ok) {
     const address = clientAddress(req) ?? null;

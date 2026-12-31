@@ -3,7 +3,6 @@ import {
   chmodSync,
   closeSync,
   existsSync,
-  fstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -15,6 +14,7 @@ import {
 } from 'node:fs';
 import {
   mkdir as mkdirAsync,
+  open as openAsync,
   readFile as readFileAsync,
   rename as renameAsync,
   stat as statAsync,
@@ -2497,28 +2497,31 @@ function tokenStampOf(stat: { ino: bigint; size: bigint; mtimeNs: bigint }): str
   return `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
 }
 
-function currentTokenFileStamp(): string | null {
+/**
+ * Open the token file and read its bytes through the same descriptor that
+ * supplies the cache stamp, so a concurrent atomic rename can never pair one
+ * file's stamp with another file's content (and a reader never sees a truncated
+ * write).
+ */
+async function readTokenFileSnapshotAsync(): Promise<{ token: string; stamp: string } | null> {
+  let handle;
   try {
-    return tokenStampOf(statSync(TOKEN_FILE, { bigint: true }));
+    handle = await openAsync(TOKEN_FILE, 'r');
   } catch {
     return null;
   }
-}
-
-function readTokenFileSnapshot(): { token: string; stamp: string } | null {
-  let fd: number;
   try {
-    fd = openSync(TOKEN_FILE, 'r');
-  } catch {
-    return null;
-  }
-  try {
-    const stat = fstatSync(fd, { bigint: true });
-    return { token: readFileSync(fd, 'utf8').trim(), stamp: tokenStampOf(stat) };
+    const stat = await handle.stat({ bigint: true });
+    const token = (await handle.readFile('utf8')).trim();
+    return { token, stamp: tokenStampOf(stat) };
   } catch {
     return null;
   } finally {
-    closeSync(fd);
+    try {
+      await handle.close();
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -2526,25 +2529,16 @@ function readTokenFileSnapshot(): { token: string; stamp: string } | null {
 export function writeTokenFile(token: string): void {
   assertCanWritePersistentState();
   ensureStateDir();
-  const temp = `${TOKEN_FILE}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  // Reuse the reviewed atomic-write helper (temp + rename + failure cleanup) so
+  // the token path adds no new synchronous sink sites.
+  writeTextAtomic(TOKEN_FILE, token + '\n');
+  cachedToken = token;
+  // The stamp is read lazily by the next async refresh; no synchronous stat.
+  tokenFileStamp = null;
   try {
-    writeFileSync(temp, token + '\n', { mode: 0o600 });
-    try {
-      chmodSync(temp, 0o600);
-    } catch {
-      /* the mode is best effort on filesystems that do not support it */
-    }
-    const stamp = tokenStampOf(statSync(temp, { bigint: true }));
-    renameSync(temp, TOKEN_FILE);
-    cachedToken = token;
-    tokenFileStamp = stamp;
-  } catch (error) {
-    try {
-      unlinkSync(temp);
-    } catch {
-      /* ignore */
-    }
-    throw error;
+    chmodSync(TOKEN_FILE, 0o600);
+  } catch {
+    /* the mode is best effort on filesystems that do not support it */
   }
 }
 
@@ -2552,11 +2546,17 @@ function loadToken(): string {
   if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
   if (cachedToken) return cachedToken;
   if (canWritePersistentState()) ensureStateDir();
-  const snapshot = readTokenFileSnapshot();
-  if (snapshot?.token) {
-    cachedToken = snapshot.token;
-    tokenFileStamp = snapshot.stamp;
-    return snapshot.token;
+  try {
+    if (existsSync(TOKEN_FILE)) {
+      const existing = readFileSync(TOKEN_FILE, 'utf8').trim();
+      if (existing) {
+        cachedToken = existing;
+        tokenFileStamp = null;
+        return existing;
+      }
+    }
+  } catch {
+    /* unreadable/missing token stays empty until the writer grant */
   }
   if (!canWritePersistentState()) return '';
   const token = randomBytes(24).toString('base64url');
@@ -2582,22 +2582,57 @@ export function reloadTokenForWriter(): string {
 }
 
 /**
- * Re-read the token file into the cache and return the current token. The
- * Supervisor uses this to notice a rotation performed by the API process; an
- * unchanged file is served from cache after one stat, and a replaced file is
- * read back in full.
+ * Re-read the token file synchronously (startup/writer-activation path).
+ * Request paths use `refreshTokenFromFileAsync` so they never block on disk.
  */
 export function refreshTokenFromFile(): string {
   if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
-  const stamp = currentTokenFileStamp();
-  if (stamp !== null && cachedToken !== null && tokenFileStamp === stamp) return cachedToken;
   cachedToken = null;
   tokenFileStamp = null;
-  return getToken();
+  return loadToken();
+}
+
+async function refreshTokenFromFileAsyncInner(): Promise<string> {
+  if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
+  let pathStamp: string | null = null;
+  try {
+    pathStamp = tokenStampOf(await statAsync(TOKEN_FILE, { bigint: true }));
+  } catch {
+    pathStamp = null;
+  }
+  if (pathStamp !== null && cachedToken !== null && tokenFileStamp === pathStamp) return cachedToken;
+  const snapshot = await readTokenFileSnapshotAsync();
+  if (snapshot?.token) {
+    cachedToken = snapshot.token;
+    tokenFileStamp = snapshot.stamp;
+    return snapshot.token;
+  }
+  // Missing, unreadable or empty/truncated: fall back to the synchronous load
+  // path (never returns an empty token to an authorized check; a writable
+  // process regenerates it, a read-only one stays empty).
+  cachedToken = null;
+  tokenFileStamp = null;
+  return loadToken();
+}
+
+let tokenRefreshTail: Promise<unknown> = Promise.resolve();
+
+/**
+ * Re-read the token file without blocking the event loop. The Supervisor uses
+ * this before answering health/stop so a rotation performed by the API is
+ * accepted immediately. An unchanged file (inode/size/mtime) is served from
+ * cache after one async stat; a replaced file is read back through a single
+ * descriptor. Refreshes are serialized so an older read can never overwrite a
+ * newer token in the cache.
+ */
+export function refreshTokenFromFileAsync(): Promise<string> {
+  const run = tokenRefreshTail.then(refreshTokenFromFileAsyncInner, refreshTokenFromFileAsyncInner);
+  tokenRefreshTail = run.catch(() => undefined);
+  return run;
 }
 
 /** Keep the cached token in step with a rotation written by another role process. */
-export function syncTokenCacheFromFile(): void {
+export async function syncTokenCacheFromFile(): Promise<void> {
   if (process.env.HERMIT_TOKEN) return;
-  refreshTokenFromFile();
+  await refreshTokenFromFileAsync();
 }

@@ -122,6 +122,33 @@ test('supervised role logs share the server byte cap and keep the newest bytes',
   );
 });
 
+test('role log discovery tolerates a missing, empty or unrelated directory and keeps legacy export intact', async () => {
+  const dir = mkdtempSync(path.join(root, 'role-discovery-'));
+  const files = emptyLogFiles(dir);
+  writeLog(files.server, line('2026-01-01T00:00:01.000Z', 'legacy_only'), 1_000);
+
+  const missingDir = path.join(dir, 'logs-missing');
+  const withMissing = await exportEntries({ sources: ['server'], files, serverRoleLogDir: missingDir });
+  assert.deepEqual(
+    withMissing.entries.map((entry) => entry.msg),
+    ['legacy_only'],
+  );
+  assert.equal(withMissing.manifest.sources.server.available, true);
+  assert.equal(withMissing.manifest.sources.server.truncated, false);
+
+  const emptyDir = path.join(dir, 'logs-empty');
+  mkdirSync(emptyDir);
+  writeFileSync(path.join(emptyDir, 'runner-run1.jsonl'), line('2026-01-01T00:00:02.000Z', 'runner_ignored'));
+  writeFileSync(path.join(emptyDir, 'notes.txt'), 'not a log');
+  const withEmpty = await exportEntries({ sources: ['server'], files, serverRoleLogDir: emptyDir });
+  assert.deepEqual(
+    withEmpty.entries.map((entry) => entry.msg),
+    ['legacy_only'],
+  );
+  assert.equal(withEmpty.manifest.sources.server.entries, 1);
+  assert.equal(withEmpty.manifest.sources.server.available, true);
+});
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 test('multi-base export keeps the newest rotated segment ahead of a stale gen0 base file', async () => {

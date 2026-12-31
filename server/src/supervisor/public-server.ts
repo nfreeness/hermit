@@ -104,7 +104,7 @@ export function createPublicRequestHandler(
   };
 
   const handleHealth = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
-    syncActiveTokenFromFile();
+    await syncActiveTokenFromFile();
     const access = await checkApiRequestAccess(req, 'GET', '/health', queryRecord(url));
     if (!access.ok) {
       writeJson(res, access.status, { error: access.error ?? 'unauthorized' });

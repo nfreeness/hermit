@@ -13,7 +13,8 @@
  * smallest current head, so it never sorts the whole export in memory.
  */
 
-import { closeSync, createReadStream, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, createReadStream, openSync, readSync, statSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import {
   SERVER_LOG_SOURCES,
@@ -206,10 +207,10 @@ function planSource(
   return { plan, used: budget - remaining };
 }
 
-function discoverRoleLogBases(dir: string): string[] {
+async function discoverRoleLogBases(dir: string): Promise<string[]> {
   let names: string[];
   try {
-    names = readdirSync(dir);
+    names = await readdir(dir);
   } catch {
     return [];
   }
@@ -410,7 +411,7 @@ export async function runDiagnosticsExport(options: DiagnosticsExportOptions): P
   const selected = new Set(options.sources);
   const plans = {} as Record<ServerLogSource, SourcePlan>;
   let remainingTotal = maxTotal;
-  const roleBases = options.serverRoleLogDir ? discoverRoleLogBases(options.serverRoleLogDir) : [];
+  const roleBases = options.serverRoleLogDir ? await discoverRoleLogBases(options.serverRoleLogDir) : [];
   for (const source of SERVER_LOG_SOURCES) {
     const allowance = Math.min(maxPerSource, remainingTotal);
     const activeFiles = source === 'server' ? [options.files[source], ...roleBases] : [options.files[source]];
