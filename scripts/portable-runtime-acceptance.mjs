@@ -26,9 +26,14 @@
  *   6. service manager: isolated fake launchctl install/status/uninstall and
  *      a second-instance busy skip; with `--real-service` (macOS) one guarded
  *      real LaunchAgent under an isolated label/home, cleaned up afterwards.
+ *   7. F2a Supervisor entry: start via the Supervisor role with F1+F2a on,
+ *      verify legacy health/server.json top-level fields plus `supervisor`/`api`
+ *      records, role processes (`--role=supervisor`, `roles/api-main.ts`),
+ *      role log files and `last-run.json`; then stop, restart with F2a off and
+ *      verify the legacy single-process layout creates no role logs or API.
  *
  * Usage:
- *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4,5,6]
+ *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4,5,6,7]
  *     [--archive <tar.gz|zip>] [--platform=darwin-arm64]
  *     [--evidence-dir <dir>] [--json[=<path>]] [--real-service] [--keep-temp]
  *
@@ -94,14 +99,14 @@ function parseArgs(argv) {
     return { ok: false, message: `未知参数：${name}` };
   }
   const scenariosRaw = argValue(argv, 'scenarios');
-  let scenarios = ['1', '2', '3', '4', '5', '6'];
+  let scenarios = ['1', '2', '3', '4', '5', '6', '7'];
   if (scenariosRaw !== null) {
     const list = scenariosRaw
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean);
-    if (list.length === 0 || list.some((item) => !['1', '2', '3', '4', '5', '6'].includes(item))) {
-      return { ok: false, message: '--scenarios 仅支持 1–6 的组合' };
+    if (list.length === 0 || list.some((item) => !['1', '2', '3', '4', '5', '6', '7'].includes(item))) {
+      return { ok: false, message: '--scenarios 仅支持 1–7 的组合' };
     }
     scenarios = [...new Set(list)];
   }
@@ -137,7 +142,7 @@ function usage() {
   return `[runtime:verify] 用法：node scripts/portable-runtime-acceptance.mjs [options]
 
 选项：
-  --scenarios=1,2,3,4,5,6   要运行的场景（默认全部）
+  --scenarios=1,2,3,4,5,6,7 要运行的场景（默认全部）
   --archive <path>          便携运行时归档（默认 desktop/dist/Hermit-runtime-<version>-<platform>-<arch>.*）
   --platform=<platform>-<arch>   目标平台（真实执行需与宿主一致）
   --evidence-dir <dir>      证据目录（默认主工作区 artifacts/portable-runtime/<runId>/）
@@ -856,10 +861,18 @@ class Scenario {
     }
     try {
       const instance = readJson(path.join(this.home, 'server.json'));
-      if (typeof instance.pid === 'number' && isAlive(instance.pid)) {
-        const command = processCommand(instance.pid);
+      const pids = new Set(
+        [instance.pid, instance.supervisor?.pid, instance.api?.pid].filter((pid) => typeof pid === 'number'),
+      );
+      for (const pid of pids) {
+        if (!isAlive(pid)) continue;
+        const command = processCommand(pid);
         if (command.includes(this.dir) || command.includes(this.home)) {
-          process.kill(instance.pid, 'SIGTERM');
+          try {
+            process.kill(pid, 'SIGTERM');
+          } catch {
+            /* already gone */
+          }
         }
       }
     } catch {
@@ -3219,6 +3232,455 @@ async function scenario6({ scenario, template, templateManifest, checks, evidenc
   };
 }
 
+function parseJsonlFile(file) {
+  if (!existsSync(file)) return [];
+  const lines = [];
+  for (const raw of readFileSync(file, 'utf8').split('\n')) {
+    if (!raw.trim()) continue;
+    try {
+      lines.push(JSON.parse(raw));
+    } catch {
+      /* ignore a torn line */
+    }
+  }
+  return lines;
+}
+
+function roleLogNames(logsDir, role) {
+  if (!existsSync(logsDir)) return [];
+  const prefix = `${role}-`;
+  return readdirSync(logsDir)
+    .filter((name) => name.startsWith(prefix) && name.endsWith('.jsonl'))
+    .sort();
+}
+
+function allRoleLogNames(logsDir) {
+  if (!existsSync(logsDir)) return [];
+  return readdirSync(logsDir)
+    .filter((name) => /^(api|supervisor|runner)-.*\.jsonl(\..+)?$/.test(name))
+    .sort();
+}
+
+async function scenario7({ scenario, template, templateManifest, checks, evidenceDir }) {
+  prewarmRuntimeCache(scenario, template, templateManifest);
+  const archiveRoot = cloneTemplate(template, scenario);
+  const { result: install } = installFromArchive(scenario, archiveRoot, templateManifest);
+  const wrapper = scenario.installWrapper;
+  checks.check('install exit 0', install.exitCode === 0 && install.json?.ok === true);
+  rmSync(archiveRoot, { recursive: true, force: true });
+
+  const logsDir = path.join(scenario.home, 'logs');
+  const supervisedEnv = { ...scenario.env, HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: '1' };
+  const runWithEnv = (env, args, options = {}) =>
+    scenario.runWrapper(wrapper, args, { cwd: scenario.dir, ...options, env });
+  const runSupervised = (args, options = {}) => runWithEnv(supervisedEnv, args, options);
+
+  const start = runSupervised(['start', '--json'], { timeout: 120_000 });
+  checks.check(
+    'supervised start exit 0',
+    start.exitCode === 0 && start.json?.ok === true && start.json?.mode === 'spawned',
+    {
+      exitCode: start.exitCode,
+      mode: start.json?.mode,
+      stderrTail: start.stderr.trim().slice(-400),
+    },
+  );
+  const supervisorPid = start.json.pid;
+  checks.check('supervisor pid alive', Number.isInteger(supervisorPid) && isAlive(supervisorPid), {
+    pid: supervisorPid,
+  });
+  scenario.trackedPids.add(supervisorPid);
+  const initialHealth = await scenario.waitRunning(supervisorPid);
+  await scenario.readToken();
+  const health = await waitFor(
+    async () => {
+      const current = await scenario.health();
+      return current.api?.available === true && Number.isInteger(current.api?.pid) ? current : false;
+    },
+    30_000,
+    'supervised API ready',
+  );
+  const apiPid = health.api.pid;
+  checks.check(
+    'supervised api pid alive and distinct from supervisor',
+    Number.isInteger(apiPid) && apiPid !== supervisorPid && isAlive(apiPid),
+    { supervisorPid, apiPid },
+  );
+  scenario.trackedPids.add(apiPid);
+
+  const token = await scenario.readToken();
+  const tokenFile = path.join(scenario.home, 'token');
+  if (scenario.platform !== 'win32') {
+    checks.check('token file mode 0600', fileMode(tokenFile) === 0o600, { mode: fileMode(tokenFile) });
+  }
+  checks.check(
+    'supervised health keeps legacy top-level fields',
+    health.ok === true &&
+      health.app === 'hermit' &&
+      health.pid === supervisorPid &&
+      health.port === scenario.port &&
+      health.buildId === `desktop@${templateManifest.version}` &&
+      health.runtimeBuildKey === templateManifest.buildKey &&
+      health.runtimeLauncher === 'node' &&
+      health.runtimePlatform === scenario.platform &&
+      health.runtimeArch === scenario.arch &&
+      typeof health.bootId === 'string' &&
+      health.bootId.length > 0 &&
+      typeof health.startedAt === 'string' &&
+      health.owner === 'cli' &&
+      typeof health.logFile === 'string' &&
+      health.tokenRequired === true,
+    {
+      pid: health.pid,
+      buildId: health.buildId,
+      runtimeBuildKey: health.runtimeBuildKey,
+      launcher: health.runtimeLauncher,
+      bootId: health.bootId,
+      owner: health.owner,
+    },
+  );
+  checks.check(
+    'supervised health exposes supervisor and api records',
+    health.supervisor?.pid === supervisorPid &&
+      typeof health.supervisor?.bootId === 'string' &&
+      health.supervisor.bootId === health.bootId &&
+      typeof health.supervisor?.buildKey === 'string' &&
+      health.supervisor.buildKey.length > 0 &&
+      health.api?.pid === apiPid &&
+      health.api.available === true &&
+      typeof health.api.bootId === 'string' &&
+      health.api.bootId.length > 0 &&
+      typeof health.api.buildKey === 'string' &&
+      health.api.buildKey.length > 0,
+    { supervisor: health.supervisor, api: health.api },
+  );
+
+  const instance = readJson(path.join(scenario.home, 'server.json'));
+  checks.check(
+    'server.json keeps legacy top-level fields under supervisor',
+    instance.app === 'hermit' &&
+      instance.pid === supervisorPid &&
+      instance.port === scenario.port &&
+      instance.version === templateManifest.version &&
+      instance.buildId === `desktop@${templateManifest.version}` &&
+      instance.runtimeBuildKey === templateManifest.buildKey &&
+      instance.runtimeLauncher === 'node' &&
+      instance.runtimePlatform === scenario.platform &&
+      instance.runtimeArch === scenario.arch &&
+      typeof instance.bootId === 'string' &&
+      instance.bootId === health.bootId &&
+      typeof instance.startedAt === 'string' &&
+      instance.owner === 'cli' &&
+      typeof instance.logFile === 'string' &&
+      instance.logFile === health.logFile,
+    {
+      pid: instance.pid,
+      buildId: instance.buildId,
+      runtimeBuildKey: instance.runtimeBuildKey,
+      bootId: instance.bootId,
+      owner: instance.owner,
+    },
+  );
+  checks.check(
+    'server.json carries supervisor and api records',
+    instance.supervisor?.pid === supervisorPid &&
+      instance.supervisor?.bootId === health.supervisor.bootId &&
+      instance.supervisor?.buildKey === health.supervisor.buildKey &&
+      instance.api?.pid === apiPid &&
+      instance.api?.bootId === health.api.bootId &&
+      instance.api?.buildKey === health.api.buildKey,
+    { supervisor: instance.supervisor, api: instance.api },
+  );
+
+  const supervisorCommand = processCommand(supervisorPid);
+  const apiCommand = processCommand(apiPid);
+  const expectedNode = `runtime/node/${templateManifest.nodeKey}/bin/${scenario.platform === 'win32' ? 'node.exe' : 'node'} --import tsx`;
+  checks.check(
+    'supervisor command line uses node launcher and supervisor role',
+    supervisorCommand.includes(expectedNode) &&
+      supervisorCommand.includes('/server/src/index.ts') &&
+      supervisorCommand.includes('--role=supervisor'),
+    { expectedNode, commandTail: supervisorCommand.slice(-240) },
+  );
+  checks.check(
+    'api command line runs roles/api-main with api role',
+    apiCommand.includes(expectedNode) &&
+      apiCommand.includes('/server/src/roles/api-main.ts') &&
+      apiCommand.includes('--role=api'),
+    { expectedNode, commandTail: apiCommand.slice(-240) },
+  );
+
+  const rootPage = await scenario.http('/');
+  checks.check(
+    'supervised browser GET / returns 200 Web UI',
+    rootPage.status === 200 &&
+      (rootPage.headers['content-type'] ?? '').includes('text/html') &&
+      rootPage.text.includes('id="root"'),
+    { status: rootPage.status, contentType: rootPage.headers['content-type'] },
+  );
+  const unauthorized = await scenario.http('/api/health');
+  checks.check('supervised API without token is refused', unauthorized.status === 401, {
+    status: unauthorized.status,
+  });
+  const authorized = await scenario.http('/api/health', { auth: true });
+  checks.check(
+    'supervised API with Bearer token returns health',
+    authorized.status === 200 &&
+      authorized.json?.pid === supervisorPid &&
+      authorized.json?.api?.pid === apiPid &&
+      authorized.json?.api?.available === true,
+    { status: authorized.status, pid: authorized.json?.pid, api: authorized.json?.api },
+  );
+  const authorizedMeta = await scenario.http('/api/meta', { auth: true });
+  checks.check(
+    'supervised API with Bearer token returns meta through proxy',
+    authorizedMeta.status === 200 && authorizedMeta.json?.capabilities?.includes('server_stop') === true,
+    { status: authorizedMeta.status },
+  );
+
+  await waitFor(
+    () =>
+      roleLogNames(logsDir, 'supervisor').length > 0 &&
+      roleLogNames(logsDir, 'api').length > 0 &&
+      existsSync(path.join(logsDir, 'last-run.json')),
+    15_000,
+    'supervised role logs and last-run marker',
+  );
+  const supervisorLogFiles = roleLogNames(logsDir, 'supervisor');
+  const apiLogFiles = roleLogNames(logsDir, 'api');
+  const supervisorLines = supervisorLogFiles.flatMap((name) => parseJsonlFile(path.join(logsDir, name)));
+  const apiLines = apiLogFiles.flatMap((name) => parseJsonlFile(path.join(logsDir, name)));
+  checks.check(
+    'supervisor role log records supervisor_started',
+    supervisorLines.some(
+      (line) =>
+        line.msg === 'supervisor_started' &&
+        line.bindings?.role === 'supervisor' &&
+        line.bindings?.bootId === health.supervisor.bootId &&
+        line.bindings?.pid === supervisorPid,
+    ),
+    { files: supervisorLogFiles, messages: supervisorLines.slice(0, 8).map((line) => line.msg) },
+  );
+  checks.check(
+    'api role log records server_started',
+    apiLines.some(
+      (line) =>
+        line.msg === 'server_started' &&
+        line.bindings?.role === 'api' &&
+        line.bindings?.bootId === health.api.bootId &&
+        line.bindings?.pid === apiPid &&
+        line.bindings?.supervisorBootId === health.supervisor.bootId,
+    ),
+    { files: apiLogFiles, messages: apiLines.slice(0, 8).map((line) => line.msg) },
+  );
+  const resolvedMarker = await waitFor(
+    () => {
+      const file = path.join(logsDir, 'last-run.json');
+      return existsSync(file) ? readJson(file) : false;
+    },
+    10_000,
+    'last-run marker readable',
+  );
+  checks.check(
+    'last-run marker tracks the supervised API boot',
+    resolvedMarker.pid === apiPid &&
+      resolvedMarker.bootId === health.api.bootId &&
+      resolvedMarker.supervisorBootId === health.supervisor.bootId &&
+      resolvedMarker.buildId === `desktop@${templateManifest.version}`,
+    { marker: resolvedMarker },
+  );
+  checks.check(
+    'supervised start logs cli_start with supervisor pid',
+    (await scenario.desktopEvents()).some(
+      (event) => event.msg === 'cli_start' && event.data?.ok === true && event.data?.pid === supervisorPid,
+    ),
+  );
+
+  const stop = runSupervised(['stop', '--json']);
+  checks.check(
+    'supervised stop exit 0 API',
+    stop.exitCode === 0 && stop.json?.stopped === true && stop.json?.method === 'api',
+    {
+      exitCode: stop.exitCode,
+      method: stop.json?.method,
+      code: stop.json?.code,
+      reason: stop.json?.reason,
+      stderrTail: stop.stderr.trim().slice(-300),
+    },
+  );
+  await scenario.waitExit(supervisorPid);
+  await waitFor(() => !isAlive(apiPid), 15_000, 'supervised api exit');
+  const stoppedStatus = await scenario.status();
+  checks.check('status after supervised stop', stoppedStatus.exitCode === 1 && stoppedStatus.json?.running === false, {
+    exitCode: stoppedStatus.exitCode,
+    running: stoppedStatus.json?.running,
+  });
+  await waitFor(
+    () => parseJsonlFile(path.join(logsDir, supervisorLogFiles[0])).some((line) => line.msg === 'supervisor_stopped'),
+    10_000,
+    'supervisor_stopped log event',
+  );
+  checks.check(
+    'supervised stop logs cli_stop and supervisor_stopped',
+    parseJsonlFile(path.join(logsDir, supervisorLogFiles[0])).some((line) => line.msg === 'supervisor_stopped') &&
+      parseJsonlFile(path.join(logsDir, apiLogFiles[0])).some((line) => line.msg === 'server_stopped') &&
+      (await scenario.desktopEvents()).some(
+        (event) =>
+          event.msg === 'cli_stop' &&
+          event.data?.ok === true &&
+          event.data?.method === 'api' &&
+          event.data?.pid === supervisorPid,
+      ),
+    { supervisorLogFiles, apiLogFiles },
+  );
+
+  // F2a explicitly off: even with F1 on (and a prior supervised boot), the
+  // legacy single-process layout must come up without spawning Supervisor/API.
+  const legacyEnv = { ...scenario.env, HERMIT_SUPERVISOR: '0', HERMIT_RUNNER_STORAGE: '1' };
+  const roleLogsBeforeLegacy = allRoleLogNames(logsDir);
+  const legacyStart = runWithEnv(legacyEnv, ['start', '--json'], { timeout: 120_000 });
+  checks.check(
+    'legacy start exit 0 with F2a off',
+    legacyStart.exitCode === 0 && legacyStart.json?.ok === true && legacyStart.json?.mode === 'spawned',
+    { exitCode: legacyStart.exitCode, mode: legacyStart.json?.mode, stderrTail: legacyStart.stderr.trim().slice(-400) },
+  );
+  const legacyPid = legacyStart.json.pid;
+  checks.check(
+    'legacy pid alive and distinct from supervisor',
+    Number.isInteger(legacyPid) && legacyPid !== supervisorPid && isAlive(legacyPid),
+    { pid: legacyPid, supervisorPid },
+  );
+  scenario.trackedPids.add(legacyPid);
+  await scenario.readToken();
+  const legacyHealth = await scenario.waitRunning(legacyPid);
+  checks.check(
+    'legacy health keeps old layout fields without supervisor/api',
+    legacyHealth.ok === true &&
+      legacyHealth.app === 'hermit' &&
+      legacyHealth.pid === legacyPid &&
+      legacyHealth.port === scenario.port &&
+      legacyHealth.buildId === `desktop@${templateManifest.version}` &&
+      legacyHealth.runtimeBuildKey === templateManifest.buildKey &&
+      legacyHealth.runtimeLauncher === 'node' &&
+      legacyHealth.runtimePlatform === scenario.platform &&
+      legacyHealth.runtimeArch === scenario.arch &&
+      typeof legacyHealth.bootId === 'string' &&
+      legacyHealth.bootId.length > 0 &&
+      legacyHealth.owner === 'cli' &&
+      typeof legacyHealth.logFile === 'string' &&
+      legacyHealth.supervisor === undefined &&
+      legacyHealth.api === undefined,
+    {
+      pid: legacyHealth.pid,
+      bootId: legacyHealth.bootId,
+      supervisor: legacyHealth.supervisor,
+      api: legacyHealth.api,
+    },
+  );
+  const legacyInstance = readJson(path.join(scenario.home, 'server.json'));
+  checks.check(
+    'legacy server.json keeps old layout fields without supervisor/api',
+    legacyInstance.app === 'hermit' &&
+      legacyInstance.pid === legacyPid &&
+      legacyInstance.port === scenario.port &&
+      legacyInstance.buildId === `desktop@${templateManifest.version}` &&
+      legacyInstance.runtimeBuildKey === templateManifest.buildKey &&
+      legacyInstance.runtimeLauncher === 'node' &&
+      legacyInstance.bootId === legacyHealth.bootId &&
+      legacyInstance.owner === 'cli' &&
+      legacyInstance.supervisor === undefined &&
+      legacyInstance.api === undefined,
+    {
+      pid: legacyInstance.pid,
+      buildId: legacyInstance.buildId,
+      supervisor: legacyInstance.supervisor,
+      api: legacyInstance.api,
+    },
+  );
+  const legacyCommand = processCommand(legacyPid);
+  checks.check(
+    'legacy launcher still passes --role=supervisor and entry dispatch falls back',
+    legacyCommand.includes(expectedNode) &&
+      legacyCommand.includes('/server/src/index.ts') &&
+      legacyCommand.includes('--role=supervisor') &&
+      legacyCommand.includes(`/server/src/index.ts`),
+    { commandTail: legacyCommand.slice(-240) },
+  );
+  const roleLogsAfterLegacy = allRoleLogNames(logsDir);
+  checks.check(
+    'F2a off creates no new role log files',
+    JSON.stringify(roleLogsAfterLegacy) === JSON.stringify(roleLogsBeforeLegacy),
+    { before: roleLogsBeforeLegacy, after: roleLogsAfterLegacy },
+  );
+  const legacyMarker = readJson(path.join(logsDir, 'last-run.json'));
+  checks.check(
+    'legacy last-run marker follows the single process without supervisorBootId',
+    legacyMarker.pid === legacyPid &&
+      legacyMarker.bootId === legacyHealth.bootId &&
+      legacyMarker.supervisorBootId === undefined,
+    { marker: legacyMarker },
+  );
+  const legacyStop = runWithEnv(legacyEnv, ['stop', '--json']);
+  checks.check(
+    'legacy stop exit 0 API',
+    legacyStop.exitCode === 0 && legacyStop.json?.stopped === true && legacyStop.json?.method === 'api',
+    { exitCode: legacyStop.exitCode, method: legacyStop.json?.method, reason: legacyStop.json?.reason },
+  );
+  await scenario.waitExit(legacyPid);
+  const legacyStoppedStatus = await scenario.status();
+  checks.check(
+    'status after legacy stop',
+    legacyStoppedStatus.exitCode === 1 && legacyStoppedStatus.json?.running === false,
+    { exitCode: legacyStoppedStatus.exitCode },
+  );
+  await scenario.snapshotLogs(evidenceDir, 'scenario7-logs');
+
+  return {
+    checks: checks.checks,
+    install: scenario.record(install),
+    start: scenario.record(start),
+    health: sanitizeValue(health, scenario.secrets, scenario.replacements),
+    initialHealth: sanitizeValue(initialHealth, scenario.secrets, scenario.replacements),
+    serverJson: sanitizeValue(instance, scenario.secrets, scenario.replacements),
+    commandLines: {
+      supervisor: sanitizeValue(supervisorCommand, scenario.secrets, scenario.replacements),
+      api: sanitizeValue(apiCommand, scenario.secrets, scenario.replacements),
+      legacy: sanitizeValue(legacyCommand, scenario.secrets, scenario.replacements),
+    },
+    roleLogs: {
+      supervisor: {
+        files: supervisorLogFiles,
+        messages: supervisorLines.slice(0, 30).map((line) => line.msg),
+        events: supervisorLines.map((line) => line.msg),
+      },
+      api: {
+        files: apiLogFiles,
+        messages: apiLines.slice(0, 30).map((line) => line.msg),
+        events: apiLines.map((line) => line.msg),
+      },
+    },
+    lastRunMarker: sanitizeValue(resolvedMarker, scenario.secrets, scenario.replacements),
+    web: {
+      rootStatus: rootPage.status,
+      unauthorizedHealthStatus: unauthorized.status,
+      authorizedHealthStatus: authorized.status,
+      authorizedMetaStatus: authorizedMeta.status,
+    },
+    tokenFile: { exists: true, tokenLength: token.length },
+    stop: scenario.record(stop),
+    statusAfterStop: scenario.record(stoppedStatus),
+    legacy: {
+      start: scenario.record(legacyStart),
+      health: sanitizeValue(legacyHealth, scenario.secrets, scenario.replacements),
+      serverJson: sanitizeValue(legacyInstance, scenario.secrets, scenario.replacements),
+      lastRunMarker: sanitizeValue(legacyMarker, scenario.secrets, scenario.replacements),
+      roleLogsUnchanged: JSON.stringify(roleLogsAfterLegacy) === JSON.stringify(roleLogsBeforeLegacy),
+      stop: scenario.record(legacyStop),
+      statusAfterStop: scenario.record(legacyStoppedStatus),
+    },
+  };
+}
+
 async function main() {
   const parsed = parseArgs(process.argv.slice(2));
   if (!parsed.ok) {
@@ -3292,6 +3754,7 @@ async function main() {
     4: scenario4,
     5: scenario5,
     6: scenario6,
+    7: scenario7,
   };
   let templateRoot = null;
   let templateManifest = null;

@@ -514,6 +514,10 @@ const exportResources = [
 
 const checks = [
   ['server/src/index.ts', path.join(stageServer, 'src', 'index.ts')],
+  ['server/src/server-boot.ts', path.join(stageServer, 'src', 'server-boot.ts')],
+  ['server/src/roles/api-main.ts', path.join(stageServer, 'src', 'roles', 'api-main.ts')],
+  ['server/src/supervisor/main.ts', path.join(stageServer, 'src', 'supervisor', 'main.ts')],
+  ['server/src/ipc/paths.ts', path.join(stageServer, 'src', 'ipc', 'paths.ts')],
   ...exportResources,
   ['esbuild 平台包', esbuildBinary],
   ['settings-probe.worker.mjs', worker],

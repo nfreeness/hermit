@@ -33,8 +33,16 @@ function writeFile(file: string, content: string | Buffer, mode?: number): void 
 
 const ENTRY = `console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }));\n`;
 
+const ROLE_SOURCES = [
+  'server/src/server-boot.ts',
+  'server/src/roles/api-main.ts',
+  'server/src/supervisor/main.ts',
+  'server/src/ipc/paths.ts',
+] as const;
+
 function makeStage(root: string): void {
   writeFile(path.join(root, 'server/src/index.ts'), 'export const server = 1;\n');
+  for (const relative of ROLE_SOURCES) writeFile(path.join(root, relative), `export const source = '${relative}';\n`);
   writeFile(path.join(root, 'server/package.json'), '{"name":"@hermit/server"}\n');
   writeFile(path.join(root, 'server/src/cli/index.ts'), ENTRY);
   writeFile(
@@ -153,6 +161,10 @@ test('archive entries derive manifest from stage and replace archive-root files'
     const sums = entries.find((entry: { path: string }) => entry.path === 'SHA256SUMS')!.content!.toString('utf8');
     assert.equal(sums.includes('stale'), false);
     assert.equal(sums.includes('SHA256SUMS'), false);
+    for (const relative of ROLE_SOURCES) {
+      assert.equal(names.includes(relative), true, `archive must include ${relative}`);
+      assert.match(sums, new RegExp(`^[0-9a-f]{64} {2}${relative.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+    }
     // Executable mode of the staged node binary is preserved.
     const nodePath = process.platform === 'win32' ? 'node/node.exe' : 'node/bin/node';
     const nodeEntry = entries.find((entry: { path: string }) => entry.path === nodePath)!;

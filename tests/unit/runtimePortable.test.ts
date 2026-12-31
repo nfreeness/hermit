@@ -96,6 +96,10 @@ function makeStage(root: string, options: StageOptions = {}): void {
   const platform = options.platform ?? 'darwin';
   const arch = options.arch ?? 'arm64';
   writeFile(path.join(root, 'server/src/index.ts'), 'console.log("server");\n');
+  writeFile(path.join(root, 'server/src/server-boot.ts'), 'export const boot = 1;\n');
+  writeFile(path.join(root, 'server/src/roles/api-main.ts'), 'export const api = 1;\n');
+  writeFile(path.join(root, 'server/src/supervisor/main.ts'), 'export const supervisor = 1;\n');
+  writeFile(path.join(root, 'server/src/ipc/paths.ts'), 'export const paths = 1;\n');
   writeFile(path.join(root, 'server/package.json'), '{"name":"@hermit/server"}\n');
   writeFile(path.join(root, 'server/node_modules/dep/index.js'), 'export const dep = 1;\n');
   symlinkSync('dep/index.js', path.join(root, 'server/node_modules/linked.js'));
@@ -180,6 +184,15 @@ test('ensureRuntime copies stage/node once, shares it, and writes node markers',
     assert.equal(marker?.nodeVersion, NODE_VERSION);
     assert.equal(marker?.buildId, 'desktop@1.2.3');
 
+    // The build copy includes the supervisor/API role entry trees.
+    for (const relative of [
+      'server/src/server-boot.ts',
+      'server/src/roles/api-main.ts',
+      'server/src/supervisor/main.ts',
+      'server/src/ipc/paths.ts',
+    ]) {
+      assert.equal(existsSync(path.join(layout.buildDir, relative)), true, `${relative} must be copied`);
+    }
     // The build copy excludes node/, stage manifest and archive root files.
     for (const excluded of ['node', STAGE_MANIFEST_FILE, 'hermit', 'hermit.cmd', 'VERSION', 'SHA256SUMS']) {
       assert.equal(existsSync(path.join(layout.buildDir, excluded)), false, `${excluded} must be excluded`);
@@ -472,7 +485,7 @@ test('launchCommand uses Node without ELECTRON_RUN_AS_NODE and keeps Electron fo
     };
     const nodeCommand = launchCommand(nodeLayout, { ...baseHost, owner: 'cli' });
     assert.equal(nodeCommand.executable, nodeLayout.nodeBinary);
-    assert.deepEqual(nodeCommand.args, ['--import', 'tsx', nodeLayout.entry]);
+    assert.deepEqual(nodeCommand.args, ['--import', 'tsx', nodeLayout.entry, '--role=supervisor']);
     assert.equal(nodeCommand.cwd, nodeLayout.serverDir);
     assert.equal(nodeCommand.env.ELECTRON_RUN_AS_NODE, undefined);
     assert.equal(nodeCommand.env.HERMIT_TOKEN, undefined);
@@ -492,7 +505,7 @@ test('launchCommand uses Node without ELECTRON_RUN_AS_NODE and keeps Electron fo
     const electronLayout: RuntimeLayout = { ...nodeLayout, launcher: 'electron', nodeBinary: undefined };
     const electronCommand = launchCommand(electronLayout, baseHost);
     assert.equal(electronCommand.executable, baseHost.execPath);
-    assert.deepEqual(electronCommand.args, ['--import', 'tsx', electronLayout.entry]);
+    assert.deepEqual(electronCommand.args, ['--import', 'tsx', electronLayout.entry, '--role=supervisor']);
     assert.equal(electronCommand.env.ELECTRON_RUN_AS_NODE, '1');
     assert.equal(electronCommand.env.HERMIT_OWNER, 'desktop');
 

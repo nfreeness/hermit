@@ -228,6 +228,9 @@ test('command recognition keeps the legacy index.ts rule and adds role entries',
   assert.equal(isHermitServerCommand('node --import tsx /app/server/src/index.ts'), true);
   assert.equal(isHermitServerCommand('/app/hermit/server/src/index.ts'), true);
   assert.equal(isHermitServerCommand('node /app/other/src/index.ts'), false);
+  assert.equal(isHermitServerCommand('node --import tsx /app/server/src/index.ts --role=supervisor'), true);
+  assert.equal(isHermitServerCommand('tsx src/index.ts --role=supervisor'), true);
+  assert.equal(parseCommandRole('node --import tsx /app/server/src/index.ts --role=supervisor'), 'supervisor');
 
   assert.equal(isHermitServerCommand('node --import tsx /app/server/src/roles/api-main.ts --role=api'), true);
   assert.equal(isHermitServerCommand('tsx /srv/hermit/server/src/roles/runner-main.ts --role=runner'), true);

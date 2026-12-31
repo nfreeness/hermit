@@ -406,6 +406,7 @@ test('service install/status/uninstall use the controller and expose stable fiel
     assert.equal(stub.calls.install.length, 1);
     const def = stub.calls.install[0]!;
     assert.ok(def.entryPath?.endsWith(path.join('runtime', 'current', 'server', 'src', 'index.ts')));
+    assert.equal(def.entryPath?.includes('--role'), false);
     assert.ok(def.nodePath?.endsWith(path.join('runtime', 'node', 'current', 'bin', 'node')));
     assert.equal(def.env?.HERMIT_SERVICE_MANAGED, '1');
     assert.equal(def.env?.HERMIT_STATE_DIR, home);
