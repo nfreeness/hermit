@@ -14,6 +14,7 @@ import type {
 } from '@hermit/protocol';
 import { RUN_RESYNC_CHUNK_BYTES, RUN_RESYNC_TIMEOUT_MS } from '@hermit/protocol';
 import { STATE_DIR } from '../config.js';
+import { canWritePersistentState } from '../supervisor/writer-gate.js';
 import type { PendingQuestionState } from './run-transition.js';
 
 /**
@@ -491,9 +492,17 @@ export class RunSpoolManager {
     this.failWritesAfterBytes = options.failWritesAfterBytes;
     this.onFailure = options.onFailure;
     this.onLog = options.onLog;
-    // A fresh process has no live runs; every existing spool is an orphan or
-    // an incomplete tail and must not survive.
-    cleanupOrphanRunSpools(options.stateDir ?? STATE_DIR);
+    // Legacy processes own their state at construction; supervised read-only
+    // processes (trial / not yet granted) must keep any existing spool files
+    // until writer activation explicitly runs the cleanup.
+    if (canWritePersistentState()) cleanupOrphanRunSpools(options.stateDir ?? STATE_DIR);
+  }
+
+  /** Remove leftover spools from earlier boots; only a writer may call this. */
+  cleanupOrphanSpools(): number {
+    if (this.closed) return 0;
+    if (!canWritePersistentState()) return 0;
+    return cleanupOrphanRunSpools(path.dirname(this.spoolDir));
   }
 
   get memoryLimitBytes(): number {
@@ -1103,8 +1112,9 @@ export class RunSpoolManager {
       }
     }
     // Best-effort cleanup of any leftover files (normal shutdown removes runs
-    // via closeRun first).
-    cleanupOrphanRunSpools(path.dirname(this.spoolDir));
+    // via closeRun first). Read-only/trial processes never delete spool files
+    // owned by a live writer.
+    if (canWritePersistentState()) cleanupOrphanRunSpools(path.dirname(this.spoolDir));
   }
 
   stats(): RunSpoolStats {

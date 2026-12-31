@@ -31,14 +31,21 @@ import { getLayoutVersion } from '../read-model/model.js';
 import { parseWorkerResourceLimits, queryCostSummaryInPool } from './worker-pool.js';
 import { recordCostQueryStats } from './query-stats.js';
 import { errorMessage } from '../coded-error.js';
+import { canWritePersistentState } from '../supervisor/writer-gate.js';
 
-// The old per-file JSON cache is gone; remove it once so an upgrade does not
-// leave ~30 MB of unread files behind.
-try {
-  const legacy = path.join(STATE_DIR, 'costs-cache');
-  if (existsSync(legacy)) rmSync(legacy, { recursive: true, force: true });
-} catch {
-  /* a read-only state dir is not a reason to fail */
+/**
+ * The old per-file JSON cache is gone; writers remove it once on activation
+ * so an upgrade does not leave ~30 MB of unread files behind. Read-only
+ * (trial / not yet granted) processes never mutate the state dir.
+ */
+export function cleanupLegacyCostsCache(): void {
+  if (!canWritePersistentState()) return;
+  try {
+    const legacy = path.join(STATE_DIR, 'costs-cache');
+    if (existsSync(legacy)) rmSync(legacy, { recursive: true, force: true });
+  } catch {
+    /* a read-only state dir is not a reason to fail */
+  }
 }
 
 export interface CostQuery {
