@@ -19,7 +19,8 @@ import { fileURLToPath } from 'node:url';
 import { Logger } from './logger.js';
 import { logLevelController, logLevelInitialWarnings, type LogLevelChangeEvent } from './config.js';
 import { configureBootLifecycle } from './lifecycle.js';
-import { LAST_RUN_FILE, PORT, SERVER_LOG_FILE, STATE_DIR } from '../config.js';
+import { getProcessLogRole } from './role.js';
+import { LAST_RUN_FILE, LOGS_DIR, PORT, SERVER_LOG_FILE, STATE_DIR } from '../config.js';
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 
 const RUNNING_TESTS = process.env.NODE_TEST_CONTEXT !== undefined;
@@ -27,14 +28,22 @@ const RUNNING_TESTS = process.env.NODE_TEST_CONTEXT !== undefined;
 /** Random per-process id so two instances' lines cannot be confused. */
 export const BOOT_ID = randomBytes(6).toString('hex');
 
+const LOG_ROLE = getProcessLogRole();
+const ROLE_LOG_FILE =
+  LOG_ROLE === 'supervisor'
+    ? path.join(LOGS_DIR, `supervisor-${BOOT_ID}.jsonl`)
+    : LOG_ROLE === 'api'
+      ? path.join(LOGS_DIR, `api-${BOOT_ID}.jsonl`)
+      : SERVER_LOG_FILE;
+
 const rootLogger = new Logger(
   {
-    file: RUNNING_TESTS ? null : SERVER_LOG_FILE,
+    file: RUNNING_TESTS ? null : ROLE_LOG_FILE,
     scope: 'server',
     levelFor: (scope) => logLevelController.effective(scope),
     console: !RUNNING_TESTS,
   },
-  { bootId: BOOT_ID },
+  LOG_ROLE === 'legacy' ? { bootId: BOOT_ID } : { bootId: BOOT_ID, role: LOG_ROLE, pid: process.pid },
 );
 
 const RUNTIME_IDENTITY = resolveServerRuntimeIdentity({
@@ -48,7 +57,7 @@ const OWNER =
 configureBootLifecycle({
   logger: rootLogger,
   markerFile: LAST_RUN_FILE,
-  logFile: SERVER_LOG_FILE,
+  logFile: ROLE_LOG_FILE,
   bootId: BOOT_ID,
   pid: process.pid,
   port: PORT,

@@ -9,18 +9,17 @@
  */
 import type { Logger } from '../logging/logger.js';
 import { createLogger } from '../logging/index.js';
+import { parseBooleanFlag, RUNNER_STORAGE_ENV } from '../feature-flags.js';
 
-export const RUNNER_STORAGE_ENV = 'HERMIT_RUNNER_STORAGE';
+export { RUNNER_STORAGE_ENV };
 
 let warnedValue: string | null = null;
 
 export function runnerStorageEnabled(log?: Logger, env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env[RUNNER_STORAGE_ENV];
-  if (raw === undefined) return false;
-  const normalized = raw.trim().toLowerCase();
-  if (normalized === '1' || normalized === 'true') return true;
-  if (normalized === '0' || normalized === 'false' || normalized === '') return false;
-  if (warnedValue !== raw) {
+  const parsed = parseBooleanFlag(raw);
+  if (parsed.enabled) return true;
+  if (raw !== undefined && parsed.invalidValue !== undefined && warnedValue !== raw) {
     warnedValue = raw;
     try {
       (log ?? createLogger({}, 'server')).warn('feature_flag_invalid', {
