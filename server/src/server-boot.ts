@@ -1086,6 +1086,7 @@ app.use(
     controls,
     interactivePool: getInteractivePool(),
     activeTerminals: () => terminal.processes().length,
+    ...(supervised ? { supervised: true } : {}),
     exportActivity,
     requestStop: (info) => {
       void shutdown(info.intent === 'switch' ? 'switch' : 'api');

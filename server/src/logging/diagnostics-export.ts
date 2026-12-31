@@ -13,7 +13,8 @@
  * smallest current head, so it never sorts the whole export in memory.
  */
 
-import { closeSync, createReadStream, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, createReadStream, openSync, readdirSync, readSync, statSync } from 'node:fs';
+import path from 'node:path';
 import {
   SERVER_LOG_SOURCES,
   type LogLevelBase,
@@ -64,6 +65,12 @@ export interface DiagnosticsExportOptions {
   until?: string;
   /** Active log file per source; tests inject a temporary directory. */
   files: Record<ServerLogSource, string>;
+  /**
+   * Directory holding supervised per-role logs (`api-*.jsonl`,
+   * `supervisor-*.jsonl`); when set they are folded into the `server` source
+   * under the same byte budget and rotation policy as its legacy file.
+   */
+  serverRoleLogDir?: string;
   /** Rotated generations next to the active file (`.1` is the newest). */
   keep?: number;
   /** Caps for tests; production keeps the documented 20 MiB / 60 MiB limits. */
@@ -95,7 +102,8 @@ interface SourcePlan {
   selected: boolean;
   available: boolean;
   truncated: boolean;
-  segments: Segment[];
+  /** One segment list per base file, each in append order (oldest → newest). */
+  streams: Segment[][];
   entries: number;
 }
 
@@ -116,12 +124,12 @@ function withinRange(ts: string, sinceMs: number | undefined, untilMs: number | 
 
 /**
  * Split one source's raw bytes into the segments that fit the budget, newest
- * first so a cap always drops the oldest data. Segments come back in append
- * order (`.keep` → … → `.1` → active).
+ * first so a cap always drops the oldest data. Each base file becomes one
+ * stream in append order (`.keep` → … → `.1` → active).
  */
 function planSource(
   source: ServerLogSource,
-  activeFile: string,
+  activeFiles: readonly string[],
   selected: boolean,
   keep: number,
   budget: number,
@@ -131,39 +139,76 @@ function planSource(
     selected,
     available: false,
     truncated: false,
-    segments: [],
+    streams: [],
     entries: 0,
   };
   if (!selected) return { plan, used: 0 };
 
-  const newestFirst: string[] = [activeFile];
-  for (let generation = 1; generation <= keep; generation += 1) newestFirst.push(`${activeFile}.${generation}`);
-
-  const takenNewestFirst: Segment[] = [];
-  let remaining = budget;
-  for (const file of newestFirst) {
-    let size: number;
-    try {
-      const stat = statSync(file);
-      if (!stat.isFile()) continue;
-      size = stat.size;
-    } catch {
-      continue;
+  interface Candidate {
+    baseIndex: number;
+    generation: number;
+    file: string;
+    size: number;
+    mtimeMs: number;
+  }
+  const candidates: Candidate[] = [];
+  for (let baseIndex = 0; baseIndex < activeFiles.length; baseIndex += 1) {
+    const activeFile = activeFiles[baseIndex]!;
+    const files = [activeFile];
+    for (let generation = 1; generation <= keep; generation += 1) files.push(`${activeFile}.${generation}`);
+    for (let generation = 0; generation < files.length; generation += 1) {
+      const file = files[generation]!;
+      try {
+        const stat = statSync(file);
+        if (!stat.isFile()) continue;
+        plan.available = true;
+        if (stat.size <= 0) continue;
+        candidates.push({ baseIndex, generation, file, size: stat.size, mtimeMs: stat.mtimeMs });
+      } catch {
+        /* absent generation */
+      }
     }
-    plan.available = true;
-    if (size <= 0) continue;
+  }
+  // Newer generations across all base files first; within a generation, the
+  // most recently written file first.
+  candidates.sort(
+    (left, right) =>
+      left.generation - right.generation || right.mtimeMs - left.mtimeMs || left.baseIndex - right.baseIndex,
+  );
+
+  const takenByBase: Segment[][] = activeFiles.map(() => []);
+  let remaining = budget;
+  for (const candidate of candidates) {
     if (remaining <= 0) {
       plan.truncated = true;
       continue;
     }
-    const take = Math.min(size, remaining);
-    const start = size - take;
-    takenNewestFirst.push({ file, start, end: size });
+    const take = Math.min(candidate.size, remaining);
+    takenByBase[candidate.baseIndex]!.push({
+      file: candidate.file,
+      start: candidate.size - take,
+      end: candidate.size,
+    });
     remaining -= take;
-    if (take < size) plan.truncated = true;
+    if (take < candidate.size) plan.truncated = true;
   }
-  plan.segments = takenNewestFirst.reverse();
+  for (const taken of takenByBase) {
+    if (taken.length > 0) plan.streams.push(taken.reverse());
+  }
   return { plan, used: budget - remaining };
+}
+
+function discoverRoleLogBases(dir: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => /^(api|supervisor)-.*\.jsonl$/.test(name))
+    .sort()
+    .map((name) => path.join(dir, name));
 }
 
 /** A read clipped mid-file begins mid-line; only skip when that is true. */
@@ -245,12 +290,14 @@ async function countSource(
   signal?: AbortSignal,
 ): Promise<number> {
   let entries = 0;
-  for (const segment of plan.segments) {
-    for await (const line of readSegmentLines(segment, signal)) {
-      const entry = parseLogLine(line);
-      if (!entry) continue;
-      if (!withinRange(entry.ts, sinceMs, untilMs)) continue;
-      entries += 1;
+  for (const stream of plan.streams) {
+    for (const segment of stream) {
+      for await (const line of readSegmentLines(segment, signal)) {
+        const entry = parseLogLine(line);
+        if (!entry) continue;
+        if (!withinRange(entry.ts, sinceMs, untilMs)) continue;
+        entries += 1;
+      }
     }
   }
   return entries;
@@ -355,9 +402,11 @@ export async function runDiagnosticsExport(options: DiagnosticsExportOptions): P
   const selected = new Set(options.sources);
   const plans = {} as Record<ServerLogSource, SourcePlan>;
   let remainingTotal = maxTotal;
+  const roleBases = options.serverRoleLogDir ? discoverRoleLogBases(options.serverRoleLogDir) : [];
   for (const source of SERVER_LOG_SOURCES) {
     const allowance = Math.min(maxPerSource, remainingTotal);
-    const { plan, used } = planSource(source, options.files[source], selected.has(source), keep, allowance);
+    const activeFiles = source === 'server' ? [options.files[source], ...roleBases] : [options.files[source]];
+    const { plan, used } = planSource(source, activeFiles, selected.has(source), keep, allowance);
     plans[source] = plan;
     remainingTotal -= used;
   }
@@ -390,14 +439,16 @@ export async function runDiagnosticsExport(options: DiagnosticsExportOptions): P
     for (const source of SERVER_LOG_SOURCES) {
       const plan = plans[source];
       if (!plan.selected || !plan.available || plan.entries === 0) continue;
-      const lane = new SourceLane(source, SERVER_LOG_SOURCES.indexOf(source), plan.segments, {
-        sinceMs,
-        untilMs,
-        signal: options.signal,
-      });
-      await lane.advance();
-      if (lane.current) lanes.push(lane);
-      else await lane.close();
+      for (const stream of plan.streams) {
+        const lane = new SourceLane(source, SERVER_LOG_SOURCES.indexOf(source), stream, {
+          sinceMs,
+          untilMs,
+          signal: options.signal,
+        });
+        await lane.advance();
+        if (lane.current) lanes.push(lane);
+        else await lane.close();
+      }
     }
 
     for (;;) {

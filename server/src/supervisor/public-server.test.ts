@@ -184,3 +184,77 @@ test('public stop enforces owner header, busy confirmation, intent whitelist and
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('public routes tolerate one trailing slash and HEAD on health while keeping method and auth gates', async () => {
+  const counts = { activeRuns: 0, drainableRuns: 0, activeTasks: 0, activeTerminals: 0 };
+  const stops: Array<{ confirmed: boolean; intent?: 'switch' }> = [];
+  const handler = createPublicRequestHandler({
+    runtime: {
+      version: '0.2.4',
+      buildId: 'build-route',
+      pid: 888,
+      pgid: 888,
+      port: 4321,
+      host: '127.0.0.1',
+      bootId: 'boot-route',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      owner: 'cli',
+      logFile: '',
+    },
+    log: { logAlways() {} },
+    getCounts: () => counts,
+    isDraining: () => false,
+    isApiReady: () => false,
+    getApiSocketPath: () => null,
+    requestStop: (info) => stops.push(info),
+  });
+  const server = http.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    for (const pathname of ['/api/health/', '/api/health']) {
+      const unauthorized = await fetch(`${base}${pathname}`);
+      assert.equal(unauthorized.status, 401);
+
+      const head = await fetch(`${base}${pathname}`, {
+        method: 'HEAD',
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(head.status, 200);
+      assert.equal(await head.text(), '');
+      assert.ok(Number(head.headers.get('content-length')) > 0);
+
+      const get = await fetch(`${base}${pathname}`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      assert.equal(get.status, 200);
+      assert.equal(((await get.json()) as { pid?: number }).pid, 888);
+    }
+
+    const doubleSlash = await fetch(`${base}/api/health//`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(doubleSlash.status, 503);
+    assert.equal(((await doubleSlash.json()) as { code?: string }).code, 'server_unreachable');
+
+    const getStop = await fetch(`${base}/api/server/stop/`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(getStop.status, 503);
+    assert.equal(stops.length, 0);
+
+    const stopNoAuth = await fetch(`${base}/api/server/stop/`, { method: 'POST' });
+    assert.equal(stopNoAuth.status, 401);
+
+    const stop = await fetch(`${base}/api/server/stop/`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    });
+    assert.equal(stop.status, 200);
+    assert.deepEqual(await stop.json(), { ok: true, stopping: true, pid: 888, bootId: 'boot-route' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(stops, [{ confirmed: true }]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

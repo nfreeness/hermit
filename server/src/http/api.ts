@@ -345,6 +345,8 @@ interface ApiDeps {
   stopLog?: Logger;
   /** Test switch; default reads HERMIT_PROTOCOL_V2 (off unless explicitly set). */
   protocolV2?: boolean;
+  /** Supervised API boot: fold per-role logs into diagnostics exports. */
+  supervised?: boolean;
 }
 
 export interface ServerStopInfo {
@@ -1181,6 +1183,7 @@ export function apiRouter(deps: ApiDeps): Router {
           since: sinceParam.value,
           until: untilParam.value,
           files: { server: SERVER_LOG_FILE, client: CLIENT_LOG_FILE, desktop: DESKTOP_LOG_FILE },
+          ...(deps.supervised ? { serverRoleLogDir: LOGS_DIR } : {}),
           generatedAt,
           signal: abort.signal,
           instance: {

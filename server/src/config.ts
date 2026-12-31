@@ -3,6 +3,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -2489,17 +2490,61 @@ export async function pruneSessionFromSidebar(sessionId: string): Promise<boolea
 
 /** Token the file-backed instance currently uses; requests read it from memory. */
 let cachedToken: string | null = null;
+/** Inode/size/mtime identity of the token file backing `cachedToken`. */
+let tokenFileStamp: string | null = null;
 
-/** Replace the token file with restrictive permissions. */
+function tokenStampOf(stat: { ino: bigint; size: bigint; mtimeNs: bigint }): string {
+  return `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+}
+
+function currentTokenFileStamp(): string | null {
+  try {
+    return tokenStampOf(statSync(TOKEN_FILE, { bigint: true }));
+  } catch {
+    return null;
+  }
+}
+
+function readTokenFileSnapshot(): { token: string; stamp: string } | null {
+  let fd: number;
+  try {
+    fd = openSync(TOKEN_FILE, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    return { token: readFileSync(fd, 'utf8').trim(), stamp: tokenStampOf(stat) };
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Replace the token file atomically with restrictive permissions. */
 export function writeTokenFile(token: string): void {
   assertCanWritePersistentState();
   ensureStateDir();
-  writeFileSync(TOKEN_FILE, token + '\n', { mode: 0o600 });
-  cachedToken = token;
+  const temp = `${TOKEN_FILE}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    chmodSync(TOKEN_FILE, 0o600);
-  } catch {
-    /* the mode is best effort on filesystems that do not support it */
+    writeFileSync(temp, token + '\n', { mode: 0o600 });
+    try {
+      chmodSync(temp, 0o600);
+    } catch {
+      /* the mode is best effort on filesystems that do not support it */
+    }
+    const stamp = tokenStampOf(statSync(temp, { bigint: true }));
+    renameSync(temp, TOKEN_FILE);
+    cachedToken = token;
+    tokenFileStamp = stamp;
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      /* ignore */
+    }
+    throw error;
   }
 }
 
@@ -2507,16 +2552,11 @@ function loadToken(): string {
   if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
   if (cachedToken) return cachedToken;
   if (canWritePersistentState()) ensureStateDir();
-  try {
-    if (existsSync(TOKEN_FILE)) {
-      const existing = readFileSync(TOKEN_FILE, 'utf8').trim();
-      if (existing) {
-        cachedToken = existing;
-        return existing;
-      }
-    }
-  } catch {
-    /* unreadable/missing token stays empty until the writer grant */
+  const snapshot = readTokenFileSnapshot();
+  if (snapshot?.token) {
+    cachedToken = snapshot.token;
+    tokenFileStamp = snapshot.stamp;
+    return snapshot.token;
   }
   if (!canWritePersistentState()) return '';
   const token = randomBytes(24).toString('base64url');
@@ -2537,18 +2577,22 @@ export function getTokenReadOnly(): string {
 export function reloadTokenForWriter(): string {
   if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
   cachedToken = null;
+  tokenFileStamp = null;
   return loadToken();
 }
 
 /**
  * Re-read the token file into the cache and return the current token. The
- * Supervisor uses this to notice a rotation performed by the API process;
- * it reuses the same file read path as `getToken` so the request path keeps
- * its reviewed synchronous-sink budget.
+ * Supervisor uses this to notice a rotation performed by the API process; an
+ * unchanged file is served from cache after one stat, and a replaced file is
+ * read back in full.
  */
 export function refreshTokenFromFile(): string {
   if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
+  const stamp = currentTokenFileStamp();
+  if (stamp !== null && cachedToken !== null && tokenFileStamp === stamp) return cachedToken;
   cachedToken = null;
+  tokenFileStamp = null;
   return getToken();
 }
 

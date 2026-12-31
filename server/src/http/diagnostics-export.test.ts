@@ -634,3 +634,76 @@ test('per-source and total byte caps keep the newest lines and flag truncation',
   assert.ok(serverMsgs.length > 0 && clientMsgs.length > 0);
   assert.equal(entries.length, serverMsgs.length + clientMsgs.length);
 });
+
+test('supervised export folds api and supervisor role logs under the server source', async () => {
+  const roleDir = path.dirname(SERVER_LOG_FILE);
+  const apiRoleFile = path.join(roleDir, 'api-api-export.jsonl');
+  const supervisorRoleFile = path.join(roleDir, 'supervisor-sup-export.jsonl');
+  writeFileSync(
+    apiRoleFile,
+    line({
+      ts: '2026-01-01T00:00:02.500Z',
+      level: 'info',
+      msg: 'api_role_entry',
+      bindings: { module: 'server', role: 'api' },
+    }),
+  );
+  writeFileSync(
+    supervisorRoleFile,
+    line({
+      ts: '2026-01-01T00:00:08.500Z',
+      level: 'info',
+      msg: 'supervisor_role_entry',
+      bindings: { module: 'server', role: 'supervisor' },
+    }),
+  );
+
+  const supervisedApp = express();
+  supervisedApp.use('/api', async (req, res, next) => {
+    const access = await checkHttpAccess(req);
+    if (!access.ok) {
+      res.status(access.status).json({ error: access.error ?? 'unauthorized' });
+      return;
+    }
+    next();
+  });
+  supervisedApp.use('/api', apiRouter({ ...deps, supervised: true }));
+  const supervisedServer = supervisedApp.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => supervisedServer.once('listening', resolve));
+  const supervisedBase = `http://127.0.0.1:${(supervisedServer.address() as AddressInfo).port}/api`;
+  try {
+    const legacyResponse = await fetchExport('?sources=server');
+    const legacy = parseExport(Buffer.from(await legacyResponse.arrayBuffer()));
+    assert.equal(
+      legacy.entries.some((entry) => entry.msg === 'api_role_entry'),
+      false,
+    );
+    assert.equal(legacy.manifest.sources.server.entries, 7);
+
+    const response = await fetch(`${supervisedBase}/diagnostics/export?sources=server`, {
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    assert.equal(response.status, 200);
+    const { manifest, entries } = parseExport(Buffer.from(await response.arrayBuffer()));
+    assert.equal(manifest.sources.server.entries, 9);
+    assert.ok(entries.every((entry) => entry.source === 'server'));
+    assert.deepEqual(
+      entries.map((entry) => entry.msg),
+      [
+        'server_gen3',
+        'server_gen2',
+        'server_gen1',
+        'server_first',
+        'api_role_entry',
+        'server_mid',
+        'server_tie',
+        'supervisor_role_entry',
+        'server_last',
+      ],
+    );
+  } finally {
+    await new Promise<void>((resolve) => supervisedServer.close(() => resolve()));
+    removeFile(apiRoleFile);
+    removeFile(supervisorRoleFile);
+  }
+});

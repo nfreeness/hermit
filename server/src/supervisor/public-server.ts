@@ -145,10 +145,11 @@ export function createPublicRequestHandler(
       return;
     }
     const method = req.method ?? 'GET';
-    const pathname = url.pathname;
+    // Match the legacy Express non-strict routes: one optional trailing slash.
+    const pathname = url.pathname.length > 1 && url.pathname.endsWith('/') ? url.pathname.slice(0, -1) : url.pathname;
     const draining = deps.isDraining();
 
-    if (pathname === '/api/health' && method === 'GET') {
+    if (pathname === '/api/health' && (method === 'GET' || method === 'HEAD')) {
       void handleHealth(req, res, url).catch(() => {
         if (!res.headersSent) writeJson(res, 503, { error: 'access check unavailable' });
       });
