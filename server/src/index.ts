@@ -181,6 +181,8 @@ import { RunnerDomain } from './runner/writeback.js';
 import { OutboxConsumer, createCoreOutboxHandlers, type OutboxHandler } from './runner/applier.js';
 import { errorReason } from './runner/outbox.js';
 import { OutboxBootGate } from './runner/startup.js';
+import { ExportActivity } from './runner/idle.js';
+import { evaluateLegacyEntryGate, MigrationError, probeLiveInstance, runStartupMigration } from './runner/migration.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST = path.resolve(__dirname, '../../web/dist');
@@ -379,6 +381,47 @@ function scheduleOutboxDrain(): void {
       },
     );
   });
+}
+
+const exportActivity = new ExportActivity();
+
+// P1b: legacy entry gate (F1 off) and first-boot migration (F1 on). Both run
+// before RunnerDomain/RunManager read queue/runs/spool. A live instance is
+// left to the regular single-instance guard below; the guard stays the only
+// writer of the ownership files.
+async function ownStateDirLive(): Promise<boolean> {
+  try {
+    return (await probeLiveInstance(STATE_DIR)).live;
+  } catch {
+    // Unverifiable ownership is treated as live so nothing is migrated.
+    return true;
+  }
+}
+if (!(await ownStateDirLive())) {
+  if (runnerStorage) {
+    try {
+      await runStartupMigration({
+        stateDir: STATE_DIR,
+        dataDir: DATA_DIR,
+        generation: runnerGenerationNumber,
+        log: runnerLog,
+      });
+    } catch (error) {
+      const code = error instanceof MigrationError ? error.code : 'state_migration_failed';
+      const message = error instanceof Error ? error.message : '迁移失败';
+      console.error(`[hermit] ${code}: ${message}`);
+      await flushLogs();
+      process.exit(1);
+    }
+  } else {
+    const gate = await evaluateLegacyEntryGate(STATE_DIR, { dataDir: DATA_DIR });
+    if (!gate.allowed) {
+      console.error(
+        `[hermit] ${gate.code ?? 'state_migration_committed'}: ${gate.message ?? '旧布局已迁移，拒绝启动'}`,
+      );
+      process.exit(1);
+    }
+  }
 }
 
 const runnerDomain = runnerStorage
@@ -966,6 +1009,7 @@ app.use(
     controls,
     interactivePool: getInteractivePool(),
     activeTerminals: () => terminal.processes().length,
+    exportActivity,
     requestStop: (info) => {
       void shutdown(info.intent === 'switch' ? 'switch' : 'api');
     },

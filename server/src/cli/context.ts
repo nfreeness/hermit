@@ -98,8 +98,9 @@ export function defaultCliIO(env: NodeJS.ProcessEnv = process.env): CliIO {
   };
 }
 
-export function resolveCliHome(args: Pick<ParsedCliArgs, 'home'>, env: NodeJS.ProcessEnv): string {
+export function resolveCliHome(args: Pick<ParsedCliArgs, 'home' | 'stateDir'>, env: NodeJS.ProcessEnv): string {
   const raw =
+    args.stateDir ??
     args.home ??
     (env.HERMIT_DESKTOP_HOME || env.HERMIT_STATE_DIR || env.HERMIT_HOME || path.join(os.homedir(), '.hermit-ai'));
   return path.resolve(raw);
@@ -112,7 +113,10 @@ export function resolveCliPort(args: Pick<ParsedCliArgs, 'port'>, env: NodeJS.Pr
   return DEFAULT_PORT;
 }
 
-export function resolveCliPaths(args: Pick<ParsedCliArgs, 'home' | 'port'>, env: NodeJS.ProcessEnv): HostPaths {
+export function resolveCliPaths(
+  args: Pick<ParsedCliArgs, 'home' | 'stateDir' | 'port'>,
+  env: NodeJS.ProcessEnv,
+): HostPaths {
   const home = resolveCliHome(args, env);
   const port = resolveCliPort(args, env);
   return createHostPaths({

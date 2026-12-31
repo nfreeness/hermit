@@ -9,6 +9,7 @@ export const CLI_COMMANDS = [
   'upgrade',
   'cleanup',
   'service',
+  'export-legacy',
 ] as const;
 
 export type CliCommand = (typeof CLI_COMMANDS)[number] | 'help';
@@ -22,6 +23,7 @@ export interface ParsedCliArgs {
   rawCommand: string | null;
   positionals: string[];
   home?: string;
+  stateDir?: string;
   port?: number;
   json: boolean;
   force: boolean;
@@ -82,6 +84,7 @@ export function parseCliArgs(argv: string[]): ParseArgsResult {
   let portRaw: string | null = null;
   let linesRaw: string | null = null;
   let homeRaw: string | null = null;
+  let stateDirRaw: string | null = null;
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
@@ -103,7 +106,7 @@ export function parseCliArgs(argv: string[]): ParseArgsResult {
         (args as unknown as Record<string, unknown>)[BOOLEAN_FLAGS[name]] = true;
         continue;
       }
-      if (name === '--home' || name === '--port' || name === '--lines') {
+      if (name === '--home' || name === '--state-dir' || name === '--port' || name === '--lines') {
         let value = inlineValue;
         if (value === undefined) {
           index += 1;
@@ -112,6 +115,7 @@ export function parseCliArgs(argv: string[]): ParseArgsResult {
         }
         if (value.length === 0) return { ok: false, message: `参数缺少值：${name}` };
         if (name === '--home') homeRaw = value;
+        else if (name === '--state-dir') stateDirRaw = value;
         else if (name === '--port') portRaw = value;
         else linesRaw = value;
         continue;
@@ -135,6 +139,7 @@ export function parseCliArgs(argv: string[]): ParseArgsResult {
   args.rawCommand = command;
 
   if (homeRaw !== null) args.home = homeRaw;
+  if (stateDirRaw !== null) args.stateDir = stateDirRaw;
   if (portRaw !== null) {
     const port = parseIntInRange(portRaw, 1, 65535);
     if (port === null) return { ok: false, message: '--port 必须是 1–65535 的整数' };
@@ -170,6 +175,7 @@ export function parseCliArgs(argv: string[]): ParseArgsResult {
     case 'logs':
     case 'open':
     case 'cleanup':
+    case 'export-legacy':
       if (positionals !== 0) return { ok: false, message: `${args.command} 不接受位置参数` };
       break;
     default:
@@ -191,9 +197,11 @@ export const CLI_USAGE = `[hermit] 用法：hermit <command> [options]
   upgrade <archive|dir>        切换运行时（空闲直接切换；失败回滚）
   service install|uninstall|status   系统服务托管（登录自启 + 崩溃重启；默认不开启）
   cleanup [--dry-run]          清理不再使用的旧运行时（保留当前/待切换/最近使用与活进程引用）
+  export-legacy [--state-dir <STATE_DIR>]  导出当前代际回旧布局并写 rolled_back（不自动切开关）
 
 选项：
   --home <dir>                 数据目录（默认 ~/.hermit-ai）
+  --state-dir <dir>            export-legacy 的状态目录（优先于 --home）
   --port <port>                本地端口（默认 8787）
   --json                       输出机器可读 JSON
   --force / --confirm          确认忙碌停止、降级或未知版本切换

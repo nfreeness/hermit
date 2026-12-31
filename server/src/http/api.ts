@@ -72,6 +72,7 @@ import {
 } from '../logging/config.js';
 import { CodedError, errorMessage } from '../coded-error.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
+import type { ExportActivity } from '../runner/idle.js';
 import type { RunManager } from '../agent/run-manager.js';
 import {
   backendOfSession,
@@ -329,6 +330,8 @@ interface ApiDeps {
   clientLogAudit?: Logger;
   /** In-memory terminal count including windows still inside their grace window. */
   activeTerminals?: () => number;
+  /** Tracks in-flight transcript export streams for the Runner idle criteria. */
+  exportActivity?: ExportActivity;
   /** Trigger the graceful shutdown after the stop response was sent. */
   requestStop?: (info: ServerStopInfo) => void;
   /** Test seam: logger that receives stop route events. */
@@ -2802,17 +2805,22 @@ export function apiRouter(deps: ApiDeps): Router {
     asyncRoute(async (req, res) => {
       const query = parseExportQuery(req.query as Record<string, unknown>);
       if (!query) return sendError(res, 400, 'export_format_invalid', 'unsupported export format');
+      const releaseExport = deps.exportActivity?.enter();
       const pool = deps.interactivePool;
       if (!pool) {
-        const prepared = await prepareSessionExportAsync(
-          { transcript: deps.transcript, runManager: deps.runManager },
-          req.params.id,
-          query,
-        );
-        if (!prepared) return sendError(res, 404, 'session_missing', 'session not found');
-        res.setHeader('Cache-Control', 'no-store');
-        res.json(prepared);
-        return;
+        try {
+          const prepared = await prepareSessionExportAsync(
+            { transcript: deps.transcript, runManager: deps.runManager },
+            req.params.id,
+            query,
+          );
+          if (!prepared) return sendError(res, 404, 'session_missing', 'session not found');
+          res.setHeader('Cache-Control', 'no-store');
+          res.json(prepared);
+          return;
+        } finally {
+          releaseExport?.();
+        }
       }
       const id = req.params.id;
       const abort = bindAbort(req, res);
@@ -2861,6 +2869,8 @@ export function apiRouter(deps: ApiDeps): Router {
           if (res.headersSent || res.writableEnded) return;
           if (sendInteractiveError(res, error)) return;
           sendError(res, 500, 'export_failed', error instanceof Error ? error.message : 'export failed');
+        } finally {
+          releaseExport?.();
         }
       })();
     }),
@@ -2869,6 +2879,7 @@ export function apiRouter(deps: ApiDeps): Router {
   router.get('/sessions/:id/export/stream', (req, res) => {
     const query = parseExportQuery(req.query as Record<string, unknown>);
     if (!query) return sendError(res, 400, 'export_format_invalid', 'unsupported export format');
+    const releaseExport = deps.exportActivity?.enter();
     const pool = deps.interactivePool;
     if (!pool) {
       const abort = new AbortController();
@@ -2889,6 +2900,7 @@ export function apiRouter(deps: ApiDeps): Router {
       ).finally(() => {
         req.off('aborted', onAbort);
         res.off('close', onAbort);
+        releaseExport?.();
       });
       return;
     }
@@ -2965,6 +2977,8 @@ export function apiRouter(deps: ApiDeps): Router {
         if (res.writableEnded) return;
         if (sendInteractiveError(res, error)) return;
         sendError(res, 500, 'export_failed', error instanceof Error ? error.message : 'export failed');
+      } finally {
+        releaseExport?.();
       }
     })();
   });

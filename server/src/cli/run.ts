@@ -8,6 +8,7 @@ import {
   type CliOutcome,
 } from './context.js';
 import { runCleanup } from './cleanup.js';
+import { runExportLegacy } from './exportLegacy.js';
 import { CLI_EXIT, CliError } from './errors.js';
 import { runInstall } from './install.js';
 import { runRestart, runStart, runStatus, runStop } from './lifecycle.js';
@@ -39,6 +40,8 @@ async function dispatch(ctx: CliContext): Promise<CliOutcome> {
       return runService(ctx);
     case 'cleanup':
       return runCleanup(ctx);
+    case 'export-legacy':
+      return runExportLegacy(ctx);
     default:
       throw new CliError('usage', '未知命令', CLI_EXIT.USAGE, { reason: 'usage' });
   }
