@@ -13,6 +13,14 @@ test('our own mention URI decodes to the session it names', () => {
   assert.equal(sessionHrefTarget('hermit-session:not-base64!'), null);
 });
 
+test('a plain session UUID after the scheme is a mention too', () => {
+  assert.deepEqual(sessionHrefTarget(`hermit-session:${ID}`), {
+    kind: 'mention',
+    sessionId: ID,
+  });
+  assert.equal(sessionHrefTarget(`hermit-session:${ID}-extra`), null);
+});
+
 test('a session path is addressable relative or on a loopback host', () => {
   assert.deepEqual(sessionHrefTarget(`/session/${ID}`), { kind: 'route', sessionId: ID });
   assert.deepEqual(sessionHrefTarget(`/session/${ID}/`), { kind: 'route', sessionId: ID });
