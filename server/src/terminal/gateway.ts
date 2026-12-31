@@ -23,6 +23,7 @@ import {
 import { TerminalManager, type TerminalManagerStats, type TerminalOwner, type TrackedTerminal } from './manager.js';
 import { DEFAULT_TERMINAL_OUTBOUND_LIMITS, OutboundQueue, type OutboundLimits } from './outbound-queue.js';
 import { parseTermClientMessage, WS_MAX_PAYLOAD_BYTES } from '../ws/parse-client-message.js';
+import { writerGateDeniedCode } from '../supervisor/writer-gate.js';
 
 const HEARTBEAT_MS = 25_000;
 const CLIENT_TIMEOUT_MS = 70_000;
@@ -501,6 +502,33 @@ export class TerminalGateway {
     // a device that no longer has a record.
     if (!isLiveConnection(state.record)) return;
     const owner = state.owner;
+    const readOnly =
+      message.type === 'ping' ||
+      message.type === 'pong' ||
+      message.type === 'client_state' ||
+      message.type === 'terminal_list' ||
+      message.type === 'terminal_attach' ||
+      message.type === 'terminal_detach';
+    if (!readOnly) {
+      const denied = writerGateDeniedCode();
+      if (denied) {
+        const requestId =
+          message.type === 'terminal_create' ||
+          message.type === 'terminal_input' ||
+          message.type === 'terminal_resize' ||
+          message.type === 'terminal_terminate' ||
+          message.type === 'terminal_restart'
+            ? message.terminalId
+            : undefined;
+        this.fail(
+          ws,
+          denied === 'api_draining' ? 'API 正在排空' : 'API 暂无写权限',
+          requestId,
+          denied as unknown as TermErrorCode,
+        );
+        return;
+      }
+    }
 
     switch (message.type) {
       case 'ping':

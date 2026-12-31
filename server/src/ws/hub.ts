@@ -86,6 +86,7 @@ import { getTelemetry } from '../state/telemetry.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
 import { parseClientMessage, WS_MAX_PAYLOAD_BYTES } from './parse-client-message.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
+import { writerGateDeniedCode } from '../supervisor/writer-gate.js';
 import { registeredProjectPathAsync } from '../http/paths.js';
 import {
   CONNECTION_TIMEOUT_MS,
@@ -2791,6 +2792,25 @@ export class Hub {
     if (!this.clients.has(ws)) return;
     const state = this.clients.get(ws);
     if (state && !isLiveConnection(state.record)) return;
+    // Writer gate: a trial / old holder / released API may keep read-only
+    // subscriptions on established sockets, but business mutations are
+    // rejected until this process is an active writer again.
+    const readOnly =
+      message.type === 'ping' ||
+      message.type === 'pong' ||
+      message.type === 'client_state' ||
+      message.type === 'session_watch' ||
+      message.type === 'run_resync' ||
+      message.type === 'run_resync_cancel';
+    if (!readOnly) {
+      const denied = writerGateDeniedCode();
+      if (denied) {
+        this.fail(ws, denied === 'api_draining' ? 'API 正在排空' : 'API 暂无写权限', {
+          code: denied as unknown as ServerErrorCode,
+        });
+        return;
+      }
+    }
     switch (message.type) {
       case 'run_resync':
         this.handleRunResync(ws, message);

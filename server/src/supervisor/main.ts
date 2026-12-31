@@ -10,6 +10,7 @@
  * does not read migration/business files, sweep processes or write
  * `interrupted.json`; the API remains the execution domain in P2a.
  */
+import { readdir } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,9 +41,11 @@ import { ApiStatsTracker, buildHealthPayload, parseApiStats } from './health.js'
 import { attachPublicUpgrade, createPublicRequestHandler } from './public-server.js';
 import { SupervisorSecurity, waitForInitialSecurityRefresh } from './security.js';
 import {
+  apiBootIdFromSocketPath,
   arbitrateStartup,
   cleanupResidualApis,
   handoffCandidateOf,
+  probeApiHealthOverSocket,
   recordedApiSocketPath,
   terminateVerifiedProcess,
   verifyRoleProcess,
@@ -61,6 +64,8 @@ import {
   planRecovery,
   writeLeasePush,
   type FenceDeniedReason,
+  type RecoveryApi,
+  type RecoveryPlan,
   type WriteLeasePush,
 } from './write-lease.js';
 
@@ -175,28 +180,54 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     exitInstanceBusy(conflict.reason, conflict.message);
   }
 
-  // 3. Recorded active API: verified processes are stopped before the new API
-  // starts (never two active APIs); mismatched/unverifiable pids are never
-  // signalled and are excluded from residual cleanup.
+  // 3. Recorded API / trial / residual APIs: verify identity and
+  // responsiveness, classify them with `planRecovery`, then execute the
+  // recovery plan. Verified live holders are never signalled; only non-target
+  // live APIs listed by the plan are terminated, and mismatched/unverifiable
+  // pids are never signalled.
   let takeoverLiveApi = false;
   const skipResidualPids: number[] = [];
   const previousSocketPath = recordedApiSocketPath(STATE_DIR, previous);
-  if (previous?.api) {
-    const recorded = previous.api;
+  const recordedApi = previous?.api ?? null;
+  const liveApis: RecoveryApi[] = [];
+  const verifiedProcessStartByBootId = new Map<string, string>();
+  const recordedSocketCandidates = new Set<string>();
+  for (const recorded of [recordedApi?.socketPath, previous?.apiSocketPath]) {
+    if (!recorded) continue;
+    try {
+      recordedSocketCandidates.add(resolveRecordedIpcSocketPath(STATE_DIR, recorded));
+    } catch {
+      /* ignore invalid recorded path */
+    }
+  }
+  if (previousSocketPath) recordedSocketCandidates.add(previousSocketPath);
+  if (recordedApi) {
+    const recorded = recordedApi;
     const verified = await verifyRoleProcess(
       { pid: recorded.pid, ...(recorded.processStart ? { processStart: recorded.processStart } : {}) },
       'api',
     );
     if (verified.status === 'match') {
-      await terminateVerifiedProcess(recorded.pid, {
-        apiBootId: recorded.apiBootId,
-        reason: 'takeover',
-        waitMs: 1_500,
-        termMs: 2_000,
-        killMs: 1_000,
-        log,
-      });
       takeoverLiveApi = true;
+      if (verified.identity?.startToken)
+        verifiedProcessStartByBootId.set(recorded.apiBootId, verified.identity.startToken);
+      let responsive = false;
+      for (const socketPath of recordedSocketCandidates) {
+        const health = await probeApiHealthOverSocket(socketPath, getToken(), 600);
+        if (health && health.pid === recorded.pid && health.bootId === recorded.apiBootId) {
+          responsive = true;
+          break;
+        }
+      }
+      liveApis.push({
+        apiBootId: recorded.apiBootId,
+        pid: recorded.pid,
+        buildKey: recorded.buildKey,
+        role: 'active',
+        alive: true,
+        identityMatches: true,
+        responsive,
+      });
     } else if (verified.status === 'dead') {
       /* stale record: nothing to stop */
     } else {
@@ -207,17 +238,26 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         reason: verified.reason,
         result: 'skipped',
       });
+      liveApis.push({
+        apiBootId: recorded.apiBootId,
+        pid: recorded.pid,
+        buildKey: recorded.buildKey,
+        role: 'active',
+        alive: true,
+        identityMatches: false,
+        responsive: false,
+      });
     }
   }
-  // A previous trial is never an active writer; identity-verified trial
-  // processes are stopped and mismatched pids are skipped.
+  // A previous trial is never an active writer; identity-verified trials are
+  // represented as live APIs so the recovery plan cleans them up.
   const recordedTrial = previous?.trial as Record<string, unknown> | null | undefined;
   const recordedTrialPid = typeof recordedTrial?.pid === 'number' ? recordedTrial.pid : 0;
   if (recordedTrial && recordedTrialPid > 0) {
     const recordedTrialApiBootId = typeof recordedTrial.apiBootId === 'string' ? recordedTrial.apiBootId : undefined;
     const recordedTrialProcessStart =
       typeof recordedTrial.processStart === 'string' ? recordedTrial.processStart : undefined;
-    if (recordedTrialPid !== (previous?.api?.pid ?? -1)) {
+    if (recordedTrialPid !== (recordedApi?.pid ?? -1)) {
       const verified = await verifyRoleProcess(
         {
           pid: recordedTrialPid,
@@ -225,14 +265,16 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         },
         'api',
       );
+      const trialBootId = recordedTrialApiBootId ?? `trial-${recordedTrialPid}`;
       if (verified.status === 'match') {
-        await terminateVerifiedProcess(recordedTrialPid, {
-          ...(recordedTrialApiBootId ? { apiBootId: recordedTrialApiBootId } : {}),
-          reason: 'trial_takeover',
-          waitMs: 1_000,
-          termMs: 2_000,
-          killMs: 1_000,
-          log,
+        verifiedProcessStartByBootId.set(trialBootId, verified.identity.startToken);
+        liveApis.push({
+          apiBootId: trialBootId,
+          pid: recordedTrialPid,
+          role: 'trial',
+          alive: true,
+          identityMatches: true,
+          responsive: true,
         });
       } else if (verified.status !== 'dead') {
         skipResidualPids.push(recordedTrialPid);
@@ -242,19 +284,215 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
           reason: verified.reason,
           result: 'skipped',
         });
+        liveApis.push({
+          apiBootId: trialBootId,
+          pid: recordedTrialPid,
+          role: 'trial',
+          alive: true,
+          identityMatches: false,
+          responsive: false,
+        });
       }
     }
   }
-  await cleanupResidualApis({
+  // Probe residual API sockets not represented by the recorded API/trial.
+  try {
+    const runDir = path.join(STATE_DIR, 'run');
+    const entries = await readdir(runDir).catch(() => [] as string[]);
+    const holderId = previous?.writeLease?.holder?.apiBootId ?? null;
+    for (const entry of entries) {
+      if (!/^api-.+\.sock$/.test(entry)) continue;
+      const socketPath = path.join(runDir, entry);
+      const health = await probeApiHealthOverSocket(socketPath, getToken(), 400);
+      if (!health) continue;
+      const socketBootId = apiBootIdFromSocketPath(socketPath);
+      if (socketBootId && socketBootId !== health.bootId) continue;
+      if (liveApis.some((api) => api.apiBootId === health.bootId || api.pid === health.pid)) continue;
+      const verified = await verifyRoleProcess({ pid: health.pid }, 'api');
+      if (verified.status !== 'match') {
+        skipResidualPids.push(health.pid);
+        log.logAlways('warn', 'api_residual_cleanup', {
+          apiBootId: health.bootId,
+          pid: health.pid,
+          reason: verified.status === 'mismatch' ? verified.reason : verified.status,
+          result: 'skipped',
+        });
+        liveApis.push({
+          apiBootId: health.bootId,
+          pid: health.pid,
+          role: 'draining',
+          alive: true,
+          identityMatches: false,
+          responsive: false,
+        });
+        continue;
+      }
+      if (verified.identity?.startToken) verifiedProcessStartByBootId.set(health.bootId, verified.identity.startToken);
+      liveApis.push({
+        apiBootId: health.bootId,
+        pid: health.pid,
+        role: health.bootId === holderId ? 'active' : 'draining',
+        alive: true,
+        identityMatches: true,
+        responsive: true,
+      });
+    }
+  } catch {
+    /* no run dir yet */
+  }
+
+  const recoveryPlan = planRecovery(previous?.writeLease ?? null, liveApis, {
+    recordedActiveApi: recordedApi
+      ? { apiBootId: recordedApi.apiBootId, pid: recordedApi.pid, buildKey: recordedApi.buildKey }
+      : null,
+    attempt: previous?.attempt as { apiBootId?: string; usable?: boolean } | null,
+  });
+  log.logAlways('info', 'api_recovery_planned', {
+    action: recoveryPlan.action,
+    leaseEpoch: recoveryPlan.lease.epoch,
+    leaseState: recoveryPlan.lease.state,
+    targetApiBootId: recoveryPlan.targetApiBootId,
+    resendGrantWrite: recoveryPlan.resendGrantWrite,
+    resendDrainWrite: recoveryPlan.resendDrainWrite,
+    cleanupCount: recoveryPlan.cleanup.length,
+    liveApiCount: liveApis.length,
+    result: 'planned',
+  });
+
+  // Execute the plan's cleanup: terminate only verified live APIs the plan
+  // marks as terminate; identity mismatches are logged and never signalled.
+  let unconfirmedCleanup: { pid: number; apiBootId: string } | null = null;
+  for (const item of recoveryPlan.cleanup) {
+    const entry = liveApis.find((api) => api.apiBootId === item.apiBootId) ?? null;
+    if (item.action === 'skip_identity_mismatch' || !entry || !entry.identityMatches) {
+      skipResidualPids.push(item.pid);
+      log.logAlways('warn', 'api_residual_cleanup', {
+        apiBootId: item.apiBootId,
+        pid: item.pid,
+        reason: 'identity_mismatch',
+        result: 'skipped',
+      });
+      continue;
+    }
+    const verified = await verifyRoleProcess(
+      {
+        pid: item.pid,
+        ...(recordedApi?.apiBootId === item.apiBootId && recordedApi.processStart
+          ? { processStart: recordedApi.processStart }
+          : {}),
+      },
+      'api',
+    );
+    if (verified.status !== 'match') {
+      skipResidualPids.push(item.pid);
+      log.logAlways('warn', 'api_residual_cleanup', {
+        apiBootId: item.apiBootId,
+        pid: item.pid,
+        reason: verified.status === 'mismatch' ? verified.reason : verified.status,
+        result: 'skipped',
+      });
+      continue;
+    }
+    const terminated = await terminateVerifiedProcess(item.pid, {
+      apiBootId: item.apiBootId,
+      reason: 'takeover',
+      waitMs: 500,
+      termMs: 2_000,
+      killMs: 1_000,
+      log,
+    });
+    if (!terminated.exited) {
+      unconfirmedCleanup = { pid: item.pid, apiBootId: item.apiBootId };
+      log.logAlways('warn', 'api_residual_cleanup', {
+        apiBootId: item.apiBootId,
+        pid: item.pid,
+        reason: 'terminate_unconfirmed',
+        result: 'failed',
+      });
+      break;
+    }
+  }
+  if (unconfirmedCleanup) {
+    log.logAlways('warn', 'supervisor_start_failed', {
+      reason: 'api_terminate_unconfirmed',
+      apiBootId: unconfirmedCleanup.apiBootId,
+      pid: unconfirmedCleanup.pid,
+      result: 'failed',
+    });
+    try {
+      releaseInstance();
+      releaseInstanceLock();
+    } catch {
+      /* best effort */
+    }
+    await flushLogs();
+    process.exit(1);
+  }
+
+  const terminatedApiIds = new Set(
+    recoveryPlan.cleanup.filter((item) => item.action === 'terminate').map((item) => item.apiBootId),
+  );
+  const targetApi = recoveryPlan.targetApiBootId
+    ? (liveApis.find((api) => api.apiBootId === recoveryPlan.targetApiBootId) ?? null)
+    : null;
+  const protectedPids: number[] = [];
+  for (const api of liveApis) {
+    if (!api.alive) continue;
+    if (!api.identityMatches) {
+      protectedPids.push(api.pid);
+      continue;
+    }
+    if (terminatedApiIds.has(api.apiBootId)) continue;
+    if (api.apiBootId === recoveryPlan.targetApiBootId) {
+      protectedPids.push(api.pid);
+      continue;
+    }
+    // Old active API preserved as a read-only fallback during a granted handoff.
+    if (previous?.api?.apiBootId === api.apiBootId) protectedPids.push(api.pid);
+  }
+  const residualCleanup = await cleanupResidualApis({
     stateDir: STATE_DIR,
     token: getToken(),
     extraSocketPaths: [previousSocketPath],
-    skipPids: skipResidualPids,
+    skipPids: [...new Set([...skipResidualPids, ...protectedPids])],
     log,
     waitMs: 500,
     termMs: 2_000,
     killMs: 1_000,
   });
+  if ((residualCleanup.unconfirmed ?? 0) > 0) {
+    log.logAlways('warn', 'supervisor_start_failed', {
+      reason: 'residual_terminate_unconfirmed',
+      result: 'failed',
+    });
+    try {
+      releaseInstance();
+      releaseInstanceLock();
+    } catch {
+      /* best effort */
+    }
+    await flushLogs();
+    process.exit(1);
+  }
+
+  // Recovered APIs allowed to complete the IPC handshake with this boot.
+  const recoveredApis = new Map<string, { pid: number; processStart?: string; buildKey?: string }>();
+  if (recoveryPlan.action !== 'start_new_api') {
+    for (const api of liveApis) {
+      if (!api.alive || !api.identityMatches || terminatedApiIds.has(api.apiBootId)) continue;
+      if (api.role === 'trial' || api.role === 'draining') continue;
+      const isTarget = api.apiBootId === recoveryPlan.targetApiBootId;
+      const isOldActive = previous?.api?.apiBootId === api.apiBootId;
+      if (!isTarget && !isOldActive) continue;
+      const processStart = verifiedProcessStartByBootId.get(api.apiBootId);
+      const buildKey = api.buildKey ?? (isOldActive ? previous?.api?.buildKey : undefined);
+      recoveredApis.set(api.apiBootId, {
+        pid: api.pid,
+        ...(processStart ? { processStart } : {}),
+        ...(buildKey ? { buildKey } : {}),
+      });
+    }
+  }
 
   // 4. Resolve the active release: recorded (path a) or startup anchor (b).
   const resolvedRelease = await resolveActiveRelease({
@@ -309,6 +547,8 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     resolve: (info: { apiBootId: string; pid: number; socketPath?: string }) => void;
     reject: (error: Error) => void;
   } | null = null;
+  let recoverySessionListener: ((session: IpcClientSession) => void) | null = null;
+  let recoveryClientReadyHandler: ((session: IpcClientSession) => void) | null = null;
 
   function envNumber(name: string, fallback: number): number {
     const raw = process.env[name];
@@ -341,16 +581,30 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     ...(processStart ? { processStart } : {}),
   };
 
-  // Recovery table: any live recorded API was identity-verified and stopped
-  // above, so the recorded holder is dead; intermediate states never become
-  // held directly (epoch advances on holder changes, never reused).
-  const recoveryPlan = planRecovery(previous?.writeLease ?? null, [], {
-    recordedActiveApi: previous?.api
-      ? { apiBootId: previous.api.apiBootId, pid: previous.api.pid, buildKey: previous.api.buildKey }
-      : null,
-    attempt: previous?.attempt as { apiBootId?: string; usable?: boolean } | null,
-  });
+  // Recovery table: the plan was computed from the identity-verified live set
+  // and its cleanup has been confirmed; recovered actions keep the same API
+  // process, while intermediate states never become held directly.
   const recoveryLease: WriteLease = recoveryPlan.lease ?? initialWriteLease();
+  let initialApi: SupervisorApiRecord | null = null;
+  if (recoveryPlan.action !== 'start_new_api' && targetApi) {
+    if (recoveryPlan.action === 'resume_granted' && previous?.api && previous.api.apiBootId !== targetApi.apiBootId) {
+      initialApi = { ...previous.api, state: 'ready' };
+    } else {
+      const rec = previous?.api && previous.api.apiBootId === targetApi.apiBootId ? previous.api : null;
+      const start = rec?.processStart ?? verifiedProcessStartByBootId.get(targetApi.apiBootId);
+      const sock = rec?.socketPath ?? previous?.apiSocketPath ?? undefined;
+      initialApi = {
+        apiBootId: targetApi.apiBootId,
+        pid: targetApi.pid,
+        buildKey: targetApi.buildKey ?? rec?.buildKey ?? previous?.writeLease?.holder?.buildKey ?? 'recovered',
+        state: 'ready',
+        rollbackTarget: null,
+        startedAt: rec?.startedAt ?? new Date().toISOString(),
+        ...(start ? { processStart: start } : {}),
+        ...(sock ? { socketPath: sock } : {}),
+      };
+    }
+  }
 
   let state: SupervisorState = {
     version: 1,
@@ -362,7 +616,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     },
     supervisorBuildKey,
     activeRelease,
-    api: null,
+    api: initialApi,
     runners: [],
     nextGeneration,
     writeLease: recoveryLease,
@@ -371,7 +625,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     handoff: { state: 'stable' },
     lastRollback: null,
     ipcSocketPath: '',
-    apiSocketPath: null,
+    apiSocketPath: initialApi?.socketPath ?? null,
   };
 
   function currentRuntime(): ServerRuntime {
@@ -492,9 +746,47 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         result: 'timeout',
       });
       // Confirm the pending/old holder no longer writes by terminating the
-      // verified API process before freeing/recovering the lease.
+      // verified API process before freeing/recovering the lease. Never
+      // advance the lease (and thus never grant a new API) until exit is
+      // confirmed.
+      let confirmed = false;
       if (api && apiBootId === holder.apiBootId && !apiExited) {
-        await terminateApi('api', kind === 'activate' ? 'start_failed' : 'requested');
+        confirmed = await terminateApi('api', kind === 'activate' ? 'start_failed' : 'requested');
+      } else {
+        const record = state.api && state.api.apiBootId === holder.apiBootId ? state.api : null;
+        const verified = await verifyRoleProcess(
+          { pid: holder.pid, ...(record?.processStart ? { processStart: record.processStart } : {}) },
+          'api',
+        );
+        if (verified.status === 'dead') {
+          confirmed = true;
+        } else if (verified.status === 'match') {
+          const result = await terminateVerifiedProcess(holder.pid, {
+            apiBootId: holder.apiBootId,
+            reason: kind === 'activate' ? 'activate_timeout' : 'release_timeout',
+            waitMs: 0,
+            termMs: envNumber('HERMIT_API_TERM_TIMEOUT_MS', 2_000),
+            killMs: 1_000,
+            log,
+          });
+          confirmed = result.exited;
+        } else {
+          log.logAlways('warn', 'api_residual_cleanup', {
+            apiBootId: holder.apiBootId,
+            pid: holder.pid,
+            reason: verified.status === 'mismatch' ? verified.reason : verified.status,
+            result: 'skipped',
+          });
+        }
+      }
+      if (!confirmed) {
+        log.logAlways('warn', 'api_kill_unconfirmed', {
+          apiBootId: holder.apiBootId,
+          pid: holder.pid,
+          reason: kind === 'activate' ? 'activate_timeout' : 'release_timeout',
+          result: 'failed',
+        });
+        return;
       }
       if (kind === 'activate') {
         await leaseManager.abandonGrant({ apiBootId: holder.apiBootId, writeEpoch: epoch }, 'activate_timeout');
@@ -891,13 +1183,55 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     sendIpcResult(session.connection, request.id, { ok: true });
   }
 
-  async function terminateApi(reason: StopMarkerReason, exitReason: 'requested' | 'start_failed'): Promise<void> {
+  async function terminateApi(reason: StopMarkerReason, exitReason: 'requested' | 'start_failed'): Promise<boolean> {
     childExitReason = exitReason;
-    if (!api || apiExited) return;
+    if (!api) {
+      // Recovered API without a child handle: verify identity and confirm exit.
+      const record = state.api;
+      if (!record || record.pid <= 0) return true;
+      const verified = await verifyRoleProcess(
+        { pid: record.pid, ...(record.processStart ? { processStart: record.processStart } : {}) },
+        'api',
+      );
+      if (verified.status === 'dead') return true;
+      if (verified.status !== 'match') {
+        log.logAlways('warn', 'api_residual_cleanup', {
+          apiBootId: record.apiBootId,
+          pid: record.pid,
+          reason: verified.status === 'mismatch' ? verified.reason : verified.status,
+          result: 'skipped',
+        });
+        return false;
+      }
+      const result = await terminateVerifiedProcess(record.pid, {
+        apiBootId: record.apiBootId,
+        reason,
+        waitMs: 0,
+        termMs: envNumber('HERMIT_API_TERM_TIMEOUT_MS', 2_000),
+        killMs: 1_000,
+        log,
+      });
+      if (!result.exited) {
+        log.logAlways('warn', 'api_kill_unconfirmed', {
+          apiBootId: record.apiBootId,
+          pid: record.pid,
+          reason,
+          result: 'failed',
+        });
+        return false;
+      }
+      apiReady = false;
+      if (state.api) {
+        state = { ...state, api: { ...state.api, state: 'stopped' } };
+        await queueStateWrite();
+      }
+      return true;
+    }
+    if (apiExited) return true;
     if (apiSession && apiReady) {
       apiSession.connection.send({ type: 'api.shutdown', reason });
       const exited = await waitChildExit(api.child, 8_000, () => apiExited);
-      if (exited) return;
+      if (exited) return true;
       logApiUnresponsive(reason, 'unresponsive');
     }
     try {
@@ -906,14 +1240,23 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       /* already gone */
     }
     const exited = await waitChildExit(api.child, 2_000, () => apiExited);
-    if (exited) return;
+    if (exited) return true;
     logApiKilled(reason, 'killed');
     try {
       api.child.kill('SIGKILL');
     } catch {
       /* already gone */
     }
-    await waitChildExit(api.child, 2_000, () => apiExited);
+    const confirmed = await waitChildExit(api.child, 2_000, () => apiExited);
+    if (!confirmed) {
+      log.logAlways('warn', 'api_kill_unconfirmed', {
+        ...(apiBootId ? { apiBootId } : {}),
+        pid: api.pid,
+        reason,
+        result: 'failed',
+      });
+    }
+    return confirmed;
   }
 
   interface CleanupOptions {
@@ -1263,11 +1606,24 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         const { bootId: failedBootId, reason } = pendingRestart;
         pendingRestart = null;
         apiReady = false;
+        // Confirm the old API exited before revoking/freeing the lease; a
+        // failed termination keeps the holder fenced and retries later.
+        let terminateConfirmed = true;
+        if (api && !apiExited) {
+          terminateConfirmed = await terminateApi('api', 'start_failed');
+        }
+        if (!terminateConfirmed) {
+          log.logAlways('warn', 'api_kill_unconfirmed', {
+            ...(failedBootId ? { apiBootId: failedBootId } : {}),
+            reason: 'api_restart_terminate_unconfirmed',
+            result: 'failed',
+          });
+          pendingRestart = { bootId: failedBootId, reason: 'terminate_unconfirmed' };
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          continue;
+        }
         if (failedBootId) {
           await leaseManager.revokeHolder(failedBootId, 'api_exited').catch(() => undefined);
-        }
-        if (api && !apiExited) {
-          await terminateApi('api', 'start_failed');
         }
         if (apiSocketActual) {
           await cleanupStaleIpcSocket(apiSocketActual).catch(() => false);
@@ -1326,6 +1682,220 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     } finally {
       restartingApi = false;
       if (pendingRestart && !stopping && !cleaningUp) void runApiRestartLoop();
+    }
+  }
+
+  function handleApiSessionMessage(session: IpcClientSession, raw: Record<string, unknown>): void {
+    const bootId = session.hello.bootId;
+    const pid = session.hello.pid;
+    if (raw.apiBootId !== bootId || raw.pid !== pid) return;
+    if (raw.type === 'security.origin_rejected') {
+      security.notifyOriginRejected();
+      return;
+    }
+    if (raw.type === 'api.stats') {
+      const parsed = parseApiStats(raw);
+      if (!parsed) return;
+      if (session === apiSession || bootId === apiBootId) {
+        lastApiStatsAt = Date.now();
+        statsTracker.accept(bootId, parsed);
+      }
+      return;
+    }
+    if (raw.type === 'api.endpoint') {
+      if (typeof raw.socketPath !== 'string' || raw.socketPath.length === 0) return;
+      if (bootId !== apiBootId || !state.api) return;
+      apiSocketRecorded = raw.socketPath;
+      apiSocketActual = resolveRecordedIpcSocketPath(STATE_DIR, raw.socketPath);
+      state = {
+        ...state,
+        api: { ...state.api, socketPath: raw.socketPath },
+        apiSocketPath: raw.socketPath,
+      };
+      void queueStateWrite();
+      return;
+    }
+    if (raw.type === 'api.trialReady') {
+      log.logAlways('info', 'api_trial_ready', {
+        apiBootId: bootId,
+        pid,
+        ...(typeof raw.socketPath === 'string' ? { socketPath: raw.socketPath } : {}),
+        result: 'ready',
+      });
+      return;
+    }
+    if (raw.type === 'api.reconnected') {
+      session.connection.send({ type: 'security.state', snapshot: security.currentSnapshot() });
+      session.connection.send(writeLeasePush(leaseManager.current));
+      recoveryClientReadyHandler?.(session);
+    }
+  }
+
+  async function runRecoveryApi(plan: RecoveryPlan): Promise<void> {
+    const targetId = plan.targetApiBootId;
+    const target = targetId ? (liveApis.find((api) => api.apiBootId === targetId) ?? null) : null;
+    if (!targetId || !target) {
+      throw Object.assign(new Error('恢复目标不存在'), { code: 'recovery_target_missing' });
+    }
+    const leaseHolder = previous?.writeLease?.holder?.apiBootId === targetId ? previous.writeLease.holder : null;
+    const holder: WriteLeaseHolder = {
+      apiBootId: targetId,
+      pid: target.pid,
+      buildKey: target.buildKey ?? leaseHolder?.buildKey ?? previous?.api?.buildKey ?? 'recovered',
+    };
+    const timeoutMs = envNumber('HERMIT_API_RECOVERY_TIMEOUT_MS', 15_000);
+    const targetSessionRef: { current: IpcClientSession | null } = { current: null };
+    let connected = false;
+    recoverySessionListener = (session) => {
+      if (session.hello.bootId !== targetId || session.hello.pid !== target.pid) return;
+      targetSessionRef.current = session;
+      connected = true;
+      apiSession = session;
+      apiBootId = session.hello.bootId;
+      apiSocketRecorded = session.hello.apiSocketPath ?? previous?.api?.socketPath ?? null;
+      apiSocketActual = apiSocketRecorded ? resolveRecordedIpcSocketPath(STATE_DIR, apiSocketRecorded) : null;
+      lastApiStatsAt = Date.now();
+      log.logAlways('info', 'api_recovery_session', {
+        action: plan.action,
+        apiBootId: targetId,
+        pid: target.pid,
+        epoch: leaseManager.current.epoch,
+        state: leaseManager.current.state,
+        result: 'connected',
+      });
+    };
+    recoveryClientReadyHandler = (session) => {
+      if (session.hello.bootId !== targetId || session.hello.pid !== target.pid) return;
+      const current = leaseManager.current;
+      if (plan.action === 'resume_granted') {
+        void leaseManager.resendGrant();
+      } else if (plan.action === 'resume_releasing') {
+        session.connection.send({ type: 'api.drainWrite', epoch: current.epoch });
+      } else if (plan.action === 'regrant_active') {
+        if (current.state === 'free') void leaseManager.grant(holder, 'recovery');
+      }
+    };
+    const deadline = Date.now() + timeoutMs;
+    const waitUntil = async (predicate: () => boolean, label: string): Promise<void> => {
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (!predicate()) {
+        throw Object.assign(new Error(`恢复等待超时: ${label}`), { code: 'recovery_timeout' });
+      }
+    };
+    try {
+      await waitUntil(() => connected, 'reconnect');
+      if (!initialSecurityRun) initialSecurityRun = security.start();
+      if (plan.action === 'keep_held') {
+        // Lease is already held; onClient pushed held(E) to the recovered API.
+      } else if (plan.action === 'resume_releasing') {
+        await waitUntil(
+          () => leaseManager.current.state === 'free' && leaseManager.current.epoch > plan.lease.epoch,
+          'releaseWrite',
+        );
+        const granted = await leaseManager.grant(holder, 'recovery');
+        if (!granted.ok) {
+          throw Object.assign(new Error('恢复授予失败'), { code: 'recovery_grant_failed' });
+        }
+        await waitUntil(
+          () => leaseManager.current.state === 'held' && leaseManager.current.holder?.apiBootId === targetId,
+          'activateWriter',
+        );
+      } else if (plan.action === 'resume_granted') {
+        if (leaseManager.current.state === 'granted') void leaseManager.resendGrant();
+        await waitUntil(
+          () => leaseManager.current.state === 'held' && leaseManager.current.holder?.apiBootId === targetId,
+          'activateWriter',
+        );
+      } else if (plan.action === 'regrant_active') {
+        if (leaseManager.current.state === 'free') await leaseManager.grant(holder, 'recovery');
+        await waitUntil(
+          () => leaseManager.current.state === 'held' && leaseManager.current.holder?.apiBootId === targetId,
+          'activateWriter',
+        );
+      }
+      const session = targetSessionRef.current;
+      const record: SupervisorApiRecord = {
+        apiBootId: targetId,
+        pid: target.pid,
+        buildKey: session?.hello.buildKey ?? holder.buildKey,
+        state: 'ready',
+        rollbackTarget: null,
+        startedAt: new Date().toISOString(),
+        ...(session?.hello.processStart ? { processStart: session.hello.processStart } : {}),
+        ...(session?.hello.apiSocketPath ? { socketPath: session.hello.apiSocketPath } : {}),
+      };
+      state = { ...state, api: record, apiSocketPath: record.socketPath ?? state.apiSocketPath };
+      await queueStateWrite();
+      await stateOps;
+      apiReady = true;
+      lastApiStatsAt = Date.now();
+      recoverySessionListener = null;
+      recoveryClientReadyHandler = null;
+      log.logAlways('info', 'api_recovered', {
+        action: plan.action,
+        apiBootId: targetId,
+        pid: target.pid,
+        epoch: leaseManager.current.epoch,
+        state: leaseManager.current.state,
+        result: 'ready',
+      });
+    } catch (error) {
+      const reason = (error as NodeJS.ErrnoException | undefined)?.code ?? 'recovery_failed';
+      log.logAlways('warn', 'api_recovery_failed', {
+        action: plan.action,
+        apiBootId: targetId,
+        pid: target.pid,
+        reason,
+        result: 'failed',
+      });
+      // Recovery timeout/failure: confirm every surviving verified API exited
+      // before releasing the lease and spawning a fresh API.
+      recoverySessionListener = null;
+      recoveryClientReadyHandler = null;
+      for (const api of liveApis) {
+        if (!api.alive || !api.identityMatches) continue;
+        if (api.apiBootId !== targetId && !recoveredApis.has(api.apiBootId)) continue;
+        const rec = previous?.api?.apiBootId === api.apiBootId ? previous.api : null;
+        const verified = await verifyRoleProcess(
+          { pid: api.pid, ...(rec?.processStart ? { processStart: rec.processStart } : {}) },
+          'api',
+        );
+        if (verified.status === 'dead') continue;
+        if (verified.status !== 'match') {
+          log.logAlways('warn', 'api_residual_cleanup', {
+            apiBootId: api.apiBootId,
+            pid: api.pid,
+            reason: verified.status === 'mismatch' ? verified.reason : verified.status,
+            result: 'skipped',
+          });
+          continue;
+        }
+        const terminated = await terminateVerifiedProcess(api.pid, {
+          apiBootId: api.apiBootId,
+          reason: 'recovery_failed',
+          waitMs: 0,
+          termMs: envNumber('HERMIT_API_TERM_TIMEOUT_MS', 2_000),
+          killMs: 1_000,
+          log,
+        });
+        if (!terminated.exited) {
+          throw Object.assign(new Error('未能确认恢复目标退出'), { code: 'api_terminate_unconfirmed' });
+        }
+      }
+      const lease = leaseManager.current;
+      if (lease.holder?.apiBootId === targetId) {
+        if (lease.state === 'granted') {
+          await leaseManager
+            .abandonGrant({ apiBootId: targetId, writeEpoch: lease.epoch }, 'recovery_failed')
+            .catch(() => undefined);
+        } else {
+          await leaseManager.revokeHolder(targetId, 'recovery_failed').catch(() => undefined);
+        }
+      }
+      await startApiWorker(true);
     }
   }
 
@@ -1523,44 +2093,6 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         if (launchId !== apiLaunchSeq) return;
         if (isIpcRequest(raw)) return;
         if (!isRecord(raw) || typeof raw.type !== 'string') return;
-        if (raw.type === 'security.origin_rejected') {
-          if (raw.apiBootId !== sessionBootId || raw.pid !== sessionPid) return;
-          security.notifyOriginRejected();
-          return;
-        }
-        if (raw.type === 'api.stats') {
-          if (raw.apiBootId !== sessionBootId || raw.pid !== sessionPid) return;
-          const parsed = parseApiStats(raw);
-          if (!parsed) return;
-          lastApiStatsAt = Date.now();
-          statsTracker.accept(sessionBootId, parsed);
-          return;
-        }
-        if (raw.type === 'api.endpoint') {
-          if (raw.apiBootId !== sessionBootId || typeof raw.socketPath !== 'string' || raw.socketPath.length === 0)
-            return;
-          apiSocketRecorded = raw.socketPath;
-          apiSocketActual = resolveRecordedIpcSocketPath(STATE_DIR, raw.socketPath);
-          if (state.api) {
-            state = {
-              ...state,
-              api: { ...state.api, socketPath: raw.socketPath },
-              apiSocketPath: raw.socketPath,
-            };
-            void queueStateWrite();
-          }
-          return;
-        }
-        if (raw.type === 'api.trialReady') {
-          if (raw.apiBootId !== sessionBootId || raw.pid !== sessionPid) return;
-          log.logAlways('info', 'api_trial_ready', {
-            apiBootId: sessionBootId,
-            pid: sessionPid,
-            ...(typeof raw.socketPath === 'string' ? { socketPath: raw.socketPath } : {}),
-            result: 'ready',
-          });
-          return;
-        }
         if (raw.type === 'api.ready') {
           if (raw.apiBootId !== sessionBootId || raw.pid !== sessionPid) return;
           if (typeof raw.socketPath !== 'string' || raw.socketPath.length === 0) return;
@@ -1615,7 +2147,12 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       state = { ...state, api: { ...state.api, state: 'draining' } };
       await queueStateWrite();
     }
-    await terminateApi(reason, 'requested');
+    const confirmed = await terminateApi(reason, 'requested');
+    if (!confirmed) {
+      // Never release/stop the Supervisor while the API may still be writing.
+      stopping = false;
+      return;
+    }
     if (state.api) {
       state = { ...state, api: { ...state.api, state: 'stopped' } };
       await queueStateWrite();
@@ -1700,16 +2237,25 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
           if (trialExpectedPid === null || hello.pid !== trialExpectedPid) {
             return { ok: false, reason: 'bad_pid' };
           }
-        } else if (expectedPidRef.pid !== null && hello.pid !== expectedPidRef.pid) {
-          return { ok: false, reason: 'bad_pid' };
+        } else {
+          const recovered = recoveredApis.get(hello.bootId);
+          if (recovered) {
+            if (hello.pid !== recovered.pid) return { ok: false, reason: 'bad_pid' };
+            if (recovered.processStart && hello.processStart !== recovered.processStart) {
+              return { ok: false, reason: 'bad_pid' };
+            }
+            if (recovered.buildKey && hello.buildKey && hello.buildKey !== recovered.buildKey) {
+              return { ok: false, reason: 'bad_hello' };
+            }
+          } else if (expectedPidRef.pid !== null && hello.pid !== expectedPidRef.pid) {
+            return { ok: false, reason: 'bad_pid' };
+          }
         }
         if (!hello.apiSocketPath) return { ok: false, reason: 'bad_hello' };
         return { ok: true };
       },
     });
     state.ipcSocketPath = ipcServer.recordedPath;
-    await queueStateWrite();
-    await stateOps;
 
     // Push the current (fail-closed before the first refresh) security snapshot
     // as soon as the API handshakes, before it can serve any request. Audit
@@ -1758,9 +2304,16 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       session.connection.send({ type: 'security.state', snapshot: security.currentSnapshot() });
       session.connection.send(writeLeasePush(leaseManager.current));
       session.connection.onMessage((raw) => {
-        if (isIpcRequest(raw)) void handleApiRequest(session, raw);
+        if (isIpcRequest(raw)) {
+          void handleApiRequest(session, raw);
+          return;
+        }
+        if (isRecord(raw)) handleApiSessionMessage(session, raw);
       });
+      recoverySessionListener?.(session);
     });
+    await queueStateWrite();
+    await stateOps;
 
     log.logAlways('info', 'supervisor_started', {
       reason: handoffRecovery ? 'handoff_recovery' : options.bootstrapReason,
@@ -1784,7 +2337,11 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       });
     }
 
-    await startApiWorker(true);
+    if (recoveryPlan.action === 'start_new_api') {
+      await startApiWorker(true);
+    } else {
+      await runRecoveryApi(recoveryPlan);
+    }
 
     protocolV2 = protocolV2Enabled(log);
     const apiAvailable = (): boolean => apiReady && !apiExited && !draining;

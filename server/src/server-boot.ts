@@ -111,7 +111,13 @@ import {
   reconcileUnreadOnStartup,
 } from './state/unread-tail.js';
 import { hasVisibleViewer } from './state/connections.js';
-import { notifyCostsChanged, scheduleCostsWarmStart, shutdownCosts, warmPricing } from './costs/index.js';
+import {
+  cleanupLegacyCostsCache,
+  notifyCostsChanged,
+  scheduleCostsWarmStart,
+  shutdownCosts,
+  warmPricing,
+} from './costs/index.js';
 import { invalidateExtensionCache } from './extensions/cache.js';
 import {
   notifySessionsChanged as notifyReadModel,
@@ -194,7 +200,12 @@ import { evaluateLegacyEntryGate, MigrationError, runStartupMigration } from './
 import { getSupervisedApiBridge } from './roles/api-context.js';
 import { listenWithIpcFallback } from './ipc/paths.js';
 import { classifySupervisorLost } from './supervisor/api-lifecycle.js';
-import { getWriterLease, isWriterGateDraining, writerGateDeniedCode } from './supervisor/writer-gate.js';
+import {
+  clearGrantAcceptance,
+  getWriterLease,
+  isWriterGateDraining,
+  writerGateDeniedCode,
+} from './supervisor/writer-gate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const supervised = getSupervisedApiBridge();
@@ -1158,6 +1169,18 @@ server.on('upgrade', (req, socket, head) => {
     return;
   }
   if (pathname !== '/ws' && pathname !== '/ws/term') {
+    socket.destroy();
+    return;
+  }
+  const wsDenied = writerGateDeniedCode();
+  if (wsDenied) {
+    const body = JSON.stringify({
+      error: wsDenied === 'api_draining' ? 'API 正在排空' : 'API 暂无写权限',
+      code: wsDenied,
+    });
+    socket.write(
+      `HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+    );
     socket.destroy();
     return;
   }
@@ -2154,6 +2177,9 @@ try {
 if (!supervised) outboxBootGate.markReady();
 
 function startRuntimeWorkers(): void {
+  // Writer startup/activation is the only point allowed to remove legacy
+  // cost-cache files from the state directory.
+  cleanupLegacyCostsCache();
   // Fetching and indexing the remote price snapshot is a one-time cost that
   // would otherwise land on the first cost page, competing with its scan.
   warmPricing();
@@ -2354,20 +2380,28 @@ async function handleSupervisorLost(): Promise<void> {
     role: supervised?.isTrial() ? 'trial' : 'active',
     draining: isWriterGateDraining(),
   });
-  if (action === 'retry_exit') {
-    // Trial / draining non-holder: finite retries then exit.
-    setTimeout(() => void shutdown('ipc_disconnect', 1), retryMs * retryAttempts);
-    return;
+  const windowMs = action === 'retry_exit' ? retryMs * retryAttempts : waitMs;
+  if (action === 'wait_bounded' && lease?.state === 'granted') {
+    // S-e: stay waiting for activation; never self-activate while detached.
+    clearGrantAcceptance();
   }
-  // S-e: holder (held/releasing/granted) and free active APIs stay alive and
-  // do not self-downgrade / self-activate; wait bounded for a new Supervisor.
-  const state = lease?.state ?? null;
-  setTimeout(() => {
-    void (async () => {
-      if (state === 'releasing' || state === 'held') await drainSupervisedWriters();
+  // S-e: try bounded reconnection to a new Supervisor keeping the same
+  // apiBootId/pid/role. On success the API continues in place; on timeout
+  // retry_exit processes exit and holders drain before exiting.
+  void (supervised?.reconnectUntil?.(Date.now() + windowMs, () => shuttingDown) ?? Promise.resolve(false))
+    .then(async (reconnected) => {
+      if (reconnected || shuttingDown) return;
+      if (action === 'retry_exit') {
+        await shutdown('ipc_disconnect', 1);
+        return;
+      }
+      const latestState = getWriterLease()?.state ?? null;
+      if (latestState === 'releasing' || latestState === 'held') await drainSupervisedWriters();
       await shutdown('ipc_disconnect', 1);
-    })();
-  }, waitMs);
+    })
+    .catch(() => {
+      if (!shuttingDown) void shutdown('ipc_disconnect', 1);
+    });
 }
 
 if (supervised) {

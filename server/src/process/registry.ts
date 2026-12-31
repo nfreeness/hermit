@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { readFile as readFileAsync } from 'node:fs/promises';
 import { readJson, writeJsonAtomic } from '../config.js';
 import { processesFilePath } from '../runner/paths.js';
+import { canWritePersistentState } from '../supervisor/writer-gate.js';
 import {
   executableOf,
   groupAlive,
@@ -83,6 +84,10 @@ async function readAsync(): Promise<ProcessRecord[]> {
 }
 
 function write(records: ProcessRecord[]): void {
+  // A draining / trial / read-only API must not mutate persistent state; child
+  // exit callbacks still fire there, so skip the breadcrumb write instead of
+  // throwing into an event handler. The next writer's sweep reconciles it.
+  if (!canWritePersistentState()) return;
   const file = processesFilePath();
   if (records.length === 0) {
     // Leave an empty registry behind rather than a stale one.

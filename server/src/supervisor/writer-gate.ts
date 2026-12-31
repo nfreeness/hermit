@@ -86,9 +86,14 @@ export function acceptWriteLease(next: WriteLease): WriteLease {
   const isMe = me !== null && lease.holder !== null && lease.holder.apiBootId === me;
   if (isMe && (lease.state === 'held' || lease.state === 'releasing')) {
     state.hasHeld = true;
-    if (lease.state === 'releasing') state.draining = true;
   }
-  if (state.hasHeld && !(isMe && (lease.state === 'held' || lease.state === 'releasing'))) {
+  if (isMe && (lease.state === 'held' || lease.state === 'granted')) {
+    // Reclaiming the lease in the same process (regrant / keep_held) resets
+    // the sticky draining flag; HTTP still refuses granted until activated.
+    state.draining = false;
+  } else if (isMe && lease.state === 'releasing') {
+    state.draining = true;
+  } else if (state.hasHeld && (lease.state === 'free' || !isMe)) {
     // Once an old holder has been drained/released/revoked it stays on the
     // draining response path, never api_not_writer.
     state.draining = true;
@@ -144,7 +149,15 @@ export function isHeldWriter(): boolean {
 
 /** True once this process has held the lease and is draining/released. */
 export function isWriterGateDraining(): boolean {
-  return state.installed && (state.draining || (state.hasHeld && !isHeldWriter()));
+  if (!state.installed) return false;
+  if (state.draining) return true;
+  if (!state.hasHeld) return false;
+  const lease = state.lease;
+  if (!lease) return false;
+  // Historical holder only maps to api_draining while it is actually
+  // releasing or already free; a fresh grant/held to this process clears it.
+  if (lease.state === 'free') return true;
+  return lease.state === 'releasing' && lease.holder?.apiBootId === state.apiBootId;
 }
 
 /**
@@ -177,7 +190,7 @@ export function assertCanWritePersistentState(): void {
 export function writerGateDeniedCode(): WriterGateDeniedCode | null {
   if (!state.installed) return null;
   if (isHeldWriter() && !state.draining) return null;
-  if (state.draining || state.hasHeld) return 'api_draining';
+  if (isWriterGateDraining()) return 'api_draining';
   return 'api_not_writer';
 }
 

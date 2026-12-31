@@ -306,7 +306,7 @@ export function probeApiHealthOverSocket(
   });
 }
 
-function apiBootIdFromSocketPath(socketPath: string): string | null {
+export function apiBootIdFromSocketPath(socketPath: string): string | null {
   const base = path.basename(socketPath);
   const match = /^api-(.+)\.sock$/.exec(base);
   return match?.[1] ?? null;
@@ -330,6 +330,8 @@ export interface ResidualCleanupOptions {
 export interface ResidualCleanupResult {
   cleaned: number;
   skipped: number;
+  /** Verified processes whose termination could not be confirmed. */
+  unconfirmed?: number;
 }
 
 /**
@@ -355,6 +357,7 @@ export async function cleanupResidualApis(options: ResidualCleanupOptions): Prom
   }
   let cleaned = 0;
   let skipped = 0;
+  let unconfirmed = 0;
   const skipPids = new Set(options.skipPids ?? []);
   for (const socketPath of candidates) {
     const health = await probe(socketPath, options.token);
@@ -396,7 +399,7 @@ export async function cleanupResidualApis(options: ResidualCleanupOptions): Prom
       skipped += 1;
       continue;
     }
-    await terminateVerifiedProcess(health.pid, {
+    const terminated = await terminateVerifiedProcess(health.pid, {
       apiBootId: health.bootId,
       reason: 'residual',
       ...(options.waitMs !== undefined ? { waitMs: options.waitMs } : {}),
@@ -406,6 +409,16 @@ export async function cleanupResidualApis(options: ResidualCleanupOptions): Prom
       ops,
       ...(options.log ? { log: options.log } : {}),
     });
+    if (!terminated.exited) {
+      unconfirmed += 1;
+      options.log?.logAlways('warn', 'api_residual_cleanup', {
+        apiBootId: health.bootId,
+        pid: health.pid,
+        reason: 'terminate_unconfirmed',
+        result: 'failed',
+      });
+      continue;
+    }
     await cleanupStaleIpcSocket(socketPath).catch(() => false);
     options.log?.logAlways('info', 'api_residual_cleanup', {
       apiBootId: health.bootId,
@@ -415,7 +428,7 @@ export async function cleanupResidualApis(options: ResidualCleanupOptions): Prom
     });
     cleaned += 1;
   }
-  return { cleaned, skipped };
+  return { cleaned, skipped, ...(unconfirmed > 0 ? { unconfirmed } : {}) };
 }
 
 /** Resolve the recorded API socket path for residual cleanup, when present. */
