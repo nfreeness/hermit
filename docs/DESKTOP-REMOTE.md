@@ -160,7 +160,7 @@ Codex 的后台任务是 app-server 的线程级终端，复用同一份「后�
 
 - **清册**：运行时不发任务变更通知，驱动侧每 2 秒读 `thread/backgroundTerminals/list`（`processId` 作 task id、`itemId` 作 `toolUseId`、命令作标签），把离开列表的终端结算为 `completed`；停止走 `thread/backgroundTerminals/terminate`，确认成功标 `stopped`。线程终端没有可读的命令输出，输出入口如实返回不可用。`process/*` 是连接级独立进程，与线程终端不互通，Hermit 不启动这类进程，因此不接入。
 - **回合结束**：`turn/completed` 结束回合（run 标为 ended 且 `paused: false`，没有唤醒回合）；仍有运行中的终端时，连接继续作为清册保管者轮询 `thread/backgroundTerminals/list`，直到最后一个终端结算后才进入空闲回收。`turn_end` 会清掉客户端的后台任务数，驱动随即在 `turn_end` 之后重发当前 `background_tasks`，列表和悬停卡据此继续显示「运行中 · 等待 N 个后台任务」；重连快照保留仍在运行的终端，不因 run 已结束而结算。
-- **重连清册**：服务端把每个会话最近一次清册写到应用状态目录的 `task-inventory/<sessionId>.json`（不进 transcript），重启后 `GET /api/sessions/:id/tasks` 返回上次清单。有活的 run 时先问运行时；问不到时 `running` 记录标为 `unknown`，会话详情带 `tasksStale`，面板注明「可能已结束，以运行时为准」。新 run 开始时，上一份清册里仍在 running 的记录结算为 `stopped`。
+- **重连清册**：服务端持久化每个会话最近一次后台任务清册（不进 transcript；文件位置与写入规则见 [OPERATIONS.md §2](OPERATIONS.md#2-数据位置)），重启后 `GET /api/sessions/:id/tasks` 返回上次清单。有活的 run 时先问运行时；问不到时 `running` 记录标为 `unknown`，会话详情带 `tasksStale`，面板注明「可能已结束，以运行时为准」。新 run 开始时，上一份清册里仍在 running 的记录结算为 `stopped`。
 
 ## 相关环境变量
 

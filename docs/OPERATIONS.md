@@ -87,6 +87,7 @@
 | `models.json` | 按 cwd 缓存的能力 |
 | `inventory.json` | 按运行时与目录缓存的技能/命令清单投影（可丢弃，冷启动先用它再后台刷新） |
 | `queue.json` / `runs.json` | 排队消息与活跃 run 的恢复记录 |
+| `task-inventory/` | 每个会话最近一次后台任务清册（`DATA_DIR/task-inventory/<sessionId>.json`，内容 `{tasks, updatedAt}`，不进 transcript）：只接受安全会话 id（字母数字开头、仅含字母数字 `._-`、最长 128）；`RunManager` 收到任务快照时节流 500ms 原子写入（运行中全保留，已结束按 `endedAt` 取最近 100 条；写失败只清内存缓存不抛出），启动时预加载进内存缓存，请求路径只读缓存。没有活 run 且运行时问不到任务时，清册里 `running` 记录标为 `unknown`（`terminalReason:'unknown'`），会话详情带 `tasksStale`（`GET /api/sessions/:id/tasks` 返回 `stale`）；新 run 开始时上一份 `running` 记录结算为 `stopped` 并写 `endedAt`；删除会话时删除对应文件。是记忆不是证据，可丢弃，非用户数据源 |
 | `run-spool/` | 活跃 run 超过内存上限后的 append-only 溢写（目录 0700、文件 0600）；run 结束/取消/会话删除/关闭时删除（worker 故障时由主线程兜底并随恢复扫描清理），启动时清理孤立或不完整尾部文件；非用户数据，停服后可安全删除 |
 | `server.json` | 当前实例的 pid、端口、归属、构建标识、`bootId` 与进程启动标识（`processStart` 为平台启动身份 token：macOS 为 `ps -o lstart=` 归一化值、Linux 为 `linux:<btime>:<starttime>`、Windows 为 `win32:<CreationDate 毫秒>`，取不到时省略；旧文件可能没有 `bootId`/`processStart` 或记录旧式 lstart）；server 读得到 runtime marker 时另含可选 `runtimeBuildKey`/`runtimeBuiltAt` 与 `runtimePlatform`/`runtimeArch`/`runtimeLauncher`。监督模式下由 Supervisor 从 `runtime/supervisor.json` 派生重写（顶层 `pid`/`bootId` 为 Supervisor，release 字段随 `activeRelease`，另含可选 `supervisor`/`api` 记录）；旧单进程由 server 自己写 |
 | `server.stop.json` | 显式停止意图标记（0600，原子写）：`{version:1, pid, bootId?, processStart?, startedAt?, requestedAt, reason}`，`reason` 为 `api`/`switch`/`SIGTERM`/`SIGINT`；监督模式下由 Supervisor 写（顶层 `pid` 为 Supervisor，`reason` 默认 `api`，仅在明确 `intent:'switch'` 时写 `switch`），旧单进程由 server 写；旧 server 信号回退由桌面壳写并在未能停止时删除；server 提交新 boot 后删除旧标记，桌面壳启动前只清理身份陈旧/不匹配的标记 |
@@ -240,6 +241,8 @@
 ### dev 与正式实例
 
 开发实例与正式实例互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788，项目、偏好、置顶/归档、附件也各用各的，dev 不会读写正式数据目录 `~/.hermit-ai`。需要另指数据目录时显式设置 `HERMIT_DATA_DIR`；token、进程和运行状态始终留在 `~/.hermit-ai-dev`。`pnpm dev` 的编排锁是 `STATE_DIR/supervisor.json`（`app:'hermit-dev'`、编排 supervisor pid 与子进程组），与产品监督状态 `STATE_DIR/runtime/supervisor.json` 是两份文件：dev 脚本只读写自己的编排锁，产品文件只由 server（Supervisor/legacy）写；dev 启动/停止时做 F2a 判定只读 `state-migration.json` 与 `runtime/supervisor.json` 的有效性，两者可并存互不覆盖。
+
+dev 脚本 `scripts/dev-server.mjs` 在 dev 状态目录根写 `<STATE_DIR>/supervisor.json` 作为 dev 编排锁（worktree 为 `<worktree>/tmp/dev-state/supervisor.json`），记录 dev supervisor 的 pid 与拉起的进程组，供 `pnpm dev --takeover` 接管上一套 dev 环境；它只由 dev 脚本读写，与 `runtime/` 下的运行时布局、升级状态及锁无关。产品 Supervisor 的状态文件 `runtime/supervisor.json` 同名不同物：路径在 `runtime/` 内，当前产品代码尚未实现、也不读写该文件（由后续多进程拆分阶段引入）；两者生命周期与清理逻辑互不相干，dev 脚本与产品进程都不读取或清理对方文件。
 
 ### 配置保护与恢复
 
