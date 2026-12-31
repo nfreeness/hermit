@@ -245,7 +245,7 @@
 
 - `app-state`：整文件 read-modify-write 走文件锁；`clearUnreadIfMatches` 只清窗口看到的那一个标记，避免清掉重连期间的新未读。
 - 外部回合未读：`unreadAt` 与 `waitingAck` / `waitingEpisode` 按 episode 去重；ack 过的等待不再通知。
-- 实例声明：`server.json` 是状态目录/端口的唯一声明，`instance.lock` 是启动前取得的独占所有权锁（原子创建，按进程身份判陈旧）；启动先核对已有实例身份再 sweep 孤儿进程，确认存活的 Hermit 才拒绝第二实例，监听成功后写 `server.json`。
+- 实例声明：`server.json` 是状态目录/端口的唯一声明，`instance.lock` 是启动前取得的独占所有权锁（原子创建，按进程身份判陈旧）；启动先核对已有实例身份再 sweep 孤儿进程，确认存活的 Hermit 才拒绝第二实例，监听成功后写 `server.json`。监督模式下 `instance.lock` 由 Supervisor 持有，`runtime/supervisor.json` 是监督状态权威（Supervisor 唯一写，先写它再 reconcile `server.json`）；`writeLease` 状态机（`free`/`granted`/`held`/`releasing`、epoch 与 fencing）与崩溃恢复表（`keep_held`/`resume_releasing`/`resume_granted`/`regrant_active`/`start_new_api`）见 [OPERATIONS.md](OPERATIONS.md#监督模式supervisor-与-api)，此处不重复。
 
 ## 13. Web 投递态（当前连接内）
 

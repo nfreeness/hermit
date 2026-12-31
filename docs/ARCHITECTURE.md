@@ -20,13 +20,24 @@ desktop shell (Electron)
   ├─ 窗口加载 App 自带的 UI（Resources/ui），同源虚拟托管到 APP_ORIGIN
   ├─ 托盘 / 原生通知 / Dock 角标
   └─ 管理本地 server：adopt 已运行实例，或从状态目录的 runtime 副本 spawn 一个
-server (Node)
-  ├─ Express REST /api
-  ├─ WebSocket /ws（事件）与 /ws/term（PTY）
-  ├─ RunManager（Claude SDK 会话）
-  ├─ CLI（server/src/cli，经打包 Node 运行，复用 @hermit/runtime）
-  └─ 进程登记、清扫、排空
+server (Node；默认旧单进程 legacy；监督模式 HERMIT_SUPERVISOR 启用时拆为两进程)
+  ├─ supervisor 角色（入口 --role=supervisor 或未带 --role 经三态分流命中）
+  │    ├─ 公共端口 HTTP/WS 转发、/api/health 与 /api/server/stop 直答
+  │    ├─ 实例锁、runtime/supervisor.json、runtime/ipc/、鉴权运行态、写权裁决
+  │    ├─ 审计单写者、入口分流、API 子进程生命周期/trial/恢复
+  │    └─ 内部 IPC 服务端（Unix socket / Windows 命名管道）
+  ├─ api 角色（子进程 --role=api，仅 HERMIT_SUPERVISED=1；承载全部业务）
+  │    ├─ Express REST /api
+  │    ├─ WebSocket /ws（事件）与 /ws/term（PTY）
+  │    ├─ RunManager（Claude SDK 会话）、Runner 域（P2a 仍内嵌）
+  │    └─ 进程登记、清扫、排空
+  └─ CLI（server/src/cli，经打包 Node 运行，复用 @hermit/runtime）
 ```
+
+- **角色入口与开关**：`server/src/entry-plan.ts` 解析 `--role=supervisor|api|runner`、`--handoff-candidate` 与 `HERMIT_SUPERVISOR` 三态（`1/true` 开、`0/false` 关、未设/空 auto——`state-migration.json` 已 committed 或存在有效 `runtime/supervisor.json` 才启用），`server/src/feature-flags.ts` 统一解析两档开关（F1 `HERMIT_RUNNER_STORAGE`、F2a `HERMIT_SUPERVISOR`）；默认未设=auto，因此当前默认关、走旧单进程。F2a 开而 F1 关以 `feature_flags_invalid` 拒绝启动；非法开关值按关处理并记 `feature_flag_invalid`。完整语义见 [OPERATIONS.md](OPERATIONS.md#监督模式supervisor-与-api)。
+- **请求路径**：监督模式下公共端口由 Supervisor 监听并原样转发到当前激活 API 的内部 Unix socket（`run/ipc-<hash>.sock`、`run/api-<apiBootId>.sock`；转发剥离 `x-hermit-supervisor-*` 并注入真实连接元数据）；Supervisor 只直答健康、显式停止与控制面，业务请求全部由 API 处理。控制面走 `server/src/ipc/` 的认证内部通道（每进程连接、HMAC 握手、有界帧）。
+- **状态与写权**：`runtime/supervisor.json` 由 Supervisor 唯一写，先写它再 reconcile `server.json`；API 通过 `api.activateWriter`/`api.releaseWrite` 取得或归还写权，Supervisor 维护 `writeLease`（epoch/fencing）并通过 `api.writeLease` 推送；无写权或 draining 的 API 在 HTTP/WS 门拒绝写请求。状态机与恢复表见 [OPERATIONS.md](OPERATIONS.md#监督模式supervisor-与-api)，不在此重复。
+- **日志与审计**：legacy 写 `logs/server.jsonl`；监督模式 Supervisor 写 `logs/supervisor-<bootId>.jsonl`，每个 API 子进程写 `logs/api-<bootId>.jsonl`；`audit.log` 仍单写者（legacy 自己写，监督模式仅 Supervisor 写，API 经 `audit.record` 转交）。
 
 - 一个 `STATE_DIR` 只允许一个 server：启动时核对 `instance.lock` 与 `server.json` 里已有实例的进程身份（平台启动身份 token 与 Hermit 命令行），确认存活的 Hermit 就拒绝启动，陈旧所有权文件按陈旧回收，清扫上次遗留的子进程，再 `listen`。
 - **平台适配层**：`packages/platform`（`@hermit/platform`，无第三方依赖）提供 host adapter、进程身份、进程树回收/信号、文件系统（原子写/独占创建/长路径/删除重试）与系统服务定义/控制器；server 的进程、文件与实例身份能力都经它，desktop 薄重导出同一份身份实现。**运行时层**：`packages/runtime`（`@hermit/runtime`，无第三方依赖，只依赖 `@hermit/platform`）承载桌面的本地 server 生命周期、运行时布局/升级、stage manifest 与哈希、便携 Node runtime/启动器/稳定链接、归档包装模板与二进制格式识别、停止/重启/升级策略、桌面日志与 host paths 工厂（路径、端口、`loginShellPath` 在 POSIX 探测登录 shell，Windows 直接沿用环境 `PATH`）；依赖方向为 `desktop → @hermit/runtime → @hermit/platform`，server 依赖 `@hermit/platform` 并在 `server/node_modules` 中携带 `@hermit/runtime` 副本（供 Electron-free CLI 共用，不反向依赖 desktop）；`desktop/electron/` 只保留 Electron 壳专属入口（`main`/`tray`/`shellPolicy`/`updater`/`uiHost`）与绑定桌面路径/宿主适配器/日志的薄重导出。Server CLI（`server/src/cli/*`）独占自己的生命周期/状态机实现，只组合 `@hermit/runtime` 的 `LocalServer`、布局与升级协调器、锁、manifest、wrapper 与日志：没有第二条停止/升级状态机，也不新增认证面或 socket；CLI 与桌面壳共用同一 `<STATE_DIR>/runtime` 布局、`upgrade.json`/`upgrade.lock`、`server.stop.json` 与 `server.json`/health 契约。退出码契约：正常停止 0、非托管忙 75、`HERMIT_SERVICE_MANAGED=1` 托管忙 0（零所有权文件副作用，只向 stderr 留一行 `server_service_skipped_busy` JSON 并追加 `logs/service.log`）。Windows 无 POSIX 信号/进程组：终止逐 pid 先做新鲜身份核验再发终止，核验失败/超时/token 变化即停止剩余终止（不调用 kill、不用 `taskkill /T`），树成员从核验根逐跳核对祖先链。
@@ -53,8 +64,14 @@ server
   agent/     RunManager、Claude runner、事件映射、上下文、后台任务
   claude/    jsonl 解析与缓存、会话操作、能力、扩展、Claude 设置、计划文件
   costs/     费用索引器（SQLite 账本）、定价、聚合与查询（来源适配器与事件模型见 [COSTS.md](COSTS.md)）
-  http/      项目/会话/附件/文件/Git API、鉴权、分页、静态资源
+  http/      项目/会话/附件/文件/Git API、鉴权、分页、静态资源；鉴权支持 Supervisor 注入的内部请求元数据，token 缓存支持跨进程异步刷新
+  ipc/       认证内部通道：HMAC 握手、帧协议、客户端/服务端、socket 与密钥路径（Supervisor ↔ API，P2a 控制面）
+  supervisor/ Supervisor 角色：入口分流、状态仲裁、公共端口 HTTP/WS 转发、health/stop 直答、安全状态刷新、API 子进程生命周期与 trial、写权/恢复、审计与诊断日志
+  roles/     API 角色入口与运行上下文（api-main.ts、supervised API 装配、trial 模式）
+  security/  安全运行态控制器（公网模式、动态 Origin、来源刷新与快照下发；见 [SECURITY.md](SECURITY.md)）
+  logging/   结构化日志；按角色分文件与 bindings、诊断多 base 查询/导出（含 role 日志并入 server 来源）
   process/   进程登记、进程组回收、宿主环境
+  entry-plan.ts / feature-flags.ts  角色入口参数与 F1/F2a 三态开关解析（legacy/监督模式分流）
   read-model/ 会话投影、持久化、后台 Pass 1/2 与对账
   remote/    Tailscale 地址与 HTTPS 探针
   search/    搜索查询（文本来自读模型）
@@ -213,7 +230,7 @@ app
 
 `~/.hermit-ai/`（`HERMIT_STATE_DIR` 可覆盖）的完整文件清单见 [OPERATIONS.md](OPERATIONS.md#2-数据位置)。`HERMIT_DATA_DIR` 可以单独把「用户数据」（项目、偏好、会话状态、附件）指到别处（如隔离测试）；实例身份与运行状态仍留在 `STATE_DIR`。
 
-日志分三层：控制台（桌面壳落到 `logs/server.log`）保持人类可读；三份结构化 JSON lines 共用 `ts`/`level`/`msg`/`bindings`/`data` 格式并在 10 MiB 处轮转——服务端的 `logs/server.jsonl` 由 `server/src/logging/` 写入，Web 渲染层（浏览器、桌面壳渲染层、手机 WebView 共用 `web/`）采集的错误与 WS 生命周期事件经 HTTP `POST /api/diagnostics/client-log` 回传、由服务端校验/限流/脱敏后写入 `logs/client.jsonl`，桌面壳自己把启动里程碑、崩溃/无响应与内存采样写成 `logs/desktop.log`（`bindings.module:'desktop'`）。两端各在 `logs/` 写本轮运行标记（`last-run.json`/`desktop-run.json`）：正常退出写 `server_stopped`/`desktop_stopped` 并删标记，崩溃、强杀或 `uncaughtException` 留下的标记由下次启动报成 `boot_unclean`/`desktop_previous_exit`（服务端附上次最后一条日志线索，桌面壳附上次最后日志时间），只读写自己提交且仍属本进程的标记。run 生命周期、两个 runner、权限/提问回答、HTTP 5xx 与带错误码的 4xx、费用索引器、终端进程的启停，以及 WS/终端连接生命周期（节流）、控制动作与拒绝都写结构化日志，行上带 `runId` / `sessionId` / `backend` / `turnId` / `requestId` 或连接身份（`connectionId` / `deviceId` / `clientId`），客户端行复用同一 per-tab `clientId`；诊断接口 `GET /api/diagnostics/logs` 用 `source` 选 `server`/`client`/`desktop`，按 `runId`、`id`（连接/客户端/设备/run/会话任一 bindings 值）、各身份键、`msg` 与 `since`/`until` 回查。凭据在落盘前脱敏；日志失败只告警一次，不改变请求结果。日志不是安全审计：后者仍是 `audit.log`。
+日志分三层：控制台（桌面壳落到 `logs/server.log`）保持人类可读；结构化 JSON lines 共用 `ts`/`level`/`msg`/`bindings`/`data` 格式并在 10 MiB 处轮转——服务端旧单进程写 `logs/server.jsonl`，监督模式按角色分文件：Supervisor 写 `logs/supervisor-<bootId>.jsonl`（bindings 带 `role`/`pid`，每行带进程内递增 `seq`），每个 API 子进程写 `logs/api-<bootId>.jsonl`（另带 `supervisorBootId`）；Web 渲染层（浏览器、桌面壳渲染层、手机 WebView 共用 `web/`）采集的错误与 WS 生命周期事件经 HTTP `POST /api/diagnostics/client-log` 回传、由服务端校验/限流/脱敏后写入 `logs/client.jsonl`，桌面壳自己把启动里程碑、崩溃/无响应与内存采样写成 `logs/desktop.log`（`bindings.module:'desktop'`）。诊断查询与导出把角色日志并入 `server` 来源（按最新写入优先分配预算）。两端各在 `logs/` 写本轮运行标记（`last-run.json`/`desktop-run.json`）：正常退出写 `server_stopped`/`desktop_stopped` 并删标记，崩溃、强杀或 `uncaughtException` 留下的标记由下次启动报成 `boot_unclean`/`desktop_previous_exit`（服务端附上次最后一条日志线索，桌面壳附上次最后日志时间），只读写自己提交且仍属本进程的标记。run 生命周期、两个 runner、权限/提问回答、HTTP 5xx 与带错误码的 4xx、费用索引器、终端进程的启停，以及 WS/终端连接生命周期（节流）、控制动作与拒绝都写结构化日志，行上带 `runId` / `sessionId` / `backend` / `turnId` / `requestId` 或连接身份（`connectionId` / `deviceId` / `clientId`），客户端行复用同一 per-tab `clientId`；诊断接口 `GET /api/diagnostics/logs` 用 `source` 选 `server`/`client`/`desktop`，按 `runId`、`id`（连接/客户端/设备/run/会话任一 bindings 值）、各身份键、`msg` 与 `since`/`until` 回查。凭据在落盘前脱敏；日志失败只告警一次，不改变请求结果。日志不是安全审计：后者仍是 `audit.log`。
 
 `run-spool/` 是 W4 活跃 run 的溢写临时目录（0700，文件 0600）：只含当前活动 run 的 append-only 增量，不是用户数据；run 结束/取消/会话删除/关闭时删除，进程启动时清理孤立或不完整尾部文件。`HERMIT_STATE_DIR` 指向隔离目录时 spool 一并隔离。
 
