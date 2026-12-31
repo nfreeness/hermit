@@ -1,27 +1,28 @@
 /**
- * Minimal P2a Supervisor boot: own the public port and state identity, run
- * the internal IPC listener + API worker, answer health/stop directly, and
+ * P2a Supervisor boot: own the public port and state identity, run the
+ * internal IPC listener + API worker, answer health/stop directly, and
  * forward everything else to the API.
  *
- * The Supervisor does not read migration/business files, sweep processes or
- * write `interrupted.json`; the API remains the execution domain in P2a.
+ * Startup arbitration refuses live instances and live handoff candidates,
+ * recovers incomplete handoffs, takes over verified recorded API processes
+ * without ever running two active APIs side by side, and resolves the active
+ * release along path a (recorded) or path b (startup anchor). The Supervisor
+ * does not read migration/business files, sweep processes or write
+ * `interrupted.json`; the API remains the execution domain in P2a.
  */
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HOST, LOG_FILE, PORT, STATE_DIR, STOP_MARKER_FILE, ensureStateDir, getToken } from '../config.js';
-import { IpcServer, type IpcClientSession } from '../ipc/server.js';
 import { removeIpcKey } from '../ipc/auth.js';
-import { sendIpcError, sendIpcResult } from '../ipc/protocol.js';
-import { isIpcRequest } from '../ipc/protocol.js';
 import { cleanupStaleIpcSocket, resolveRecordedIpcSocketPath } from '../ipc/paths.js';
-import { SupervisorSecurity } from './security.js';
+import { isIpcRequest, sendIpcError, sendIpcResult } from '../ipc/protocol.js';
+import { IpcServer, type IpcClientSession } from '../ipc/server.js';
 import { BOOT_ID, createLogger, flushLogs } from '../logging/index.js';
 import { guardStdio } from '../process/stdio.js';
 import { processIdentityOf } from '../process/tree.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
 import {
-  claimInstance,
   detectInstanceConflict,
   exitInstanceBusy,
   packageVersion,
@@ -31,10 +32,27 @@ import {
 } from '../state/instance.js';
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 import { removeServerStopMarker, writeStopMarkerSafely, type StopMarkerReason } from '../state/stop-marker.js';
+import { resolveActiveRelease } from './active-release.js';
 import { spawnApiWorker, type SpawnedApi } from './api-spawn.js';
-import { attachPublicUpgrade, createPublicRequestHandler } from './public-server.js';
 import { ApiStatsTracker, buildHealthPayload, parseApiStats } from './health.js';
-import { readSupervisorState, writeSupervisorState, removeSupervisorStateFile } from './state.js';
+import { attachPublicUpgrade, createPublicRequestHandler } from './public-server.js';
+import { SupervisorSecurity } from './security.js';
+import {
+  arbitrateStartup,
+  cleanupResidualApis,
+  handoffCandidateOf,
+  recordedApiSocketPath,
+  terminateVerifiedProcess,
+  verifyRoleProcess,
+} from './startup.js';
+import {
+  readSupervisorState,
+  reconcileServerJson,
+  removeSupervisorStateFile,
+  serverRuntimeFromState,
+  writeSupervisorState,
+  type ServerJsonBase,
+} from './state.js';
 import type { ActiveRelease, SupervisorApiRecord, SupervisorState } from './schema.js';
 
 export interface RunSupervisorOptions {
@@ -106,47 +124,104 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
   });
   const startedAt = new Date().toISOString();
   const processStart = processIdentityOf(process.pid)?.startToken;
-  const runtime: ServerRuntime = {
-    version: packageVersion(),
-    buildId: runtimeIdentity.buildId ?? (process.env.HERMIT_BUILD_ID || ''),
-    ...runtimeIdentity,
-    pid: process.pid,
-    pgid: process.pid,
-    port: PORT,
-    host: HOST,
-    bootId: BOOT_ID,
-    startedAt,
-    owner:
-      process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli',
-    logFile: LOG_FILE,
-  };
+  const owner =
+    process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli';
+  const version = packageVersion();
+  const anchorBuildId = runtimeIdentity.buildId ?? (process.env.HERMIT_BUILD_ID || '');
+  const supervisorBuildKey = runtimeIdentity.runtimeBuildKey ?? anchorBuildId;
   const log = createLogger();
   const guardIdentity = { pid: process.pid, bootId: BOOT_ID, startedAt };
 
+  const previous = await readSupervisorState(STATE_DIR);
+  const hadValidPrevious = previous !== null;
+  const nextGeneration = previous && previous.nextGeneration >= 1 ? previous.nextGeneration : 1;
+  let handoffRecovery = false;
+
+  // 1. Handoff arbitration runs before the lock/port guard: a live candidate
+  // must not be raced by a normal Supervisor even when the old owner is dead.
+  const arbitration = await arbitrateStartup(previous);
+  if (arbitration.kind === 'reject') {
+    log.logAlways('warn', 'instance_guard_rejected', {
+      pid: process.pid,
+      reason: arbitration.reason,
+      ...(arbitration.otherPid ? { otherPid: arbitration.otherPid } : {}),
+      result: 'rejected',
+    });
+    await flushLogs();
+    exitInstanceBusy(arbitration.reason, arbitration.message);
+  }
+  handoffRecovery = arbitration.handoffRecovery;
+
+  // 2. Ordinary single-instance guard + exclusive lock.
   const conflict = await detectInstanceConflict(guardIdentity);
   if (conflict) {
-    log.logAlways('warn', 'instance_guard_rejected', { reason: conflict.reason, result: 'rejected' });
+    log.logAlways('warn', 'instance_guard_rejected', {
+      pid: process.pid,
+      reason: 'live_instance',
+      ...(conflict.otherPid ? { otherPid: conflict.otherPid } : {}),
+      guardReason: conflict.reason,
+      result: 'rejected',
+    });
     await flushLogs();
     exitInstanceBusy(conflict.reason, conflict.message);
   }
 
-  const placeholderBuildKey = runtimeIdentity.runtimeBuildKey ?? runtimeIdentity.buildId ?? '';
-  const activeRelease: ActiveRelease = {
-    releaseAnchor: anchorDir,
-    releaseBuildKey: placeholderBuildKey,
-    buildId: runtime.buildId,
-    version: runtime.version,
-    apiDir: anchorDir,
-    webDir: path.join(anchorDir, 'web', 'dist'),
-    ...(runtimeIdentity.runtimeBuildKey ? { runtimeBuildKey: runtimeIdentity.runtimeBuildKey } : {}),
-    ...(runtimeIdentity.runtimeBuiltAt ? { runtimeBuiltAt: runtimeIdentity.runtimeBuiltAt } : {}),
-    ...(runtimeIdentity.runtimePlatform ? { runtimePlatform: runtimeIdentity.runtimePlatform } : {}),
-    ...(runtimeIdentity.runtimeArch ? { runtimeArch: runtimeIdentity.runtimeArch } : {}),
-    ...(runtimeIdentity.runtimeLauncher ? { runtimeLauncher: runtimeIdentity.runtimeLauncher } : {}),
-  };
+  // 3. Recorded active API: verified processes are stopped before the new API
+  // starts (never two active APIs); mismatched/unverifiable pids are never
+  // signalled and are excluded from residual cleanup.
+  let takeoverLiveApi = false;
+  const skipResidualPids: number[] = [];
+  const previousSocketPath = recordedApiSocketPath(STATE_DIR, previous);
+  if (previous?.api) {
+    const recorded = previous.api;
+    const verified = await verifyRoleProcess(
+      { pid: recorded.pid, ...(recorded.processStart ? { processStart: recorded.processStart } : {}) },
+      'api',
+    );
+    if (verified.status === 'match') {
+      await terminateVerifiedProcess(recorded.pid, {
+        apiBootId: recorded.apiBootId,
+        reason: 'takeover',
+        waitMs: 1_500,
+        termMs: 2_000,
+        killMs: 1_000,
+        log,
+      });
+      takeoverLiveApi = true;
+    } else if (verified.status === 'dead') {
+      /* stale record: nothing to stop */
+    } else {
+      skipResidualPids.push(recorded.pid);
+      log.logAlways('warn', 'api_takeover_rejected', {
+        apiBootId: recorded.apiBootId,
+        pid: recorded.pid,
+        reason: verified.reason,
+        result: 'skipped',
+      });
+    }
+  }
+  await cleanupResidualApis({
+    stateDir: STATE_DIR,
+    token: getToken(),
+    extraSocketPaths: [previousSocketPath],
+    skipPids: skipResidualPids,
+    log,
+    waitMs: 500,
+    termMs: 2_000,
+    killMs: 1_000,
+  });
 
-  const previous = await readSupervisorState(STATE_DIR);
-  const nextGeneration = previous && previous.nextGeneration >= 1 ? previous.nextGeneration : 1;
+  // 4. Resolve the active release: recorded (path a) or startup anchor (b).
+  const resolvedRelease = await resolveActiveRelease({
+    anchorDir,
+    version,
+    buildId: anchorBuildId,
+    runtimeIdentity,
+    previous,
+    takeoverLiveApi,
+    handoffRecovery,
+  });
+  const activeRelease: ActiveRelease = resolvedRelease.activeRelease;
 
   removeServerStopMarker(STOP_MARKER_FILE);
 
@@ -185,6 +260,15 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
   });
   startupExit.catch(() => undefined);
 
+  const base: ServerJsonBase = {
+    port: PORT,
+    host: HOST,
+    startedAt,
+    owner,
+    logFile: LOG_FILE,
+    ...(processStart ? { processStart } : {}),
+  };
+
   let state: SupervisorState = {
     version: 1,
     owner: {
@@ -193,7 +277,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       startedAt,
       ...(processStart ? { processStart } : {}),
     },
-    supervisorBuildKey: placeholderBuildKey,
+    supervisorBuildKey,
     activeRelease,
     api: null,
     runners: [],
@@ -206,6 +290,10 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     ipcSocketPath: '',
     apiSocketPath: null,
   };
+
+  function currentRuntime(): ServerRuntime {
+    return serverRuntimeFromState(state, base);
+  }
 
   function queueStateWrite(): Promise<void> {
     if (stateWritesClosed) return Promise.resolve();
@@ -242,6 +330,24 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     );
   }
 
+  function logApiUnresponsive(reason: string, result: string): void {
+    log.logAlways('warn', 'api_unresponsive', {
+      ...(apiBootId ? { apiBootId } : {}),
+      ...(api ? { pid: api.pid } : {}),
+      reason,
+      result,
+    });
+  }
+
+  function logApiKilled(reason: string, result: string): void {
+    log.logAlways('warn', 'api_killed', {
+      ...(apiBootId ? { apiBootId } : {}),
+      ...(api ? { pid: api.pid } : {}),
+      reason,
+      result,
+    });
+  }
+
   async function terminateApi(reason: StopMarkerReason, exitReason: 'requested' | 'start_failed'): Promise<void> {
     childExitReason = exitReason;
     if (!api || apiExited) return;
@@ -249,6 +355,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       apiSession.connection.send({ type: 'api.shutdown', reason });
       const exited = await waitChildExit(api.child, 8_000, () => apiExited);
       if (exited) return;
+      logApiUnresponsive(reason, 'unresponsive');
     }
     try {
       api.child.kill('SIGTERM');
@@ -257,6 +364,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     }
     const exited = await waitChildExit(api.child, 2_000, () => apiExited);
     if (exited) return;
+    logApiKilled(reason, 'killed');
     try {
       api.child.kill('SIGKILL');
     } catch {
@@ -269,7 +377,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     writeMarker: StopMarkerReason | null;
     reason: string;
     exitCode: number;
-    removeState: boolean;
+    restorePreviousState: boolean;
   }
 
   async function cleanupResources(options: CleanupOptions): Promise<void> {
@@ -278,6 +386,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     draining = true;
     stateWritesClosed = true;
     await stateOps.catch(() => undefined);
+    security.stop();
 
     await closePublicServer(publicServer);
 
@@ -298,11 +407,22 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     }
     if (apiSocketActual) await cleanupStaleIpcSocket(apiSocketActual).catch(() => false);
     await removeIpcKey(STATE_DIR, BOOT_ID).catch(() => undefined);
-    if (options.removeState) await removeSupervisorStateFile(STATE_DIR).catch(() => undefined);
+    if (options.restorePreviousState) {
+      // A failed startup must not destroy a valid previous state file; only
+      // remove a file this boot created (no valid previous record).
+      if (hadValidPrevious && previous) {
+        await writeSupervisorState(STATE_DIR, previous).catch(() => undefined);
+      } else {
+        await removeSupervisorStateFile(STATE_DIR).catch(() => undefined);
+      }
+    }
 
-    security.stop();
     log.logAlways('info', 'supervisor_stopped', {
       reason: options.reason,
+      exitCode: options.exitCode,
+      pid: process.pid,
+      bootId: BOOT_ID,
+      buildKey: supervisorBuildKey,
       result: options.exitCode === 0 ? 'stopped' : 'failed',
       port: PORT,
       ...(api ? { apiPid: api.pid } : {}),
@@ -315,17 +435,33 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     if (stopping || cleaningUp) return;
     stopping = true;
     draining = true;
-    await cleanupResources({ writeMarker: null, reason: 'api_exited', exitCode: 1, removeState: false });
+    await cleanupResources({
+      writeMarker: null,
+      reason: 'api_exited',
+      exitCode: 1,
+      restorePreviousState: false,
+    });
   }
 
   async function handleExternalStop(reason: StopMarkerReason): Promise<void> {
     if (stopping) return;
     stopping = true;
     draining = true;
-    if (state.api) state = { ...state, api: { ...state.api, state: 'draining' } };
-    void queueStateWrite();
+    if (state.api) {
+      state = { ...state, api: { ...state.api, state: 'draining' } };
+      await queueStateWrite();
+    }
     await terminateApi(reason, 'requested');
-    await cleanupResources({ writeMarker: reason, reason, exitCode: 0, removeState: false });
+    if (state.api) {
+      state = { ...state, api: { ...state.api, state: 'stopped' } };
+      await queueStateWrite();
+    }
+    await cleanupResources({
+      writeMarker: reason,
+      reason,
+      exitCode: 0,
+      restorePreviousState: false,
+    });
   }
 
   function registerHandlers(): void {
@@ -345,7 +481,12 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       draining = true;
       void (async () => {
         await terminateApi('api', 'requested');
-        await cleanupResources({ writeMarker: null, reason: 'stdio', exitCode: 0, removeState: false });
+        await cleanupResources({
+          writeMarker: null,
+          reason: 'stdio',
+          exitCode: 0,
+          restorePreviousState: false,
+        });
       })();
     });
     process.on('uncaughtException', (error) => {
@@ -362,7 +503,12 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       draining = true;
       void (async () => {
         await terminateApi('api', 'start_failed');
-        await cleanupResources({ writeMarker: null, reason: 'uncaught', exitCode: 1, removeState: false });
+        await cleanupResources({
+          writeMarker: null,
+          reason: 'uncaught',
+          exitCode: 1,
+          restorePreviousState: false,
+        });
       })();
     });
     process.on('unhandledRejection', (error) => {
@@ -398,38 +544,72 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     await queueStateWrite();
     await stateOps;
 
+    // Push the current (fail-closed before the first refresh) security snapshot
+    // as soon as the API handshakes, before it can serve any request.
     ipcServer.onClient((session) => {
       if (session.hello.role !== 'api') return;
       session.connection.send({ type: 'security.state', snapshot: security.currentSnapshot() });
     });
 
     log.logAlways('info', 'supervisor_started', {
-      reason: options.bootstrapReason,
+      reason: handoffRecovery ? 'handoff_recovery' : options.bootstrapReason,
+      pid: process.pid,
+      bootId: BOOT_ID,
+      buildKey: supervisorBuildKey,
       port: PORT,
-      owner: runtime.owner,
-      buildId: runtime.buildId,
-      ...(runtimeIdentity.runtimeBuildKey ? { runtimeBuildKey: runtimeIdentity.runtimeBuildKey } : {}),
+      owner,
+      buildId: activeRelease.buildId,
+      ...(activeRelease.runtimeBuildKey ? { runtimeBuildKey: activeRelease.runtimeBuildKey } : {}),
+      activeReleasePath: resolvedRelease.path,
+      result: 'started',
     });
+    if (handoffRecovery && previous) {
+      const candidate = handoffCandidateOf(previous.handoff);
+      log.logAlways('info', 'supervisor_handoff_recovery', {
+        fromBootId: previous.owner.bootId,
+        ...(candidate ? { candidatePid: candidate.pid } : {}),
+        state: 'stable',
+        result: 'recovered',
+      });
+    }
 
     const spawned = spawnApiWorker({
       anchorDir,
+      releaseDir: activeRelease.apiDir,
       stateDir: STATE_DIR,
       dataDir: DATA_DIR,
       port: PORT,
       host: HOST,
       ipcSocketPath: ipcServer.actualPath,
+      supervisorBootId: BOOT_ID,
     });
     api = spawned;
     expectedPidRef.pid = spawned.pid;
+    spawned.onError((error) => {
+      try {
+        log.logAlways('error', 'api_spawn_error', {
+          pid: spawned.pid,
+          reason: (error as NodeJS.ErrnoException).code ?? 'spawn_error',
+          result: 'failed',
+        });
+      } catch {
+        /* ignore */
+      }
+    });
 
     spawned.child.once('exit', (code, signal) => {
       apiExited = true;
+      if (startupPhase && childExitReason === 'unexpected') childExitReason = 'start_failed';
       log.logAlways('info', 'api_exited', {
         apiPid: spawned.pid,
         ...(apiBootId ? { apiBootId } : {}),
+        role: 'api',
+        ...(state.api ? { buildKey: state.api.buildKey } : {}),
         code,
         signal,
+        exitCode: code,
         reason: childExitReason,
+        result: childExitReason === 'requested' ? 'exited' : 'failed',
       });
       if (startupPhase) {
         failStartupBecauseExit?.();
@@ -447,7 +627,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     apiSocketRecorded = hello.apiSocketPath ?? null;
     apiSocketActual = apiSocketRecorded ? resolveRecordedIpcSocketPath(STATE_DIR, apiSocketRecorded) : null;
     const apiStartedAt = new Date().toISOString();
-    const apiBuildKey = hello.buildKey ?? placeholderBuildKey;
+    const apiBuildKey = hello.buildKey ?? supervisorBuildKey;
     const apiRecord: SupervisorApiRecord = {
       apiBootId: hello.bootId,
       pid: hello.pid,
@@ -472,7 +652,8 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     log.logAlways('info', 'api_started', {
       apiPid: hello.pid,
       apiBootId: hello.bootId,
-      ...(hello.buildKey ? { buildKey: hello.buildKey } : {}),
+      buildKey: apiBuildKey,
+      role: 'api',
       result: 'started',
     });
 
@@ -487,19 +668,20 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     }, 60_000);
     readyTimer.unref?.();
 
-    apiSession.connection.onMessage((raw) => {
+    const currentSession = apiSession;
+    currentSession.connection.onMessage((raw) => {
       if (isIpcRequest(raw)) {
         const method = raw.method;
         if (method === 'security.refresh' || method === 'security.remoteStatus') {
           void security
             .handleRequest(method, raw.params)
-            .then((result) => sendIpcResult(apiSession!.connection, raw.id, result))
+            .then((result) => sendIpcResult(currentSession.connection, raw.id, result))
             .catch((error: unknown) => {
               const code = (error as NodeJS.ErrnoException | undefined)?.code ?? 'ipc_internal_error';
-              sendIpcError(apiSession!.connection, raw.id, code, error instanceof Error ? error.message : code);
+              sendIpcError(currentSession.connection, raw.id, code, error instanceof Error ? error.message : code);
               log.logAlways('warn', 'ipc_request_rejected', {
-                role: apiSession!.hello.role,
-                connectionId: apiSession!.connectionId,
+                role: currentSession.hello.role,
+                connectionId: currentSession.connectionId,
                 requestId: raw.id,
                 method,
                 reason: code,
@@ -508,10 +690,10 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
             });
           return;
         }
-        sendIpcError(apiSession!.connection, raw.id, 'ipc_unknown_method', '未知的内部方法');
+        sendIpcError(currentSession.connection, raw.id, 'ipc_unknown_method', '未知的内部方法');
         log.logAlways('warn', 'ipc_request_rejected', {
-          role: apiSession!.hello.role,
-          connectionId: apiSession!.connectionId,
+          role: currentSession.hello.role,
+          connectionId: currentSession.connectionId,
           requestId: raw.id,
           method,
           reason: 'ipc_unknown_method',
@@ -567,15 +749,15 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     protocolV2 = protocolV2Enabled(log);
     const apiAvailable = (): boolean => apiReady && !apiExited && !draining;
     const publicDeps = {
-      runtime,
+      runtime: currentRuntime(),
       log,
       getCounts: () => statsTracker.snapshot(apiAvailable() ? apiBootId : null).counts,
       getCountsState: () => statsTracker.snapshot(apiAvailable() ? apiBootId : null),
       getHealth: () =>
         buildHealthPayload({
-          runtime,
+          runtime: currentRuntime(),
           activeRelease,
-          supervisor: { pid: process.pid, bootId: BOOT_ID, buildKey: placeholderBuildKey },
+          supervisor: { pid: process.pid, bootId: BOOT_ID, buildKey: supervisorBuildKey },
           api: state.api,
           apiAvailable: apiAvailable(),
           counts: statsTracker.snapshot(apiAvailable() ? apiBootId : null),
@@ -612,10 +794,17 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       draining = true;
       void (async () => {
         await terminateApi('api', 'start_failed');
-        await cleanupResources({ writeMarker: null, reason: 'server_error', exitCode: 1, removeState: false });
+        await cleanupResources({
+          writeMarker: null,
+          reason: 'server_error',
+          exitCode: 1,
+          restorePreviousState: false,
+        });
       })();
     });
-    claimInstance(runtime);
+    // supervisor.json is authoritative; server.json is written after it (and
+    // reconciled here for a start that follows a lagging previous one).
+    await reconcileServerJson(STATE_DIR, state, base);
     security.start();
     startupPhase = false;
   } catch (error) {
@@ -625,6 +814,11 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     const code = (error as NodeJS.ErrnoException | undefined)?.code ?? 'start_failed';
     log.logAlways('warn', 'supervisor_start_failed', { reason: code, result: 'failed' });
     await terminateApi('api', 'start_failed');
-    await cleanupResources({ writeMarker: null, reason: 'start_failed', exitCode: 1, removeState: true });
+    await cleanupResources({
+      writeMarker: null,
+      reason: 'start_failed',
+      exitCode: 1,
+      restorePreviousState: true,
+    });
   }
 }

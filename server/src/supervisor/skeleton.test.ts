@@ -186,6 +186,20 @@ test('Supervisor skeleton serves health, forwards HTTP, relays WebSockets and st
     assert.equal(health.activeTerminals, 0);
     assert.equal(health.tokenRequired, true);
     assert.equal(typeof health.runtimeBuildKey, 'string');
+    assert.equal(health.countsKnown, true);
+    assert.equal(health.switchState, 'idle');
+    assert.deepEqual(health.runners, []);
+    assert.equal((health.supervisor as Record<string, unknown>).pid, spawned.child.pid);
+    assert.equal((health.supervisor as Record<string, unknown>).bootId, health.bootId);
+    assert.equal((health.supervisor as Record<string, unknown>).buildKey, health.runtimeBuildKey);
+    const apiInfo = health.api as Record<string, unknown>;
+    assert.equal(apiInfo.available, true);
+    assert.equal(typeof apiInfo.pid, 'number');
+    assert.notEqual(apiInfo.pid, spawned.child.pid);
+    assert.equal(apiInfo.bootId, (apiInfo as { bootId?: unknown }).bootId);
+    assert.equal(typeof apiInfo.buildKey, 'string');
+    assert.equal('appVersion' in health, false);
+    assert.equal('builtAt' in health, false);
 
     const serverJson = readJson<{
       pid: number;

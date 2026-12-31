@@ -61,6 +61,8 @@ interface InstanceInfo {
   processStart?: string;
   owner: string;
   logFile: string;
+  supervisor?: { pid: number; bootId: string; buildKey: string };
+  api?: { pid: number; bootId: string; buildKey: string };
 }
 
 /**
@@ -94,6 +96,10 @@ export interface ServerRuntime {
   startedAt: string;
   owner: string;
   logFile: string;
+  /** Supervisor identity when this `server.json` is owned by the Supervisor role. */
+  supervisor?: { pid: number; bootId: string; buildKey: string };
+  /** Current active API identity, when known. */
+  api?: { pid: number; bootId: string; buildKey: string };
 }
 
 type ProbeResult = 'hermit' | 'unauthorized' | 'foreign' | 'down' | 'shuttingDown';
@@ -372,6 +378,7 @@ export function releaseInstanceLock(): void {
 export interface InstanceConflict {
   reason: 'instance_lock_live' | 'server_json_live' | 'port_hermit' | 'instance_lock_acquire_failed';
   message: string;
+  otherPid?: number;
 }
 
 /**
@@ -389,6 +396,7 @@ export async function detectInstanceConflict(identity: InstanceLock): Promise<In
       message:
         `[hermit] 已有实例在运行（pid=${lock.lock.pid}）。` +
         `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
+      otherPid: lock.lock.pid,
     };
   }
 
@@ -406,6 +414,7 @@ export async function detectInstanceConflict(identity: InstanceLock): Promise<In
       message:
         `[hermit] 已有实例在运行${state}（pid=${existing.pid}, port=${existing.port}）。` +
         `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
+      otherPid: existing.pid,
     };
   }
 
@@ -477,6 +486,8 @@ export function claimInstance(runtime: ServerRuntime): InstanceInfo {
     ...(processStart ? { processStart } : {}),
     owner: runtime.owner,
     logFile: runtime.logFile,
+    ...(runtime.supervisor ? { supervisor: runtime.supervisor } : {}),
+    ...(runtime.api ? { api: runtime.api } : {}),
   };
   writeJsonAtomic(INSTANCE_FILE, info);
   return info;
