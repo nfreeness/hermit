@@ -16,6 +16,8 @@ const { RunnerDomain } = await import('./writeback.js');
 const { readOutbox } = await import('./outbox.js');
 const {
   initializeAppState,
+  applyRuntimeState,
+  getSessionState,
   setSessionAppliedEffort,
   setSessionContext,
   setSessionModeState,
@@ -211,6 +213,114 @@ test('RunnerDomain merges best-effort events in a microtask without consuming se
     [1, 2, 3],
   );
   assert.equal(afterCritical.events[2]!.type, 'telemetry.turn');
+});
+
+test('missing session-runtime seeds its version from same-generation state so new changes still apply', async () => {
+  initializeAppState();
+  const sessionId = 'version-seed-session';
+  await applyRuntimeState(sessionId, {
+    generation: 1,
+    version: 5,
+    mode: { permissionMode: 'bypassPermissions', planBaseMode: null, bypassAvailable: true },
+    context: null,
+    appliedEffort: 'high',
+  });
+  await __flushStateQueueForTests();
+  assert.equal(getSessionState(sessionId).permissionMode, 'bypassPermissions');
+  assert.deepEqual(getSessionState(sessionId).runtimeStateVersion, { generation: 1, version: 5 });
+
+  const dir = tempDir('version-missing');
+  const file = path.join(dir, 'session-runtime.json');
+  const store = new SessionRuntimeStore({ generation: 1, file });
+  const seeded = store.get(sessionId);
+  assert.equal(seeded.version, 5);
+  assert.equal(seeded.mode?.permissionMode, 'bypassPermissions');
+  assert.equal(seeded.appliedEffort, 'high');
+  assert.equal(fs.existsSync(file), false, 'seeding does not write');
+
+  const next = store.updateMode(sessionId, {
+    permissionMode: 'default',
+    planBaseMode: 'plan',
+    bypassAvailable: true,
+  });
+  assert.equal(next.version, 6);
+  await applyRuntimeState(sessionId, {
+    generation: 1,
+    version: next.version,
+    mode: next.mode,
+    context: next.context,
+    appliedEffort: next.appliedEffort,
+  });
+  await __flushStateQueueForTests();
+  assert.equal(getSessionState(sessionId).permissionMode, 'default');
+  assert.deepEqual(getSessionState(sessionId).runtimeStateVersion, { generation: 1, version: 6 });
+
+  // A new generation still starts from 0 (ordering is by generation first).
+  const nextGenDir = tempDir('version-next-gen');
+  const nextGen = new SessionRuntimeStore({
+    generation: 2,
+    file: path.join(nextGenDir, 'session-runtime.json'),
+  });
+  assert.equal(nextGen.get(sessionId).version, 0);
+  assert.equal(
+    nextGen.updateMode(sessionId, { permissionMode: 'acceptEdits', planBaseMode: null, bypassAvailable: false })
+      .version,
+    1,
+  );
+});
+
+test('a corrupt session-runtime file is quarantined and seeded from state version', async () => {
+  initializeAppState();
+  const sessionId = 'version-corrupt-session';
+  await applyRuntimeState(sessionId, {
+    generation: 1,
+    version: 7,
+    mode: { permissionMode: 'bypassPermissions', planBaseMode: null, bypassAvailable: true },
+    context: null,
+    appliedEffort: 'med',
+  });
+  await __flushStateQueueForTests();
+  assert.deepEqual(getSessionState(sessionId).runtimeStateVersion, { generation: 1, version: 7 });
+
+  const dir = tempDir('version-corrupt');
+  const file = path.join(dir, 'session-runtime.json');
+  fs.writeFileSync(file, '{not json');
+  const logs: Array<{ event: string; fields: Record<string, unknown> }> = [];
+  const log = {
+    warn(event: string, fields: Record<string, unknown>) {
+      logs.push({ event, fields });
+    },
+  };
+  const store = new SessionRuntimeStore({ generation: 1, file, log: log as never });
+  const seeded = store.get(sessionId);
+  assert.equal(seeded.version, 7);
+  assert.equal(seeded.mode?.permissionMode, 'bypassPermissions');
+
+  const backups = fs.readdirSync(dir).filter((name) => name.startsWith('session-runtime.json.corrupt-'));
+  assert.equal(backups.length, 1);
+  assert.equal(fs.readFileSync(path.join(dir, backups[0]!), 'utf8'), '{not json');
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(
+    logs.filter((item) => item.event === 'runner_session_runtime_corrupt').map((item) => item.fields),
+    [{ generation: 1, result: 'quarantined' }],
+  );
+
+  const next = store.updateMode(sessionId, {
+    permissionMode: 'default',
+    planBaseMode: null,
+    bypassAvailable: true,
+  });
+  assert.equal(next.version, 8);
+  await applyRuntimeState(sessionId, {
+    generation: 1,
+    version: next.version,
+    mode: next.mode,
+    context: next.context,
+    appliedEffort: next.appliedEffort,
+  });
+  await __flushStateQueueForTests();
+  assert.equal(getSessionState(sessionId).permissionMode, 'default');
+  assert.deepEqual(getSessionState(sessionId).runtimeStateVersion, { generation: 1, version: 8 });
 });
 
 test('RunnerDomain persistEffort bumps version only when applied effort changes', async () => {

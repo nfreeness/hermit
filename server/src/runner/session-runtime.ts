@@ -1,6 +1,10 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
 import type { ContextUsage, PermissionMode } from '@hermit/protocol';
-import { isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
+import type { Logger } from '../logging/logger.js';
+import { isPermissionMode, writeJsonAtomic } from '../config.js';
 import { getSessionState } from '../state/app-state.js';
+import { errorReason } from './outbox.js';
 import { sessionRuntimeFilePath } from './paths.js';
 
 /**
@@ -37,6 +41,8 @@ export interface SessionRuntimeSeed {
   mode: SessionModeSnapshot | null;
   context: ContextUsage | null;
   appliedEffort: string | null;
+  /** Same-generation version already persisted in `state.json`, if any. */
+  runtimeStateVersion?: { generation: number; version: number } | null;
 }
 
 function emptyFile(generation: number): StoredFile {
@@ -53,20 +59,30 @@ function seedFromState(sessionId: string): SessionRuntimeSeed {
           bypassAvailable: state.bypassAvailable === true,
         }
       : null;
+    const stored = state.runtimeStateVersion;
+    const runtimeStateVersion =
+      stored &&
+      typeof stored.generation === 'number' &&
+      Number.isFinite(stored.generation) &&
+      typeof stored.version === 'number' &&
+      Number.isFinite(stored.version)
+        ? { generation: stored.generation, version: stored.version }
+        : null;
     return {
       mode,
       context: state.context ?? null,
       appliedEffort: state.effort ?? null,
+      runtimeStateVersion,
     };
   } catch {
-    return { mode: null, context: null, appliedEffort: null };
+    return { mode: null, context: null, appliedEffort: null, runtimeStateVersion: null };
   }
 }
 
-function parseStored(raw: unknown, generation: number): StoredFile {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyFile(generation);
+function parseStored(raw: unknown, generation: number): StoredFile | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const sessionsRaw = (raw as { sessions?: unknown }).sessions;
-  if (!sessionsRaw || typeof sessionsRaw !== 'object' || Array.isArray(sessionsRaw)) return emptyFile(generation);
+  if (!sessionsRaw || typeof sessionsRaw !== 'object' || Array.isArray(sessionsRaw)) return null;
   const file = emptyFile(generation);
   for (const [sessionId, value] of Object.entries(sessionsRaw as Record<string, unknown>)) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
@@ -98,18 +114,66 @@ export class SessionRuntimeStore {
   readonly generation: number;
   readonly file: string;
   private readonly seed: (sessionId: string) => SessionRuntimeSeed;
+  private readonly log?: Logger;
   private data: StoredFile | null = null;
 
-  constructor(options: { generation: number; file?: string; seed?: (sessionId: string) => SessionRuntimeSeed }) {
+  constructor(options: {
+    generation: number;
+    file?: string;
+    seed?: (sessionId: string) => SessionRuntimeSeed;
+    log?: Logger;
+  }) {
     this.generation = options.generation;
     this.file = options.file ?? sessionRuntimeFilePath(options.generation);
     this.seed = options.seed ?? seedFromState;
+    this.log = options.log;
+  }
+
+  private logEvent(event: string, fields: Record<string, unknown>): void {
+    try {
+      this.log?.warn(event, fields);
+    } catch {
+      /* logging must never break the runtime-state write path */
+    }
+  }
+
+  /** Keep a corrupt snapshot beside the file instead of overwriting it silently. */
+  private quarantineCorrupt(): void {
+    const backup = `${this.file}.corrupt-${Date.now()}-${randomBytes(4).toString('hex')}`;
+    try {
+      renameSync(this.file, backup);
+      this.logEvent('runner_session_runtime_corrupt', {
+        generation: this.generation,
+        result: 'quarantined',
+      });
+    } catch (error) {
+      this.logEvent('runner_session_runtime_corrupt', {
+        generation: this.generation,
+        reason: errorReason(error),
+        result: 'quarantine_failed',
+      });
+    }
   }
 
   private load(): StoredFile {
     if (this.data) return this.data;
-    const raw = readJson<unknown>(this.file, null);
-    this.data = raw ? parseStored(raw, this.generation) : emptyFile(this.generation);
+    if (!existsSync(this.file)) {
+      this.data = emptyFile(this.generation);
+      return this.data;
+    }
+    let parsed: StoredFile | null = null;
+    try {
+      const raw = JSON.parse(readFileSync(this.file, 'utf8')) as unknown;
+      parsed = parseStored(raw, this.generation);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed) {
+      this.quarantineCorrupt();
+      this.data = emptyFile(this.generation);
+      return this.data;
+    }
+    this.data = parsed;
     return this.data;
   }
 
@@ -123,8 +187,13 @@ export class SessionRuntimeStore {
     const existing = data.sessions[sessionId];
     if (existing) return existing;
     const seed = this.seed(sessionId);
+    const stored = seed.runtimeStateVersion;
+    const version =
+      stored && stored.generation === this.generation && Number.isFinite(stored.version) && stored.version >= 0
+        ? Math.floor(stored.version)
+        : 0;
     const entry: SessionRuntimeSnapshot = {
-      version: 0,
+      version,
       mode: seed.mode,
       context: seed.context,
       appliedEffort: seed.appliedEffort,

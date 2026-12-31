@@ -428,7 +428,7 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
   },
   'runner/applier.ts': {
     sinks: { readFileSync: 1 },
-    reason: 'Runner outbox ack 文件一次性读取，仅 F1 开启且启动/消费时使用，不在请求/广播热路径',
+    reason: 'Runner outbox ack 文件读取，仅 F1 开启且启动/drain 消费时使用（F1 默认关）',
     owner: 'Runner 存储维护者（P1a）',
   },
   'runner/outbox.ts': {
@@ -441,7 +441,13 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
       unlinkSync: 1,
       writeFileSync: 1,
     },
-    reason: 'Runner outbox 追加/压缩与 meta 原子写入，仅 F1 开启时走写回路径，不在请求/广播热路径',
+    reason:
+      'Runner outbox 追加/压缩与 meta 原子写入；F1 开启时会在 run 事件与任务清单帧写回路径同步落盘（F1 默认关），异步化后续评估',
+    owner: 'Runner 存储维护者（P1a）',
+  },
+  'runner/session-runtime.ts': {
+    sinks: { existsSync: 1, readFileSync: 1, renameSync: 1 },
+    reason: 'Runner session-runtime 快照读取、损坏文件隔离与原子保存，仅 F1 开启的写回路径，不在请求/广播热路径',
     owner: 'Runner 存储维护者（P1a）',
   },
   'state/app-state.ts': {
