@@ -151,6 +151,34 @@ test('limit is capped server-side', async () => {
   assert.equal(body.entries.length, 5);
 });
 
+test('role filters on the effective role and legacy server lines count as api', async () => {
+  const api = await get('?role=api');
+  const apiBody = (await api.json()) as { entries: { msg: string }[] };
+  assert.deepEqual(
+    apiBody.entries.map((line) => line.msg),
+    ['http_error', 'turn_end', 'run_error', 'run_created', 'ws_connected'],
+  );
+  const supervisor = await get('?role=supervisor');
+  const supervisorBody = (await supervisor.json()) as { entries: { msg: string }[] };
+  assert.deepEqual(supervisorBody.entries, []);
+});
+
+test('cursor paging walks older lines without duplicates', async () => {
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < 4; page += 1) {
+    const suffix = cursor ? `&cursor=${encodeURIComponent(cursor)}` : '';
+    const response = await get(`?limit=2${suffix}`);
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { entries: { msg: string }[]; nextCursor?: string };
+    seen.push(...body.entries.map((line) => line.msg));
+    if (!body.nextCursor) break;
+    cursor = body.nextCursor;
+  }
+  assert.deepEqual(seen, ['http_error', 'turn_end', 'run_error', 'run_created', 'ws_connected']);
+  assert.equal(new Set(seen).size, seen.length);
+});
+
 test('runId filters to the run that wrote the line', async () => {
   const response = await get('?runId=run-a');
   const body = (await response.json()) as { entries: { msg: string; bindings: { runId: string } }[] };
@@ -273,6 +301,9 @@ test('malformed query parameters are rejected with request_malformed', async () 
     '?runId=' + 'a'.repeat(201),
     '?msg=alpha&msg=beta',
     '?source=server&source=client',
+    '?role=Bad-Role',
+    '?role=api&role=supervisor',
+    '?cursor=not-a-cursor',
   ];
   for (const query of queries) {
     const response = await get(query);

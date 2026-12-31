@@ -257,3 +257,24 @@ test('rotation also prunes expired generations', async () => {
   assert.equal(existsSync(`${file}.1`), true);
   assert.equal(existsSync(file), true);
 });
+
+test('a shared sequence stamps monotonic seq bindings on root and child lines', async () => {
+  const file = path.join(root, 'seq.jsonl');
+  const sequence = { value: 0 };
+  const log = new Logger({ file, sequence }, { role: 'api', pid: 42 });
+  log.info('one');
+  log.child({ sessionId: 's-1' }).warn('two');
+  log.info('three');
+  await log.flush();
+
+  const entries = lines(file);
+  assert.deepEqual(
+    entries.map((line) => line.bindings.seq),
+    [1, 2, 3],
+  );
+  assert.deepEqual(
+    entries.map((line) => line.bindings.role),
+    ['api', 'api', 'api'],
+  );
+  assert.equal(entries[1]?.bindings.sessionId, 's-1');
+});

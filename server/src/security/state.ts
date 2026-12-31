@@ -5,12 +5,7 @@
  * addresses. The API answers auth checks from this snapshot only, so health,
  * stop and forwarded requests cannot disagree about who is allowed.
  */
-import {
-  applyAuthSecurityOverlay,
-  clearAuthSecurityOverlay,
-  snapshotAuthSecurity,
-  type AuthSecuritySnapshot,
-} from '../http/auth.js';
+import { applyAuthSecurityOverlay, snapshotAuthSecurity, type AuthSecuritySnapshot } from '../http/auth.js';
 import { applyPublicAccessSnapshot, snapshotPublicAccess, type PublicAccessSnapshot } from '../state/public-access.js';
 
 export interface SecurityStateSnapshot {
@@ -76,9 +71,4 @@ export function buildSecurityStateSnapshot(version: number): SecurityStateSnapsh
 export function applySecurityStateSnapshot(snapshot: SecurityStateSnapshot): void {
   applyPublicAccessSnapshot(snapshot.publicAccess);
   applyAuthSecurityOverlay(snapshot.auth);
-}
-
-/** Test-only: drop the overlay so the API/legacy process uses live probing again. */
-export function clearSecurityStateForTests(): void {
-  clearAuthSecurityOverlay();
 }

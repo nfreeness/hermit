@@ -12,12 +12,7 @@
 import { readdir } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import {
-  isHermitRoleCommand,
-  isHermitSupervisorCommand,
-  parseCommandRole,
-  processIdentityOfAsync,
-} from '@hermit/platform';
+import { isHermitRoleCommand, isHermitSupervisorCommand, processIdentityOfAsync } from '@hermit/platform';
 import { supervisorMetaHeaders } from '../http/auth.js';
 import { cleanupStaleIpcSocket, resolveRecordedIpcSocketPath } from '../ipc/paths.js';
 import { host } from '../process/tree.js';
@@ -432,9 +427,4 @@ export function recordedApiSocketPath(stateDir: string, previous: SupervisorStat
   } catch {
     return null;
   }
-}
-
-/** True when a socket health payload belongs to the API role command line. */
-export function isApiCommand(command: string): boolean {
-  return isHermitRoleCommand(command, 'api') || parseCommandRole(command) === 'api';
 }

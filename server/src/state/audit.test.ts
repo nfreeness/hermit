@@ -8,7 +8,9 @@ import test from 'node:test';
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-audit-test-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 
-const { AUDIT_FILE, AUDIT_PREVIOUS, audit, createSourceThrottle, flushAudit } = await import('./audit.js');
+const { AUDIT_FILE, AUDIT_PREVIOUS, audit, createSourceThrottle, flushAudit, setAuditSink } = await import(
+  './audit.js'
+);
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -67,4 +69,32 @@ test('the source throttle is fire-and-forget and never leaves an unhandled rejec
     events.map((line) => line.address),
     ['203.0.113.9', '203.0.113.10'],
   );
+});
+
+test('an injected sink receives events and flush waits for it instead of writing the file', async () => {
+  const received: Array<{ event: string; detail: Record<string, unknown> }> = [];
+  let flushes = 0;
+  setAuditSink({
+    record(event, detail) {
+      received.push({ event, detail });
+    },
+    async flush() {
+      flushes += 1;
+    },
+  });
+  try {
+    const before = fs.existsSync(AUDIT_FILE) ? fs.readFileSync(AUDIT_FILE, 'utf8') : '';
+    audit('test.forwarded', { reason: 'unit' });
+    await flushAudit();
+    assert.deepEqual(received, [{ event: 'test.forwarded', detail: { reason: 'unit' } }]);
+    assert.equal(flushes, 1);
+    const after = fs.existsSync(AUDIT_FILE) ? fs.readFileSync(AUDIT_FILE, 'utf8') : '';
+    assert.equal(after, before);
+  } finally {
+    setAuditSink(null);
+  }
+  audit('test.local-again');
+  await flushAudit();
+  const lines = fs.readFileSync(AUDIT_FILE, 'utf8').trim().split('\n');
+  assert.equal((JSON.parse(lines[lines.length - 1] ?? '{}') as { event?: string }).event, 'test.local-again');
 });

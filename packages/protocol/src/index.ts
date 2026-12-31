@@ -3496,6 +3496,10 @@ export interface ServerLogsResponse {
   limit: number;
   /** The log source that was read. */
   source: ServerLogSource;
+  /** True when the read budget or file cap stopped the scan early. */
+  truncated?: boolean;
+  /** Opaque cursor for the next (older) page; pass back as `?cursor=`. */
+  nextCursor?: string;
 }
 
 /**

@@ -50,7 +50,9 @@ import {
   isServerLogLevel,
   isServerLogSource,
   normalizeLogLimit,
-  readLogs,
+  parseLogCursor,
+  readLogsWithMeta,
+  type LogCursor,
 } from '../logging/index.js';
 import { runDiagnosticsExport } from '../logging/diagnostics-export.js';
 import { LOG_LEVELS, type Logger } from '../logging/logger.js';
@@ -977,72 +979,98 @@ export function apiRouter(deps: ApiDeps): Router {
    * already authorized this request. `level` is a minimum severity, `limit`
    * is clamped server-side, and every other filter is ANDed.
    */
-  router.get('/diagnostics/logs', (req, res) => {
-    const rawSource = singleQueryValue(req, 'source');
-    if (rawSource === null || (rawSource !== undefined && !isServerLogSource(rawSource))) {
-      return sendError(res, 400, 'request_malformed', 'source 必须是 server、client 或 desktop');
-    }
-    const source: ServerLogSource = rawSource ?? 'server';
-    const rawLevel = singleQueryValue(req, 'level');
-    if (rawLevel === null || (rawLevel !== undefined && !isServerLogLevel(rawLevel))) {
-      return sendError(res, 400, 'request_malformed', 'level 必须是 debug、info、warn 或 error');
-    }
-    const idLike = (name: string, maxLength = 200): string | undefined | null => {
-      const value = singleQueryValue(req, name);
-      if (value === undefined || value === null) return value;
-      if (value.length > maxLength || /[\u0000-\u001f\u007f]/.test(value)) return null;
-      return value;
-    };
-    const runId = idLike('runId');
-    const id = idLike('id');
-    const sessionId = idLike('sessionId');
-    const connectionId = idLike('connectionId');
-    const deviceId = idLike('deviceId');
-    const clientId = idLike('clientId', 64);
-    if (clientId && !/^[A-Za-z0-9_-]{1,64}$/.test(clientId)) {
-      return sendError(res, 400, 'request_malformed', 'clientId 格式非法');
-    }
-    const msg = singleQueryValue(req, 'msg');
-    if (msg === null || (msg !== undefined && !/^[a-z][a-z0-9_]{0,63}$/.test(msg))) {
-      return sendError(res, 400, 'request_malformed', 'msg 必须是 snake_case 事件名');
-    }
-    const isoTime = (name: string): string | undefined | null => {
-      const value = singleQueryValue(req, name);
-      if (value === undefined || value === null) return value;
-      return parseIsoQueryTime(value);
-    };
-    const since = isoTime('since');
-    const until = isoTime('until');
-    if (
-      runId === null ||
-      id === null ||
-      sessionId === null ||
-      connectionId === null ||
-      deviceId === null ||
-      clientId === null ||
-      since === null ||
-      until === null
-    ) {
-      return sendError(res, 400, 'request_malformed', '日志查询参数格式非法');
-    }
-    const limit = normalizeLogLimit(req.query.limit);
-    const entries = readLogs({
-      source,
-      limit,
-      runId,
-      id,
-      sessionId,
-      connectionId,
-      clientId,
-      deviceId,
-      msg,
-      since,
-      until,
-      level: rawLevel,
-    });
-    const payload: ServerLogsResponse = { entries, limit, source };
-    res.json(payload);
-  });
+  router.get(
+    '/diagnostics/logs',
+    asyncRoute(async (req, res) => {
+      const rawSource = singleQueryValue(req, 'source');
+      if (rawSource === null || (rawSource !== undefined && !isServerLogSource(rawSource))) {
+        return sendError(res, 400, 'request_malformed', 'source 必须是 server、client 或 desktop');
+      }
+      const source: ServerLogSource = rawSource ?? 'server';
+      const rawLevel = singleQueryValue(req, 'level');
+      if (rawLevel === null || (rawLevel !== undefined && !isServerLogLevel(rawLevel))) {
+        return sendError(res, 400, 'request_malformed', 'level 必须是 debug、info、warn 或 error');
+      }
+      const idLike = (name: string, maxLength = 200): string | undefined | null => {
+        const value = singleQueryValue(req, name);
+        if (value === undefined || value === null) return value;
+        if (value.length > maxLength || /[\u0000-\u001f\u007f]/.test(value)) return null;
+        return value;
+      };
+      const runId = idLike('runId');
+      const id = idLike('id');
+      const sessionId = idLike('sessionId');
+      const connectionId = idLike('connectionId');
+      const deviceId = idLike('deviceId');
+      const clientId = idLike('clientId', 64);
+      if (clientId && !/^[A-Za-z0-9_-]{1,64}$/.test(clientId)) {
+        return sendError(res, 400, 'request_malformed', 'clientId 格式非法');
+      }
+      const msg = singleQueryValue(req, 'msg');
+      if (msg === null || (msg !== undefined && !/^[a-z][a-z0-9_]{0,63}$/.test(msg))) {
+        return sendError(res, 400, 'request_malformed', 'msg 必须是 snake_case 事件名');
+      }
+      const role = singleQueryValue(req, 'role');
+      if (role === null || (role !== undefined && !/^[a-z][a-z0-9_]{0,31}$/.test(role))) {
+        return sendError(res, 400, 'request_malformed', 'role 必须是角色名');
+      }
+      const generation = idLike('generation', 64);
+      const rawCursor = singleQueryValue(req, 'cursor');
+      let cursor: LogCursor | undefined;
+      if (rawCursor !== undefined) {
+        if (rawCursor === null) return sendError(res, 400, 'request_malformed', 'cursor 格式非法');
+        const parsedCursor = parseLogCursor(rawCursor);
+        if (!parsedCursor) return sendError(res, 400, 'request_malformed', 'cursor 格式非法');
+        cursor = parsedCursor;
+      }
+      const isoTime = (name: string): string | undefined | null => {
+        const value = singleQueryValue(req, name);
+        if (value === undefined || value === null) return value;
+        return parseIsoQueryTime(value);
+      };
+      const since = isoTime('since');
+      const until = isoTime('until');
+      if (
+        runId === null ||
+        id === null ||
+        sessionId === null ||
+        connectionId === null ||
+        deviceId === null ||
+        clientId === null ||
+        generation === null ||
+        since === null ||
+        until === null
+      ) {
+        return sendError(res, 400, 'request_malformed', '日志查询参数格式非法');
+      }
+      const limit = normalizeLogLimit(req.query.limit);
+      const result = await readLogsWithMeta({
+        source,
+        limit,
+        runId,
+        id,
+        sessionId,
+        connectionId,
+        clientId,
+        deviceId,
+        msg,
+        since,
+        until,
+        level: rawLevel,
+        role,
+        generation,
+        cursor,
+      });
+      const payload: ServerLogsResponse = {
+        entries: result.entries,
+        limit,
+        source,
+        ...(result.truncated ? { truncated: true } : {}),
+        ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
+      };
+      res.json(payload);
+    }),
+  );
 
   /**
    * Redacted diagnostics archive for a bug report. Owner-only (this machine +

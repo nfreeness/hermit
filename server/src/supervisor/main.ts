@@ -16,12 +16,13 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HOST, LOG_FILE, PORT, STATE_DIR, STOP_MARKER_FILE, ensureStateDir, getToken } from '../config.js';
 import { removeIpcKey } from '../ipc/auth.js';
 import { cleanupStaleIpcSocket, resolveRecordedIpcSocketPath } from '../ipc/paths.js';
-import { isIpcRequest, sendIpcError, sendIpcResult } from '../ipc/protocol.js';
+import { isIpcRequest, sendIpcError, sendIpcResult, type IpcRequest } from '../ipc/protocol.js';
 import { IpcServer, type IpcClientSession } from '../ipc/server.js';
 import { BOOT_ID, createLogger, flushLogs } from '../logging/index.js';
 import { guardStdio } from '../process/stdio.js';
 import { processIdentityOf } from '../process/tree.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
+import { audit } from '../state/audit.js';
 import {
   detectInstanceConflict,
   exitInstanceBusy,
@@ -348,6 +349,51 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     });
   }
 
+  /**
+   * `audit.record` is the supervised API's only path into `audit.log`: the
+   * Supervisor validates the event and writes the line itself. Invalid
+   * payloads are rejected without logging their contents.
+   */
+  function handleAuditRecordRequest(session: IpcClientSession, request: IpcRequest): void {
+    const reject = (reason: string): void => {
+      sendIpcError(session.connection, request.id, reason, reason);
+      log.logAlways('warn', 'ipc_request_rejected', {
+        role: session.hello.role,
+        connectionId: session.connectionId,
+        requestId: request.id,
+        method: 'audit.record',
+        reason,
+        result: 'rejected',
+      });
+    };
+    const params = request.params;
+    if (!isRecord(params)) {
+      reject('ipc_bad_params');
+      return;
+    }
+    const event = params.event;
+    if (typeof event !== 'string' || !/^[A-Za-z0-9_.:-]{1,80}$/.test(event)) {
+      reject('ipc_bad_params');
+      return;
+    }
+    const detail = params.detail === undefined ? {} : params.detail;
+    if (!isRecord(detail)) {
+      reject('ipc_bad_params');
+      return;
+    }
+    try {
+      if (Buffer.byteLength(JSON.stringify(detail)) > 64 * 1024) {
+        reject('ipc_bad_params');
+        return;
+      }
+      audit(event, detail);
+    } catch {
+      reject('ipc_bad_params');
+      return;
+    }
+    sendIpcResult(session.connection, request.id, { ok: true });
+  }
+
   async function terminateApi(reason: StopMarkerReason, exitReason: 'requested' | 'start_failed'): Promise<void> {
     childExitReason = exitReason;
     if (!api || apiExited) return;
@@ -545,10 +591,17 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     await stateOps;
 
     // Push the current (fail-closed before the first refresh) security snapshot
-    // as soon as the API handshakes, before it can serve any request.
+    // as soon as the API handshakes, before it can serve any request. Audit
+    // forwarding is attached here too so early boot events are not dropped
+    // while the rest of the request handler is still being wired.
     ipcServer.onClient((session) => {
       if (session.hello.role !== 'api') return;
       session.connection.send({ type: 'security.state', snapshot: security.currentSnapshot() });
+      session.connection.onMessage((raw) => {
+        if (isIpcRequest(raw) && raw.method === 'audit.record') {
+          handleAuditRecordRequest(session, raw);
+        }
+      });
     });
 
     log.logAlways('info', 'supervisor_started', {
@@ -601,6 +654,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       apiExited = true;
       if (startupPhase && childExitReason === 'unexpected') childExitReason = 'start_failed';
       log.logAlways('info', 'api_exited', {
+        pid: spawned.pid,
         apiPid: spawned.pid,
         ...(apiBootId ? { apiBootId } : {}),
         role: 'api',
@@ -650,6 +704,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     };
     void queueStateWrite();
     log.logAlways('info', 'api_started', {
+      pid: hello.pid,
       apiPid: hello.pid,
       apiBootId: hello.bootId,
       buildKey: apiBuildKey,
@@ -672,6 +727,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     currentSession.connection.onMessage((raw) => {
       if (isIpcRequest(raw)) {
         const method = raw.method;
+        if (method === 'audit.record') return;
         if (method === 'security.refresh' || method === 'security.remoteStatus') {
           void security
             .handleRequest(method, raw.params)
@@ -703,10 +759,10 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       }
       if (!isRecord(raw) || typeof raw.type !== 'string') return;
       if (raw.type === 'api.stats') {
-        if (raw.apiBootId !== apiBootId || raw.pid !== hello.pid) return;
+        if (!apiBootId || raw.apiBootId !== apiBootId || raw.pid !== hello.pid) return;
         const parsed = parseApiStats(raw);
         if (!parsed) return;
-        statsTracker.accept(apiBootId!, parsed);
+        statsTracker.accept(apiBootId, parsed);
         return;
       }
       if (raw.type === 'api.endpoint') {

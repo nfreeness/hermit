@@ -13,6 +13,7 @@ import { BOOT_ID, createLogger } from '../logging/index.js';
 import { processIdentityOf } from '../process/tree.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
+import { setAuditSink, type AuditSink } from '../state/audit.js';
 import { readSupervisorState } from '../supervisor/state.js';
 import { applyFailClosedAuthOverlay } from '../http/auth.js';
 import {
@@ -28,7 +29,17 @@ export interface SupervisedApiOptions {
   stateDir?: string;
 }
 
-class ApiBridge implements SupervisedApiBridge {
+const AUDIT_QUEUE_MAX_LINES = 2048;
+const AUDIT_QUEUE_MAX_BYTES = 2 * 1024 * 1024;
+const AUDIT_REQUEST_TIMEOUT_MS = 2000;
+
+interface QueuedAudit {
+  event: string;
+  detail: Record<string, unknown>;
+  bytes: number;
+}
+
+class ApiBridge implements SupervisedApiBridge, AuditSink {
   readonly apiBootId = BOOT_ID;
   readonly supervisorPid: number | null;
   private countsGetter: (() => ApiCounts) | null = null;
@@ -43,6 +54,11 @@ class ApiBridge implements SupervisedApiBridge {
   private recordedSocketPath: string;
   private appliedSecurityVersion = 0;
   private latestSecurity: SecurityStateSnapshot | null = null;
+  private auditQueue: QueuedAudit[] = [];
+  private auditBytes = 0;
+  private auditInflight = false;
+  private auditClosed = false;
+  private auditWaiters: Array<() => void> = [];
 
   constructor(
     private readonly client: IpcClient,
@@ -56,10 +72,85 @@ class ApiBridge implements SupervisedApiBridge {
     applyFailClosedAuthOverlay();
     client.onMessage((raw) => this.onMessage(raw));
     client.onClose(() => {
+      this.dropAuditQueue();
       if (this.closed) return;
       this.lost = true;
       this.lostHandler?.();
     });
+  }
+
+  private resolveAuditWaiters(): void {
+    const waiters = this.auditWaiters.splice(0);
+    for (const resolve of waiters) resolve();
+  }
+
+  private dropAuditQueue(): void {
+    this.auditClosed = true;
+    this.auditQueue.length = 0;
+    this.auditBytes = 0;
+    this.auditInflight = false;
+    this.resolveAuditWaiters();
+  }
+
+  /**
+   * Bounded fire-and-forget audit queue: the Supervisor is the only writer of
+   * `audit.log`. A full queue or a failed IPC request drops the line rather
+   * than blocking a request or shutdown.
+   */
+  record(event: string, detail: Record<string, unknown> = {}): void {
+    if (this.auditClosed || this.lost || this.closed) return;
+    const safeDetail =
+      typeof detail === 'object' && detail !== null && !Array.isArray(detail)
+        ? detail
+        : ({} as Record<string, unknown>);
+    let bytes: number;
+    try {
+      bytes = Buffer.byteLength(JSON.stringify({ event, detail: safeDetail }));
+    } catch {
+      return;
+    }
+    if (this.auditQueue.length >= AUDIT_QUEUE_MAX_LINES || this.auditBytes + bytes > AUDIT_QUEUE_MAX_BYTES) return;
+    this.auditQueue.push({ event, detail: safeDetail, bytes });
+    this.auditBytes += bytes;
+    this.pumpAudit();
+  }
+
+  /** Resolves once every queued audit line has been acked or dropped. */
+  flush(): Promise<void> {
+    if (this.auditClosed || this.lost || this.closed || (this.auditQueue.length === 0 && !this.auditInflight)) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.auditWaiters.push(resolve);
+      this.pumpAudit();
+    });
+  }
+
+  private pumpAudit(): void {
+    if (this.auditInflight) return;
+    if (this.auditClosed || this.lost || this.closed) {
+      this.resolveAuditWaiters();
+      return;
+    }
+    const item = this.auditQueue.shift();
+    if (!item) {
+      this.resolveAuditWaiters();
+      return;
+    }
+    this.auditBytes = Math.max(0, this.auditBytes - item.bytes);
+    this.auditInflight = true;
+    void this.client
+      .request('audit.record', { event: item.event, detail: item.detail }, AUDIT_REQUEST_TIMEOUT_MS)
+      .catch(() => undefined)
+      .then(() => {
+        this.auditInflight = false;
+        if (this.auditClosed || this.lost || this.closed) {
+          this.resolveAuditWaiters();
+          return;
+        }
+        if (this.auditQueue.length === 0) this.resolveAuditWaiters();
+        this.pumpAudit();
+      });
   }
 
   private applySecurity(snapshot: SecurityStateSnapshot): void {
@@ -153,6 +244,7 @@ class ApiBridge implements SupervisedApiBridge {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.dropAuditQueue();
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -218,5 +310,7 @@ export async function runSupervisedApi(options: SupervisedApiOptions = {}): Prom
   });
   const bridge = new ApiBridge(client, apiSocket.recorded, state.owner.pid ?? null);
   setSupervisedApiBridge(bridge);
+  // The Supervisor owns `audit.log`; this API forwards audit events over IPC.
+  setAuditSink(bridge);
   await import('../server-boot.js');
 }

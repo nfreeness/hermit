@@ -8,13 +8,7 @@ import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { computeHelloProof, IPC_HANDSHAKE_TIMEOUT_MS, readIpcKey, type IpcHello, type IpcRole } from './auth.js';
 import { resolveRecordedIpcSocketPath } from './paths.js';
-import {
-  IpcConnection,
-  isIpcResponse,
-  type IpcMessageHandler,
-  type IpcRequest,
-  type IpcResponse,
-} from './protocol.js';
+import { IpcConnection, isIpcResponse, type IpcMessageHandler, type IpcRequest, type IpcResponse } from './protocol.js';
 
 export interface IpcClientOptions {
   stateDir: string;
@@ -174,7 +168,7 @@ export class IpcClient {
 
   private constructor(readonly connection: IpcConnection) {
     connection.onMessage((raw) => {
-      if (isIpcResponse(raw)) {
+      if (isIpcResponse(raw) && this.pending.has(raw.id)) {
         this.handleResponse(raw);
         return;
       }

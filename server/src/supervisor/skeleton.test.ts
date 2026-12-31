@@ -166,6 +166,25 @@ test('Supervisor skeleton serves health, forwards HTTP, relays WebSockets and st
 }, async () => {
   const stateDir = tempStateDir('skeleton');
   writeLegacy(stateDir);
+  writeJson(path.join(stateDir, 'devices.json'), {
+    version: 1,
+    devices: [
+      {
+        id: 'dev_abc123',
+        label: '测试设备',
+        hash: '0'.repeat(64),
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastSeenAt: null,
+        address: null,
+        platform: null,
+        browser: null,
+        userAgent: null,
+        autoLabel: null,
+        renamed: false,
+        local: false,
+      },
+    ],
+  });
   const port = await freePort();
   const spawned = spawnSupervisor(stateDir, port);
   try {
@@ -295,6 +314,14 @@ test('Supervisor skeleton serves health, forwards HTTP, relays WebSockets and st
     assert.equal(hello.type, 'hello');
     assert.equal(hello.tokenRequired, true);
 
+    // Revoking a paired device in the API writes an audit line through the
+    // Supervisor's `audit.record` handler (the API never writes audit.log).
+    const revokeResponse = await fetch(`http://127.0.0.1:${port}/api/devices/dev_abc123`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+    });
+    assert.equal(revokeResponse.status, 200);
+
     const stopResponse = await fetch(`http://127.0.0.1:${port}/api/server/stop`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${OWNER_TOKEN}`, 'content-type': 'application/json' },
@@ -352,6 +379,17 @@ test('Supervisor skeleton serves health, forwards HTTP, relays WebSockets and st
     const apiText = fs.readFileSync(path.join(stateDir, 'logs', apiLog), 'utf8');
     assert.match(apiText, /"role":"api"/);
     assert.match(apiText, /"msg":"server_stopped"/);
+    assert.match(apiText, new RegExp(`"supervisorBootId":"${serverJson.bootId}"`));
+    assert.match(apiText, /"seq":\d+/);
+    assert.match(supervisorText, /"seq":\d+/);
+
+    const auditText = fs.readFileSync(path.join(stateDir, 'audit.log'), 'utf8');
+    const auditEvents = auditText
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { event?: string });
+    assert.equal(auditEvents.filter((line) => line.event === 'device.revoked').length, 1);
+    assert.equal(auditEvents.filter((line) => line.event === 'server.stop_requested').length, 1);
   } finally {
     await killHard(spawned, stateDir);
   }

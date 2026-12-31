@@ -31,6 +31,7 @@ export interface BootMarker {
   owner: string;
   port: number;
   buildId: string;
+  supervisorBootId?: string;
   exitReason?: string;
 }
 
@@ -53,6 +54,9 @@ export interface BootLifecycleOptions {
   port: number;
   owner: string;
   buildId: string;
+  supervisorBootId?: string;
+  /** Only the active API (or legacy server) owns `last-run.json`. */
+  writeMarker?: boolean;
   runtimeBuildKey?: string;
   runtimePlatform?: string;
   runtimeArch?: string;
@@ -98,6 +102,7 @@ function parseMarker(raw: unknown): BootMarker | null {
     owner: raw.owner,
     port: raw.port,
     buildId: raw.buildId,
+    ...(typeof raw.supervisorBootId === 'string' ? { supervisorBootId: raw.supervisorBootId } : {}),
     ...(typeof raw.exitReason === 'string' ? { exitReason: raw.exitReason } : {}),
   };
 }
@@ -114,6 +119,7 @@ function previousFields(previous: PreviousBoot): Record<string, unknown> {
     owner: clip(previous.owner, 32),
     port: previous.port,
     buildId: clip(previous.buildId, 200),
+    ...(previous.supervisorBootId !== undefined ? { supervisorBootId: clip(previous.supervisorBootId, 64) } : {}),
     ...(previous.exitReason !== undefined ? { exitReason: clip(previous.exitReason, 64) } : {}),
     ...(previous.lastLogTs !== undefined ? { lastLogTs: clip(previous.lastLogTs, 64) } : {}),
     ...(previous.lastLogMsg !== undefined ? { lastLogMsg: clip(previous.lastLogMsg, 100) } : {}),
@@ -149,6 +155,7 @@ export function createBootLifecycle(options: BootLifecycleOptions): BootLifecycl
   const startedAt = options.startedAt ?? new Date(now()).toISOString();
   const warnings = options.logConfigWarnings ?? [];
   const warningsSource = options.logConfigSource ?? 'env';
+  const markerEnabled = options.writeMarker ?? true;
   let warned = false;
 
   let bootCommitted = false;
@@ -245,9 +252,12 @@ export function createBootLifecycle(options: BootLifecycleOptions): BootLifecycl
         owner: options.owner,
         port: options.port,
         buildId: options.buildId,
+        ...(options.supervisorBootId ? { supervisorBootId: options.supervisorBootId } : {}),
       };
-      const written = writeMarker(marker);
-      if (written) bootCommitted = true;
+      if (markerEnabled) {
+        const written = writeMarker(marker);
+        if (written) bootCommitted = true;
+      }
       options.logger.logAlways('info', 'server_started', {
         bootId: options.bootId,
         pid,

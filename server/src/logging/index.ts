@@ -36,15 +36,42 @@ const ROLE_LOG_FILE =
       ? path.join(LOGS_DIR, `api-${BOOT_ID}.jsonl`)
       : SERVER_LOG_FILE;
 
-const rootLogger = new Logger(
-  {
-    file: RUNNING_TESTS ? null : ROLE_LOG_FILE,
-    scope: 'server',
-    levelFor: (scope) => logLevelController.effective(scope),
-    console: !RUNNING_TESTS,
-  },
-  LOG_ROLE === 'legacy' ? { bootId: BOOT_ID } : { bootId: BOOT_ID, role: LOG_ROLE, pid: process.pid },
-);
+/** Supervisor boot id inherited by the supervised API (and its boot marker). */
+const SUPERVISOR_BOOT_ID =
+  LOG_ROLE === 'api' && process.env.HERMIT_SUPERVISOR_BOOT_ID ? process.env.HERMIT_SUPERVISOR_BOOT_ID : undefined;
+const SEQUENCE = LOG_ROLE === 'legacy' ? undefined : { value: 0 };
+
+function createRootLogger(): Logger {
+  const bindings =
+    LOG_ROLE === 'legacy'
+      ? { bootId: BOOT_ID }
+      : {
+          bootId: BOOT_ID,
+          role: LOG_ROLE,
+          pid: process.pid,
+          ...(SUPERVISOR_BOOT_ID ? { supervisorBootId: SUPERVISOR_BOOT_ID } : {}),
+        };
+  return new Logger(
+    {
+      file: RUNNING_TESTS ? null : ROLE_LOG_FILE,
+      scope: 'server',
+      levelFor: (scope) => logLevelController.effective(scope),
+      console: !RUNNING_TESTS,
+      ...(SEQUENCE ? { sequence: SEQUENCE } : {}),
+    },
+    bindings,
+  );
+}
+
+let rootLogger: Logger = createRootLogger();
+
+/**
+ * Replace the process-wide root logger (tests and alternate hosts). Passing
+ * null restores the default root logger for this process role.
+ */
+export function setRootLogger(logger: Logger | null): void {
+  rootLogger = logger ?? createRootLogger();
+}
 
 const RUNTIME_IDENTITY = resolveServerRuntimeIdentity({
   entryPath: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../index.ts'),
@@ -55,7 +82,10 @@ const OWNER =
   process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli';
 
 configureBootLifecycle({
-  logger: rootLogger,
+  logger: {
+    logAlways: (level, message, data) => rootLogger.logAlways(level, message, data),
+    error: (message, data) => rootLogger.error(message, data),
+  },
   markerFile: LAST_RUN_FILE,
   logFile: ROLE_LOG_FILE,
   bootId: BOOT_ID,
@@ -63,6 +93,9 @@ configureBootLifecycle({
   port: PORT,
   owner: OWNER,
   buildId: RUNTIME_IDENTITY.buildId ?? (process.env.HERMIT_BUILD_ID || ''),
+  ...(SUPERVISOR_BOOT_ID ? { supervisorBootId: SUPERVISOR_BOOT_ID } : {}),
+  // Only the active API (or legacy single process) owns `logs/last-run.json`.
+  writeMarker: LOG_ROLE !== 'supervisor',
   ...(RUNTIME_IDENTITY.runtimeBuildKey ? { runtimeBuildKey: RUNTIME_IDENTITY.runtimeBuildKey } : {}),
   ...(RUNTIME_IDENTITY.runtimePlatform ? { runtimePlatform: RUNTIME_IDENTITY.runtimePlatform } : {}),
   ...(RUNTIME_IDENTITY.runtimeArch ? { runtimeArch: RUNTIME_IDENTITY.runtimeArch } : {}),
@@ -94,5 +127,12 @@ export function flushLogs(): Promise<void> {
 }
 
 export { Logger } from './logger.js';
-export { isServerLogLevel, isServerLogSource, normalizeLogLimit, readLogs } from './read.js';
+export {
+  isServerLogLevel,
+  isServerLogSource,
+  normalizeLogLimit,
+  parseLogCursor,
+  readLogsWithMeta,
+  type LogCursor,
+} from './read.js';
 export { CLIENT_LOG_FILE, DESKTOP_LOG_FILE, SERVER_LOG_FILE } from '../config.js';

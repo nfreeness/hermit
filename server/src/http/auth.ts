@@ -4,7 +4,7 @@ import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import type { Request } from 'express';
 import type { WsClientDescriptor } from '@hermit/protocol';
-import { PORT, getToken, readTokenFileQuietly, writeTokenFile } from '../config.js';
+import { PORT, getToken, refreshTokenFromFile, writeTokenFile } from '../config.js';
 import { unmappedAddress } from '../remote/address.js';
 import { createSourceThrottle } from '../state/audit.js';
 import { CodedError } from '../coded-error.js';
@@ -127,18 +127,13 @@ export function requestSource(req: IncomingMessage | Request): RequestSource {
   };
 }
 
-/** Socket peer address, falling back to the Supervisor-injected peer on Unix sockets. */
-export function requestPeerAddress(req: IncomingMessage | Request): string | undefined {
-  return requestSource(req).peer;
-}
-
 /**
  * Pick up a token rotation performed by the API process. Used by the
  * Supervisor before answering health/stop directly; the API already updates
  * its own active token when it rotates.
  */
 export function syncActiveTokenFromFile(): void {
-  const disk = readTokenFileQuietly();
+  const disk = refreshTokenFromFile();
   if (disk && !tokensEqual(disk, activeToken)) {
     activeToken = disk;
     lastRetired = null;

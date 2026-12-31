@@ -1029,8 +1029,7 @@ app.use(
     refreshPublicMode: supervised ? () => supervised.refreshSecurity(true) : () => refreshPublicMode(PORT),
     ...(supervised
       ? {
-          remoteStatus: (owner: string, port: number, force = false) =>
-            supervised.remoteStatus(owner, port, force),
+          remoteStatus: (owner: string, port: number, force = false) => supervised.remoteStatus(owner, port, force),
         }
       : {}),
     controls,
@@ -1758,7 +1757,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 async function flushDiagnostics(): Promise<void> {
   await Promise.allSettled([
     withTimeout(flushLogs(), 500),
-    withTimeout(flushAudit(), 500),
+    // The supervised API waits for the Supervisor's audit ack before closing
+    // IPC, so give the forward queue more than the local file flush budget.
+    withTimeout(flushAudit(), 2_000),
     withTimeout(flushTurnDurations(), 500),
   ]);
 }
@@ -1828,8 +1829,9 @@ async function hardExit(
       /* ignore */
     }
   }
-  supervised?.close();
+  // Flush (and await the Supervisor's audit ack) before closing IPC.
   await flushDiagnostics();
+  supervised?.close();
   process.exit(exitCode);
 }
 
@@ -1992,7 +1994,6 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
     releaseInstance();
     releaseInstanceLock();
   }
-  supervised?.close();
   // Exit through the same audited path: a bare process.exit() here could win
   // the race against a hardExit that is still verifying identities.
   server.close(() => {

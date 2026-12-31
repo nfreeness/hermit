@@ -1369,3 +1369,48 @@ test('a real uncaught exception keeps the marker with exitReason and releases th
     if (next.exitCode === null && next.signalCode === null) next.kill('SIGKILL');
   }
 });
+
+test('the supervised API marker records supervisorBootId; supervisor roles do not write a marker', async () => {
+  const dir = path.join(root, 'marker-supervisor');
+  mkdirSync(dir, { recursive: true });
+  const markerFile = path.join(dir, 'last-run.json');
+  const logger = new Logger({ file: path.join(dir, 'api.jsonl') });
+  const lifecycle = createBootLifecycle({
+    logger,
+    markerFile,
+    logFile: path.join(dir, 'api.jsonl'),
+    bootId: 'api-boot',
+    pid: 5001,
+    port: 9000,
+    owner: 'cli',
+    buildId: 'build-1',
+    supervisorBootId: 'sup-boot',
+    stateDir: dir,
+  });
+  lifecycle.commitBoot(null);
+  const marker = JSON.parse(readFileSync(markerFile, 'utf8')) as BootMarker;
+  assert.equal(marker.bootId, 'api-boot');
+  assert.equal(marker.supervisorBootId, 'sup-boot');
+  await logger.flush();
+
+  const noMarkerDir = path.join(root, 'marker-disabled');
+  mkdirSync(noMarkerDir, { recursive: true });
+  const noMarkerFile = path.join(noMarkerDir, 'last-run.json');
+  const supervisorLogger = new Logger({ file: path.join(noMarkerDir, 'supervisor.jsonl') });
+  const supervisorLifecycle = createBootLifecycle({
+    logger: supervisorLogger,
+    markerFile: noMarkerFile,
+    logFile: path.join(noMarkerDir, 'supervisor.jsonl'),
+    bootId: 'sup-boot',
+    pid: 5002,
+    port: 9000,
+    owner: 'cli',
+    buildId: 'build-1',
+    writeMarker: false,
+    stateDir: noMarkerDir,
+  });
+  supervisorLifecycle.commitBoot(null);
+  supervisorLifecycle.markCleanExit('api', 10);
+  await supervisorLogger.flush();
+  assert.equal(existsSync(noMarkerFile), false);
+});

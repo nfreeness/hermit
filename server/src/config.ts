@@ -2514,23 +2514,19 @@ export function getToken(): string {
 }
 
 /**
- * Read the current token file without creating or caching it. The Supervisor
- * uses this to notice a rotation performed by the API process.
+ * Re-read the token file into the cache and return the current token. The
+ * Supervisor uses this to notice a rotation performed by the API process;
+ * it reuses the same file read path as `getToken` so the request path keeps
+ * its reviewed synchronous-sink budget.
  */
-export function readTokenFileQuietly(): string | null {
+export function refreshTokenFromFile(): string {
   if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
-  try {
-    if (!existsSync(TOKEN_FILE)) return null;
-    const token = readFileSync(TOKEN_FILE, 'utf8').trim();
-    return token || null;
-  } catch {
-    return null;
-  }
+  cachedToken = null;
+  return getToken();
 }
 
 /** Keep the cached token in step with a rotation written by another role process. */
 export function syncTokenCacheFromFile(): void {
   if (process.env.HERMIT_TOKEN) return;
-  const token = readTokenFileQuietly();
-  if (token) cachedToken = token;
+  refreshTokenFromFile();
 }

@@ -48,6 +48,8 @@ export interface LoggerOptions {
   maxAgeDays?: number;
   /** Clock injection for tests. */
   now?: () => number;
+  /** Process-local monotonic line counter stamped as `bindings.seq`. */
+  sequence?: { value: number };
 }
 
 /** ~10 MiB per file, four files per process: a bounded, greppable window. */
@@ -118,12 +120,14 @@ export class Logger {
   private readonly sink: FileSink | null;
   private readonly toConsole: boolean;
   private readonly now: () => number;
+  private readonly sequence: { value: number } | undefined;
 
   constructor(options: LoggerOptions = {}, bindings: LogBindings = {}, sink?: FileSink | null) {
     this.level = options.level ?? 'info';
     this.scope = options.scope;
     this.levelFor = options.levelFor;
     this.now = options.now ?? Date.now;
+    this.sequence = options.sequence;
     this.bindings = options.scope ? { ...bindings, module: options.scope } : bindings;
     this.toConsole = options.console ?? false;
     if (sink !== undefined) {
@@ -145,7 +149,14 @@ export class Logger {
   child(bindings: LogBindings, scope?: string): Logger {
     const nextScope = scope ?? this.scope;
     return new Logger(
-      { level: this.level, scope: nextScope, levelFor: this.levelFor, console: this.toConsole, now: this.now },
+      {
+        level: this.level,
+        scope: nextScope,
+        levelFor: this.levelFor,
+        console: this.toConsole,
+        now: this.now,
+        ...(this.sequence ? { sequence: this.sequence } : {}),
+      },
       { ...this.bindings, ...bindings },
       this.sink,
     );
@@ -190,7 +201,12 @@ export class Logger {
   private write(level: LogLevel, message: string, data?: LogData): void {
     const ts = new Date(this.now()).toISOString();
     const msg = redactText(message);
-    const bindings = redactRecord(this.bindings);
+    let rawBindings = this.bindings;
+    if (this.sequence) {
+      this.sequence.value += 1;
+      rawBindings = { ...this.bindings, seq: this.sequence.value };
+    }
+    const bindings = redactRecord(rawBindings);
     const detail = data ? redactRecord(data) : undefined;
     const line = {
       ts,
