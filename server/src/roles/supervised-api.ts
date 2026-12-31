@@ -14,7 +14,6 @@ import { processIdentityOf } from '../process/tree.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 import { setAuditSink, type AuditSink } from '../state/audit.js';
-import { ORIGIN_REJECTED_DEBOUNCE_MS } from '../supervisor/security.js';
 import { readSupervisorState } from '../supervisor/state.js';
 import { applyFailClosedAuthOverlay, setOriginRejectedHandler } from '../http/auth.js';
 import {
@@ -60,7 +59,6 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   private auditInflight = false;
   private auditClosed = false;
   private auditWaiters: Array<() => void> = [];
-  private lastOriginRejectedAt = 0;
 
   constructor(
     private readonly client: IpcClient,
@@ -85,14 +83,13 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   /**
-   * Debounced, fire-and-forget notice to the Supervisor: a clean 403 must not
-   * wait for the probe, and a stream of bogus Origins must not flood IPC.
+   * Fire-and-forget notice to the Supervisor: a clean 403 must not wait for
+   * the probe. The Supervisor owns the 5s debounce, so the API must not drop
+   * rejections locally (a local timer would restart on a notice the
+   * Supervisor discarded and skip a rejection it needs to act on).
    */
   private handleOriginRejected(): void {
     if (this.closed || this.lost) return;
-    const now = Date.now();
-    if (now - this.lastOriginRejectedAt < ORIGIN_REJECTED_DEBOUNCE_MS) return;
-    this.lastOriginRejectedAt = now;
     try {
       this.client.send({ type: 'security.origin_rejected', apiBootId: this.apiBootId, pid: process.pid });
     } catch {

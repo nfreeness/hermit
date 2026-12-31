@@ -24,6 +24,7 @@ const { checkHttpAccess, checkPairAccess, clearAuthSecurityOverlay, setOriginRej
   '../http/auth.js'
 );
 const { resetPublicStateForTests } = await import('../state/public-access.js');
+const { SupervisorSecurity } = await import('../supervisor/security.js');
 
 test.beforeEach(() => {
   clearAuthSecurityOverlay();
@@ -31,12 +32,13 @@ test.beforeEach(() => {
   setOriginRejectedHandler(null);
 });
 
-function fakeClient(sent: unknown[]): IpcClient {
+function fakeClient(sent: unknown[], onMessage?: (message: unknown) => void): IpcClient {
   return {
     onMessage: () => () => undefined,
     onClose: () => () => undefined,
     send: (message: unknown) => {
       sent.push(message);
+      onMessage?.(message);
       return true;
     },
     request: () => Promise.resolve(null),
@@ -61,12 +63,11 @@ function forwardedRequest(extraHeaders: Record<string, string>): Request {
   } as unknown as Request;
 }
 
-test('supervised API forwards a debounced origin rejection without blocking the 403', async () => {
+const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+test('supervised API forwards every origin rejection without blocking the 403', async () => {
   const sent: Array<Record<string, unknown>> = [];
   const bridge = new ApiBridge(fakeClient(sent), 'run/api-test.sock', 4242);
-  const originalNow = Date.now;
-  let now = 1_000_000;
-  Date.now = () => now;
   try {
     const rejected = forwardedRequest({ 'x-hermit-supervisor-origin': 'https://evil.example' });
     const started = performance.now();
@@ -82,18 +83,14 @@ test('supervised API forwards a debounced origin rejection without blocking the 
       pid: process.pid,
     });
 
+    // Deduplication belongs to the Supervisor's single 5s window; the API must
+    // forward each rejection so the Supervisor can judge it against its own clock.
     for (let index = 0; index < 4; index += 1) {
       const again = await checkHttpAccess(rejected);
       assert.equal(again.status, 403);
     }
-    assert.equal(sent.length, 1, 'rejections inside the 5s window must not repeat');
+    assert.equal(sent.length, 5, 'every forwarded rejection reaches the Supervisor');
 
-    now += 5_001;
-    const later = await checkHttpAccess(rejected);
-    assert.equal(later.status, 403);
-    assert.equal(sent.length, 2);
-
-    now += 5_001;
     const hostRejected = checkPairAccess({
       socket: {},
       headers: {
@@ -106,16 +103,88 @@ test('supervised API forwards a debounced origin rejection without blocking the 
       method: 'POST',
     } as unknown as Request);
     assert.equal(hostRejected.status, 403);
-    assert.equal(sent.length, 3, 'host rejections forward through the same debounce');
+    assert.equal(sent.length, 6, 'host rejections forward through the same path');
 
     bridge.close();
-    now += 5_001;
     const afterClose = await checkHttpAccess(rejected);
     assert.equal(afterClose.status, 403);
-    assert.equal(sent.length, 3, 'a closed bridge must not forward stale rejections');
+    assert.equal(sent.length, 6, 'a closed bridge must not forward stale rejections');
   } finally {
-    Date.now = originalNow;
     bridge.close();
+    setOriginRejectedHandler(null);
+  }
+});
+
+test('direct and forwarded rejections share the Supervisor 5s window', async () => {
+  const refreshes: Array<{ force: boolean; at: number }> = [];
+  let now = 1_000_000;
+  const originalNow = Date.now;
+  Date.now = () => now;
+  const sent: Array<Record<string, unknown>> = [];
+  const security = new SupervisorSecurity({
+    port: 8787,
+    log: { logAlways: () => undefined },
+    publish: () => undefined,
+    refreshAllowedOrigins: async (_port, force) => {
+      refreshes.push({ force: force === true, at: now });
+      return { installed: true, online: true, origins: [], peers: [] };
+    },
+  });
+  let bridge: InstanceType<typeof ApiBridge> | null = null;
+  try {
+    await security.start();
+    assert.deepEqual(refreshes, [{ force: false, at: now }]);
+    // As in production: the API process reports rejections over IPC and the
+    // Supervisor handles them by re-probing through notifyOriginRejected().
+    bridge = new ApiBridge(
+      fakeClient(sent, (message) => {
+        if ((message as { type?: string }).type === 'security.origin_rejected') security.notifyOriginRejected();
+      }),
+      'run/api-test.sock',
+      4242,
+    );
+    const rejected = forwardedRequest({ 'x-hermit-supervisor-origin': 'https://evil.example' });
+
+    // Direct-route rejection at T0 (Supervisor answers /api/health itself).
+    now = 1_000_000;
+    security.notifyOriginRejected();
+    await flush();
+    assert.deepEqual(refreshes, [
+      { force: false, at: 1_000_000 },
+      { force: true, at: 1_000_000 },
+    ]);
+
+    // Forwarded rejection at T0+4.9s: sent by the API, dropped by the Supervisor's 5s window.
+    now = 1_004_900;
+    assert.equal((await checkHttpAccess(rejected)).status, 403);
+    await flush();
+    assert.equal(sent.length, 1);
+    assert.equal(refreshes.length, 2);
+
+    // Forwarded rejection at T0+5.1s: outside the Supervisor window, so it must
+    // trigger the forced refresh (the API's own timer must not swallow it).
+    now = 1_005_100;
+    assert.equal((await checkHttpAccess(rejected)).status, 403);
+    await flush();
+    assert.equal(sent.length, 2);
+    assert.deepEqual(refreshes, [
+      { force: false, at: 1_000_000 },
+      { force: true, at: 1_000_000 },
+      { force: true, at: 1_005_100 },
+    ]);
+
+    // Further rejections inside the next 5s window do not re-probe.
+    for (let index = 0; index < 4; index += 1) {
+      now += 500;
+      assert.equal((await checkHttpAccess(rejected)).status, 403);
+    }
+    await flush();
+    assert.equal(sent.length, 6);
+    assert.equal(refreshes.length, 3);
+  } finally {
+    bridge?.close();
+    security.stop();
+    Date.now = originalNow;
     setOriginRejectedHandler(null);
   }
 });
