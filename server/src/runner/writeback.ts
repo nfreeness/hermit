@@ -40,6 +40,8 @@ export interface RunnerWriteback {
   savePromptBinding(sessionId: string, binding: SessionPromptBinding, meta: { runId: string; turn: string }): void;
   persistEffort(sessionId: string, value: { preferredEffort?: string | null; effort?: string | null }): void;
   isDispatchPaused(): boolean;
+  /** Subscribe to backpressure clearing; returns an unsubscribe function. */
+  onDispatchResumed(listener: () => void): () => void;
   flush(): void;
 }
 
@@ -66,6 +68,9 @@ export function createLegacyRunnerWriteback(prompts: PromptStore): RunnerWriteba
     isDispatchPaused() {
       return false;
     },
+    onDispatchResumed() {
+      return () => {};
+    },
     flush() {
       /* nothing buffered in the legacy path */
     },
@@ -91,33 +96,75 @@ export interface RunnerDomainOptions {
  */
 export class RunnerDomain implements RunnerWriteback {
   readonly generation: number;
-  readonly outbox: RunnerOutbox;
-  readonly sessionRuntime: SessionRuntimeStore;
+  readonly outboxFile: string;
+  readonly metaFile: string;
+  private readonly options: RunnerDomainOptions;
   private readonly onPublish?: () => void;
+  private readonly dispatchResumedListeners = new Set<() => void>();
+  private outboxInstance: RunnerOutbox | null = null;
+  private sessionRuntimeInstance: SessionRuntimeStore | null = null;
   private flushScheduled = false;
 
   constructor(options: RunnerDomainOptions) {
     this.generation = options.generation;
+    this.options = options;
     const dir = options.dir;
-    this.outbox = new RunnerOutbox({
-      generation: options.generation,
-      ...(dir
-        ? { outboxFile: path.join(dir, OUTBOX_FILE_NAME), metaFile: path.join(dir, OUTBOX_META_FILE_NAME) }
-        : { outboxFile: outboxFilePath(options.generation), metaFile: outboxMetaFilePath(options.generation) }),
-      ...(options.log ? { log: options.log } : {}),
-      ...(options.storage ? { storage: options.storage } : {}),
-      ...(options.now ? { now: options.now } : {}),
-      ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
-      ...(options.maxEvents !== undefined ? { maxEvents: options.maxEvents } : {}),
-    });
-    this.sessionRuntime = new SessionRuntimeStore({
-      generation: options.generation,
-      ...(dir
-        ? { file: path.join(dir, SESSION_RUNTIME_FILE_NAME) }
-        : { file: sessionRuntimeFilePath(options.generation) }),
-      ...(options.seed ? { seed: options.seed } : {}),
-    });
+    this.outboxFile = dir ? path.join(dir, OUTBOX_FILE_NAME) : outboxFilePath(options.generation);
+    this.metaFile = dir ? path.join(dir, OUTBOX_META_FILE_NAME) : outboxMetaFilePath(options.generation);
     this.onPublish = options.onPublish;
+  }
+
+  /**
+   * Constructed lazily on first use: reading the generation's outbox files is
+   * forbidden before the instance guard and state initialization complete.
+   */
+  get outbox(): RunnerOutbox {
+    if (!this.outboxInstance) {
+      const options = this.options;
+      this.outboxInstance = new RunnerOutbox({
+        generation: options.generation,
+        outboxFile: this.outboxFile,
+        metaFile: this.metaFile,
+        ...(options.log ? { log: options.log } : {}),
+        ...(options.storage ? { storage: options.storage } : {}),
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+        ...(options.maxEvents !== undefined ? { maxEvents: options.maxEvents } : {}),
+        onBackpressureCleared: () => this.notifyDispatchResumed(),
+      });
+    }
+    return this.outboxInstance;
+  }
+
+  get sessionRuntime(): SessionRuntimeStore {
+    if (!this.sessionRuntimeInstance) {
+      const options = this.options;
+      const dir = options.dir;
+      this.sessionRuntimeInstance = new SessionRuntimeStore({
+        generation: options.generation,
+        file: dir ? path.join(dir, SESSION_RUNTIME_FILE_NAME) : sessionRuntimeFilePath(options.generation),
+        ...(options.seed ? { seed: options.seed } : {}),
+        ...(options.log ? { log: options.log } : {}),
+      });
+    }
+    return this.sessionRuntimeInstance;
+  }
+
+  private notifyDispatchResumed(): void {
+    for (const listener of [...this.dispatchResumedListeners]) {
+      try {
+        listener();
+      } catch {
+        /* resuming dispatch must never break the outbox path */
+      }
+    }
+  }
+
+  onDispatchResumed(listener: () => void): () => void {
+    this.dispatchResumedListeners.add(listener);
+    return () => {
+      this.dispatchResumedListeners.delete(listener);
+    };
   }
 
   private published(): void {
@@ -246,10 +293,11 @@ export class RunnerDomain implements RunnerWriteback {
   }
 
   isDispatchPaused(): boolean {
-    return this.outbox.isBackpressured();
+    return this.outboxInstance?.isBackpressured() ?? false;
   }
 
   flush(): void {
+    if (!this.outboxInstance) return;
     this.flushPending();
   }
 }

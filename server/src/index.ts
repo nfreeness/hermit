@@ -180,6 +180,7 @@ import { outboxAckFilePath, runnerGeneration } from './runner/paths.js';
 import { RunnerDomain } from './runner/writeback.js';
 import { OutboxConsumer, createCoreOutboxHandlers, type OutboxHandler } from './runner/applier.js';
 import { errorReason } from './runner/outbox.js';
+import { OutboxBootGate } from './runner/startup.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST = path.resolve(__dirname, '../../web/dist');
@@ -340,6 +341,7 @@ let outboxConsumer: OutboxConsumer | null = null;
 let outboxDrainScheduled = false;
 let outboxRetryTimer: NodeJS.Timeout | null = null;
 let outboxRetryDelayMs = 1000;
+const outboxBootGate = new OutboxBootGate();
 
 function scheduleOutboxRetry(): void {
   if (outboxRetryTimer) return;
@@ -635,8 +637,7 @@ const runManager = new RunManager(outboxCallbacks, startRunFor, promptStore, und
 });
 hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractivePool());
 
-if (runnerDomain) {
-  const domain = runnerDomain;
+function createRunnerOutboxConsumer(domain: RunnerDomain): OutboxConsumer {
   const coreHandlers = createCoreOutboxHandlers({
     recordTurn: (sessionId, costUsd, durationMs, eventId) => {
       recordTelemetryTurn(sessionId, costUsd, durationMs, eventId);
@@ -782,10 +783,10 @@ if (runnerDomain) {
       if (event.sessionId) hub?.notifySessionStateChanged([event.sessionId]);
     },
   };
-  outboxConsumer = new OutboxConsumer({
+  return new OutboxConsumer({
     generation: runnerGenerationNumber,
-    outboxFile: domain.outbox.outboxFile,
-    metaFile: domain.outbox.metaFile,
+    outboxFile: domain.outboxFile,
+    metaFile: domain.metaFile,
     ackFile: outboxAckFilePath(),
     handlers: coreHandlers,
     extraHandlers,
@@ -794,7 +795,6 @@ if (runnerDomain) {
       domain.outbox.compact(appliedSeq);
     },
   });
-  scheduleOutboxDrain();
 }
 
 setTaskInventoryChangeListener((sessionId) => {
@@ -2026,6 +2026,9 @@ try {
   await flushDiagnostics();
   process.exit(1);
 }
+// Guard and state initialization are complete (including
+// `initializeAppState`/`ensureWatcher`); the outbox consumer may start now.
+outboxBootGate.markReady();
 
 server.listen(PORT, HOST, () => {
   listening = true;
@@ -2047,6 +2050,15 @@ server.listen(PORT, HOST, () => {
   });
   scheduleCodexNamesRefresh();
   setTurnDurationListener((id) => notifyReadModel([id], { reparse: true }));
+
+  // The outbox consumer writes state.json/config.json/ack and replays the
+  // previous boot's events; start it only after the instance guard, state
+  // initialization and the read model are in place.
+  outboxBootGate.start(() => {
+    if (!runnerDomain) return;
+    outboxConsumer = createRunnerOutboxConsumer(runnerDomain);
+    scheduleOutboxDrain();
+  });
 
   // Keep one interactive worker warm so the first session detail read does not
   // pay the isolate startup (transpile + parser module graph) on the UI path.

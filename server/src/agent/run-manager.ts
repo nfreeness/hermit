@@ -634,6 +634,8 @@ export class RunManager {
   private sessionEfforts = new Map<string, string | null>();
   private baseLog: Logger;
   private writeback: RunnerWriteback;
+  private unsubscribeDispatchResumed: (() => void) | null = null;
+  private resumeDispatchScheduled = false;
 
   constructor(
     callbacks: RunManagerCallbacks,
@@ -652,6 +654,7 @@ export class RunManager {
     this.baseLog = options.log ? options.log.child({}, 'run') : createLogger({}, 'run');
     this.callbacks = callbacks;
     this.writeback = options.writeback ?? createLegacyRunnerWriteback(prompts);
+    this.unsubscribeDispatchResumed = this.writeback.onDispatchResumed(() => this.scheduleDispatchResume());
     this.spool = new RunSpoolManager({
       stateDir: runSpoolStateDir(),
       ...options.spool,
@@ -1356,6 +1359,29 @@ export class RunManager {
     if (!queue || queue.items.length === 0 || queue.paused) return;
     if (this.hasPendingEditGate(sessionId) || this.callbacks.isSessionBusy?.(sessionId)) return;
     this.dispatchNext(sessionId);
+  }
+
+  /**
+   * Writeback backpressure cleared: retry every unpaused queue that still has
+   * pending work. Deferred to a microtask so the outbox update that cleared
+   * backpressure finishes first.
+   */
+  private scheduleDispatchResume(): void {
+    if (this.shutdownDone || this.resumeDispatchScheduled) return;
+    this.resumeDispatchScheduled = true;
+    queueMicrotask(() => {
+      this.resumeDispatchScheduled = false;
+      if (this.shutdownDone) return;
+      this.resumeDispatch();
+    });
+  }
+
+  private resumeDispatch(): void {
+    if (this.writeback.isDispatchPaused()) return;
+    for (const queue of [...this.queues.values()]) {
+      if (queue.items.length === 0 || queue.paused) continue;
+      this.dispatchNext(queue.sessionId, queue.runId ?? null);
+    }
   }
 
   private availability(cwd: string, backend?: AgentBackend): PermissionModeAvailability {
@@ -4552,6 +4578,8 @@ export class RunManager {
   shutdown(): void {
     if (this.shutdownDone) return;
     this.shutdownDone = true;
+    this.unsubscribeDispatchResumed?.();
+    this.unsubscribeDispatchResumed = null;
     // Flush a pending debounced queue save before the process exits; otherwise
     // changes made in the last 150 ms would be lost on restart.
     if (this.queueSaveTimer) {

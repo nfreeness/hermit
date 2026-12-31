@@ -287,6 +287,80 @@ test('RunManager pauses new runs when the writeback outbox is backpressured and 
   }
 });
 
+test('RunManager resumes pending queues when outbox backpressure clears', async () => {
+  setRunnerEnv('1', '3');
+  const dir = fs.mkdtempSync(path.join(stateDir, 'resume-'));
+  const domain = new RunnerDomain({ generation: 3, dir, maxEvents: 1 });
+  domain.recordTurn('s1', 0.1, 10);
+  domain.recordTurn('s1', 0.2, 20);
+  assert.equal(domain.isDispatchPaused(), true);
+
+  const started: string[] = [];
+  const handle = {
+    runId: 'run',
+    sessionId: 'session',
+    abort: () => {},
+    interrupt: () => {},
+    steer: () => null,
+    setPermissionMode: async () => {},
+    setModel: async () => {},
+    getContextUsage: async () => null,
+    reinitialize: async () => null,
+    answerPermission: () => false,
+    answerQuestion: () => false,
+    rejectQuestion: () => false,
+    answerApproval: () => false,
+  };
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: () => 'claude-code',
+    } as never,
+    ((options: { runId: string }) => {
+      started.push(options.runId);
+      return handle;
+    }) as never,
+    new PromptStore(),
+    undefined,
+    { writeback: domain },
+  );
+  try {
+    const queued = await manager.interject({
+      sessionId: 'session-resume',
+      cwd: dir,
+      text: 'queued while backpressured',
+      mode: 'queue',
+      permissionMode: 'default',
+      images: [],
+    });
+    assert.equal(queued.ok, true);
+    assert.equal(started.length, 0, 'dispatch is skipped while backpressured');
+
+    const refused = manager.start({
+      runId: 'run-refused',
+      sessionId: 'session-other',
+      cwd: dir,
+      text: 'hello',
+      permissionMode: 'default',
+      images: [],
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(!refused.ok && refused.code, 'server_busy');
+
+    // Compaction clears the backpressure (acked prefix removed) and must
+    // resume the queue that was waiting.
+    domain.outbox.compact(2);
+    assert.equal(domain.isDispatchPaused(), false);
+    await Promise.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(started.length, 1);
+  } finally {
+    manager.shutdown();
+    setRunnerEnv(undefined, undefined);
+  }
+});
+
 test('F1 off legacy writeback keeps direct behavior and never pauses dispatch', () => {
   setRunnerEnv(undefined, undefined);
   const promptStore = new PromptStore();
