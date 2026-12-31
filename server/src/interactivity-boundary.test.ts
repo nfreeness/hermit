@@ -434,7 +434,7 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
   'runner/outbox.ts': {
     sinks: {
       appendFileSync: 1,
-      existsSync: 1,
+      existsSync: 2,
       mkdirSync: 2,
       readFileSync: 1,
       renameSync: 1,

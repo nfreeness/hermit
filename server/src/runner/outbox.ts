@@ -353,6 +353,9 @@ export class RunnerOutbox {
     if (!this.tailRepairPending) return true;
     const text = this.storage.read(this.outboxFile);
     if (text === null) {
+      // Only a missing file is safe to clear; a failed read of a file that is
+      // still there must keep waiting so nothing is appended onto a partial tail.
+      if (existsSync(this.outboxFile)) return false;
       this.tailRepairPending = false;
       return true;
     }
@@ -489,7 +492,12 @@ export class RunnerOutbox {
   /** Append every queued event durably; seq is allocated per successful append. */
   flush(): OutboxEnvelope[] {
     const appended: OutboxEnvelope[] = [];
-    if (!this.ensureTailRepaired()) return appended;
+    if (!this.ensureTailRepaired()) {
+      // Key events stay pending while the tail cannot be repaired yet, so the
+      // bound must still be evaluated to pause dispatch once they exceed it.
+      this.updateBackpressure();
+      return appended;
+    }
     while (this.pending.length > 0) {
       const pending = this.pending[0]!;
       const seq = this.lastSeq + 1;

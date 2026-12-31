@@ -280,6 +280,121 @@ test('best-effort events merge or drop before append and never consume seq', () 
   assert.equal(events.length, 0);
 });
 
+test('backpressure still triggers while a partial tail cannot be repaired and clears after recovery', () => {
+  const dir = tempDir('tail-repair-backpressure');
+  const { outboxFile, metaFile } = files(dir);
+  const { log, events } = captureLog();
+  let failWrites = true;
+  let firstAppend = true;
+  const partial = '{"v":1,"eventId":"1-1","generation":1';
+  const enospc = (): Error => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+  const storage: OutboxStorage = {
+    read: (file) => defaultOutboxStorage.read(file),
+    writeAtomic: (file, content) => {
+      if (failWrites) throw enospc();
+      defaultOutboxStorage.writeAtomic(file, content);
+    },
+    appendLine: (file, line) => {
+      if (failWrites) {
+        if (firstAppend) {
+          firstAppend = false;
+          fs.appendFileSync(file, partial);
+        }
+        throw enospc();
+      }
+      defaultOutboxStorage.appendLine(file, line);
+    },
+  };
+  let resumed = 0;
+  const outbox = new RunnerOutbox({
+    generation: 1,
+    outboxFile,
+    metaFile,
+    storage,
+    log,
+    maxEvents: 2,
+    onBackpressureCleared: () => {
+      resumed += 1;
+    },
+  });
+
+  for (let i = 0; i < 4; i += 1) {
+    outbox.publish({ type: 'telemetry.turn', critical: true, payload: { i } });
+  }
+  assert.equal(outbox.pendingCount(), 4);
+  assert.equal(outbox.isBackpressured(), true);
+  assert.deepEqual(
+    events.filter((item) => item.event === 'runner_outbox_backpressure').map((item) => item.fields),
+    [{ generation: 1, pendingCritical: 3, pendingBestEffort: 0, result: 'paused' }],
+  );
+  assert.equal(fs.readFileSync(outboxFile, 'utf8'), partial);
+  assert.equal(resumed, 0);
+
+  // The disk recovers: the partial tail is truncated, all pending events are
+  // appended in order, and acking frees capacity so dispatch resumes once.
+  failWrites = false;
+  const appended = outbox.flush();
+  assert.deepEqual(
+    appended.map((event) => event.seq),
+    [1, 2, 3, 4],
+  );
+  assert.equal(outbox.pendingCount(), 0);
+  assert.equal(outbox.isBackpressured(), true, 'pending moved to durable; only acking frees capacity');
+  assert.equal(resumed, 0);
+  const read = readOutbox({ outboxFile, metaFile, generation: 1 });
+  assert.deepEqual(
+    read.events.map((event) => event.seq),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(read.gaps, []);
+  assert.equal(read.truncatedTail, false);
+  assert.equal(
+    events.filter((item) => item.event === 'runner_outbox_tail_repair_failed').length,
+    3,
+    'repair failed once per flush while the disk was full',
+  );
+
+  assert.equal(outbox.compact(4), true);
+  assert.equal(outbox.isBackpressured(), false);
+  assert.equal(resumed, 1);
+});
+
+test('a failed read of an existing outbox never clears the pending tail repair', () => {
+  const dir = tempDir('tail-read-fail');
+  const { outboxFile, metaFile } = files(dir);
+  const { log } = captureLog();
+  const partial = '{"v":1,"eventId":"1-1","generation":1';
+  fs.writeFileSync(outboxFile, partial);
+  let readFails = false;
+  let repairFails = true;
+  const storage: OutboxStorage = {
+    read: (file) => (readFails && file === outboxFile ? null : defaultOutboxStorage.read(file)),
+    writeAtomic: (file, content) => {
+      if (repairFails) throw new Error('disk full');
+      defaultOutboxStorage.writeAtomic(file, content);
+    },
+    appendLine: (file, line) => defaultOutboxStorage.appendLine(file, line),
+  };
+  const outbox = new RunnerOutbox({ generation: 1, outboxFile, metaFile, storage, log });
+  // Startup repair left the tail pending; a later read now fails transiently.
+  readFails = true;
+  outbox.enqueue({ type: 'telemetry.turn', critical: true, payload: {} });
+  assert.deepEqual(outbox.flush(), []);
+  assert.equal(fs.readFileSync(outboxFile, 'utf8'), partial, 'nothing is appended onto the partial line');
+
+  readFails = false;
+  repairFails = false;
+  const appended = outbox.flush();
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0]!.seq, 1);
+  const read = readOutbox({ outboxFile, metaFile, generation: 1 });
+  assert.deepEqual(
+    read.events.map((event) => event.seq),
+    [1],
+  );
+  assert.deepEqual(read.gaps, []);
+});
+
 test('critical overflow keeps every event and pauses dispatch with backpressure log', () => {
   const dir = tempDir('backpressure');
   const { outboxFile, metaFile } = files(dir);
