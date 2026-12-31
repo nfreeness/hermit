@@ -32,7 +32,8 @@ import {
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 import { removeServerStopMarker, writeStopMarkerSafely, type StopMarkerReason } from '../state/stop-marker.js';
 import { spawnApiWorker, type SpawnedApi } from './api-spawn.js';
-import { attachPublicUpgrade, createPublicRequestHandler, type PublicCounts } from './public-server.js';
+import { attachPublicUpgrade, createPublicRequestHandler } from './public-server.js';
+import { ApiStatsTracker, buildHealthPayload, parseApiStats } from './health.js';
 import { readSupervisorState, writeSupervisorState, removeSupervisorStateFile } from './state.js';
 import type { ActiveRelease, SupervisorApiRecord, SupervisorState } from './schema.js';
 
@@ -42,10 +43,6 @@ export interface RunSupervisorOptions {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function finiteCount(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 }
 
 async function waitChildExit(child: SpawnedApi['child'], timeoutMs: number, isExited: () => boolean): Promise<boolean> {
@@ -162,7 +159,8 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
   let apiSocketRecorded: string | null = null;
   let apiSocketActual: string | null = null;
   let publicServer: http.Server | null = null;
-  let stats: PublicCounts = { activeRuns: 0, drainableRuns: 0, activeTasks: 0, activeTerminals: 0 };
+  const statsTracker = new ApiStatsTracker();
+  let protocolV2 = false;
   let draining = false;
   let stopping = false;
   let cleaningUp = false;
@@ -523,13 +521,10 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       }
       if (!isRecord(raw) || typeof raw.type !== 'string') return;
       if (raw.type === 'api.stats') {
-        if (raw.apiBootId !== apiBootId) return;
-        stats = {
-          activeRuns: finiteCount(raw.activeRuns),
-          drainableRuns: finiteCount(raw.drainableRuns),
-          activeTasks: finiteCount(raw.activeTasks),
-          activeTerminals: finiteCount(raw.activeTerminals),
-        };
+        if (raw.apiBootId !== apiBootId || raw.pid !== hello.pid) return;
+        const parsed = parseApiStats(raw);
+        if (!parsed) return;
+        statsTracker.accept(apiBootId!, parsed);
         return;
       }
       if (raw.type === 'api.endpoint') {
@@ -569,10 +564,23 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     }
     apiReady = true;
 
+    protocolV2 = protocolV2Enabled(log);
+    const apiAvailable = (): boolean => apiReady && !apiExited && !draining;
     const publicDeps = {
       runtime,
       log,
-      getCounts: () => stats,
+      getCounts: () => statsTracker.snapshot(apiAvailable() ? apiBootId : null).counts,
+      getCountsState: () => statsTracker.snapshot(apiAvailable() ? apiBootId : null),
+      getHealth: () =>
+        buildHealthPayload({
+          runtime,
+          activeRelease,
+          supervisor: { pid: process.pid, bootId: BOOT_ID, buildKey: placeholderBuildKey },
+          api: state.api,
+          apiAvailable: apiAvailable(),
+          counts: statsTracker.snapshot(apiAvailable() ? apiBootId : null),
+          protocolV2,
+        }),
       isDraining: () => draining,
       isApiReady: () => apiReady && !apiExited,
       getApiSocketPath: () => apiSocketActual,
@@ -580,7 +588,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         const reason: StopMarkerReason = info.intent === 'switch' ? 'switch' : 'api';
         void handleExternalStop(reason);
       },
-      protocolV2: protocolV2Enabled(log),
+      protocolV2,
     };
     const server = http.createServer(createPublicRequestHandler(publicDeps));
     attachPublicUpgrade(server, publicDeps);

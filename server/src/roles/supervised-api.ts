@@ -137,13 +137,15 @@ class ApiBridge implements SupervisedApiBridge {
   markReady(): void {
     if (this.ready || this.closed) return;
     this.ready = true;
+    // Send the first heartbeat before ready so the Supervisor's health cache is
+    // already populated (with known zero counts) when the API turns available.
+    this.sendStats();
     this.client.send({
       type: 'api.ready',
       apiBootId: this.apiBootId,
       pid: process.pid,
       socketPath: this.recordedSocketPath,
     });
-    this.sendStats();
     this.statsTimer = setInterval(() => this.sendStats(), 1000);
     this.statsTimer.unref?.();
   }
@@ -171,11 +173,12 @@ class ApiBridge implements SupervisedApiBridge {
       type: 'api.stats',
       apiBootId: this.apiBootId,
       pid: process.pid,
-      seq: this.seq,
+      statsSeq: this.seq,
       activeRuns: counts.activeRuns,
       drainableRuns: counts.drainableRuns,
       activeTasks: counts.activeTasks,
       activeTerminals: counts.activeTerminals,
+      activeExports: [],
     });
   }
 }

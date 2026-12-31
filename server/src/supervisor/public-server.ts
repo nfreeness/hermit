@@ -8,11 +8,13 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { PROTOCOL_EPOCH } from '@hermit/protocol';
 import { errorBody } from '../http/errors.js';
-import { checkApiRequestAccess, isLocalOwnerHeaderRequest } from '../http/auth.js';
+import { checkApiRequestAccess, syncActiveTokenFromFile } from '../http/auth.js';
 import type { ServerRuntime } from '../state/instance.js';
 import { SHUTDOWN_HEADER } from '../state/instance.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
+import type { CountsSnapshot } from './health.js';
 import { proxyHttpRequest } from './http-proxy.js';
+import { handleStopRequest, queryRecord } from './stop.js';
 import { proxyUpgrade } from './ws-proxy.js';
 
 export interface PublicCounts {
@@ -30,6 +32,10 @@ export interface PublicServerDeps {
   runtime: ServerRuntime;
   log: PublicServerLogger;
   getCounts: () => PublicCounts;
+  /** Full health payload from the memory-only cache; falls back to the legacy shape. */
+  getHealth?: () => Record<string, unknown>;
+  /** Counts with provenance (TTL heartbeat cache) for stop decisions. */
+  getCountsState?: () => CountsSnapshot;
   isDraining: () => boolean;
   isApiReady: () => boolean;
   getApiSocketPath: () => string | null;
@@ -48,24 +54,6 @@ function writeJson(res: ServerResponse, status: number, body: unknown): void {
     ...(res.getHeader(SHUTDOWN_HEADER) === '1' ? { [SHUTDOWN_HEADER]: '1' } : {}),
   });
   res.end(payload);
-}
-
-function queryRecord(url: URL): Record<string, unknown> {
-  const query: Record<string, unknown> = {};
-  for (const [key, value] of url.searchParams) {
-    if (!(key in query)) query[key] = value;
-    else if (Array.isArray(query[key])) (query[key] as string[]).push(value);
-    else query[key] = [query[key], value];
-  }
-  return query;
-}
-
-function stopCounts(counts: PublicCounts): { activeRuns: number; activeTasks: number; activeTerminals: number } {
-  return {
-    activeRuns: counts.activeRuns,
-    activeTasks: counts.activeTasks,
-    activeTerminals: counts.activeTerminals,
-  };
 }
 
 function healthBody(deps: PublicServerDeps): Record<string, unknown> {
@@ -101,132 +89,38 @@ function healthBody(deps: PublicServerDeps): Record<string, unknown> {
   };
 }
 
-interface StopBody {
-  confirm?: unknown;
-  intent?: unknown;
-}
-
-function readJsonBody(
-  req: IncomingMessage,
-  limitBytes = 2 * 1024 * 1024,
-): Promise<{ body?: StopBody; error?: { status: number; code: string; error: string } }> {
-  const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].toLowerCase() : '';
-  if (!contentType.startsWith('application/json')) {
-    req.resume();
-    return Promise.resolve({});
-  }
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let settled = false;
-    const finish = (result: { body?: StopBody; error?: { status: number; code: string; error: string } }): void => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
-    req.on('data', (chunk: Buffer) => {
-      if (settled) return;
-      size += chunk.length;
-      if (size > limitBytes) {
-        finish({ error: { status: 413, code: 'request_too_large', error: '请求体过大' } });
-        req.resume();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => {
-      if (settled) return;
-      const text = Buffer.concat(chunks).toString('utf8').trim();
-      if (!text) {
-        finish({});
-        return;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        finish({ error: { status: 400, code: 'request_malformed', error: '请求格式错误' } });
-        return;
-      }
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        finish({ error: { status: 400, code: 'request_malformed', error: '请求格式错误' } });
-        return;
-      }
-      finish({ body: parsed as StopBody });
-    });
-    req.on('error', () => {
-      finish({ error: { status: 400, code: 'request_malformed', error: '请求格式错误' } });
-    });
-  });
+function stopCountsState(deps: PublicServerDeps): CountsSnapshot {
+  if (deps.getCountsState) return deps.getCountsState();
+  const counts = deps.getCounts();
+  return { countsKnown: true, counts: { ...counts, activeExports: [] } };
 }
 
 export function createPublicRequestHandler(
   deps: PublicServerDeps,
 ): (req: IncomingMessage, res: ServerResponse) => void {
   const drainRefusal = (res: ServerResponse): void => {
+    res.setHeader(SHUTDOWN_HEADER, '1');
     writeJson(res, 503, errorBody('server_draining', '服务正在关闭'));
   };
 
   const handleHealth = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
+    syncActiveTokenFromFile();
     const access = await checkApiRequestAccess(req, 'GET', '/health', queryRecord(url));
     if (!access.ok) {
       writeJson(res, access.status, { error: access.error ?? 'unauthorized' });
       return;
     }
     if (deps.isDraining()) res.setHeader(SHUTDOWN_HEADER, '1');
-    writeJson(res, 200, healthBody(deps));
+    writeJson(res, 200, deps.getHealth ? deps.getHealth() : healthBody(deps));
   };
 
-  const handleStop = async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> => {
-    const access = await checkApiRequestAccess(req, 'POST', '/server/stop', queryRecord(url));
-    if (!access.ok) {
-      writeJson(res, access.status, { error: access.error ?? 'unauthorized' });
-      req.resume();
-      return;
-    }
-    if (!isLocalOwnerHeaderRequest(req)) {
-      deps.log.logAlways('warn', 'server_stop_rejected', { reason: 'not_local_owner', result: 'rejected' });
-      req.resume();
-      writeJson(res, 403, errorBody('local_owner_required', '只有运行 Hermit 的本机主人可以停止服务'));
-      return;
-    }
-    const parsed = await readJsonBody(req);
-    if (parsed.error) {
-      writeJson(
-        res,
-        parsed.error.status,
-        errorBody(parsed.error.code as 'request_too_large' | 'request_malformed', parsed.error.error),
-      );
-      return;
-    }
-    const counts = stopCounts(deps.getCounts());
-    const busy = counts.activeRuns > 0 || counts.activeTasks > 0 || counts.activeTerminals > 0;
-    const body = parsed.body;
-    const confirm = body?.confirm === true;
-    // Only the whitelisted `switch` intent is meaningful.
-    const intent = body?.intent === 'switch' ? ('switch' as const) : undefined;
-    if (busy && !confirm) {
-      deps.log.logAlways('warn', 'server_stop_rejected', { reason: 'busy', result: 'rejected', ...counts });
-      writeJson(res, 409, errorBody('server_busy', '还有正在运行的任务，确认后才能停止服务', counts));
-      return;
-    }
-    deps.log.logAlways('info', 'server_stop_requested', {
-      reason: intent ?? 'api',
-      ...counts,
-      confirmed: confirm,
-      ...(intent ? { intent } : {}),
+  const handleStop = (req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> =>
+    handleStopRequest(req, res, url, {
+      runtime: { pid: deps.runtime.pid, bootId: deps.runtime.bootId ?? '' },
+      log: deps.log,
+      getCountsState: () => stopCountsState(deps),
+      onStopRequested: deps.requestStop,
     });
-    const runtime = deps.runtime;
-    writeJson(res, 200, { ok: true, stopping: true, pid: runtime.pid, bootId: runtime.bootId });
-    let fired = false;
-    const fire = (): void => {
-      if (fired) return;
-      fired = true;
-      deps.requestStop({ confirmed: confirm, ...(intent ? { intent } : {}) });
-    };
-    res.once('finish', fire);
-    res.once('close', fire);
-  };
 
   const handleForward = (req: IncomingMessage, res: ServerResponse): void => {
     const socketPath = deps.getApiSocketPath();

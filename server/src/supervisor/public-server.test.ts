@@ -79,6 +79,7 @@ test('public handler answers health with auth/draining header and refuses forwar
       headers: { Authorization: `Bearer ${TOKEN}` },
     });
     assert.equal(refused.status, 503);
+    assert.equal(refused.headers.get(SHUTDOWN_HEADER), '1');
     assert.equal(((await refused.json()) as { code?: string }).code, 'server_draining');
 
     draining = false;
