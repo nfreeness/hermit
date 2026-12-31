@@ -2,15 +2,14 @@
 
 import type { SearchRange } from './search.js';
 import type { ContentOrder, Order, StateOrder } from './order.js';
+import type { ClientCapability, ServerCapability } from './capabilities.js';
 import type {
-  ClientCapability,
   RunResyncCancelMsg,
   RunResyncChunkMsg,
   RunResyncCommitMsg,
   RunResyncErrorMsg,
   RunResyncRequestMsg,
   RunResyncStartMsg,
-  ServerCapability,
 } from './run-resync.js';
 
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions' | 'dontAsk' | 'auto';
@@ -2727,6 +2726,11 @@ export type ServerMsg =
       timeZone?: string;
       /** Protocol capabilities the server supports (new clients negotiate resync). */
       capabilities?: ServerCapability[];
+      /**
+       * Protocol epoch of this server; absent from 0.2.4 servers and read as 1.
+       * Only present when the server enables protocol v2.
+       */
+      protocolEpoch?: number;
       /** Per-connection id for log correlation; absent from older servers. */
       connectionId?: string;
       /** Clock epoch of this server instance; absent from older servers. */
@@ -3838,6 +3842,7 @@ export type {
 /* ----------------------------- extensions -------------------------------- */
 
 export * from './frame-chunks.js';
+export * from './capabilities.js';
 export * from './order.js';
 export * from './run-resync.js';
 export { EXTENSION_MODULE_ORDER } from './extensions.js';

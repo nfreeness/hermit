@@ -7,8 +7,6 @@
  * queue, and the web socket client; `frame_chunk` is not a `ServerMsg` and
  * never reaches message handlers.
  */
-export const FRAME_CHUNKS_CAPABILITY = 'frame_chunks';
-
 export interface FrameChunkMsg {
   type: 'frame_chunk';
   /** Short connection-local id shared by every chunk of one logical frame. */

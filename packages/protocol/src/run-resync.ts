@@ -7,7 +7,6 @@
  * keeps wire semantics from drifting between the two processes.
  */
 import type { Block, Item, RunSnapshot, ServerMsg } from './index.js';
-import { FRAME_CHUNKS_CAPABILITY } from './frame-chunks.js';
 
 /* ----------------------------- item transition --------------------------- */
 
@@ -307,49 +306,6 @@ export const RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION = 2;
 /** Application close code: retryable, the server dropped a slow outbound queue. */
 export const CLOSE_OUTBOUND_OVERFLOW = 4003;
 
-export const SESSION_TAIL_CAPABILITY = 'session_tail';
-/**
- * The client separates a visible window's subscription (still active while
- * unfocused) from read intent (`client_state.focused`), and lets the server
- * skip high-frequency global frames while the page is hidden.
- */
-export const VIEW_SUBSCRIPTION_CAPABILITY = 'view_subscription';
-/** The server persists the run id that created a session as `originRunId` on summaries. */
-export const SESSION_ORIGIN_RUN_CAPABILITY = 'session_origin_run';
-/**
- * The server exposes the local-owner-only stop contract (`POST /api/server/stop`
- * plus `bootId`/`activeTerminals` on `/api/health`). Older servers lack it and
- * the shell falls back to a verified signal stop.
- */
-export const SERVER_STOP_CAPABILITY = 'server_stop';
-
-export type ClientCapability =
-  | 'resync'
-  | typeof FRAME_CHUNKS_CAPABILITY
-  | typeof SESSION_TAIL_CAPABILITY
-  | typeof VIEW_SUBSCRIPTION_CAPABILITY;
-export type ServerCapability =
-  | 'resync'
-  | typeof FRAME_CHUNKS_CAPABILITY
-  | typeof SESSION_TAIL_CAPABILITY
-  | typeof VIEW_SUBSCRIPTION_CAPABILITY
-  | typeof SESSION_ORIGIN_RUN_CAPABILITY
-  | typeof SERVER_STOP_CAPABILITY;
-export const CLIENT_CAPABILITIES: readonly ClientCapability[] = [
-  'resync',
-  FRAME_CHUNKS_CAPABILITY,
-  SESSION_TAIL_CAPABILITY,
-  VIEW_SUBSCRIPTION_CAPABILITY,
-];
-export const SERVER_CAPABILITIES: readonly ServerCapability[] = [
-  'resync',
-  FRAME_CHUNKS_CAPABILITY,
-  SESSION_TAIL_CAPABILITY,
-  VIEW_SUBSCRIPTION_CAPABILITY,
-  SESSION_ORIGIN_RUN_CAPABILITY,
-  SERVER_STOP_CAPABILITY,
-];
-
 export type RunResyncErrorCode =
   | 'run_not_active'
   | 'resync_unavailable'
@@ -364,11 +320,34 @@ export type RunResyncErrorCode =
   | 'resync_oversize'
   | 'resync_busy';
 
+/**
+ * Resume position for incremental resync. `runnerGeneration` is the Runner
+ * generation that produced the cursor (monotonic, never reused; one process
+ * generation until Supervisor/Runner split lands); `seq` is the last event
+ * sequence the client already has for that run.
+ */
+export interface RunResyncCursor {
+  runnerGeneration: number;
+  seq: number;
+}
+
 export interface RunResyncRequestMsg {
   type: 'run_resync';
   runId: string;
   /** Client-minted id; the server echoes it on every frame. */
   resyncId?: string;
+  /**
+   * P0 type/parse only: the server accepts and validates the field, but
+   * incremental replay semantics belong to P3. Absent keeps the existing full
+   * snapshot + events behavior.
+   */
+  cursor?: RunResyncCursor;
+  /**
+   * Ask explicitly for a full snapshot. P0 treats it as the existing full
+   * snapshot path and echoes `reset: true` on the start frame when protocol v2
+   * is enabled.
+   */
+  reset?: boolean;
 }
 
 export interface RunResyncCancelMsg {
@@ -381,8 +360,12 @@ export interface RunResyncStartMsg {
   resyncId: string;
   runId: string;
   sessionId: string | null;
-  /** Run event sequence the payload reflects. */
+  /** Run event sequence the payload reflects; matches `payload.run.seq`. */
   seq: number;
+  /** Runner generation that owns the run; absent from 0.2.4 servers and before P3 emits it. */
+  runnerGeneration?: number;
+  /** Present when the snapshot replaced client state after a requested reset. */
+  reset?: true;
   totalBytes: number;
   totalChunks: number;
   sha256: string;
@@ -444,6 +427,8 @@ export interface RunResyncAssembly {
   runId: string | null;
   sessionId: string | null;
   seq: number;
+  runnerGeneration: number | null;
+  reset: boolean;
   totalBytes: number;
   totalChunks: number;
   sha256: string;
@@ -462,6 +447,8 @@ export function emptyRunResyncAssembly(): RunResyncAssembly {
     runId: null,
     sessionId: null,
     seq: 0,
+    runnerGeneration: null,
+    reset: false,
     totalBytes: 0,
     totalChunks: 0,
     sha256: '',
@@ -490,7 +477,11 @@ function isNonNegativeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
-function validRunSnapshot(value: unknown, runId: string): value is RunSnapshot {
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1;
+}
+
+function validRunSnapshot(value: unknown, runId: string, expectedSeq?: number): value is RunSnapshot {
   if (!value || typeof value !== 'object') return false;
   const run = value as Partial<RunSnapshot>;
   if (run.runId !== runId) return false;
@@ -498,14 +489,16 @@ function validRunSnapshot(value: unknown, runId: string): value is RunSnapshot {
   if (typeof run.cwd !== 'string' || typeof run.startedAt !== 'string') return false;
   if (run.sessionId !== null && typeof run.sessionId !== 'string') return false;
   if (!Array.isArray(run.events)) return false;
+  if (!isNonNegativeInt(run.seq)) return false;
+  if (expectedSeq !== undefined && run.seq !== expectedSeq) return false;
   return true;
 }
 
-function validPayload(value: unknown, runId: string): value is RunResyncPayload {
+function validPayload(value: unknown, runId: string, expectedSeq?: number): value is RunResyncPayload {
   if (!value || typeof value !== 'object') return false;
   const payload = value as Partial<RunResyncPayload>;
   if (payload.version !== RUN_RESYNC_VERSION) return false;
-  if (!validRunSnapshot(payload.run, runId)) return false;
+  if (!validRunSnapshot(payload.run, runId, expectedSeq)) return false;
   if (!Array.isArray(payload.items)) return false;
   for (const item of payload.items) {
     if (!item || typeof item !== 'object') return false;
@@ -553,7 +546,9 @@ export function applyRunResyncFrame(
       !isNonNegativeInt(frame.chunkBytes) ||
       frame.chunkBytes <= 0 ||
       typeof frame.sha256 !== 'string' ||
-      frame.sha256.length !== 64
+      frame.sha256.length !== 64 ||
+      (frame.runnerGeneration !== undefined && !isPositiveInt(frame.runnerGeneration)) ||
+      (frame.reset !== undefined && frame.reset !== true)
     ) {
       return failed(state, 'resync_invalid_payload');
     }
@@ -568,6 +563,8 @@ export function applyRunResyncFrame(
       runId: frame.runId,
       sessionId: frame.sessionId,
       seq: frame.seq,
+      runnerGeneration: frame.runnerGeneration ?? null,
+      reset: frame.reset === true,
       totalBytes: frame.totalBytes,
       totalChunks: frame.totalChunks,
       sha256: frame.sha256,
@@ -637,7 +634,7 @@ export function applyRunResyncFrame(
   } catch {
     return failed(state, 'resync_invalid_payload');
   }
-  if (!validPayload(payload, state.runId)) return failed(state, 'resync_invalid_payload');
+  if (!validPayload(payload, state.runId, state.seq)) return failed(state, 'resync_invalid_payload');
   return {
     ok: true,
     state: { ...state, status: 'committed', chunks: [], error: null },
