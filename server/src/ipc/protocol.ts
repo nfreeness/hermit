@@ -32,6 +32,35 @@ export interface IpcResponseError {
 
 export type IpcResponse = IpcResponseOk | IpcResponseError;
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Narrow a decoded frame to a request (id + method present). */
+export function isIpcRequest(raw: unknown): raw is IpcRequest {
+  return (
+    isPlainRecord(raw) &&
+    raw.type === 'request' &&
+    typeof raw.id === 'string' &&
+    raw.id.length > 0 &&
+    raw.id.length <= 128 &&
+    typeof raw.method === 'string' &&
+    raw.method.length > 0 &&
+    raw.method.length <= 128
+  );
+}
+
+/** Narrow a decoded frame to a correlated response. */
+export function isIpcResponse(raw: unknown): raw is IpcResponse {
+  if (!isPlainRecord(raw) || raw.type !== 'response' || typeof raw.id !== 'string' || raw.id.length === 0) {
+    return false;
+  }
+  if (raw.ok === true) return true;
+  if (raw.ok !== false) return false;
+  const error = raw.error;
+  return isPlainRecord(error) && typeof error.code === 'string' && error.code.length > 0;
+}
+
 function frameError(code: string, message: string): NodeJS.ErrnoException {
   return Object.assign(new Error(message), { code });
 }
@@ -92,6 +121,7 @@ export class IpcConnection {
   private readonly closeHandlers = new Set<() => void>();
   private readonly outbound: Buffer[] = [];
   private outgoingBytes = 0;
+  private writeBlocked = false;
   private closed = false;
   private closeNotified = false;
   private readonly maxOutboundBytes: number;
@@ -134,7 +164,13 @@ export class IpcConnection {
     } catch {
       return false;
     }
-    if (this.outbound.length === 0 && this.socket.write(frame)) return true;
+    if (!this.writeBlocked && this.outbound.length === 0) {
+      if (this.socket.write(frame)) return true;
+      // The frame was handed to the socket and is buffered there; enqueueing it
+      // too would send it twice when `drain` fires. Only later frames wait.
+      this.writeBlocked = true;
+      return false;
+    }
     if (this.outgoingBytes + frame.length > this.maxOutboundBytes) {
       this.destroy();
       return false;
@@ -190,11 +226,15 @@ export class IpcConnection {
 
   private flushOutbound(): void {
     if (this.closed) return;
+    this.writeBlocked = false;
     while (this.outbound.length > 0) {
       const frame = this.outbound.shift();
       if (!frame) break;
       this.outgoingBytes -= frame.length;
-      if (!this.socket.write(frame)) return;
+      if (!this.socket.write(frame)) {
+        this.writeBlocked = true;
+        return;
+      }
     }
   }
 
@@ -204,6 +244,7 @@ export class IpcConnection {
     this.closed = true;
     this.outbound.length = 0;
     this.outgoingBytes = 0;
+    this.writeBlocked = false;
     for (const handler of [...this.closeHandlers]) {
       try {
         handler();
@@ -214,4 +255,21 @@ export class IpcConnection {
     this.closeHandlers.clear();
     this.messageHandlers.clear();
   }
+}
+
+/** Reply to a request `id`; returns false when the frame could not be queued. */
+export function sendIpcResult(connection: IpcConnection, id: string, result?: unknown): boolean {
+  const response: IpcResponseOk = result === undefined ? { type: 'response', id, ok: true } : { type: 'response', id, ok: true, result };
+  return connection.send(response);
+}
+
+/** Reply to a request `id` with a stable error code. */
+export function sendIpcError(connection: IpcConnection, id: string, code: string, message?: string): boolean {
+  const response: IpcResponseError = {
+    type: 'response',
+    id,
+    ok: false,
+    error: message ? { code, message } : { code },
+  };
+  return connection.send(response);
 }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import test from 'node:test';
 import { FrameDecoder, IPC_MAX_FRAME_BYTES, encodeFrame, type IpcRequest, type IpcResponse } from './protocol.js';
@@ -105,4 +106,38 @@ test('IpcConnection bounds queued outbound bytes and closes on overflow', async 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(address, { force: true });
   }
+});
+
+test('IpcConnection does not enqueue a frame whose write already buffered on backpressure', async () => {
+  class FakeSocket extends EventEmitter {
+    destroyed = false;
+    writes: Buffer[] = [];
+    private results: boolean[] = [false, true];
+    write(chunk: Buffer): boolean {
+      this.writes.push(Buffer.from(chunk));
+      return this.results.shift() ?? true;
+    }
+    end(): void {
+      this.destroyed = true;
+    }
+    destroy(): void {
+      this.destroyed = true;
+    }
+  }
+  const socket = new FakeSocket();
+  const { IpcConnection } = await import('./protocol.js');
+  const connection = new IpcConnection(socket as unknown as net.Socket);
+  assert.equal(connection.send({ type: 'request', id: 'one', method: 'a' }), false);
+  assert.equal(connection.send({ type: 'request', id: 'two', method: 'b' }), false);
+  assert.equal(socket.writes.length, 1);
+  socket.emit('drain');
+  assert.equal(socket.writes.length, 2);
+  const decoder = new FrameDecoder();
+  const messages = socket.writes.flatMap((frame) => decoder.push(frame));
+  assert.deepEqual(messages, [
+    { type: 'request', id: 'one', method: 'a' },
+    { type: 'request', id: 'two', method: 'b' },
+  ]);
+  socket.emit('drain');
+  assert.equal(socket.writes.length, 2);
 });

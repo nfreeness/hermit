@@ -10,12 +10,16 @@ import path from 'node:path';
 
 export interface ApiLaunchOptions {
   anchorDir: string;
+  /** Release directory holding the API entry; defaults to `anchorDir`. */
+  releaseDir?: string;
   stateDir: string;
   dataDir: string;
   port: number;
   host: string;
   /** Recorded or actual internal IPC address passed for diagnostics/handshake fallback. */
   ipcSocketPath: string;
+  /** Supervisor boot id exposed to the API boot marker (`last-run.json`). */
+  supervisorBootId?: string;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -40,10 +44,13 @@ export function buildApiLaunchSpec(options: ApiLaunchOptions): ApiLaunchSpec {
   baseEnv.PORT = String(options.port);
   baseEnv.HOST = options.host;
   baseEnv.HERMIT_IPC_SOCKET = options.ipcSocketPath;
+  if (options.supervisorBootId) baseEnv.HERMIT_SUPERVISOR_BOOT_ID = options.supervisorBootId;
+  else delete baseEnv.HERMIT_SUPERVISOR_BOOT_ID;
+  const releaseDir = options.releaseDir ?? options.anchorDir;
   return {
     command: process.execPath,
-    args: ['--import', 'tsx', apiEntryPath(options.anchorDir), '--role=api'],
-    cwd: path.join(options.anchorDir, 'server'),
+    args: ['--import', 'tsx', apiEntryPath(releaseDir), '--role=api'],
+    cwd: path.join(releaseDir, 'server'),
     env: baseEnv,
   };
 }
@@ -52,6 +59,8 @@ export interface SpawnedApi {
   child: ChildProcess;
   pid: number;
   spec: ApiLaunchSpec;
+  /** Register a listener for an asynchronous spawn failure (e.g. ENOENT cwd). */
+  onError(handler: (error: Error) => void): () => void;
 }
 
 export function spawnApiWorker(options: ApiLaunchOptions): SpawnedApi {
@@ -62,8 +71,32 @@ export function spawnApiWorker(options: ApiLaunchOptions): SpawnedApi {
     stdio: ['ignore', 'inherit', 'inherit'],
     windowsHide: process.platform === 'win32',
   });
+  const errorHandlers = new Set<(error: Error) => void>();
+  let spawnError: Error | null = null;
+  child.on('error', (error) => {
+    spawnError = error;
+    for (const handler of [...errorHandlers]) {
+      try {
+        handler(error);
+      } catch {
+        /* a listener failure must not crash the Supervisor */
+      }
+    }
+  });
   if (child.pid === undefined) {
     throw Object.assign(new Error('无法启动 API 子进程'), { code: 'api_spawn_failed' });
   }
-  return { child, pid: child.pid, spec };
+  return {
+    child,
+    pid: child.pid,
+    spec,
+    onError(handler) {
+      if (spawnError) {
+        handler(spawnError);
+        return () => undefined;
+      }
+      errorHandlers.add(handler);
+      return () => errorHandlers.delete(handler);
+    },
+  };
 }

@@ -335,8 +335,15 @@ export async function listenWithIpcFallback(
   let lastError: unknown;
   for (const candidate of candidates) {
     if (candidate.level !== 'pipe') {
-      await prepareCandidateDirectory(candidate, uid);
-      await cleanupStaleIpcSocket(candidate.actual);
+      try {
+        await prepareCandidateDirectory(candidate, uid);
+        await cleanupStaleIpcSocket(candidate.actual);
+      } catch (error) {
+        // A candidate directory that is a symlink, owned by someone else or
+        // not a directory falls through to the next fallback level.
+        lastError = error;
+        continue;
+      }
     }
     try {
       await listenOnce(server, candidate.actual);

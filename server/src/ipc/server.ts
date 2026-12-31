@@ -2,6 +2,7 @@
  * Supervisor-side internal IPC listener: challenge, verify the client hello,
  * then hand the framed connection to the caller.
  */
+import { randomBytes } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import net from 'node:net';
 import type { Logger } from '../logging/logger.js';
@@ -9,6 +10,7 @@ import {
   ensureIpcKey,
   IPC_HANDSHAKE_TIMEOUT_MS,
   newHandshakeNonce,
+  parseHello,
   verifyHello,
   type IpcHandshakeFailureReason,
   type IpcHello,
@@ -18,6 +20,8 @@ import { listenWithIpcFallback, type BoundIpcSocket, type IpcPathOptions, type I
 import { IpcConnection } from './protocol.js';
 
 export interface IpcClientSession {
+  /** Per-connection short id for correlating logs/audit without exposing socket paths. */
+  connectionId: string;
   hello: IpcHello;
   connection: IpcConnection;
 }
@@ -135,9 +139,14 @@ export class IpcServer {
     }
   }
 
-  private rejectHandshake(connection: IpcConnection, reason: IpcHandshakeFailureReason): void {
+  private rejectHandshake(
+    connection: IpcConnection,
+    reason: IpcHandshakeFailureReason,
+    connectionId: string,
+    role: string,
+  ): void {
     try {
-      this.options.log.warn('ipc_handshake_rejected', { reason, result: 'rejected' });
+      this.options.log.warn('ipc_handshake_rejected', { role, connectionId, reason, result: 'rejected' });
     } catch {
       /* logging must not affect the handshake */
     }
@@ -151,15 +160,17 @@ export class IpcServer {
       return;
     }
     const connection = new IpcConnection(socket);
+    const connectionId = randomBytes(6).toString('hex');
     const nonce = newHandshakeNonce();
     let settled = false;
+    let declaredRole = 'unknown';
     const timeoutMs = this.options.handshakeTimeoutMs ?? IPC_HANDSHAKE_TIMEOUT_MS;
     connection.send({ type: 'challenge', nonce, bootId: this.options.bootId });
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       unsubscribe();
-      this.rejectHandshake(connection, 'timeout');
+      this.rejectHandshake(connection, 'timeout', connectionId, declaredRole);
     }, timeoutMs);
     timer.unref?.();
 
@@ -168,6 +179,8 @@ export class IpcServer {
       settled = true;
       clearTimeout(timer);
       unsubscribe();
+      const parsed = parseHello(message);
+      declaredRole = parsed?.role ?? 'unknown';
       const verified = verifyHello(message, {
         key: this.key,
         supervisorBootId: this.options.bootId,
@@ -176,7 +189,7 @@ export class IpcServer {
         ...(this.options.validateHello ? { validate: this.options.validateHello } : {}),
       });
       if (!verified.ok) {
-        this.rejectHandshake(connection, verified.reason);
+        this.rejectHandshake(connection, verified.reason, connectionId, declaredRole);
         return;
       }
       connection.send({
@@ -184,9 +197,10 @@ export class IpcServer {
         supervisorBootId: this.options.bootId,
         role: verified.hello.role,
         bootId: verified.hello.bootId,
+        connectionId,
         pid: process.pid,
       });
-      const session: IpcClientSession = { hello: verified.hello, connection };
+      const session: IpcClientSession = { connectionId, hello: verified.hello, connection };
       this.sessions.add(session);
       connection.onClose(() => {
         this.sessions.delete(session);

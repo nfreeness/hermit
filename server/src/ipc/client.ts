@@ -4,10 +4,17 @@
  * listening when a role process starts; the retry window covers narrow races
  * and Supervisor restarts.
  */
+import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { computeHelloProof, IPC_HANDSHAKE_TIMEOUT_MS, readIpcKey, type IpcHello, type IpcRole } from './auth.js';
 import { resolveRecordedIpcSocketPath } from './paths.js';
-import { IpcConnection, type IpcMessageHandler } from './protocol.js';
+import {
+  IpcConnection,
+  isIpcResponse,
+  type IpcMessageHandler,
+  type IpcRequest,
+  type IpcResponse,
+} from './protocol.js';
 
 export interface IpcClientOptions {
   stateDir: string;
@@ -144,20 +151,126 @@ async function performHandshake(connection: IpcConnection, options: IpcClientOpt
   });
 }
 
-/** Established internal IPC client connection. */
+/** Messages the handshake consumes itself; everything else waits for a listener. */
+const HANDSHAKE_TYPES = new Set(['challenge', 'hello_ok', 'hello_rejected']);
+
+interface PendingRequest {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+/**
+ * Established internal IPC client connection. Messages that arrive between
+ * `hello_ok` and the first `onMessage` registration are buffered, so a
+ * Supervisor pushing `security.state` right after the handshake cannot lose it.
+ */
 export class IpcClient {
-  private constructor(readonly connection: IpcConnection) {}
+  private readonly messageHandlers = new Set<IpcMessageHandler>();
+  private readonly bufferedMessages: unknown[] = [];
+  private readonly pending = new Map<string, PendingRequest>();
+  private requestSeq = 0;
+  private closed = false;
+
+  private constructor(readonly connection: IpcConnection) {
+    connection.onMessage((raw) => {
+      if (isIpcResponse(raw)) {
+        this.handleResponse(raw);
+        return;
+      }
+      if (typeof raw === 'object' && raw !== null) {
+        const type = (raw as { type?: unknown }).type;
+        if (typeof type === 'string' && HANDSHAKE_TYPES.has(type)) return;
+      }
+      if (this.messageHandlers.size === 0) {
+        if (this.bufferedMessages.length < 1024) this.bufferedMessages.push(raw);
+        return;
+      }
+      for (const handler of [...this.messageHandlers]) {
+        try {
+          handler(raw);
+        } catch {
+          /* a handler failure must not break the channel */
+        }
+      }
+    });
+    connection.onClose(() => {
+      this.closed = true;
+      this.bufferedMessages.length = 0;
+      for (const [id, pending] of [...this.pending]) {
+        this.pending.delete(id);
+        clearTimeout(pending.timer);
+        pending.reject(clientError('ipc_closed', '内部 IPC 连接已关闭'));
+      }
+    });
+  }
 
   send(message: unknown): boolean {
     return this.connection.send(message);
   }
 
   onMessage(handler: IpcMessageHandler): () => void {
-    return this.connection.onMessage(handler);
+    this.messageHandlers.add(handler);
+    if (this.messageHandlers.size === 1 && this.bufferedMessages.length > 0) {
+      const buffered = this.bufferedMessages.splice(0);
+      for (const message of buffered) {
+        for (const current of [...this.messageHandlers]) {
+          try {
+            current(message);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    return () => {
+      this.messageHandlers.delete(handler);
+    };
   }
 
   onClose(handler: () => void): () => void {
     return this.connection.onClose(handler);
+  }
+
+  /** Send a correlated request; resolves with its response result. */
+  request(method: string, params?: unknown, timeoutMs = 5_000): Promise<unknown> {
+    if (this.closed || this.connection.isClosed) {
+      return Promise.reject(clientError('ipc_closed', '内部 IPC 连接已关闭'));
+    }
+    this.requestSeq += 1;
+    const id = `${this.requestSeq}-${randomBytes(4).toString('hex')}`;
+    const request: IpcRequest = {
+      type: 'request',
+      id,
+      method,
+      ...(params !== undefined ? { params } : {}),
+    };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return;
+        reject(clientError('ipc_request_timeout', `内部 IPC 请求超时：${method}`, 'timeout'));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer });
+      if (!this.connection.send(request)) {
+        // Backpressure/malformed frame: if the frame was still accepted for a
+        // queued send we keep waiting; a closed connection rejects on close.
+        if (this.connection.isClosed) {
+          this.pending.delete(id);
+          clearTimeout(timer);
+          reject(clientError('ipc_closed', '内部 IPC 连接已关闭'));
+        }
+      }
+    });
+  }
+
+  private handleResponse(response: IpcResponse): void {
+    const pending = this.pending.get(response.id);
+    if (!pending) return;
+    this.pending.delete(response.id);
+    clearTimeout(pending.timer);
+    if (response.ok) pending.resolve(response.result);
+    else pending.reject(clientError(response.error.code, response.error.message ?? response.error.code));
   }
 
   close(): void {
@@ -173,12 +286,13 @@ export class IpcClient {
     const address = resolveRecordedIpcSocketPath(options.stateDir, options.socketPath);
     const socket = await connectWithRetry(address, options.connectTimeoutMs ?? 5_000, options.connectRetryMs ?? 100);
     const connection = new IpcConnection(socket);
+    const client = new IpcClient(connection);
     try {
       await performHandshake(connection, options, key);
     } catch (error) {
       connection.destroy();
       throw error;
     }
-    return new IpcClient(connection);
+    return client;
   }
 }

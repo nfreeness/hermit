@@ -326,3 +326,25 @@ test('os.tmpdir is used as fallback base when state dir path exceeds the budget'
   assert.ok(candidates.length >= 1);
   assert.notEqual(candidates[0]?.level, 'state');
 });
+
+test('listenWithIpcFallback skips a candidate whose directory cannot be prepared', async () => {
+  const base = makeTempDir();
+  const stateDir = path.join(base, 'st');
+  const tmpdir = path.join(base, 'tmpbase');
+  fs.mkdirSync(stateDir);
+  fs.mkdirSync(tmpdir);
+  // A regular file where `run/` must be a private directory makes the state
+  // candidate unsafe; the listener must fall back to the next candidate.
+  fs.writeFileSync(path.join(stateDir, 'run'), 'not a directory');
+  const server = net.createServer();
+  const bound = await listenWithIpcFallback(server, { kind: 'api', apiBootId: 'fb1' }, { stateDir, tmpdir });
+  try {
+    assert.equal(bound.level, 'tmp');
+    assert.equal(bound.recorded, bound.actual);
+    assert.equal(fs.lstatSync(bound.actual).isSocket(), true);
+    assert.equal(fs.statSync(bound.directory).mode & 0o777, 0o700);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(bound.actual, { force: true });
+  }
+});
