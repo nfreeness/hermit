@@ -102,6 +102,95 @@ test('read ignores an incomplete trailing line and leaves earlier events intact'
   assert.deepEqual(read.gaps, []);
 });
 
+test('a trailing partial line is truncated before the next publish and never glued to a new event', () => {
+  const dir = tempDir('tail-repair');
+  const { outboxFile, metaFile } = files(dir);
+  const { log, events } = captureLog();
+  const first = new RunnerOutbox({ generation: 3, outboxFile, metaFile, log });
+  first.publish({ type: 'telemetry.turn', critical: true, payload: { i: 1 } });
+  const partial = '{"v":1,"eventId":"3-2","generation":3,"seq":2,"type":"telemetry.turn","critical":true,"payload":{';
+  fs.appendFileSync(outboxFile, partial);
+
+  const restarted = new RunnerOutbox({ generation: 3, outboxFile, metaFile, log });
+  assert.deepEqual(
+    events.filter((item) => item.event === 'runner_outbox_tail_truncated').map((item) => item.fields),
+    [{ generation: 3, droppedBytes: Buffer.byteLength(partial, 'utf8'), result: 'truncated' }],
+  );
+  assert.equal(fs.readFileSync(outboxFile, 'utf8').endsWith('\n'), true);
+  assert.equal(
+    fs.readFileSync(outboxFile, 'utf8').includes('"seq":2,"type":"telemetry.turn","critical":true,"payload":{'),
+    false,
+  );
+
+  const published = restarted.publish({
+    type: 'run.turnEnd',
+    critical: true,
+    sessionId: 's1',
+    payload: { turnId: 't1' },
+  });
+  assert.equal(published?.seq, 2);
+  assert.equal(published?.eventId, '3-2');
+  const stored = lines(outboxFile);
+  assert.equal(stored.length, 2);
+  assert.equal(stored[1]!.type, 'run.turnEnd');
+  const read = readOutbox({ outboxFile, metaFile, generation: 3 });
+  assert.deepEqual(
+    read.events.map((event) => event.seq),
+    [1, 2],
+  );
+  assert.deepEqual(read.gaps, []);
+  assert.equal(read.truncatedTail, false);
+});
+
+test('a file holding only a partial line is repaired to empty before use', () => {
+  const dir = tempDir('tail-only');
+  const { outboxFile, metaFile } = files(dir);
+  const { log, events } = captureLog();
+  fs.writeFileSync(outboxFile, '{"v":1,"eventId":"9-1","generation":9');
+  const outbox = new RunnerOutbox({ generation: 9, outboxFile, metaFile, log });
+  assert.equal(fs.readFileSync(outboxFile, 'utf8'), '');
+  assert.equal(events.filter((item) => item.event === 'runner_outbox_tail_truncated').length, 1);
+  const published = outbox.publish({ type: 'telemetry.turn', critical: true, payload: {} });
+  assert.equal(published?.seq, 1);
+  assert.deepEqual(
+    lines(outboxFile).map((line) => line.seq),
+    [1],
+  );
+});
+
+test('a failed append that left a partial line is repaired before retrying', () => {
+  const dir = tempDir('tail-retry');
+  const { outboxFile, metaFile } = files(dir);
+  const { log } = captureLog();
+  let failWithPartial = true;
+  const partial = '{"v":1,"eventId":"1-1","generation":1';
+  const storage: OutboxStorage = {
+    read: (file) => defaultOutboxStorage.read(file),
+    writeAtomic: (file, content) => defaultOutboxStorage.writeAtomic(file, content),
+    appendLine: (file, line) => {
+      if (failWithPartial) {
+        failWithPartial = false;
+        fs.appendFileSync(file, partial);
+        throw new Error('disk full');
+      }
+      defaultOutboxStorage.appendLine(file, line);
+    },
+  };
+  const outbox = new RunnerOutbox({ generation: 1, outboxFile, metaFile, storage, log });
+  outbox.enqueue({ type: 'telemetry.turn', critical: true, payload: { i: 1 } });
+  assert.deepEqual(outbox.flush(), []);
+  assert.equal(fs.readFileSync(outboxFile, 'utf8'), partial);
+  const appended = outbox.flush();
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0]!.seq, 1);
+  const read = readOutbox({ outboxFile, metaFile, generation: 1 });
+  assert.deepEqual(
+    read.events.map((event) => event.seq),
+    [1],
+  );
+  assert.deepEqual(read.gaps, []);
+});
+
 test('seq is allocated only on a durable append; failed append keeps the number free', () => {
   const dir = tempDir('append-fail');
   const { outboxFile, metaFile } = files(dir);

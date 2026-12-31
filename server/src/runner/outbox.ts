@@ -121,6 +121,8 @@ export interface OutboxOptions {
   storage?: OutboxStorage;
   log?: Logger;
   now?: () => number;
+  /** Fired when backpressure clears so queued dispatch can resume. */
+  onBackpressureCleared?: () => void;
 }
 
 export interface OutboxReadResult {
@@ -262,6 +264,7 @@ export class RunnerOutbox {
   private readonly storage: OutboxStorage;
   private readonly log?: Logger;
   private readonly now: () => number;
+  private readonly onBackpressureCleared?: () => void;
   private readonly maxBytes: number;
   private readonly maxEvents: number;
   private meta: OutboxMeta;
@@ -271,6 +274,8 @@ export class RunnerOutbox {
   private durableBytes = 0;
   private pending: PendingEvent[] = [];
   private backpressured = false;
+  /** A partial trailing line still has to be truncated before the next append. */
+  private tailRepairPending = false;
 
   constructor(options: OutboxOptions) {
     this.generation = options.generation;
@@ -279,6 +284,7 @@ export class RunnerOutbox {
     this.storage = options.storage ?? defaultOutboxStorage;
     this.log = options.log;
     this.now = options.now ?? (() => Date.now());
+    this.onBackpressureCleared = options.onBackpressureCleared;
     this.maxBytes = options.maxBytes ?? OUTBOX_MAX_BYTES;
     this.maxEvents = options.maxEvents ?? OUTBOX_MAX_EVENTS;
     this.meta = readOutboxMeta(this.metaFile, this.generation, this.storage);
@@ -287,8 +293,17 @@ export class RunnerOutbox {
 
   private loadDurable(): void {
     const text = this.storage.read(this.outboxFile) ?? '';
-    this.durableBytes = Buffer.byteLength(text, 'utf8');
-    const { lines } = completeLines(text);
+    const { lines, truncatedTail } = completeLines(text);
+    let completeBytes = Buffer.byteLength(text, 'utf8');
+    if (truncatedTail) {
+      // A crash mid-append can leave a line without its newline. Never glue
+      // the next event onto it: cut the file back to the last complete line.
+      const lastNewline = text.lastIndexOf('\n');
+      const completeText = lastNewline < 0 ? '' : text.slice(0, lastNewline + 1);
+      completeBytes = Buffer.byteLength(completeText, 'utf8');
+      this.tailRepairPending = !this.repairPartialTail(text, completeText);
+    }
+    this.durableBytes = completeBytes;
     let lastSeq = this.meta.lastSeq;
     let count = 0;
     let critical = 0;
@@ -306,6 +321,48 @@ export class RunnerOutbox {
     this.lastSeq = lastSeq;
     this.durableEvents = count;
     this.durableCritical = critical;
+  }
+
+  /**
+   * Truncate a partial trailing line to the last complete newline. The cut
+   * byte count is logged (never the content). Returns false when the rewrite
+   * failed; callers must then not append until a later repair succeeds.
+   */
+  private repairPartialTail(text: string, completeText?: string): boolean {
+    const complete = completeText ?? (text.lastIndexOf('\n') < 0 ? '' : text.slice(0, text.lastIndexOf('\n') + 1));
+    const droppedBytes = Buffer.byteLength(text.slice(complete.length), 'utf8');
+    try {
+      this.storage.writeAtomic(this.outboxFile, complete);
+      this.logEvent('runner_outbox_tail_truncated', {
+        generation: this.generation,
+        droppedBytes,
+        result: 'truncated',
+      });
+      return true;
+    } catch (error) {
+      this.logEvent('runner_outbox_tail_repair_failed', {
+        generation: this.generation,
+        reason: errorReason(error),
+        result: 'failed',
+      });
+      return false;
+    }
+  }
+
+  private ensureTailRepaired(): boolean {
+    if (!this.tailRepairPending) return true;
+    const text = this.storage.read(this.outboxFile);
+    if (text === null) {
+      this.tailRepairPending = false;
+      return true;
+    }
+    const { truncatedTail } = completeLines(text);
+    if (!truncatedTail) {
+      this.tailRepairPending = false;
+      return true;
+    }
+    this.tailRepairPending = !this.repairPartialTail(text);
+    return !this.tailRepairPending;
   }
 
   private logEvent(event: string, fields: Record<string, unknown>): void {
@@ -370,6 +427,11 @@ export class RunnerOutbox {
       });
     } else if (!over && this.backpressured) {
       this.backpressured = false;
+      try {
+        this.onBackpressureCleared?.();
+      } catch {
+        /* resuming dispatch must never break flush/compact */
+      }
     }
   }
 
@@ -427,6 +489,7 @@ export class RunnerOutbox {
   /** Append every queued event durably; seq is allocated per successful append. */
   flush(): OutboxEnvelope[] {
     const appended: OutboxEnvelope[] = [];
+    if (!this.ensureTailRepaired()) return appended;
     while (this.pending.length > 0) {
       const pending = this.pending[0]!;
       const seq = this.lastSeq + 1;
@@ -446,6 +509,9 @@ export class RunnerOutbox {
       try {
         this.storage.appendLine(this.outboxFile, line);
       } catch (error) {
+        // The failed append may have written a partial line; repair before
+        // the next retry so a later event is never glued onto it.
+        this.tailRepairPending = true;
         this.logEvent('runner_outbox_append_failed', {
           generation: this.generation,
           type: pending.type,
@@ -541,6 +607,7 @@ export class RunnerOutbox {
       }
     }
     this.durableBytes = Buffer.byteLength(nextText, 'utf8');
+    this.tailRepairPending = false;
     void truncatedTail;
     this.updateBackpressure();
     return true;
