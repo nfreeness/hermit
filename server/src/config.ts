@@ -2512,3 +2512,25 @@ export function getToken(): string {
   writeTokenFile(token);
   return token;
 }
+
+/**
+ * Read the current token file without creating or caching it. The Supervisor
+ * uses this to notice a rotation performed by the API process.
+ */
+export function readTokenFileQuietly(): string | null {
+  if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
+  try {
+    if (!existsSync(TOKEN_FILE)) return null;
+    const token = readFileSync(TOKEN_FILE, 'utf8').trim();
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Keep the cached token in step with a rotation written by another role process. */
+export function syncTokenCacheFromFile(): void {
+  if (process.env.HERMIT_TOKEN) return;
+  const token = readTokenFileQuietly();
+  if (token) cachedToken = token;
+}

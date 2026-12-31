@@ -3,6 +3,8 @@
  * server boot module. Imported statically by both sides; the concrete bridge
  * is installed by `roles/supervised-api.ts` before `server-boot.ts` loads.
  */
+import type { SecurityStateSnapshot } from '../security/state.js';
+
 export interface ApiCounts {
   activeRuns: number;
   drainableRuns: number;
@@ -18,6 +20,12 @@ export interface SupervisedApiBridge {
   setShutdownHandler(handler: (reason: string) => void): void;
   setSupervisorLostHandler(handler: () => void): void;
   reportEndpoint(recordedSocketPath: string): void;
+  /** Last applied Supervisor security snapshot, or null before the first one. */
+  securityState(): SecurityStateSnapshot | null;
+  /** Ask the Supervisor to refresh the security state and return the applied snapshot. */
+  refreshSecurity(force: boolean): Promise<SecurityStateSnapshot>;
+  /** Ask the Supervisor for the remote-access status probe. */
+  remoteStatus(owner: string, port: number, force: boolean): Promise<unknown>;
   markReady(): void;
   close(): void;
 }

@@ -8,7 +8,8 @@
  * to set the internal peer header.
  */
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
-import { SUPERVISOR_PEER_HEADER } from '../http/auth.js';
+import { isSupervisorHeader, supervisorMetaHeaders } from '../http/auth.js';
+import { isPublicHost, publicMode } from '../state/public-access.js';
 
 const HOP_BY_HOP_REQUEST = new Set([
   'connection',
@@ -35,6 +36,34 @@ const HOP_BY_HOP_RESPONSE = new Set([
 export interface HttpProxyOptions {
   socketPath: string;
   peerAddress?: string;
+  connectionId?: string;
+}
+
+export interface ProxyRequestMeta {
+  peer?: string;
+  host?: string;
+  origin?: string;
+  xff?: string;
+  connectionId?: string;
+  publicEntry?: boolean;
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value.join(', ');
+  return value;
+}
+
+export function proxyRequestMeta(req: IncomingMessage, connectionId?: string, peerAddress?: string): ProxyRequestMeta {
+  const host = headerValue(req.headers.host);
+  const peer = peerAddress ?? req.socket.remoteAddress;
+  return {
+    ...(peer ? { peer } : {}),
+    ...(host ? { host } : {}),
+    ...(typeof req.headers.origin === 'string' ? { origin: req.headers.origin } : {}),
+    ...(headerValue(req.headers['x-forwarded-for']) ? { xff: headerValue(req.headers['x-forwarded-for']) } : {}),
+    ...(connectionId ? { connectionId } : {}),
+    ...(publicMode() && isPublicHost(host) ? { publicEntry: true } : {}),
+  };
 }
 
 function sendProxyError(res: ServerResponse): void {
@@ -57,10 +86,10 @@ export function proxyHttpRequest(req: IncomingMessage, res: ServerResponse, opti
     const lower = name.toLowerCase();
     if (value === undefined) continue;
     if (HOP_BY_HOP_REQUEST.has(lower)) continue;
-    if (lower === SUPERVISOR_PEER_HEADER) continue;
+    if (isSupervisorHeader(lower)) continue;
     headers[name] = value;
   }
-  if (options.peerAddress) headers[SUPERVISOR_PEER_HEADER] = options.peerAddress;
+  Object.assign(headers, supervisorMetaHeaders(proxyRequestMeta(req, options.connectionId, options.peerAddress)));
 
   let upstreamResponse: IncomingMessage | null = null;
   const upstreamReq = http.request(

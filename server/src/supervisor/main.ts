@@ -12,7 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HOST, LOG_FILE, PORT, STATE_DIR, STOP_MARKER_FILE, ensureStateDir, getToken } from '../config.js';
 import { IpcServer, type IpcClientSession } from '../ipc/server.js';
 import { removeIpcKey } from '../ipc/auth.js';
+import { sendIpcError, sendIpcResult } from '../ipc/protocol.js';
+import { isIpcRequest } from '../ipc/protocol.js';
 import { cleanupStaleIpcSocket, resolveRecordedIpcSocketPath } from '../ipc/paths.js';
+import { SupervisorSecurity } from './security.js';
 import { BOOT_ID, createLogger, flushLogs } from '../logging/index.js';
 import { guardStdio } from '../process/stdio.js';
 import { processIdentityOf } from '../process/tree.js';
@@ -168,6 +171,15 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
   let stateWritesClosed = false;
   let stateOps: Promise<void> = Promise.resolve();
   let failStartupBecauseExit: (() => void) | null = null;
+  const security = new SupervisorSecurity({
+    port: PORT,
+    log,
+    publish: (snapshot) => {
+      if (apiSession && !apiSession.connection.isClosed) {
+        apiSession.connection.send({ type: 'security.state', snapshot });
+      }
+    },
+  });
 
   const startupExit = new Promise<never>((_, reject) => {
     failStartupBecauseExit = () =>
@@ -290,6 +302,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     await removeIpcKey(STATE_DIR, BOOT_ID).catch(() => undefined);
     if (options.removeState) await removeSupervisorStateFile(STATE_DIR).catch(() => undefined);
 
+    security.stop();
     log.logAlways('info', 'supervisor_stopped', {
       reason: options.reason,
       result: options.exitCode === 0 ? 'stopped' : 'failed',
@@ -387,6 +400,11 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     await queueStateWrite();
     await stateOps;
 
+    ipcServer.onClient((session) => {
+      if (session.hello.role !== 'api') return;
+      session.connection.send({ type: 'security.state', snapshot: security.currentSnapshot() });
+    });
+
     log.logAlways('info', 'supervisor_started', {
       reason: options.bootstrapReason,
       port: PORT,
@@ -472,6 +490,37 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     readyTimer.unref?.();
 
     apiSession.connection.onMessage((raw) => {
+      if (isIpcRequest(raw)) {
+        const method = raw.method;
+        if (method === 'security.refresh' || method === 'security.remoteStatus') {
+          void security
+            .handleRequest(method, raw.params)
+            .then((result) => sendIpcResult(apiSession!.connection, raw.id, result))
+            .catch((error: unknown) => {
+              const code = (error as NodeJS.ErrnoException | undefined)?.code ?? 'ipc_internal_error';
+              sendIpcError(apiSession!.connection, raw.id, code, error instanceof Error ? error.message : code);
+              log.logAlways('warn', 'ipc_request_rejected', {
+                role: apiSession!.hello.role,
+                connectionId: apiSession!.connectionId,
+                requestId: raw.id,
+                method,
+                reason: code,
+                result: 'rejected',
+              });
+            });
+          return;
+        }
+        sendIpcError(apiSession!.connection, raw.id, 'ipc_unknown_method', '未知的内部方法');
+        log.logAlways('warn', 'ipc_request_rejected', {
+          role: apiSession!.hello.role,
+          connectionId: apiSession!.connectionId,
+          requestId: raw.id,
+          method,
+          reason: 'ipc_unknown_method',
+          result: 'rejected',
+        });
+        return;
+      }
       if (!isRecord(raw) || typeof raw.type !== 'string') return;
       if (raw.type === 'api.stats') {
         if (raw.apiBootId !== apiBootId) return;
@@ -559,6 +608,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       })();
     });
     claimInstance(runtime);
+    security.start();
     startupPhase = false;
   } catch (error) {
     if (stopping || cleaningUp) return;

@@ -14,6 +14,13 @@ import { processIdentityOf } from '../process/tree.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 import { readSupervisorState } from '../supervisor/state.js';
+import { applyFailClosedAuthOverlay } from '../http/auth.js';
+import {
+  applySecurityStateSnapshot,
+  isSecurityStateMessage,
+  isSecurityStateSnapshot,
+  type SecurityStateSnapshot,
+} from '../security/state.js';
 import { setSupervisedApiBridge, type ApiCounts, type SupervisedApiBridge } from './api-context.js';
 
 export interface SupervisedApiOptions {
@@ -34,6 +41,8 @@ class ApiBridge implements SupervisedApiBridge {
   private statsTimer: NodeJS.Timeout | null = null;
   private seq = 0;
   private recordedSocketPath: string;
+  private appliedSecurityVersion = 0;
+  private latestSecurity: SecurityStateSnapshot | null = null;
 
   constructor(
     private readonly client: IpcClient,
@@ -42,6 +51,9 @@ class ApiBridge implements SupervisedApiBridge {
   ) {
     this.recordedSocketPath = socketPath;
     this.supervisorPid = supervisorPid;
+    // Until the first Supervisor snapshot arrives, only loopback is trusted
+    // and public mode stays on.
+    applyFailClosedAuthOverlay();
     client.onMessage((raw) => this.onMessage(raw));
     client.onClose(() => {
       if (this.closed) return;
@@ -50,13 +62,47 @@ class ApiBridge implements SupervisedApiBridge {
     });
   }
 
+  private applySecurity(snapshot: SecurityStateSnapshot): void {
+    // Messages are ordered on one connection, but a response to an older
+    // refresh can race a newer push; never move backwards.
+    if (snapshot.version <= this.appliedSecurityVersion) return;
+    this.appliedSecurityVersion = snapshot.version;
+    this.latestSecurity = snapshot;
+    applySecurityStateSnapshot(snapshot);
+  }
+
   private onMessage(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
     const message = raw as Record<string, unknown>;
+    if (isSecurityStateMessage(raw)) {
+      this.applySecurity(raw.snapshot);
+      return;
+    }
     if (message.type !== 'api.shutdown') return;
     const reason = typeof message.reason === 'string' ? message.reason : 'api';
     if (this.shutdownHandler) this.shutdownHandler(reason);
     else this.pendingShutdown.push(reason);
+  }
+
+  securityState(): SecurityStateSnapshot | null {
+    return this.latestSecurity;
+  }
+
+  async refreshSecurity(force: boolean): Promise<SecurityStateSnapshot> {
+    const result = await this.client.request('security.refresh', { force }, 15_000);
+    if (!isSecurityStateSnapshot(result)) {
+      throw Object.assign(new Error('内部安全状态响应无效'), { code: 'ipc_bad_response' });
+    }
+    this.applySecurity(result);
+    return this.latestSecurity ?? result;
+  }
+
+  async remoteStatus(owner: string, port: number, force: boolean): Promise<unknown> {
+    const result = await this.client.request('security.remoteStatus', { owner, port, force }, 20_000);
+    if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+      throw Object.assign(new Error('内部远程状态响应无效'), { code: 'ipc_bad_response' });
+    }
+    return result;
   }
 
   bindCountsSource(getter: () => ApiCounts): void {

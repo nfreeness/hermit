@@ -10,11 +10,13 @@
 import net from 'node:net';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { SUPERVISOR_PEER_HEADER } from '../http/auth.js';
+import { isSupervisorHeader, supervisorMetaHeaders } from '../http/auth.js';
+import { proxyRequestMeta } from './http-proxy.js';
 
 export interface WsProxyOptions {
   socketPath: string;
   peerAddress?: string;
+  connectionId?: string;
 }
 
 function rejectUpgrade(socket: Duplex, status: string): void {
@@ -26,15 +28,17 @@ function rejectUpgrade(socket: Duplex, status: string): void {
   socket.destroy();
 }
 
-function buildUpgradeRequest(req: IncomingMessage, peerAddress?: string): Buffer {
+function buildUpgradeRequest(req: IncomingMessage, connectionId?: string, peerAddress?: string): Buffer {
   const lines: string[] = [`${req.method ?? 'GET'} ${req.url ?? '/'} HTTP/1.1`];
   for (let index = 0; index < req.rawHeaders.length; index += 2) {
     const name = req.rawHeaders[index] ?? '';
     const value = req.rawHeaders[index + 1] ?? '';
-    if (name.toLowerCase() === SUPERVISOR_PEER_HEADER) continue;
+    if (isSupervisorHeader(name)) continue;
     lines.push(`${name}: ${value}`);
   }
-  if (peerAddress) lines.push(`${SUPERVISOR_PEER_HEADER}: ${peerAddress}`);
+  for (const [name, value] of Object.entries(supervisorMetaHeaders(proxyRequestMeta(req, connectionId, peerAddress)))) {
+    lines.push(`${name}: ${value}`);
+  }
   return Buffer.from(`${lines.join('\r\n')}\r\n\r\n`, 'latin1');
 }
 
@@ -44,7 +48,7 @@ export function proxyUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer,
 
   upstream.on('connect', () => {
     connected = true;
-    const requestHead = buildUpgradeRequest(req, options.peerAddress);
+    const requestHead = buildUpgradeRequest(req, options.connectionId, options.peerAddress);
     upstream.write(requestHead);
     if (head.length > 0) upstream.write(head);
     socket.pipe(upstream);

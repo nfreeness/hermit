@@ -225,8 +225,9 @@ const runtime: ServerRuntime = {
 const startedAtMs = Date.parse(runtime.startedAt);
 
 // Tailscale / serve origins are added in a later stage; the hook exists now so
-// the Origin allow-list has one owner.
-setDynamicOrigins([]);
+// the Origin allow-list has one owner. A supervised API receives its security
+// state from the Supervisor instead of probing on its own.
+if (!supervised) setDynamicOrigins([]);
 
 // A tailnet that is still coming up, or a laptop that changed networks, must
 // not leave the phone with a 403 it cannot clear. Refresh the allow-list on a
@@ -266,12 +267,14 @@ async function refreshRemoteOrigins(force = false): Promise<void> {
 // A rejected Origin is most often a phone holding a link whose hostname became
 // valid seconds ago; re-probe now instead of waiting for the next tick. The
 // 5s floor keeps a stream of bogus Origins from spawning probes.
-setOriginRejectedHandler(() => {
-  const now = Date.now();
-  if (now - lastOnDemandRefresh < 5_000) return;
-  lastOnDemandRefresh = now;
-  scheduleRemoteRefresh(0, true);
-});
+if (!supervised) {
+  setOriginRejectedHandler(() => {
+    const now = Date.now();
+    if (now - lastOnDemandRefresh < 5_000) return;
+    lastOnDemandRefresh = now;
+    scheduleRemoteRefresh(0, true);
+  });
+}
 
 let hub: Hub;
 let watchedConfigSignature: string | null = null;
@@ -1023,7 +1026,13 @@ app.use(
     runtime,
     rotateAccessToken,
     revokeDevice,
-    refreshPublicMode: () => refreshPublicMode(PORT),
+    refreshPublicMode: supervised ? () => supervised.refreshSecurity(true) : () => refreshPublicMode(PORT),
+    ...(supervised
+      ? {
+          remoteStatus: (owner: string, port: number, force = false) =>
+            supervised.remoteStatus(owner, port, force),
+        }
+      : {}),
     controls,
     interactivePool: getInteractivePool(),
     activeTerminals: () => terminal.processes().length,
@@ -2082,12 +2091,15 @@ try {
   // missing origin turns a still-valid pairing code into a 403. Bounded, though:
   // a wedged `tailscale` CLI must not hold the port shut — the probe keeps
   // running in the background and the periodic refresh picks its answer up.
-  await Promise.race([
-    refreshAllowedOrigins(PORT).catch((error: unknown) => {
-      console.warn('[remote] 启动时探测远程入口失败', error);
-    }),
-    new Promise((resolve) => setTimeout(resolve, 750)),
-  ]);
+  // In supervised mode the Supervisor owns that probe and pushes the snapshot.
+  if (!supervised) {
+    await Promise.race([
+      refreshAllowedOrigins(PORT).catch((error: unknown) => {
+        console.warn('[remote] 启动时探测远程入口失败', error);
+      }),
+      new Promise((resolve) => setTimeout(resolve, 750)),
+    ]);
+  }
 } catch (error) {
   console.error('[hermit] server 启动失败', error);
   abortBoot();
@@ -2148,17 +2160,20 @@ function onListening(): void {
 
   // Non-blocking: probe the tailnet so its origins are allow-listed (and the
   // HTTPS self-probe can pass) before the first settings request arrives. The
-  // timer keeps them current afterwards.
-  void remoteStatus(runtime.owner, PORT)
-    .then((status) => {
-      scheduleRemoteRefresh(
-        status.tailscale.installed && !status.tailscale.online ? REMOTE_REFRESH_OFFLINE_MS : REMOTE_REFRESH_ONLINE_MS,
-      );
-    })
-    .catch((error: unknown) => {
-      console.warn('[remote] 远程入口探测失败', error);
-      scheduleRemoteRefresh(REMOTE_REFRESH_OFFLINE_MS);
-    });
+  // timer keeps them current afterwards. The Supervisor owns this in
+  // supervised mode.
+  if (!supervised) {
+    void remoteStatus(runtime.owner, PORT)
+      .then((status) => {
+        scheduleRemoteRefresh(
+          status.tailscale.installed && !status.tailscale.online ? REMOTE_REFRESH_OFFLINE_MS : REMOTE_REFRESH_ONLINE_MS,
+        );
+      })
+      .catch((error: unknown) => {
+        console.warn('[remote] 远程入口探测失败', error);
+        scheduleRemoteRefresh(REMOTE_REFRESH_OFFLINE_MS);
+      });
+  }
 
   const loopbackOnly = loopbackOnlyListener();
   const urls: string[] = [`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`];

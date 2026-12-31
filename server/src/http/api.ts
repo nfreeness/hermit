@@ -313,6 +313,11 @@ interface ApiDeps {
    * six-digit code is enough is decided at that moment, not from a stale cache.
    */
   refreshPublicMode: () => Promise<unknown>;
+  /**
+   * Remote-access status. Production wires it through the Supervisor in
+   * supervised mode; tests/legacy fall back to the in-process probe.
+   */
+  remoteStatus?: (owner: string, port: number, force: boolean) => Promise<unknown>;
   /** Closed W0 observation: present only when `HERMIT_PERF_OBSERVE=1`. */
   perfSnapshot?: () => ServerPerfSnapshot;
   /**
@@ -1332,7 +1337,12 @@ export function apiRouter(deps: ApiDeps): Router {
     try {
       // `refresh=1` is the owner's retry after changing Tailscale or serve
       // configuration; the probe cache would otherwise answer for a minute.
-      res.json(await remoteStatus(deps.runtime.owner, deps.runtime.port, String(req.query.refresh) === '1'));
+      const force = String(req.query.refresh) === '1';
+      res.json(
+        deps.remoteStatus
+          ? await deps.remoteStatus(deps.runtime.owner, deps.runtime.port, force)
+          : await remoteStatus(deps.runtime.owner, deps.runtime.port, force),
+      );
     } catch (error) {
       // Express 4 does not catch rejected handlers; the settings tab must get
       // a readable failure instead of a dropped socket.

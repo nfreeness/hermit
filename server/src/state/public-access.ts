@@ -120,6 +120,34 @@ export function applyPublicState(input: PublicStateInput): void {
   apply(input);
 }
 
+/** Serializable public-entry state shared from the Supervisor to the API. */
+export interface PublicAccessSnapshot {
+  funnelOrigins: string[];
+  publicOrigins: string[];
+  publicHosts: string[];
+  secretRequired: boolean;
+  probeOk: boolean;
+}
+
+export function snapshotPublicAccess(): PublicAccessSnapshot {
+  return {
+    funnelOrigins: [...lastFunnelOrigins],
+    publicOrigins: [...publicOrigins],
+    publicHosts: [...publicHosts],
+    secretRequired,
+    probeOk: probeOkState,
+  };
+}
+
+/** Apply a Supervisor-computed snapshot; replaces the local probe state. */
+export function applyPublicAccessSnapshot(snapshot: PublicAccessSnapshot): void {
+  lastFunnelOrigins = unique(snapshot.funnelOrigins);
+  publicOrigins = unique(snapshot.publicOrigins);
+  publicHosts = new Set(snapshot.publicHosts);
+  secretRequired = snapshot.secretRequired;
+  probeOkState = snapshot.probeOk;
+}
+
 /** A probe that could not run or timed out. Keeps known origins, closes the gate. */
 export function markProbeFailed(): void {
   probeOkState = false;

@@ -4,7 +4,7 @@ import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import type { Request } from 'express';
 import type { WsClientDescriptor } from '@hermit/protocol';
-import { PORT, getToken, writeTokenFile } from '../config.js';
+import { PORT, getToken, readTokenFileQuietly, writeTokenFile } from '../config.js';
 import { unmappedAddress } from '../remote/address.js';
 import { createSourceThrottle } from '../state/audit.js';
 import { CodedError } from '../coded-error.js';
@@ -24,23 +24,125 @@ import { isLoopbackHost, isPublicHost, publicMode } from '../state/public-access
 let activeToken = getToken();
 
 /**
- * Internal header the Supervisor writes after stripping any client-supplied
+ * Internal headers the Supervisor writes after stripping any client-supplied
  * value. Only trusted when the API is reached over the internal Unix socket
- * (no socket peer address), so legacy TCP requests can never spoof it.
+ * (no socket peer address), so legacy TCP requests can never spoof them. A
+ * Unix-socket request without `x-hermit-supervisor-internal: 1` fails closed.
  */
+export const SUPERVISOR_HEADER_PREFIX = 'x-hermit-supervisor-';
+export const SUPERVISOR_INTERNAL_HEADER = 'x-hermit-supervisor-internal';
 export const SUPERVISOR_PEER_HEADER = 'x-hermit-supervisor-peer';
+export const SUPERVISOR_HOST_HEADER = 'x-hermit-supervisor-host';
+export const SUPERVISOR_ORIGIN_HEADER = 'x-hermit-supervisor-origin';
+export const SUPERVISOR_XFF_HEADER = 'x-hermit-supervisor-xff';
+export const SUPERVISOR_CONNECTION_ID_HEADER = 'x-hermit-supervisor-connection-id';
+export const SUPERVISOR_PUBLIC_ENTRY_HEADER = 'x-hermit-supervisor-public-entry';
+
+export function isSupervisorHeader(name: string): boolean {
+  return name.toLowerCase().startsWith(SUPERVISOR_HEADER_PREFIX);
+}
+
+export interface RequestSource {
+  /** Request arrived over the internal Unix socket from the Supervisor. */
+  internal: boolean;
+  peer?: string;
+  host?: string;
+  origin?: string;
+  xff?: string;
+  connectionId?: string;
+  publicEntry?: boolean;
+}
+
+export interface SupervisorMetaInput {
+  peer?: string;
+  host?: string;
+  origin?: string;
+  xff?: string;
+  connectionId?: string;
+  publicEntry?: boolean;
+}
+
+function singleHeader(req: IncomingMessage | Request, name: string): string | undefined {
+  const raw = req.headers[name];
+  if (Array.isArray(raw)) return raw[0];
+  return typeof raw === 'string' ? raw : undefined;
+}
+
+function trimmedHeader(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Headers injected by the Supervisor for one forwarded request. Values are
+ * linearized so a client-supplied header can never smuggle a second line.
+ */
+export function supervisorMetaHeaders(input: SupervisorMetaInput): Record<string, string> {
+  const clean = (value: string | undefined): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    const normalized = value.replace(/[\r\n]+/g, ' ').trim();
+    return normalized.length > 0 ? normalized : undefined;
+  };
+  const headers: Record<string, string> = { [SUPERVISOR_INTERNAL_HEADER]: '1' };
+  const peer = clean(input.peer);
+  if (peer) headers[SUPERVISOR_PEER_HEADER] = peer;
+  const host = clean(input.host);
+  if (host) headers[SUPERVISOR_HOST_HEADER] = host;
+  const origin = clean(input.origin);
+  if (origin) headers[SUPERVISOR_ORIGIN_HEADER] = origin;
+  const xff = clean(input.xff);
+  if (xff) headers[SUPERVISOR_XFF_HEADER] = xff;
+  const connectionId = clean(input.connectionId);
+  if (connectionId) headers[SUPERVISOR_CONNECTION_ID_HEADER] = connectionId;
+  if (input.publicEntry) headers[SUPERVISOR_PUBLIC_ENTRY_HEADER] = '1';
+  return headers;
+}
+
+/** Real request origin metadata: socket peer on TCP, stamped headers on the internal socket. */
+export function requestSource(req: IncomingMessage | Request): RequestSource {
+  const remote = req.socket?.remoteAddress;
+  if (remote) {
+    return {
+      internal: false,
+      peer: remote,
+      host: singleHeader(req, 'host'),
+      origin: singleHeader(req, 'origin'),
+      xff: singleHeader(req, 'x-forwarded-for'),
+    };
+  }
+  if (singleHeader(req, SUPERVISOR_INTERNAL_HEADER) !== '1') {
+    // Direct connection to the internal socket without Supervisor metadata:
+    // expose nothing, so every auth check fails closed.
+    return { internal: true };
+  }
+  return {
+    internal: true,
+    peer: trimmedHeader(singleHeader(req, SUPERVISOR_PEER_HEADER)),
+    host: trimmedHeader(singleHeader(req, SUPERVISOR_HOST_HEADER)),
+    origin: trimmedHeader(singleHeader(req, SUPERVISOR_ORIGIN_HEADER)),
+    xff: trimmedHeader(singleHeader(req, SUPERVISOR_XFF_HEADER)),
+    connectionId: trimmedHeader(singleHeader(req, SUPERVISOR_CONNECTION_ID_HEADER)),
+    ...(singleHeader(req, SUPERVISOR_PUBLIC_ENTRY_HEADER) === '1' ? { publicEntry: true } : {}),
+  };
+}
 
 /** Socket peer address, falling back to the Supervisor-injected peer on Unix sockets. */
 export function requestPeerAddress(req: IncomingMessage | Request): string | undefined {
-  const remote = req.socket?.remoteAddress;
-  if (remote) return remote;
-  const raw = req.headers[SUPERVISOR_PEER_HEADER];
-  const header = Array.isArray(raw) ? raw[0] : raw;
-  if (typeof header === 'string') {
-    const value = header.trim();
-    if (value.length > 0) return value;
+  return requestSource(req).peer;
+}
+
+/**
+ * Pick up a token rotation performed by the API process. Used by the
+ * Supervisor before answering health/stop directly; the API already updates
+ * its own active token when it rotates.
+ */
+export function syncActiveTokenFromFile(): void {
+  const disk = readTokenFileQuietly();
+  if (disk && !tokensEqual(disk, activeToken)) {
+    activeToken = disk;
+    lastRetired = null;
   }
-  return undefined;
 }
 
 /**
@@ -163,6 +265,71 @@ let dynamicOrigins: string[] = [];
 
 export function setDynamicOrigins(origins: string[]): void {
   dynamicOrigins = origins.map((origin) => origin.trim()).filter(Boolean);
+}
+
+/**
+ * Security state shared by the Supervisor. `AuthSecuritySnapshot` carries the
+ * Origin/Host allow-list, its port set and this machine's interface addresses
+ * computed by the Supervisor; `AuthSecurityOverlay` is applied by the API so
+ * both processes reach the same auth decision without the API probing again.
+ */
+export interface AuthSecuritySnapshot {
+  dynamicOrigins: string[];
+  configuredOrigins: string[];
+  allowedHostnames: string[];
+  allowedPorts: string[];
+  ownAddresses: string[];
+}
+
+interface AuthSecurityOverlay {
+  dynamicOrigins: string[];
+  configuredOrigins: Set<string>;
+  allowedHostnames: Set<string>;
+  allowedPorts: Set<string>;
+  ownAddresses: Set<string>;
+}
+
+let securityOverlay: AuthSecurityOverlay | null = null;
+
+export function applyAuthSecurityOverlay(snapshot: AuthSecuritySnapshot): void {
+  securityOverlay = {
+    dynamicOrigins: [...snapshot.dynamicOrigins],
+    configuredOrigins: new Set(snapshot.configuredOrigins),
+    allowedHostnames: new Set(snapshot.allowedHostnames),
+    allowedPorts: new Set(snapshot.allowedPorts),
+    ownAddresses: new Set(snapshot.ownAddresses.map((address) => address.toLowerCase())),
+  };
+}
+
+export function clearAuthSecurityOverlay(): void {
+  securityOverlay = null;
+}
+
+/**
+ * Fail-closed overlay for an API that has connected but not yet received its
+ * first `security.state` snapshot: only loopback names/addresses are allowed,
+ * public mode stays on, and no dynamic origin is trusted.
+ */
+export function applyFailClosedAuthOverlay(): void {
+  securityOverlay = {
+    dynamicOrigins: [],
+    configuredOrigins: new Set(),
+    allowedHostnames: new Set(['localhost', '127.0.0.1', '::1']),
+    allowedPorts: new Set(ALLOWED_PORTS),
+    ownAddresses: new Set(['127.0.0.1', '::1']),
+  };
+}
+
+/** Snapshot the live auth context for the Supervisor to publish. */
+export function snapshotAuthSecurity(): AuthSecuritySnapshot {
+  const addresses = readKnownAddresses();
+  return {
+    dynamicOrigins: [...dynamicOrigins],
+    configuredOrigins: [...configuredOrigins()],
+    allowedHostnames: [...allowedHostnames()],
+    allowedPorts: [...ALLOWED_PORTS],
+    ownAddresses: [...addresses],
+  };
 }
 
 /**
@@ -343,8 +510,9 @@ export function sourceAllowed(address: string | undefined): boolean {
  * other proxy, not the client.
  */
 export function clientAddress(req: IncomingMessage | Request): string | undefined {
-  const remote = requestPeerAddress(req);
-  const forwarded = req.headers['x-forwarded-for'];
+  const source = requestSource(req);
+  const remote = source.peer;
+  const forwarded = source.xff;
   if (isLoopback(remote) && typeof forwarded === 'string' && forwarded.trim()) {
     const entries = forwarded
       .split(',')
@@ -365,6 +533,11 @@ function isOwnAddress(address: string | undefined): boolean {
   if (!address) return false;
   if (isLoopback(address)) return true;
   const value = unmappedAddress(address).toLowerCase();
+  if (securityOverlay) {
+    // The API trusts only the Supervisor's address snapshot; do not read the
+    // local interface table here, or the two processes could disagree.
+    return securityOverlay.ownAddresses.has(value);
+  }
   if (knownAddresses().has(value)) return true;
   // A miss can just be a stale cache: the laptop joined another network and
   // the browser opened the new address before the TTL ran out. Read the
@@ -390,7 +563,7 @@ export function isLocalRequest(req: IncomingMessage | Request): boolean {
   // The address check comes first in both modes: a remote peer can put any
   // Host on the wire, so `Host: 127.0.0.1` alone must never mean "local".
   if (!isOwnAddress(clientAddress(req))) return false;
-  if (publicMode()) return isLoopbackHost(req.headers.host);
+  if (publicMode()) return isLoopbackHost(requestSource(req).host);
   return true;
 }
 
@@ -405,9 +578,10 @@ export function isLocalRequest(req: IncomingMessage | Request): boolean {
  * the application-layer gate (secret + token) instead of the network gate.
  */
 export function sourceAllowedForRequest(req: IncomingMessage | Request): boolean {
-  const peer = requestPeerAddress(req);
+  const source = requestSource(req);
+  const peer = source.peer;
   if (!isLoopback(peer)) return sourceAllowed(peer);
-  if (isPublicHost(req.headers.host)) return true;
+  if (isPublicHost(source.host)) return true;
   // Everything else on loopback keeps the old meaning: Vite's `xfwd` makes a
   // remote browser still remote, so an unapproved LAN client stays rejected.
   return sourceAllowed(clientAddress(req));
@@ -480,6 +654,7 @@ const ALLOWED_PORTS = new Set(
 );
 
 function configuredOrigins(): Set<string> {
+  if (securityOverlay) return securityOverlay.configuredOrigins;
   const raw = process.env.HERMIT_ALLOWED_ORIGINS;
   if (!raw) return new Set();
   return new Set(
@@ -488,6 +663,10 @@ function configuredOrigins(): Set<string> {
       .map((item) => item.trim())
       .filter(Boolean),
   );
+}
+
+function currentDynamicOrigins(): string[] {
+  return securityOverlay ? securityOverlay.dynamicOrigins : dynamicOrigins;
 }
 
 function parseOrigin(value: string): URL | null {
@@ -515,6 +694,7 @@ function bareHostname(url: URL): string {
 
 /** Hostnames allowed in an Origin or Host header; never used to skip the token. */
 function allowedHostnames(): Set<string> {
+  if (securityOverlay) return securityOverlay.allowedHostnames;
   const names = new Set<string>(['localhost', '127.0.0.1', '::1']);
   for (const address of knownAddresses()) names.add(address.toLowerCase());
   for (const raw of [...dynamicOrigins, ...configuredOrigins()]) {
@@ -531,9 +711,10 @@ function portOf(url: URL): string {
 /** The port must be one this server serves, or the port of an allowed origin. */
 function originPortAllowed(parsed: URL): boolean {
   const port = portOf(parsed);
-  if (ALLOWED_PORTS.has(port)) return true;
+  const allowedPorts = securityOverlay ? securityOverlay.allowedPorts : ALLOWED_PORTS;
+  if (allowedPorts.has(port)) return true;
   const hostname = bareHostname(parsed);
-  for (const raw of [...dynamicOrigins, ...configuredOrigins()]) {
+  for (const raw of [...currentDynamicOrigins(), ...configuredOrigins()]) {
     const entry = parseOrigin(raw);
     if (entry && bareHostname(entry) === hostname && portOf(entry) === port) return true;
   }
@@ -600,8 +781,9 @@ export function checkPairAccess(req: IncomingMessage | Request): AccessDecision 
     noteSourceRejected(source);
     return { ok: false, status: 403, error: 'source not allowed' };
   }
-  const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
-  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const request = requestSource(req);
+  const host = request.host;
+  const origin = request.origin;
   const hostName = hostnameOf(host);
   if (!hostName || !allowedHostnames().has(hostName)) {
     // A phone that opens the MagicDNS URL right after a restart hits this check
@@ -630,8 +812,9 @@ export async function checkApiRequestAccess(
     return { ok: false, status: 403, error: 'source not allowed' };
   }
 
-  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-  const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+  const request = requestSource(req);
+  const origin = request.origin;
+  const host = request.host;
 
   if (origin && !originAllowed(origin, host)) {
     notifyOriginRejected(origin);
@@ -700,8 +883,9 @@ export async function checkUpgrade(req: IncomingMessage): Promise<UpgradeDecisio
     return { ok: false, status: 403, reason: 'Forbidden' };
   }
 
-  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-  const host = typeof req.headers.host === 'string' ? req.headers.host : undefined;
+  const request = requestSource(req);
+  const origin = request.origin;
+  const host = request.host;
 
   if (origin && !originAllowed(origin, host)) {
     notifyOriginRejected(origin);
