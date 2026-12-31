@@ -51,7 +51,7 @@ interface ScenarioOutput {
   log: LogLine[];
 }
 
-function isolatedEnv(home: string, port: number): NodeJS.ProcessEnv {
+function isolatedEnv(home: string, port: number, extraEnv: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of [
     'NODE_TEST_CONTEXT',
@@ -67,6 +67,10 @@ function isolatedEnv(home: string, port: number): NodeJS.ProcessEnv {
     'HERMIT_ALLOWED_ORIGINS',
     'HERMIT_HTTPS_ORIGIN',
     'HERMIT_KEEP_AWAKE',
+    'HERMIT_SUPERVISOR',
+    'HERMIT_RUNNER_STORAGE',
+    'HERMIT_SUPERVISED',
+    'HERMIT_SUPERVISOR_BOOT_ID',
     'HERMIT_DESKTOP_DEV_HOME',
     'HERMIT_DESKTOP_DEV_PORT',
     'PORT',
@@ -81,16 +85,22 @@ function isolatedEnv(home: string, port: number): NodeJS.ProcessEnv {
   env.HERMIT_TERMINAL_DISABLED = '1';
   env.CLAUDE_CONFIG_DIR = path.join(home, 'claude');
   env.CODEX_HOME = path.join(home, 'codex');
-  return env;
+  return { ...env, ...extraEnv };
 }
 
-async function runScenario(name: string, timeoutMs = 45_000): Promise<ScenarioOutput> {
+const F2A_ON_ENV: NodeJS.ProcessEnv = { HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: '1' };
+
+async function runScenario(
+  name: string,
+  timeoutMs = 45_000,
+  extraEnv: NodeJS.ProcessEnv = {},
+): Promise<ScenarioOutput> {
   const home = mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-stop-'));
   tempDirs.push(home);
   const port = await freePort();
   const child = spawn(process.execPath, [tsxCli, harness, name], {
     cwd: repoRoot,
-    env: isolatedEnv(home, port),
+    env: isolatedEnv(home, port, extraEnv),
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';
@@ -376,4 +386,103 @@ test('dev mode stays external and is never stopped, detached, or logged as a man
   assert.equal(events(log, 'server_attach').length, 0);
   assert.equal(events(log, 'server_stop_requested').length, 0);
   assert.equal(events(log, 'server_detached').length, 0);
+});
+
+test('desktop LocalServer spawns Supervisor with F2a on, reads health and stops both roles', async () => {
+  const { result, log } = await runScenario('supervised-spawned-stop', 90_000, F2A_ON_ENV);
+  assert.equal(result.mode, 'spawned');
+  assert.equal(typeof result.supervisorPid, 'number');
+  assert.equal(typeof result.apiPid, 'number');
+  assert.notEqual(result.apiPid, result.supervisorPid);
+  assert.equal(result.startupHealth.supervisor.pid, result.supervisorPid);
+  assert.equal(result.startupHealth.api.pid, result.apiPid);
+  assert.equal(result.startupHealth.api.available, true);
+  assert.equal(result.health.pid, result.supervisorPid);
+  assert.equal(result.health.bootId, result.startupHealth.bootId);
+  assert.equal(result.health.activeRuns, 0);
+  assert.equal(result.health.activeTasks, 0);
+  assert.equal(result.instance.pid, result.supervisorPid);
+  assert.equal(result.instance.supervisor.pid, result.supervisorPid);
+  assert.equal(result.instance.supervisor.bootId, result.startupHealth.supervisor.bootId);
+  assert.equal(result.instance.api.pid, result.apiPid);
+  assert.equal(result.instance.api.bootId, result.startupHealth.api.bootId);
+  assert.match(result.supervisorCommand, /server\/src\/index\.ts/);
+  assert.match(result.supervisorCommand, /--role=supervisor/);
+  assert.match(result.apiCommand, /server\/src\/roles\/api-main\.ts/);
+  assert.match(result.apiCommand, /--role=api/);
+
+  assert.equal(result.stopResult.ok, true);
+  assert.equal(result.stopResult.stopped, true);
+  assert.equal(result.stopResult.method, 'api');
+  assert.equal(result.stopResult.pid, result.supervisorPid);
+  assert.equal(result.dead, true);
+  assert.equal(result.apiDead, true);
+  assert.equal(result.modeAfter, 'stopped');
+  assert.equal(result.marker.reason, 'api');
+  assert.equal(result.marker.pid, result.supervisorPid);
+
+  const attach = events(log, 'server_attach');
+  assert.equal(attach.length, 1);
+  assert.equal(attach[0]?.data?.mode, 'spawned');
+  assert.equal(attach[0]?.data?.serverPid, result.supervisorPid);
+  const stopResult = events(log, 'server_stop_result');
+  assert.equal(stopResult.length, 1);
+  assert.equal(stopResult[0]?.data?.ok, true);
+  assert.equal(stopResult[0]?.data?.method, 'api');
+  assert.equal(events(log, 'server_lost').length, 0);
+  assert.equal(events(log, 'server_recovered').length, 0);
+});
+
+test('desktop LocalServer adopts an external F2a Supervisor and stops both roles through it', async () => {
+  const { result, log } = await runScenario('supervised-adopt-stop', 90_000, F2A_ON_ENV);
+  assert.equal(result.mode, 'adopted');
+  assert.equal(result.childPid, result.supervisorPid);
+  assert.equal(result.startupHealth.api.pid, result.apiPid);
+  assert.equal(result.health.pid, result.supervisorPid);
+  assert.equal(result.health.bootId, result.startupHealth.bootId);
+  assert.equal(result.stopResult.ok, true);
+  assert.equal(result.stopResult.stopped, true);
+  assert.equal(result.stopResult.method, 'api');
+  assert.equal(result.stopResult.pid, result.supervisorPid);
+  assert.equal(result.dead, true);
+  assert.equal(result.apiDead, true);
+  assert.equal(result.modeAfter, 'stopped');
+  assert.equal(result.marker.reason, 'api');
+  assert.equal(result.marker.pid, result.supervisorPid);
+
+  const attach = events(log, 'server_attach');
+  assert.equal(attach.length, 1);
+  assert.equal(attach[0]?.data?.mode, 'adopted');
+  assert.equal(attach[0]?.data?.serverPid, result.supervisorPid);
+  assert.equal(events(log, 'server_recovered').length, 0);
+});
+
+test('detaching from a supervised server leaves supervisor and API alive without a stop marker', async () => {
+  const { result, log } = await runScenario('supervised-detach', 90_000, F2A_ON_ENV);
+  assert.equal(result.mode, 'adopted');
+  assert.equal(result.aliveAfterDetach, true);
+  assert.equal(result.apiAliveAfterDetach, true);
+  assert.equal(result.markerExists, false);
+  assert.equal(result.modeAfter, 'detached');
+  const detached = events(log, 'server_detached');
+  assert.equal(detached.length, 1);
+  assert.equal(detached[0]?.data?.mode, 'adopted');
+  assert.equal(detached[0]?.data?.reason, 'quit');
+  assert.equal(detached[0]?.data?.serverPid, result.supervisorPid);
+  assert.equal(events(log, 'server_stop_requested').length, 0);
+  assert.equal(events(log, 'server_stop_result').length, 0);
+});
+
+test('reapRegistered only handles legacy STATE_DIR/processes.json and leaves migration and product state alone', async () => {
+  const { result, log } = await runScenario('reap-scope', 45_000);
+  assert.equal(result.result.ok, true);
+  assert.equal(result.result.method, 'none');
+  assert.equal(result.topDead, true);
+  assert.equal(result.nestedRunnerAlive, true);
+  assert.equal(result.nestedMigratedAlive, true);
+  assert.equal(result.runnerFileUnchanged, true);
+  assert.equal(result.migratedFileUnchanged, true);
+  assert.equal(result.supervisorUnchanged, true);
+  assert.equal(events(log, 'server_stop_requested').length, 0);
+  assert.equal(events(log, 'server_recovered').length, 0);
 });

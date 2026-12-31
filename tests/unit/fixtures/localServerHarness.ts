@@ -129,6 +129,68 @@ function startRealServer(port: number, owner = 'cli'): ChildProcess {
   return spawnNodeScript(path.join(serverRoot, 'src', 'index.ts'), serverChildEnv(port, owner), serverRoot);
 }
 
+function startSupervisedServer(port: number, owner = 'cli'): ChildProcess {
+  const env = serverChildEnv(port, owner);
+  env.HERMIT_SUPERVISOR = '1';
+  env.HERMIT_RUNNER_STORAGE = '1';
+  const child = spawn(
+    process.execPath,
+    ['--import', 'tsx', path.join(serverRoot, 'src', 'index.ts'), '--role=supervisor'],
+    { cwd: serverRoot, env, stdio: ['ignore', 'ignore', 'ignore'] },
+  );
+  child.unref();
+  track(child.pid);
+  return child;
+}
+
+interface SupervisedHealth {
+  pid?: number;
+  bootId?: string;
+  activeRuns?: number;
+  activeTasks?: number;
+  supervisor?: { pid?: number; bootId?: string; buildKey?: string };
+  api?: { pid?: number; bootId?: string; buildKey?: string; available?: boolean };
+}
+
+async function fetchSupervisedHealth(port: number): Promise<SupervisedHealth | null> {
+  let token = '';
+  try {
+    token = readFileSync(TOKEN_FILE, 'utf8').trim();
+  } catch {
+    return null;
+  }
+  if (!token) return null;
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!response.ok) return null;
+    return (await response.json()) as SupervisedHealth;
+  } catch {
+    return null;
+  }
+}
+
+async function waitSupervisedHealthy(port: number, timeoutMs = 30_000): Promise<SupervisedHealth> {
+  const deadline = Date.now() + timeoutMs;
+  let last = 'not ready';
+  while (Date.now() < deadline) {
+    const health = await fetchSupervisedHealth(port);
+    if (health && health.supervisor?.pid && health.api?.available === true && typeof health.api.pid === 'number') {
+      track(health.api.pid);
+      return health;
+    }
+    last = health ? `api unavailable: ${JSON.stringify(health.api ?? null)}` : 'no health';
+    await sleep(120);
+  }
+  throw new Error(`supervised server did not become healthy: ${last}`);
+}
+
+function processCommandLine(pid: number): string {
+  return identityOf(pid)?.command ?? '';
+}
+
 async function waitRealServerHealthy(port: number, timeoutMs = 20_000): Promise<{ token: string }> {
   const deadline = Date.now() + timeoutMs;
   let last = 'no attempt';
@@ -579,6 +641,155 @@ async function scenarioDevExternal(): Promise<unknown> {
   };
 }
 
+async function scenarioSupervisedSpawnedStop(): Promise<unknown> {
+  const server = makeServer();
+  const mode = await server.start();
+  const startupHealth = await waitSupervisedHealthy(PORT);
+  const supervisorPid = startupHealth.supervisor?.pid as number;
+  const apiPid = startupHealth.api?.pid as number;
+  track(supervisorPid);
+  track(apiPid);
+  const health = await server.health();
+  const instance = readJson(INSTANCE_FILE) as Record<string, unknown> | null;
+  const supervisorCommand = processCommandLine(supervisorPid);
+  const apiCommand = processCommandLine(apiPid);
+  const result = await server.stop({ confirm: true });
+  const dead = await waitDead(supervisorPid);
+  const apiDead = await waitDead(apiPid);
+  return {
+    mode,
+    port: PORT,
+    startupHealth,
+    health,
+    instance,
+    supervisorPid,
+    apiPid,
+    supervisorCommand,
+    apiCommand,
+    stopResult: result,
+    dead,
+    apiDead,
+    modeAfter: server.mode,
+    log: readDesktopLog(),
+    marker: readJson(STOP_MARKER_FILE),
+  };
+}
+
+async function scenarioSupervisedAdoptStop(): Promise<unknown> {
+  const child = startSupervisedServer(PORT);
+  const externalHealth = await waitSupervisedHealthy(PORT);
+  const supervisorPid = externalHealth.supervisor?.pid as number;
+  const apiPid = externalHealth.api?.pid as number;
+  const server = makeServer();
+  const mode = await server.start();
+  const health = await server.health();
+  const result = await server.stop({ confirm: true });
+  const dead = await waitDead(supervisorPid);
+  const apiDead = await waitDead(apiPid);
+  return {
+    mode,
+    port: PORT,
+    externalHealth,
+    startupHealth: externalHealth,
+    health,
+    supervisorPid,
+    apiPid,
+    childPid: child.pid,
+    stopResult: result,
+    dead,
+    apiDead,
+    modeAfter: server.mode,
+    log: readDesktopLog(),
+    marker: readJson(STOP_MARKER_FILE),
+  };
+}
+
+async function scenarioSupervisedDetach(): Promise<unknown> {
+  startSupervisedServer(PORT);
+  const externalHealth = await waitSupervisedHealthy(PORT);
+  const supervisorPid = externalHealth.supervisor?.pid as number;
+  const apiPid = externalHealth.api?.pid as number;
+  const server = makeServer();
+  const mode = await server.start();
+  server.detach('quit');
+  await sleep(300);
+  return {
+    mode,
+    port: PORT,
+    supervisorPid,
+    apiPid,
+    aliveAfterDetach: isAlive(supervisorPid),
+    apiAliveAfterDetach: isAlive(apiPid),
+    markerExists: existsSync(STOP_MARKER_FILE),
+    modeAfter: server.mode,
+    log: readDesktopLog(),
+  };
+}
+
+async function spawnSleeper(): Promise<{ pid: number; startedAt: string }> {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.unref();
+  if (!child.pid) throw new Error('sleeper failed to spawn');
+  track(child.pid);
+  const pid = child.pid;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && !identityOf(pid)) await sleep(50);
+  return { pid, startedAt: new Date().toISOString() };
+}
+
+async function scenarioReapScope(): Promise<unknown> {
+  const top = await spawnSleeper();
+  const nestedRunner = await spawnSleeper();
+  const nestedMigrated = await spawnSleeper();
+  const runtimeDir = path.join(HERMIT_HOME, 'runtime');
+  const runnerDir = path.join(HERMIT_HOME, 'runner', '1');
+  const migratedDir = path.join(HERMIT_HOME, 'migrated-legacy', 'state');
+  mkdirSync(runtimeDir, { recursive: true });
+  mkdirSync(runnerDir, { recursive: true });
+  mkdirSync(migratedDir, { recursive: true });
+
+  const record = (target: { pid: number; startedAt: string }) => ({
+    kind: 'terminal',
+    pid: target.pid,
+    pgid: target.pid,
+    startedAt: target.startedAt,
+  });
+  writeFileSync(path.join(HERMIT_HOME, 'processes.json'), JSON.stringify({ processes: [record(top)] }, null, 2));
+  const runnerFile = path.join(runnerDir, 'processes.json');
+  writeFileSync(runnerFile, JSON.stringify({ processes: [record(nestedRunner)] }, null, 2));
+  const migratedFile = path.join(migratedDir, 'processes.json');
+  writeFileSync(migratedFile, JSON.stringify({ processes: [record(nestedMigrated)] }, null, 2));
+  const supervisorFile = path.join(runtimeDir, 'supervisor.json');
+  const supervisorRaw = JSON.stringify(
+    {
+      version: 1,
+      owner: { pid: nestedMigrated.pid, bootId: 'sentinel-boot', startedAt: new Date().toISOString() },
+      sentinel: 'do-not-touch',
+    },
+    null,
+    2,
+  );
+  writeFileSync(supervisorFile, `${supervisorRaw}\n`);
+
+  const server = makeServer();
+  const result = await server.stop({ confirm: true });
+  const topDead = await waitDead(top.pid);
+  await sleep(200);
+  return {
+    result,
+    topDead,
+    nestedRunnerAlive: isAlive(nestedRunner.pid),
+    nestedMigratedAlive: isAlive(nestedMigrated.pid),
+    runnerFileUnchanged: readFileSync(runnerFile, 'utf8').includes(`"pid": ${nestedRunner.pid}`),
+    migratedFileUnchanged: readFileSync(migratedFile, 'utf8').includes(`"pid": ${nestedMigrated.pid}`),
+    supervisorUnchanged: readFileSync(supervisorFile, 'utf8') === `${supervisorRaw}\n`,
+    log: readDesktopLog(),
+  };
+}
+
 const scenarios: Record<string, () => Promise<unknown>> = {
   'adopt-real': scenarioAdoptReal,
   'spawned-stop': scenarioSpawnedStop,
@@ -593,6 +804,10 @@ const scenarios: Record<string, () => Promise<unknown>> = {
   'stop-health-unavailable': scenarioStopHealthUnavailable,
   detach: scenarioDetach,
   'dev-external': scenarioDevExternal,
+  'supervised-spawned-stop': scenarioSupervisedSpawnedStop,
+  'supervised-adopt-stop': scenarioSupervisedAdoptStop,
+  'supervised-detach': scenarioSupervisedDetach,
+  'reap-scope': scenarioReapScope,
 };
 
 async function main(): Promise<void> {
