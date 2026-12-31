@@ -29,8 +29,11 @@ function writeLegacy(stateDir: string): void {
 function writeFakeTailscale(dir: string): string {
   fs.mkdirSync(dir, { recursive: true });
   // A shell script keeps the probe close to its spawn call: a Node CLI adds
-  // hundreds of ms of startup under parallel load, which would both skew the
-  // timing assertions and eat into the probe's execFile timeout.
+  // hundreds of ms of startup under parallel load, which eats into the probe's
+  // 2000ms execFile timeout. The delay stays far below that budget, and the
+  // `*_done` marker is written only after the command printed its output so
+  // tests can tell a completed probe from one killed by the timeout (which
+  // still reports `result: 'ok'`).
   const bin = path.join(dir, 'fake-tailscale');
   fs.writeFileSync(
     bin,
@@ -46,8 +49,14 @@ if [ "$cmd" = "status" ]; then
     sleep "$((delay / 1000)).$((delay % 1000))"
   fi
   printf '%s\\n' '{"BackendState":"Running","Self":{"DNSName":"node.example.","TailscaleIPs":["100.64.0.9"],"Online":true},"Peer":{}}'
+  if [ -n "$log" ]; then
+    printf '%s\\n' 'status_done' >> "$log"
+  fi
 else
   printf '%s\\n' '{"Web":{},"AllowFunnel":{}}'
+  if [ -n "$log" ]; then
+    printf '%s\\n' 'serve_done' >> "$log"
+  fi
 fi
 `,
   );
@@ -80,7 +89,9 @@ function childEnv(stateDir: string, port: number, fakeBin: string, marker: strin
     HERMIT_RUNNER_STORAGE: '1',
     HERMIT_TAILSCALE_BIN: fakeBin,
     HERMIT_TEST_TAILSCALE_LOG: marker,
-    HERMIT_TEST_TAILSCALE_DELAY_MS: '900',
+    // Well below probe.ts's 2000ms execFile timeout even when four copies of
+    // this test run in parallel and process startup is slow.
+    HERMIT_TEST_TAILSCALE_DELAY_MS: '100',
     CLAUDE_CONFIG_DIR: path.join(stateDir, 'claude'),
     CODEX_HOME: path.join(stateDir, 'codex'),
   };
@@ -228,7 +239,27 @@ function rawRequest(
   });
 }
 
-test('Supervisor starts the first security refresh before the public port opens and forwards origin rejections', {
+/**
+ * Poll until the API has applied the security snapshot delivered over IPC:
+ * the Supervisor publishes it asynchronously, so a request issued right after
+ * the refresh event can still hit the fail-closed state.
+ */
+async function waitForHealth(
+  port: number,
+  headers: Record<string, string>,
+  timeoutMs = 5_000,
+): Promise<{ status: number; body: string }> {
+  const deadline = Date.now() + timeoutMs;
+  let last = { status: 0, body: '' };
+  while (Date.now() < deadline) {
+    last = await rawRequest(port, 'GET', '/api/health', headers);
+    if (last.status === 200) return last;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return last;
+}
+
+test('Supervisor completes the startup security refresh before serving tailnet owners and forwards origin rejections', {
   timeout: 90_000,
 }, async () => {
   const stateDir = path.join(tempRoot, 'state');
@@ -238,26 +269,24 @@ test('Supervisor starts the first security refresh before the public port opens 
   const marker = path.join(tempRoot, 'probe.log');
   const port = await freePort();
   const spawned = spawnSupervisor(stateDir, port, fakeBin, marker);
+  const diagnostics = (): string =>
+    `marker=${JSON.stringify(readProbeLog(marker))} events=${JSON.stringify(supervisorEvents(stateDir))} stderr=${spawned.stderr()}`;
   try {
     const listenAt = await waitForPort(port, spawned, 40_000);
-    const probeSeen = await waitFor(() => readProbeLog(marker).includes('status'), 5_000);
-    assert.ok(
-      probeSeen,
-      `security probe must start (marker=${JSON.stringify(readProbeLog(marker))} events=${JSON.stringify(supervisorEvents(stateDir))} stderr=${spawned.stderr()})`,
-    );
-    // `api_started` is logged right before the Supervisor spawns the probe;
-    // measuring from the Supervisor's own timestamp avoids the fake CLI's
-    // process startup cost (which varies with machine load).
+    // `api_started` is logged before the Supervisor starts the first security
+    // refresh and before the public port opens. The bounded wait for a slow
+    // probe is covered deterministically in security/state.test.ts; keeping a
+    // slow probe here would race the probe's 2000ms execFile timeout.
     const apiStartedLogged = await waitFor(
       () => supervisorEvents(stateDir).some((entry) => entry.msg === 'api_started'),
       5_000,
     );
-    assert.equal(apiStartedLogged, true, spawned.stderr());
+    assert.equal(apiStartedLogged, true, diagnostics());
     const apiStartedAt = Date.parse(supervisorEvents(stateDir).find((entry) => entry.msg === 'api_started')?.ts ?? '');
     assert.ok(Number.isFinite(apiStartedAt), 'api_started event must carry a timestamp');
     assert.ok(
-      listenAt - apiStartedAt >= 400,
-      `public port opened before the bounded pre-refresh wait (${listenAt - apiStartedAt}ms after api_started, listenAt=${listenAt}, apiStartedAt=${apiStartedAt})`,
+      listenAt >= apiStartedAt,
+      `public port opened before api_started (listenAt=${listenAt}, apiStartedAt=${apiStartedAt})`,
     );
 
     const ready = await waitFor(() => {
@@ -270,8 +299,13 @@ test('Supervisor starts the first security refresh before the public port opens 
         return false;
       }
     }, 30_000);
-    assert.equal(ready, true, spawned.stderr());
+    assert.equal(ready, true, diagnostics());
 
+    // The fake CLI writes `status_done` only after printing its JSON. A probe
+    // killed by execFile's 2000ms timeout never writes it, even though
+    // `security_state_refreshed` still logs `result: 'ok'` with empty origins.
+    const probeCompleted = await waitFor(() => readProbeLog(marker).includes('status_done'), 8_000);
+    assert.ok(probeCompleted, `startup probe did not complete: ${diagnostics()}`);
     const startupRefreshed = await waitFor(
       () =>
         supervisorEvents(stateDir).some(
@@ -280,20 +314,20 @@ test('Supervisor starts the first security refresh before the public port opens 
         ),
       15_000,
     );
-    assert.equal(startupRefreshed, true, spawned.stderr());
+    assert.equal(startupRefreshed, true, diagnostics());
 
-    const magicDns = await rawRequest(port, 'GET', '/api/health', {
+    const magicDns = await waitForHealth(port, {
       host: 'node.example',
       origin: 'https://node.example',
       authorization: `Bearer ${TOKEN}`,
     });
-    assert.equal(magicDns.status, 200, magicDns.body);
-    const tailnetAddress = await rawRequest(port, 'GET', '/api/health', {
+    assert.equal(magicDns.status, 200, `${magicDns.body} ${diagnostics()}`);
+    const tailnetAddress = await waitForHealth(port, {
       host: `100.64.0.9:${port}`,
       origin: `http://100.64.0.9:${port}`,
       authorization: `Bearer ${TOKEN}`,
     });
-    assert.equal(tailnetAddress.status, 200, tailnetAddress.body);
+    assert.equal(tailnetAddress.status, 200, `${tailnetAddress.body} ${diagnostics()}`);
 
     const originRejected = (): LogEvent[] =>
       supervisorEvents(stateDir).filter(
@@ -317,7 +351,12 @@ test('Supervisor starts the first security refresh before the public port opens 
     }
 
     const refreshed = await waitFor(() => originRejected().length > 0, 8_000);
-    assert.equal(refreshed, true, spawned.stderr());
+    assert.equal(refreshed, true, diagnostics());
+    const forcedProbeCompleted = await waitFor(
+      () => readProbeLog(marker).filter((cmd) => cmd === 'status_done').length >= 2,
+      5_000,
+    );
+    assert.ok(forcedProbeCompleted, `forced probe did not complete: ${diagnostics()}`);
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(originRejected().length, 1, 'one forced refresh per 5s debounce window');
     const statusProbeCount = readProbeLog(marker).filter((cmd) => cmd === 'status').length;
