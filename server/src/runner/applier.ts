@@ -36,9 +36,9 @@ export interface OutboxAckFile {
   generations: Record<string, OutboxAckGeneration>;
 }
 
-export function readOutboxAckFile(file: string): OutboxAckFile {
+export function parseOutboxAck(text: string): OutboxAckFile {
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<OutboxAckFile>;
+    const raw = JSON.parse(text) as Partial<OutboxAckFile>;
     if (!raw || typeof raw !== 'object' || raw.v !== 1 || !raw.generations || typeof raw.generations !== 'object') {
       return { v: 1, generations: {} };
     }
@@ -62,6 +62,14 @@ export function readOutboxAckFile(file: string): OutboxAckFile {
       };
     }
     return { v: 1, generations };
+  } catch {
+    return { v: 1, generations: {} };
+  }
+}
+
+export function readOutboxAckFile(file: string): OutboxAckFile {
+  try {
+    return parseOutboxAck(readFileSync(file, 'utf8'));
   } catch {
     return { v: 1, generations: {} };
   }

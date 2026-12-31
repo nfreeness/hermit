@@ -446,6 +446,11 @@ export class RunnerOutbox {
     return this.pending.length;
   }
 
+  /** Critical events still buffered in memory (not yet appended to the file). */
+  pendingCriticalCount(): number {
+    return this.pendingCounts().critical;
+  }
+
   /** Queue an event in memory. Merging/dropping happens before seq allocation. */
   enqueue(input: OutboxInput): { merged: boolean; dropped: boolean } {
     const critical = input.critical ?? !MERGEABLE_EVENT_TYPES.has(input.type);

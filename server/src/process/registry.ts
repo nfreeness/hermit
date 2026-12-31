@@ -63,6 +63,12 @@ function recordsOf(file: RegistryFile): ProcessRecord[] {
   return list.filter(isRecord);
 }
 
+/** Parse a `{processes: []}` file body, dropping malformed records. */
+export function parseProcessRecords(value: unknown): ProcessRecord[] {
+  if (!value || typeof value !== 'object') return [];
+  return recordsOf(value as RegistryFile);
+}
+
 function read(): ProcessRecord[] {
   return recordsOf(readJson<RegistryFile>(processesFilePath(), { processes: [] }));
 }
@@ -126,7 +132,7 @@ interface SweepOptions {
  * executable name alone is too weak for terminals (`zsh` matches every shell);
  * the start time is what separates our incarnation from a recycled pid.
  */
-function sameProcess(entry: ProcessEntry, record: ProcessRecord): boolean {
+export function sameProcess(entry: ProcessEntry, record: ProcessRecord): boolean {
   const expected = executableOf(record.command);
   if (expected && executableOf(entry.identity.command) !== expected) return false;
   const actual = entry.identity.startedAtMs ?? parseLstart(entry.identity.startToken);

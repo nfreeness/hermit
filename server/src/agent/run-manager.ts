@@ -2616,6 +2616,46 @@ export class RunManager {
   }
 
   /**
+   * Live background tasks across every run record, including ended runs that
+   * still retain background work for their session (the idle criterion).
+   */
+  backgroundTaskCount(): number {
+    let count = 0;
+    for (const entry of this.runs.values()) {
+      count += this.liveTaskCount(entry);
+    }
+    return count;
+  }
+
+  /** Live Monitor tasks: each still owes the run an expiry wake-up. */
+  monitorTaskCount(): number {
+    let count = 0;
+    for (const entry of this.runs.values()) {
+      for (const task of entry.tasks ?? []) {
+        if (task.taskType === 'monitor' && task.status === 'running') count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** Unanswered approval, question and plan-confirmation cards on open runs. */
+  pendingCardCount(): number {
+    let count = 0;
+    for (const entry of this.runs.values()) {
+      if (entry.endedAt) continue;
+      count += entry.approvals.size + entry.questions.size + entry.permissions.size;
+    }
+    return count;
+  }
+
+  /** Queued messages waiting for a turn in any session queue (paused or not). */
+  queuedMessageCount(): number {
+    let count = 0;
+    for (const queue of this.queues.values()) count += queue.items.length;
+    return count;
+  }
+
+  /**
    * Abort every run and wait for the turn_end that follows, so shutdown can
    * reap whatever the CLI did not. Whatever is still alive after `graceMs` is
    * the process sweep's problem.
