@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentBackend, ContentOrder, ContextUsage, PermissionMode } from '@hermit/protocol';
 import { summarizeSessionTitle } from '../agent/session-title.js';
-import { STATE_FILE, withFileLock } from '../config.js';
+import { STATE_FILE, isPermissionMode, withFileLock } from '../config.js';
 
 export interface SessionState {
   pinnedAt?: string;
@@ -76,6 +76,12 @@ export interface SessionState {
   /** This session has used bypass, so plan approval may offer it. */
   bypassAvailable?: boolean;
   context?: ContextUsage | null;
+  /**
+   * Runner generation + monotonic session version of the runtime values above
+   * (`permissionMode`/`planBaseMode`/`bypassAvailable`/`context`/`effort`).
+   * Only a strictly newer pair may overwrite them.
+   */
+  runtimeStateVersion?: { generation: number; version: number };
   updatedAt?: string;
 }
 
@@ -966,6 +972,99 @@ export async function setSessionContext(sessionId: string, context: ContextUsage
           contextAt: context.contextAt ?? now,
         }
       : null,
+  });
+}
+
+/**
+ * Apply a Runner-authoritative runtime snapshot by `(generation, version)`.
+ * Older or duplicate events are ignored; the fields and the version pair are
+ * written in the same atomic state.json mutation.
+ */
+export async function applyRuntimeState(
+  sessionId: string,
+  input: {
+    generation: number;
+    version: number;
+    mode: { permissionMode: string; planBaseMode: string | null; bypassAvailable: boolean } | null;
+    context: ContextUsage | null;
+    appliedEffort: string | null;
+  },
+): Promise<SessionState> {
+  return enqueueMutation<SessionState>((sessions) => {
+    const current = sessions[sessionId] ?? {};
+    const stored = current.runtimeStateVersion;
+    if (
+      stored &&
+      (stored.generation > input.generation ||
+        (stored.generation === input.generation && stored.version >= input.version))
+    ) {
+      return { result: { ...current }, changed: false };
+    }
+    const now = new Date().toISOString();
+    const next: SessionState = {
+      ...current,
+      runtimeStateVersion: { generation: input.generation, version: input.version },
+      updatedAt: now,
+    };
+    if (input.mode && isPermissionMode(input.mode.permissionMode)) {
+      next.permissionMode = input.mode.permissionMode;
+      next.planBaseMode = isPermissionMode(input.mode.planBaseMode) ? input.mode.planBaseMode : null;
+      next.bypassAvailable = input.mode.bypassAvailable === true;
+    }
+    next.context = input.context
+      ? {
+          ...input.context,
+          source: input.context.source ?? 'sdk',
+          contextAt: input.context.contextAt ?? now,
+        }
+      : null;
+    next.effort = input.appliedEffort;
+    sessions[sessionId] = next;
+    return { result: next, changed: true };
+  });
+}
+
+/**
+ * Preferred effort always applies; an applied effort is only accepted when it
+ * carries a `(generation, version)` at least as new as the stored runtime
+ * snapshot. The version pair itself is not advanced here so a following
+ * `session.runtimeState.changed` at the same version still applies.
+ */
+export async function applySessionEffort(
+  sessionId: string,
+  input: {
+    preferredEffort?: string | null;
+    effort?: string | null;
+    generation?: number;
+    version?: number;
+  },
+): Promise<SessionState> {
+  return enqueueMutation<SessionState>((sessions) => {
+    const current = sessions[sessionId] ?? {};
+    const next: SessionState = { ...current };
+    let changed = false;
+    if (input.preferredEffort !== undefined && next.preferredEffort !== input.preferredEffort) {
+      next.preferredEffort = input.preferredEffort;
+      changed = true;
+    }
+    if (
+      input.effort !== undefined &&
+      input.generation !== undefined &&
+      input.version !== undefined &&
+      (!current.runtimeStateVersion ||
+        current.runtimeStateVersion.generation < input.generation ||
+        (current.runtimeStateVersion.generation === input.generation &&
+          current.runtimeStateVersion.version < input.version))
+    ) {
+      if (next.effort !== input.effort) {
+        next.effort = input.effort;
+        changed = true;
+      }
+    }
+    if (!changed) return { result: { ...current }, changed: false };
+    next.updatedAt = new Date().toISOString();
+    sessions[sessionId] = next;
+    return { result: next, changed: true };
   });
 }
 

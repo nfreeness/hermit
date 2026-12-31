@@ -426,6 +426,24 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     reason: 'worker 线程内的解析/读取/SQLite 访问，主线程不调用（主线程走异步端口或 worker 结果）',
     owner: 'worker 模块（不迁移到主线程）',
   },
+  'runner/applier.ts': {
+    sinks: { readFileSync: 1 },
+    reason: 'Runner outbox ack 文件一次性读取，仅 F1 开启且启动/消费时使用，不在请求/广播热路径',
+    owner: 'Runner 存储维护者（P1a）',
+  },
+  'runner/outbox.ts': {
+    sinks: {
+      appendFileSync: 1,
+      existsSync: 1,
+      mkdirSync: 2,
+      readFileSync: 1,
+      renameSync: 1,
+      unlinkSync: 1,
+      writeFileSync: 1,
+    },
+    reason: 'Runner outbox 追加/压缩与 meta 原子写入，仅 F1 开启时走写回路径，不在请求/广播热路径',
+    owner: 'Runner 存储维护者（P1a）',
+  },
   'state/app-state.ts': {
     sinks: { mkdirSync: 1, readFileSync: 1 },
     reason: '启动、配置写锁/恢复、进程锁、watcher 或一次性清理路径；请求/广播主路径已读内存快照或异步结果',
