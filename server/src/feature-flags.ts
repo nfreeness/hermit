@@ -47,3 +47,74 @@ export function runnerStorageOn(env: NodeJS.ProcessEnv = process.env): boolean {
   const parsed = parseBooleanFlag(env[RUNNER_STORAGE_ENV]);
   return parsed.enabled && parsed.invalidValue === undefined;
 }
+
+export interface SupervisorFlagState {
+  migrationCommitted: boolean;
+  supervisorStateValid: boolean;
+}
+
+export type SupervisorDecision =
+  | { kind: 'legacy' }
+  | { kind: 'supervisor' }
+  | {
+      kind: 'reject';
+      code: 'feature_flags_invalid';
+      reason: 'supervisor_requires_runner_storage';
+      flags: string[];
+    };
+
+export type ComboValidation =
+  | { ok: true }
+  | { ok: false; reason: 'supervisor_requires_runner_storage'; flags: string[] };
+
+/** Combination rules for an explicit-on F2a switch. */
+export function validateSupervisorFlags(
+  env: NodeJS.ProcessEnv = process.env,
+  parsed?: SupervisorFlagParse,
+): ComboValidation {
+  const flag = parsed ?? parseSupervisorFlag(env[SUPERVISOR_ENV]);
+  if (flag.mode !== 'on') return { ok: true };
+  if (runnerStorageOn(env)) return { ok: true };
+  return {
+    ok: false,
+    reason: 'supervisor_requires_runner_storage',
+    flags: [SUPERVISOR_ENV, RUNNER_STORAGE_ENV],
+  };
+}
+
+export interface SupervisorResolution {
+  decision: SupervisorDecision;
+  /** Raw invalid `HERMIT_SUPERVISOR` value, when present (decision is legacy). */
+  invalidValue?: string;
+}
+
+export function resolveSupervisorDecision(env: NodeJS.ProcessEnv, state: SupervisorFlagState): SupervisorResolution {
+  const parsed = parseSupervisorFlag(env[SUPERVISOR_ENV]);
+  if (parsed.invalidValue !== undefined) {
+    return { decision: { kind: 'legacy' }, invalidValue: parsed.invalidValue };
+  }
+  if (parsed.mode === 'off') return { decision: { kind: 'legacy' } };
+  if (parsed.mode === 'on') {
+    const combo = validateSupervisorFlags(env, parsed);
+    if (!combo.ok) {
+      return {
+        decision: {
+          kind: 'reject',
+          code: 'feature_flags_invalid',
+          reason: combo.reason,
+          flags: combo.flags,
+        },
+      };
+    }
+    return { decision: { kind: 'supervisor' } };
+  }
+  if (state.migrationCommitted || state.supervisorStateValid) {
+    return { decision: { kind: 'supervisor' } };
+  }
+  return { decision: { kind: 'legacy' } };
+}
+
+/** Human-readable refusal line for stderr (contains the stable event code). */
+export function featureFlagsInvalidMessage(decision: Extract<SupervisorDecision, { kind: 'reject' }>): string {
+  return `[hermit] ${decision.code}: ${decision.flags.join(',')}（${decision.reason}）`;
+}

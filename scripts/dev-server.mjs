@@ -5,6 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkDeps, FIX_HINT } from './ensure-deps.mjs';
+import {
+  buildDevEnv,
+  devServerLaunch,
+  devSupervisorLockPath,
+  readDevLaunchState,
+  readDevSupervisorLock,
+  releaseDevSupervisorLock,
+  removeDevSupervisorLockIfPid,
+  requestDevServerStop,
+} from './dev-server-lib.mjs';
 
 // `pnpm dev`: a supervisor that owns the server, Vite and the dev desktop
 // window (the window is optional — `HERMIT_NO_DESKTOP=1` skips it).
@@ -121,11 +131,15 @@ const MAX_CRASH_RESTARTS = 5;
  */
 const TAKEOVER = process.argv.includes('--takeover') || process.env.HERMIT_DEV_TAKEOVER === '1';
 /**
- * The supervisor's own claim on the dev state directory. `server.json` names
- * the server child; killing that child only makes the supervisor respawn it,
- * so takeover needs the supervisor's pid/pgid (and the groups it spawned).
+ * Dev orchestration lock: `STATE_DIR/supervisor.json` (`app:'hermit-dev'`,
+ * `supervisorPid`, child `groups`). This script owns its whole lifecycle.
+ *
+ * Not to be confused with the product Supervisor state
+ * `STATE_DIR/runtime/supervisor.json`, which the server writes; dev only reads
+ * it (validity check for F2a auto) and never writes, takes over or cleans it
+ * (see `dev-server-lib.mjs`).
  */
-const SUPERVISOR_FILE = path.join(STATE_DIR, 'supervisor.json');
+const SUPERVISOR_FILE = devSupervisorLockPath(STATE_DIR);
 // The server's own shutdown cap is 6.5s plus a 0.6s identity check; give it
 // that long before the takeover escalates, same as KILL_TIMEOUT_MS below.
 const TAKEOVER_GRACE_MS = 9000;
@@ -152,8 +166,12 @@ const DESKTOP_START_TIMEOUT_MS = 20_000;
  */
 const DESKTOP_EXIT_GRACE_MS = 5_000;
 
-const env = {
-  ...process.env,
+// Started from a Hermit terminal, the dev run inherits that instance's config
+// and log paths; they would point the dev server at the packaged app's files.
+// Everything else derives from HERMIT_STATE_DIR (and HERMIT_SUPERVISOR passes
+// through so dev follows the product F2a switch). HERMIT_DATA_DIR is the
+// deliberate exception: it still overrides the data directory.
+const env = buildDevEnv(process.env, {
   PORT: String(PORT),
   HERMIT_STATE_DIR: STATE_DIR,
   HERMIT_OWNER: 'dev',
@@ -175,17 +193,13 @@ const env = {
   HERMIT_DESKTOP_HOME: STATE_DIR,
   HERMIT_DESKTOP_DEV_PORT: String(PORT),
   ...(ISOLATED_DESKTOP ? { HERMIT_DESKTOP_USER_DATA: DESKTOP_USER_DATA } : {}),
-};
-// Started from a Hermit terminal, the dev run inherits that instance's config
-// and log paths; they would point the dev server at the packaged app's files.
-// Everything else derives from HERMIT_STATE_DIR. HERMIT_DATA_DIR is the
-// deliberate exception: it still overrides the data directory.
-delete env.HERMIT_CONFIG_FILE;
-delete env.HERMIT_LOG_FILE;
+});
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let serverChild = null;
+/** 'supervisor' when the current child is the F2a entry; null for legacy. */
+let serverRole = null;
 let webChild = null;
 let distChild = null;
 let desktopChild = null;
@@ -416,21 +430,7 @@ function alivePid(pid) {
  * delete a live lock.
  */
 function loadSupervisorLock() {
-  let raw;
-  try {
-    raw = readFileSync(SUPERVISOR_FILE, 'utf8');
-  } catch {
-    return { kind: 'missing' };
-  }
-  try {
-    const value = JSON.parse(raw);
-    if (!value || value.app !== 'hermit-dev' || typeof value.supervisorPid !== 'number') {
-      return { kind: 'invalid' };
-    }
-    return { kind: 'ok', value };
-  } catch {
-    return { kind: 'invalid' };
-  }
+  return readDevSupervisorLock(STATE_DIR);
 }
 
 const lockInfo = {
@@ -507,25 +507,13 @@ function saveSupervisorLock() {
 }
 
 function removeLockIfSupervisor(pid) {
-  const current = loadSupervisorLock();
-  if (current.kind !== 'ok') return;
-  if (pid !== undefined && current.value.supervisorPid !== pid) return;
-  try {
-    unlinkSync(SUPERVISOR_FILE);
-  } catch {
-    /* already gone */
-  }
+  // Dev lock only: never reaches `runtime/supervisor.json`.
+  removeDevSupervisorLockIfPid(STATE_DIR, pid);
 }
 
 function releaseSupervisorLock() {
-  const current = loadSupervisorLock();
-  if (current.kind === 'invalid') return; // never delete a file we cannot read
-  if (current.kind === 'ok' && current.value.supervisorPid !== process.pid) return;
-  try {
-    unlinkSync(SUPERVISOR_FILE);
-  } catch {
-    /* already gone */
-  }
+  // Dev lock only; invalid or foreign-owner files are preserved.
+  releaseDevSupervisorLock(STATE_DIR, process.pid);
 }
 
 /** Children are spawned detached, so their pid is also their process group. */
@@ -949,8 +937,10 @@ function attachServer(child) {
 }
 
 function startServer() {
+  const launch = devServerLaunch(env, readDevLaunchState(STATE_DIR));
+  serverRole = launch.role;
   const child = attachServer(
-    spawn(PNPM, ['-C', 'server', 'dev'], {
+    spawn(PNPM, launch.args, {
       cwd: repoRoot,
       env,
       stdio: 'inherit',
@@ -1066,8 +1056,22 @@ function handleCrash(code, signal) {
 async function stopServer() {
   const child = serverChild;
   if (!alive(child)) return;
-  signalGroup(child, 'SIGTERM');
-  if (await waitExit(child, KILL_TIMEOUT_MS)) return;
+  // A supervised server shares the pnpm process group with its API worker, so
+  // a group SIGTERM kills both roles mid-flight and skips the Supervisor's
+  // cleanup. Ask the local-owner stop API first; only fall back to signals if
+  // it is unreachable or refuses.
+  if (serverRole === 'supervisor') {
+    const stopped = await requestDevServerStop(PORT, readToken());
+    if (stopped.ok) {
+      if (await waitExit(child, KILL_TIMEOUT_MS)) return;
+    } else {
+      signalGroup(child, 'SIGTERM');
+      if (await waitExit(child, KILL_TIMEOUT_MS)) return;
+    }
+  } else {
+    signalGroup(child, 'SIGTERM');
+    if (await waitExit(child, KILL_TIMEOUT_MS)) return;
+  }
   signalGroup(child, 'SIGKILL');
   await waitExit(child, 1000);
 }
