@@ -209,3 +209,35 @@ test('old API cannot write runner-outbox-ack.json after losing the write lease',
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('P1-1 sticky draining: reclaiming the lease in the same process resets draining and denial code', () => {
+  installWriterGate(ME);
+  acceptWriteLease(lease('granted', 1));
+  assert.equal(beginGrantAcceptance(1), true);
+  acceptWriteLease(lease('held', 1));
+  acceptWriteLease(lease('releasing', 1));
+  assert.equal(writerGateDeniedCode(), 'api_draining');
+  acceptWriteLease(lease('free', 2));
+  assert.equal(writerGateDeniedCode(), 'api_draining');
+
+  // New grant to this process: not draining anymore, but HTTP stays refused
+  // until activation (api_not_writer, not the stale api_draining path).
+  acceptWriteLease(lease('granted', 3));
+  assert.equal(isWriterGateDraining(), false);
+  assert.equal(writerGateDeniedCode(), 'api_not_writer');
+  assert.equal(beginGrantAcceptance(3), true);
+  acceptWriteLease(lease('held', 3));
+  assert.equal(isWriterGateDraining(), false);
+  assert.equal(writerGateDeniedCode(), null);
+  assert.equal(canWritePersistentState(), true);
+  assertCanWritePersistentState();
+
+  // keep_held reconnect: a repeated held push for the current holder clears a
+  // locally marked draining state.
+  markWriterDraining();
+  assert.equal(writerGateDeniedCode(), 'api_draining');
+  acceptWriteLease(lease('held', 3));
+  assert.equal(isWriterGateDraining(), false);
+  assert.equal(writerGateDeniedCode(), null);
+  assert.equal(canWritePersistentState(), true);
+});

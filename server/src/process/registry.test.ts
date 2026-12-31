@@ -12,6 +12,7 @@ process.env.HERMIT_TOKEN = 'registry-test-token';
 
 const { PROCESSES_FILE } = await import('../config.js');
 const { add, list, removeById, sweepOrphans } = await import('./registry.js');
+const { acceptWriteLease, installWriterGate, resetWriterGateForTests } = await import('../supervisor/writer-gate.js');
 
 function record(pid: number, id = `claude:run:${pid}`) {
   return {
@@ -66,6 +67,22 @@ test('terminal entries can be removed by id', () => {
     startedAt: new Date().toISOString(),
   });
   removeById('terminal:t1:41003');
+  assert.equal(list().length, 0);
+});
+
+test('draining API child exit does not throw or write the registry', () => {
+  installWriterGate('api-registry-test');
+  try {
+    const holder = { apiBootId: 'api-registry-test', pid: process.pid, buildKey: 'test' };
+    acceptWriteLease({ epoch: 1, state: 'held', holder });
+    add(record(41101, 'claude:drain:41101'));
+    acceptWriteLease({ epoch: 2, state: 'free', holder: null });
+    assert.doesNotThrow(() => removeById('claude:drain:41101'));
+    assert.equal(list().length, 1, 'draining child exit must not persist');
+  } finally {
+    resetWriterGateForTests();
+    removeById('claude:drain:41101');
+  }
   assert.equal(list().length, 0);
 });
 

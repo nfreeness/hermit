@@ -8,6 +8,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { WebSocket } from 'ws';
 import type { Logger } from '../logging/logger.js';
 import { isIpcRequest, sendIpcResult, type IpcRequest } from '../ipc/protocol.js';
 import { resolveRecordedIpcSocketPath } from '../ipc/paths.js';
@@ -525,6 +526,7 @@ test('trial API is read-only: zero persistent writes, ignores lease pushes, answ
     'prompt-bindings/s1.json': JSON.stringify({ promptId: 'p1' }),
     'runner-outbox-ack.json': JSON.stringify({ version: 1, generations: {} }),
     'runner/1/outbox.jsonl': `${JSON.stringify({ seq: 1, generation: 1, type: 'a', critical: true, payload: {} })}\n`,
+    'runner/1/run-spool/orphan-from-previous-boot.spool': 'must-survive-trial\n',
     'audit.log': `${JSON.stringify({ event: 'sentinel.audit' })}\n`,
   };
   for (const [rel, content] of Object.entries(sentinels)) {
@@ -1121,7 +1123,13 @@ test('real Supervisor: control-plane fencing, trial start/stop, crash and wedge 
     intruder = null;
 
     // Trial start/stop via holder control; trial API runs read-only alongside
-    // the active API and is cleaned up by stopTrial.
+    // the active API and is cleaned up by stopTrial. A trial has no write
+    // ownership, so it must never delete run-spool files owned by the active
+    // writer (neither on startup nor on trial exit).
+    const spoolDir = path.join(stateDir, 'runner', '1', 'run-spool');
+    fs.mkdirSync(spoolDir, { recursive: true });
+    const activeSpool = path.join(spoolDir, 'active-api-sentinel.spool');
+    fs.writeFileSync(activeSpool, 'active-writer-spool\n');
     const startedTrial = (await ctrl.request(
       'api.startTrial',
       { ...identity, attemptId: 'attempt-b3', targetApiBuildKey: initial.supervisorBuildKey },
@@ -1140,6 +1148,7 @@ test('real Supervisor: control-plane fencing, trial start/stop, crash and wedge 
       'trial state ready',
     );
     assert.equal(isAlive(trialPid), true);
+    assert.equal(fs.existsSync(activeSpool), true, 'trial startup must not delete the active writer run spool');
     await expectCode(
       ctrl.request(
         'api.startTrial',
@@ -1152,6 +1161,7 @@ test('real Supervisor: control-plane fencing, trial start/stop, crash and wedge 
     assert.equal(stoppedTrial.ok, true);
     await waitFor(() => !isAlive(trialPid as number), 5000, 'trial process gone');
     await waitFor(() => readSupervisorJson(stateDir).trial?.state === 'stopped', 5000, 'trial state stopped');
+    assert.equal(fs.existsSync(activeSpool), true, 'trial exit must not delete the active writer run spool');
     trialPid = null;
 
     // Audit written through Supervisor has the event.
@@ -1309,5 +1319,276 @@ test('real Supervisor: control-plane fencing, trial start/stop, crash and wedge 
     } catch {
       /* ignore */
     }
+  }
+});
+
+function wsHeaders(): Record<string, string> {
+  return {
+    Authorization: `Bearer ${TOKEN}`,
+    Host: 'localhost:8787',
+    'x-hermit-supervisor-internal': '1',
+    'x-hermit-supervisor-peer': '127.0.0.1',
+    'x-hermit-supervisor-host': 'localhost:8787',
+  };
+}
+
+function wsProbe(
+  socketPath: string,
+  pathname: string,
+): Promise<{ status: number; body: Record<string, unknown>; opened: boolean }> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(`ws+unix://${socketPath}:${pathname}`, { headers: wsHeaders() });
+    let done = false;
+    const finish = (value: { status: number; body: Record<string, unknown>; opened: boolean }): void => {
+      if (done) return;
+      done = true;
+      resolve(value);
+    };
+    ws.on('open', () => {
+      ws.close();
+      finish({ status: 101, body: {}, opened: true });
+    });
+    ws.on('unexpected-response', (_req, res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => {
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        } catch {
+          body = {};
+        }
+        finish({ status: res.statusCode ?? 0, body, opened: false });
+      });
+    });
+    ws.on('error', (error) => {
+      if (!done) reject(error);
+    });
+  });
+}
+
+async function openWs(
+  socketPath: string,
+  pathname: string,
+): Promise<{ ws: WebSocket; messages: Array<Record<string, unknown>> }> {
+  const ws = new WebSocket(`ws+unix://${socketPath}:${pathname}`, { headers: wsHeaders() });
+  const messages: Array<Record<string, unknown>> = [];
+  ws.on('message', (raw) => {
+    try {
+      messages.push(JSON.parse(raw.toString()) as Record<string, unknown>);
+    } catch {
+      /* ignore */
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('ws open timeout')), 10_000);
+    ws.once('open', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    ws.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+  return { ws, messages };
+}
+
+test('P1-3 WS writer gate: trial/releasing upgrades get 503 and connected sockets reject mutations', {
+  timeout: 90_000,
+}, async () => {
+  // Trial: both WS endpoints refuse upgrade with 503 api_not_writer.
+  {
+    const stateDir = tempStateDir('ws-trial');
+    writeLegacy(stateDir);
+    const port = await freePort();
+    const harness = await startHarness(stateDir, port);
+    const spawned = spawnApi(stateDir, port, harness, 'trial', { HERMIT_TERMINAL_DISABLED: '0' });
+    try {
+      await waitFor(() => harness.messages.some((m) => m.raw.type === 'api.trialReady'), 20_000, 'trial ready');
+      const ready = harness.messages.find((m) => m.raw.type === 'api.trialReady')?.raw;
+      const socket = apiSocketPath(stateDir, ready);
+      for (const pathname of ['/ws', '/ws/term']) {
+        const probe = await wsProbe(socket, pathname);
+        assert.equal(probe.opened, false, `${pathname} must not upgrade in trial`);
+        assert.equal(probe.status, 503);
+        assert.equal(probe.body.code, 'api_not_writer');
+      }
+    } finally {
+      await stopChild(spawned);
+      await harness.close();
+    }
+  }
+
+  // Active holder: WS allowed while held; once releasing/released, established
+  // sockets reject business messages and new upgrades answer 503 api_draining.
+  {
+    const stateDir = tempStateDir('ws-active');
+    writeLegacy(stateDir);
+    const port = await freePort();
+    const harness = await startHarness(stateDir, port);
+    let holder: WriteLeaseHolder | null = null;
+    let currentLease: WriteLease = { epoch: 0, state: 'free', holder: null };
+    harness.onRequest = (session, request) => {
+      const params = (request.params ?? {}) as Record<string, unknown>;
+      if (request.method === 'api.activateWriter') {
+        if (params.ok === false) {
+          sendIpcResult(session.connection, request.id, { ok: true });
+          return true;
+        }
+        currentLease = { epoch: currentLease.epoch, state: 'held', holder };
+        harness.pushRaw({ ...writeLeasePush(currentLease) });
+        sendIpcResult(session.connection, request.id, { ok: true, lease: currentLease });
+        return true;
+      }
+      if (request.method === 'api.releaseWrite') {
+        currentLease = { epoch: currentLease.epoch + 1, state: 'free', holder: null };
+        harness.pushRaw({ ...writeLeasePush(currentLease) });
+        sendIpcResult(session.connection, request.id, { ok: true, lease: currentLease });
+        return true;
+      }
+      return false;
+    };
+    const spawned = spawnApi(stateDir, port, harness, 'active', { HERMIT_TERMINAL_DISABLED: '0' });
+    let chatWs: WebSocket | null = null;
+    let termWs: WebSocket | null = null;
+    try {
+      await harness.ipc.waitForClient(20_000);
+      await waitFor(() => harness.messages.some((m) => m.raw.type === 'api.endpoint'), 20_000, 'endpoint');
+      const endpoint = harness.messages.find((m) => m.raw.type === 'api.endpoint')?.raw;
+      holder = { apiBootId: String(endpoint?.apiBootId), pid: spawned.pid, buildKey: 'test-build-key' };
+      const socket = apiSocketPath(stateDir, endpoint);
+      currentLease = { epoch: 1, state: 'granted', holder };
+      harness.sendLease(currentLease, 'grant');
+      await waitFor(() => harness.messages.some((m) => m.raw.type === 'api.ready'), 20_000, 'ready');
+      await waitFor(
+        () =>
+          harness.messages.some(
+            (m) => m.raw.type === 'api.stats' && (m.raw.writeLease as { state?: string })?.state === 'held',
+          ),
+        10_000,
+        'stats held',
+      );
+
+      const chat = await openWs(socket, '/ws');
+      chatWs = chat.ws;
+      await waitFor(() => chat.messages.some((m) => m.type === 'hello'), 10_000, 'chat hello');
+      chat.ws.send(JSON.stringify({ type: 'ping', t: 101 }));
+      await waitFor(() => chat.messages.some((m) => m.type === 'pong' && m.t === 101), 5_000, 'chat pong held');
+      chat.ws.send(JSON.stringify({ type: 'queue_clear', sessionId: 's1' }));
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.equal(
+        chat.messages.some((m) => m.type === 'error' && m.code === 'api_draining'),
+        false,
+        'held holder business message is not gated',
+      );
+
+      const term = await openWs(socket, '/ws/term');
+      termWs = term.ws;
+      await waitFor(() => term.messages.some((m) => m.type === 'hello'), 10_000, 'term hello');
+      term.ws.send(JSON.stringify({ type: 'ping', t: 102 }));
+      await waitFor(() => term.messages.some((m) => m.type === 'pong' && m.t === 102), 5_000, 'term pong held');
+      term.ws.send(JSON.stringify({ type: 'terminal_list' }));
+      await waitFor(() => term.messages.some((m) => m.type === 'terminal_list'), 5_000, 'term list held');
+
+      currentLease = { epoch: 1, state: 'releasing', holder };
+      harness.sendLease(currentLease, 'drain');
+      await waitFor(
+        () => harness.requests.some((r) => r.request.method === 'api.releaseWrite'),
+        20_000,
+        'releaseWrite reply',
+      );
+      await waitFor(() => currentLease.state === 'free', 5_000, 'lease free');
+
+      // Established chat WS: business mutation rejected, read-only ping works.
+      chat.ws.send(JSON.stringify({ type: 'queue_clear', sessionId: 's1' }));
+      await waitFor(
+        () => chat.messages.some((m) => m.type === 'error' && m.code === 'api_draining'),
+        5_000,
+        'chat mutation rejected',
+      );
+      chat.ws.send(JSON.stringify({ type: 'ping', t: 103 }));
+      await waitFor(() => chat.messages.some((m) => m.type === 'pong' && m.t === 103), 5_000, 'chat pong draining');
+
+      // Established terminal WS: mutation rejected, read-only list/ping work.
+      term.ws.send(JSON.stringify({ type: 'terminal_terminate', terminalId: 'missing' }));
+      await waitFor(
+        () => term.messages.some((m) => m.type === 'error' && m.code === 'api_draining'),
+        5_000,
+        'term mutation rejected',
+      );
+      term.ws.send(JSON.stringify({ type: 'terminal_list' }));
+      await waitFor(
+        () => term.messages.filter((m) => m.type === 'terminal_list').length >= 2,
+        5_000,
+        'term list draining',
+      );
+      term.ws.send(JSON.stringify({ type: 'ping', t: 104 }));
+      await waitFor(() => term.messages.some((m) => m.type === 'pong' && m.t === 104), 5_000, 'term pong draining');
+
+      for (const pathname of ['/ws', '/ws/term']) {
+        const probe = await wsProbe(socket, pathname);
+        assert.equal(probe.opened, false, `${pathname} must not upgrade while draining`);
+        assert.equal(probe.status, 503);
+        assert.equal(probe.body.code, 'api_draining');
+      }
+    } finally {
+      chatWs?.close();
+      termWs?.close();
+      await stopChild(spawned);
+      await harness.close();
+    }
+  }
+});
+
+test('P1-2 run-spool cleanup requires write ownership: read-only startup keeps orphans, activation cleans them', {
+  timeout: 60_000,
+}, async () => {
+  const stateDir = tempStateDir('spool-gate');
+  writeLegacy(stateDir);
+  const spoolDir = path.join(stateDir, 'runner', '1', 'run-spool');
+  fs.mkdirSync(spoolDir, { recursive: true });
+  const orphan = path.join(spoolDir, 'orphan-from-previous-boot.spool');
+  fs.writeFileSync(orphan, 'keep-me-until-writer\n');
+  const port = await freePort();
+  const harness = await startHarness(stateDir, port);
+  let holder: WriteLeaseHolder | null = null;
+  let currentLease: WriteLease = { epoch: 0, state: 'free', holder: null };
+  harness.onRequest = (session, request) => {
+    const params = (request.params ?? {}) as Record<string, unknown>;
+    if (request.method === 'api.activateWriter') {
+      if (params.ok === false) {
+        sendIpcResult(session.connection, request.id, { ok: true });
+        return true;
+      }
+      currentLease = { epoch: currentLease.epoch, state: 'held', holder };
+      harness.pushRaw({ ...writeLeasePush(currentLease) });
+      sendIpcResult(session.connection, request.id, { ok: true, lease: currentLease });
+      return true;
+    }
+    if (request.method === 'api.releaseWrite') {
+      currentLease = { epoch: currentLease.epoch + 1, state: 'free', holder: null };
+      harness.pushRaw({ ...writeLeasePush(currentLease) });
+      sendIpcResult(session.connection, request.id, { ok: true, lease: currentLease });
+      return true;
+    }
+    return false;
+  };
+  const spawned = spawnApi(stateDir, port, harness, 'active');
+  try {
+    await harness.ipc.waitForClient(20_000);
+    await waitFor(() => harness.messages.some((m) => m.raw.type === 'api.endpoint'), 20_000, 'endpoint');
+    const endpoint = harness.messages.find((m) => m.raw.type === 'api.endpoint')?.raw;
+    holder = { apiBootId: String(endpoint?.apiBootId), pid: spawned.pid, buildKey: 'test-build-key' };
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(fs.existsSync(orphan), true, 'read-only API startup must not delete run-spool orphans');
+
+    currentLease = { epoch: 1, state: 'granted', holder };
+    harness.sendLease(currentLease, 'grant');
+    await waitFor(() => harness.messages.some((m) => m.raw.type === 'api.ready'), 20_000, 'ready');
+    await waitFor(() => !fs.existsSync(orphan), 10_000, 'orphan spool cleanup after writer activation');
+  } finally {
+    await stopChild(spawned);
+    await harness.close();
   }
 });

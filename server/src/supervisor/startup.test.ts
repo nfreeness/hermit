@@ -277,3 +277,41 @@ test('cleanupResidualApis only terminates verified API processes and respects sk
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('P1-1 terminate confirmation: unkillable process reports exited:false and cleanup does not claim it stopped', async () => {
+  const ops = fakeOps({ 401: { identity: { startToken: 's401', command: API_COMMAND }, alive: true } }, false);
+  const result = await terminateVerifiedProcess(401, {
+    apiBootId: 'api-stuck',
+    reason: 'takeover',
+    waitMs: 0,
+    termMs: 20,
+    killMs: 20,
+    pollMs: 5,
+    ops,
+  });
+  assert.deepEqual(result, { exited: false, signaled: true, killed: true });
+
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-residual-stuck-'));
+  try {
+    fs.mkdirSync(path.join(stateDir, 'run'), { recursive: true });
+    const socketPath = path.join(stateDir, 'run', 'api-stuck.sock');
+    fs.writeFileSync(socketPath, '');
+    const summary = await cleanupResidualApis({
+      stateDir,
+      token: 'token',
+      ops,
+      probe: async () => ({ pid: 401, bootId: 'stuck' }),
+      waitMs: 0,
+      termMs: 20,
+      killMs: 20,
+      pollMs: 5,
+      log: { logAlways: () => undefined },
+    });
+    assert.equal(summary.cleaned, 0);
+    assert.equal(summary.unconfirmed, 1);
+    assert.equal(ops.isAlive(401), true);
+    assert.equal(fs.existsSync(socketPath), true, 'unconfirmed process socket must not be unlinked as stale');
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
