@@ -21,6 +21,7 @@ import {
 import { createPortal } from 'react-dom';
 import { isPhoneLayout } from '../../utils/media';
 import { registerFloatingLayer } from './floatingLayers';
+import { SubmenuGroup } from './SubmenuGroup';
 import { capturePopoverGhost, createGhostSlot, overlayGhostRegistry, type GhostSlot } from './overlayGhost';
 
 type PopoverPlacement =
@@ -61,6 +62,8 @@ interface Props extends Omit<HTMLAttributes<HTMLDivElement>, 'className' | 'styl
    * (default). `floating` opts into measured placement there too.
    */
   phonePlacement?: 'css' | 'floating';
+  /** Skip the fade-out clone on close (submenus swap instantly). */
+  exitGhost?: boolean;
   className: string;
   style?: CSSProperties;
   panelRef?: MutableRefObject<HTMLDivElement | null>;
@@ -99,6 +102,7 @@ export function PopoverLayer({
   maxWidth,
   maxHeight,
   phonePlacement = 'css',
+  exitGhost = true,
   className,
   style,
   panelRef,
@@ -113,6 +117,7 @@ export function PopoverLayer({
   // A popover unmounts the moment its owner closes; leave a frozen clone so
   // the exit does not depend on the anchor staying where it was.
   useLayoutEffect(() => {
+    if (!exitGhost) return;
     const slot = createGhostSlot(overlayGhostRegistry, 'popover');
     ghostSlot.current = slot;
     slot.reset();
@@ -120,7 +125,7 @@ export function PopoverLayer({
       slot.attach(capturePopoverGhost(rootRef.current));
       ghostSlot.current = null;
     };
-  }, []);
+  }, [exitGhost]);
   const boundary = useMemo(
     () =>
       typeof document === 'undefined'
@@ -225,7 +230,7 @@ export function PopoverLayer({
 
   return createPortal(
     <div {...rest} ref={setPanel} className={className} style={layerStyle}>
-      {children}
+      <SubmenuGroup>{children}</SubmenuGroup>
     </div>,
     document.body,
   );

@@ -194,6 +194,17 @@ test('a Claude session moves optimistically, confirms trust with busy feedback, 
     expect(menuNames.indexOf(orderedTargets[0])).toBeGreaterThanOrEqual(0);
     expect(menuNames.indexOf(orderedTargets[1])).toBeGreaterThan(menuNames.indexOf(orderedTargets[0]));
 
+    // Hovering the sibling flyout swaps panels: the previous one closes
+    // immediately instead of lingering beside the new one.
+    const moveSection = page.getByRole('menuitem', { name: '移至分区' });
+    const sectionMenu = page.getByRole('menu', { name: '移至分区' });
+    await moveSection.hover();
+    await expect(sectionMenu).toBeVisible();
+    await expect(moveMenu).toHaveCount(0);
+    await page.getByRole('menuitem', { name: '移至项目' }).hover();
+    await expect(moveMenu).toBeVisible();
+    await expect(sectionMenu).toHaveCount(0);
+
     await moveMenu.getByRole('menuitem', { name: target.name }).click();
     // While the runtime call is in flight the row already sits in the target
     // project and has left the source project.

@@ -377,7 +377,9 @@ CSS 约定：
   `minWidthFromAnchor`，需要整宽时传 `matchAnchorWidth`。手机现有的贴底规则保留：
   `phonePlacement="css"` 时由样式表定位，不写内联坐标。
 - 子菜单和父菜单一样是独立的 `PopoverLayer`（锚到父行），父面板滚动不会剪掉子菜单；
-  外部点击判定用 `ui/floatingLayers.ts`，portal 内的点击仍算“在里面”。长列表的
+  外部点击判定用 `ui/floatingLayers.ts`，portal 内的点击仍算“在里面”。同一菜单里的
+  兄弟子菜单互斥（`ui/SubmenuGroup.tsx`）：悬停切换到另一项时旧面板立即关闭且不留
+  淡出克隆；指针离开触发行或面板、又不是进入对方时立即关闭。长列表的
   滚动区只包住行，表头、搜索和底栏固定（`.model-popover-scroll`）。
 - `components/ui/Select.tsx` 是表单型下拉的封装，浮层用 `.select-popover` / `.select-option`，同样走这组契约。
 - 从侧栏行直接打开的会话/项目右键菜单用 `.ctx-menu.is-compact`：行高与字号收紧到侧栏的

@@ -1,6 +1,7 @@
 import {
   Fragment,
   useEffect,
+  useId,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -9,6 +10,7 @@ import {
 } from 'react';
 import { CheckIcon, ChevronRight } from '../Icons';
 import { PopoverLayer } from './PopoverLayer';
+import { useSubmenuGroup } from './SubmenuGroup';
 
 interface MenuRowProps {
   icon: ReactNode;
@@ -60,35 +62,32 @@ interface SubmenuProps {
  * separators and dark-mode colours from the shared menu styles.
  */
 export function Submenu({ icon, label, items }: SubmenuProps) {
-  const [open, setOpen] = useState(false);
+  const group = useSubmenuGroup();
+  const id = useId();
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = group ? group.open === id : localOpen;
+  const setOpen = (next: boolean) => {
+    if (group) {
+      if (next) group.show(id);
+      else group.hide(id);
+    } else {
+      setLocalOpen(next);
+    }
+  };
   const [flipped, setFlipped] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const hideTimer = useRef<number | undefined>(undefined);
   // Hover opens the panel without stealing focus; ArrowRight moves into it.
   const focusOnOpen = useRef(false);
 
-  const show = () => {
-    window.clearTimeout(hideTimer.current);
-    setOpen(true);
-  };
-  const hide = () => {
-    window.clearTimeout(hideTimer.current);
-    setOpen(false);
-  };
-  const scheduleHide = () => {
-    window.clearTimeout(hideTimer.current);
-    hideTimer.current = window.setTimeout(() => {
-      // Focus may have moved into the panel during the delay (ArrowRight).
-      if (panelRef.current?.contains(document.activeElement)) return;
-      setOpen(false);
-    }, 120);
-  };
+  const show = () => setOpen(true);
+  const hide = () => setOpen(false);
   /**
    * The panel is portaled beside the trigger, so moving between them crosses
    * DOM roots. Ignore leaves that land on either surface (or that happen while
-   * the panel mounts under a stationary pointer), otherwise the panel opens,
-   * schedules a hide, and flickers shut until the pointer moves again.
+   * the panel mounts under a stationary pointer); any other leave closes the
+   * panel immediately, including moving to a sibling trigger, whose own enter
+   * then opens its panel in the same gesture.
    */
   const handlePointerLeave = (event: ReactPointerEvent<HTMLElement>) => {
     // Touch taps emit pointerleave too; only a real mouse should close the
@@ -111,10 +110,8 @@ export function Submenu({ icon, label, items }: SubmenuProps) {
     if (inside(triggerRef.current?.getBoundingClientRect()) || inside(panelRef.current?.getBoundingClientRect())) {
       return;
     }
-    scheduleHide();
+    hide();
   };
-
-  useEffect(() => () => window.clearTimeout(hideTimer.current), []);
 
   // The panel exists only after this commit, so focus from an effect rather
   // than the key handler's animation frame.
@@ -172,6 +169,7 @@ export function Submenu({ icon, label, items }: SubmenuProps) {
           maxWidth={300}
           maxHeight={430}
           phonePlacement="floating"
+          exitGhost={false}
           className="ctx-menu ctx-submenu"
           role="menu"
           aria-label={label}
