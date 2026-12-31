@@ -7,7 +7,7 @@ import { desktopBridge } from './desktop';
 import { clientErrorData, logClientEvent, setClientConnectionId } from './diagnostics/clientLog';
 import { isMobileApp, openMobileConnect } from './mobile';
 import { serverUrl } from './serverBase';
-import { loadServerCapabilities } from './serverCapabilities';
+import { refreshServerCapabilitiesAfterHello } from './serverCapabilities';
 
 export { CLOSE_DEVICE_REVOKED, CLOSE_TOKEN_ROTATED, type ConnectionStatus } from './connectionController';
 
@@ -86,12 +86,14 @@ export function useSocket(
   offlineRef.current = onOffline;
 
   useEffect(() => {
+    let helloCount = 0;
     const controller = new ConnectionController({
       createTicket: (signal) => createWsTicket(signal, clientDescriptor()),
       createSocket: (url) => new WebSocket(url),
       onMessage: (message) => handlerRef.current(message),
       onHello: () => {
-        void loadServerCapabilities({ force: true });
+        helloCount += 1;
+        void refreshServerCapabilitiesAfterHello(helloCount > 1);
       },
       onStatus: (next) => setStatus(next),
       onOffline: (recovering) => offlineRef.current?.(recovering),

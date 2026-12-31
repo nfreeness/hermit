@@ -19,8 +19,9 @@ import {
   type ClientLogMsg,
   type ServerLogLevel,
 } from '@hermit/protocol';
-import { ApiError, UnauthorizedError, api, getToken, onTokenChange } from './api';
+import { ApiError, UnauthorizedError, getToken, onTokenChange } from './api';
 import { logClientEvent } from './diagnostics/clientLog';
+import { loadServerMeta } from './serverMeta';
 
 type LogFn = (level: ServerLogLevel, msg: ClientLogMsg, data?: Record<string, ClientLogDataValue>) => void;
 
@@ -59,6 +60,7 @@ export function readMetaCapabilities(meta: unknown): MetaCapabilitiesResult {
 let capabilities = new Set<string>();
 let generation = 0;
 let pendingLoad: Promise<void> | null = null;
+let lastLoadFailed = false;
 let installed = false;
 
 export function serverSupports(capability: ServerCapability | string): boolean {
@@ -69,6 +71,7 @@ export function resetServerCapabilitiesForTests(): void {
   capabilities = new Set<string>();
   generation += 1;
   pendingLoad = null;
+  lastLoadFailed = false;
   installed = false;
 }
 
@@ -100,19 +103,32 @@ export function loadServerCapabilities(options: { force?: boolean; log?: LogFn }
   if (options.force) generation += 1;
   const requestGeneration = generation;
   const report = options.log ?? logClientEvent;
-  const load = api
-    .meta()
+  const load = loadServerMeta({ force: options.force })
     .then((meta) => {
       if (requestGeneration !== generation) return;
+      lastLoadFailed = false;
       applyServerMetaCapabilities(meta, report);
     })
     .catch((error: unknown) => {
       if (requestGeneration !== generation) return;
+      lastLoadFailed = true;
       const reason = metaFailureReason(error);
       if (reason) report('warn', 'server_meta_invalid', { reason });
     });
   pendingLoad = load;
   return load;
+}
+
+/**
+ * Refresh capabilities after a WS hello. The first connection reuses the
+ * initial load (pending or already applied) and only retries after a failure;
+ * a reconnect forces a fresh snapshot because the server may have been swapped.
+ */
+export function refreshServerCapabilitiesAfterHello(reconnected: boolean): Promise<void> {
+  if (!reconnected && !lastLoadFailed) {
+    return pendingLoad ?? loadServerCapabilities();
+  }
+  return loadServerCapabilities({ force: true });
 }
 
 /**

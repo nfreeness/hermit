@@ -438,7 +438,7 @@ interface ClaudeSettingsWriteResult {
   unverified?: boolean;
 }
 
-interface MetaInfo {
+export interface MetaInfo {
   tokenRequired: boolean;
   home: string;
   projectsDir: string;

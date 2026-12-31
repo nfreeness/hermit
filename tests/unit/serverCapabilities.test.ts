@@ -7,10 +7,12 @@ import {
   installServerCapabilities,
   loadServerCapabilities,
   readMetaCapabilities,
+  refreshServerCapabilitiesAfterHello,
   resetServerCapabilitiesForTests,
   serverCapabilityNotice,
   serverSupports,
 } from '../../web/src/serverCapabilities.ts';
+import { resetServerMetaForTests } from '../../web/src/serverMeta.ts';
 import { resetServerBaseForTests, setServerBaseForTests } from '../../web/src/serverBase.ts';
 
 const scope = globalThis as unknown as Record<string, unknown>;
@@ -51,12 +53,14 @@ function deferred<T>() {
 
 test.beforeEach(() => {
   resetServerCapabilitiesForTests();
+  resetServerMetaForTests();
   resetServerBaseForTests();
   setServerBaseForTests('https://server.example:8443');
 });
 
 test.after(() => {
   resetServerCapabilitiesForTests();
+  resetServerMetaForTests();
   resetServerBaseForTests();
   restoreGlobals();
 });
@@ -262,7 +266,66 @@ test('installServerCapabilities loads with a token and refreshes on token change
     assert.equal(serverSupports('resync'), false);
   } finally {
     resetServerCapabilitiesForTests();
+    resetServerMetaForTests();
     if (previousWindow === undefined) Reflect.deleteProperty(globalThis, 'window');
     else Reflect.set(globalThis, 'window', previousWindow);
   }
+});
+
+test('first hello reuses the initial load and a reconnect refreshes metadata', async () => {
+  const urls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    urls.push(String(input));
+    return responseJson({ capabilities: urls.length === 1 ? ['resync'] : [] });
+  }) as typeof fetch;
+  const { report } = captureLogs();
+
+  await loadServerCapabilities({ log: report as never });
+  await refreshServerCapabilitiesAfterHello(false);
+  assert.deepEqual(urls, ['https://server.example:8443/api/meta']);
+  assert.equal(serverSupports('resync'), true);
+
+  await refreshServerCapabilitiesAfterHello(true);
+  assert.equal(urls.length, 2);
+  assert.equal(serverSupports('resync'), false);
+});
+
+test('first hello retries a failed initial load', async () => {
+  let failed = false;
+  const urls: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    urls.push(String(input));
+    if (!failed) {
+      failed = true;
+      return responseJson({ error: 'unavailable' }, 503);
+    }
+    return responseJson({ capabilities: ['resync'] });
+  }) as typeof fetch;
+  const { report } = captureLogs();
+
+  await loadServerCapabilities({ log: report as never });
+  assert.equal(urls.length, 1);
+  assert.equal(serverSupports('resync'), false);
+
+  await refreshServerCapabilitiesAfterHello(false);
+  assert.equal(urls.length, 2);
+  assert.equal(serverSupports('resync'), true);
+});
+
+test('first hello reuses a pending initial load without another request', async () => {
+  const pending = deferred<Response>();
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls += 1;
+    return pending.promise;
+  }) as typeof fetch;
+  const { report } = captureLogs();
+
+  const initial = loadServerCapabilities({ log: report as never });
+  const hello = refreshServerCapabilitiesAfterHello(false);
+  assert.equal(calls, 1);
+  pending.resolve(responseJson({ capabilities: ['resync'] }));
+  await Promise.all([initial, hello]);
+  assert.equal(calls, 1);
+  assert.equal(serverSupports('resync'), true);
 });
