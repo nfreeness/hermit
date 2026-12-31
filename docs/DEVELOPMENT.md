@@ -202,6 +202,17 @@ pnpm merge:main      # 同上并推送 main；仅在明确要求同步远端/发
 - 开启时服务端按 epoch 2 声明 `protocolEpoch: 2` 与 epoch 2 能力表，`client_state.capabilities` 走 v2 校验（未知过滤、去重、逻辑上限 32、硬上限 64），`run_resync` 接受 `cursor`/`reset` 并回显 `reset:true`；协议语义见 [ARCHITECTURE.md §4.1](ARCHITECTURE.md#websocket-ws)。
 - 测试代码用构造选项显式开启：`new Hub(..., { protocolV2: true })`、`apiRouter({ ...deps, protocolV2: true })`；显式选项优先于环境变量，未传时分别读取 `HERMIT_PROTOCOL_V2`。`protocol-flag.test.ts` 覆盖解析与日志，`hub-capabilities-v2.test.ts`、`protocol-epoch.test.ts` 覆盖开启/关闭两条路径。
 
+### Runner 存储开关（F1）
+
+`HERMIT_RUNNER_STORAGE` 是服务端 Runner 存储边界（F1）的测试开关，不是用户设置项，只用于测试与受控验证。
+
+- 取值解析同 `HERMIT_PROTOCOL_V2`：未设置、空、`0`、`false` 关闭（默认）；`1`、`true` 开启（忽略首尾空白、大小写不敏感）；其余值按关闭处理并写一次 `feature_flag_invalid`（`flag:'HERMIT_RUNNER_STORAGE'`，见 [OPERATIONS.md §4](OPERATIONS.md#日志)）。
+- 关闭时沿用旧单存储路径（`STATE_DIR/queue.json`、`runs.json`、`processes.json`、`run-spool/`、`DATA_DIR/task-inventory/`）与直接写回，不创建 `STATE_DIR/runner/`、`outbox*`、`session-runtime.json` 或迁移文件；旧入口启动前评估迁移状态：无状态文件、`prepared`、`rolled_back` 允许启动，`committed`（或状态文件损坏）以 `state_migration_committed` 拒绝并以 1 退出。
+- 开启时 Runner 域读写 `STATE_DIR/runner/<HERMIT_RUNNER_GENERATION>/`，写回经 `outbox.jsonl`/`outbox.meta.json` 与 API 侧 `OutboxConsumer`（启动闸门就绪后消费、先业务写再写 `runner-outbox-ack.json`），会话运行态写 `session-runtime.json`；首次开启启动在实例守卫与取得 `instance.lock` 后、创建 Runner 域前自动迁移旧条目（持 `ops.lock`，`prepared` → 备份 → 构建新代 → `committed` → 移入 `migrated-legacy/<stamp>/`），失败保持旧数据并以 1 退出，下次启动续跑；崩溃点、自愈、旧入口 gate 与 `prepared`/`rolled_back` 行为见 [OPERATIONS.md「Runner 存储布局与迁移」](OPERATIONS.md#runner-存储布局与迁移f1)。
+- `HERMIT_RUNNER_GENERATION`：代际号，正整数（忽略首尾空白），缺省与非法值（非正整数、畸形、超出安全整数）均回退 `1` 且不写日志；选择 `STATE_DIR/runner/<gen>/`，也决定 `hermit export-legacy` 导出哪一代。
+- 回退命令 `hermit export-legacy [--state-dir <STATE_DIR>] [--json]`：停止 server 且无活跃工作后把 `committed` 代导出回旧路径并写 `rolled_back`，删除 `runner/<gen>/`（保留备份），不自动切开关；退出码 0（`exported`/`no_export_needed`/`already_rolled_back`）、1（`export_legacy_failed`，带 `reason`）、64（用法错误）。阻断项、`legacy_target_changed` 与 JSON 字段见 [OPERATIONS.md「Runner 存储布局与迁移」](OPERATIONS.md#runner-存储布局与迁移f1)。
+- 测试：`runner-storage.test.ts`（开关解析/日志、路径、`run-spool` 按代际、背压）/ `outbox.test.ts`（outbox 格式、合并/丢弃、背压、尾部半行修复、压缩）/ `applier.test.ts`（消费器顺序、去重、缺口、未知事件、重试）/ `session-runtime.test.ts`（种子、版本、损坏隔离）/ `startup.test.ts`（启动闸门）/ `migration.test.ts`（迁移状态机、备份/新代、崩溃续跑、gate）/ `export-legacy.test.ts`（导出、阻断、CLI JSON/退出码）/ `migration-entry.test.ts`（真实子进程入口：gate、首启迁移、守卫先于迁移）/ `idle.test.ts`（空闲判据与导出活跃计数）；隔离与操作步骤见 [VERIFY.md「Runner 存储与迁移（F1）」](VERIFY.md#runner-存储与迁移f1)。
+
 ### 前置探针
 
 旧壳（0.2.4）与内部 IPC 的前置探针脚本放在已忽略的 `tmp/`（`tmp/p0-v024-probe/scripts/`、`tmp/p0-prototype/`），不进仓库、不随产品分发，也不替代 `tests/` 的回归测试；证据 JSON、原始结果与报告同样写 `tmp/`。
