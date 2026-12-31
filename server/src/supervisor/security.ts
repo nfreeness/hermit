@@ -19,6 +19,34 @@ import type { TailscaleStatus } from '../remote/probe.js';
 export const SECURITY_REFRESH_ONLINE_MS = 60_000;
 export const SECURITY_REFRESH_OFFLINE_MS = 15_000;
 export const ORIGIN_REJECTED_DEBOUNCE_MS = 5_000;
+/** Bounded pre-listen wait for the first refresh, matching the legacy startup window. */
+export const SECURITY_INITIAL_REFRESH_WAIT_MS = 750;
+
+/**
+ * Wait for the Supervisor's first security refresh, up to `timeoutMs`: a wedged
+ * probe must not hold the public port shut, and the state stays fail-closed
+ * until the snapshot actually lands.
+ */
+export async function waitForInitialSecurityRefresh(
+  refresh: Promise<unknown>,
+  timeoutMs: number = SECURITY_INITIAL_REFRESH_WAIT_MS,
+): Promise<boolean> {
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      refresh.then(
+        () => true,
+        () => true,
+      ),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export interface SecurityLog {
   logAlways(level: 'warn' | 'info', message: string, data?: Record<string, unknown>): void;
@@ -74,9 +102,13 @@ export class SupervisorSecurity {
     return this.latest;
   }
 
-  start(): void {
-    setOriginRejectedHandler(() => this.handleOriginRejected());
-    void this.refresh(false, 'startup').catch(() => undefined);
+  /** Register the origin-rejection hook and start the first refresh. */
+  start(): Promise<SecurityStateSnapshot> {
+    if (this.closed) return Promise.resolve(this.currentSnapshot());
+    setOriginRejectedHandler(() => this.notifyOriginRejected());
+    const initial = this.refresh(false, 'startup');
+    initial.catch(() => undefined);
+    return initial;
   }
 
   stop(): void {
@@ -88,7 +120,12 @@ export class SupervisorSecurity {
     setOriginRejectedHandler(null);
   }
 
-  private handleOriginRejected(): void {
+  /**
+   * Re-probe now instead of waiting for the periodic timer. Shared by the
+   * Supervisor's own direct routes and rejections the API reports over IPC;
+   * the 5s floor keeps a stream of bogus Origins from spawning probes.
+   */
+  notifyOriginRejected(): void {
     if (this.closed) return;
     const now = Date.now();
     if (now - this.lastOriginRejectedAt < ORIGIN_REJECTED_DEBOUNCE_MS) return;

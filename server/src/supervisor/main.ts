@@ -37,7 +37,7 @@ import { resolveActiveRelease } from './active-release.js';
 import { spawnApiWorker, type SpawnedApi } from './api-spawn.js';
 import { ApiStatsTracker, buildHealthPayload, parseApiStats } from './health.js';
 import { attachPublicUpgrade, createPublicRequestHandler } from './public-server.js';
-import { SupervisorSecurity } from './security.js';
+import { SupervisorSecurity, waitForInitialSecurityRefresh } from './security.js';
 import {
   arbitrateStartup,
   cleanupResidualApis,
@@ -758,6 +758,11 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         return;
       }
       if (!isRecord(raw) || typeof raw.type !== 'string') return;
+      if (raw.type === 'security.origin_rejected') {
+        if (raw.apiBootId !== apiBootId || raw.pid !== hello.pid) return;
+        security.notifyOriginRejected();
+        return;
+      }
       if (raw.type === 'api.stats') {
         if (!apiBootId || raw.apiBootId !== apiBootId || raw.pid !== hello.pid) return;
         const parsed = parseApiStats(raw);
@@ -786,6 +791,11 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         resolveReady?.(raw.socketPath);
       }
     });
+
+    // Start the first security refresh as soon as the API is wired, so the
+    // probe overlaps the API's remaining boot work; the public port waits for
+    // it only up to a bounded window before opening.
+    const initialSecurity = security.start();
 
     const readySocketRecorded = await Promise.race([readyPromise, startupExit]);
     clearTimeout(readyTimer);
@@ -831,6 +841,10 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     const server = http.createServer(createPublicRequestHandler(publicDeps));
     attachPublicUpgrade(server, publicDeps);
     publicServer = server;
+    // Same bounded pre-refresh as the legacy single process: seed the public
+    // mode / allow-list before the port opens, but a wedged probe must never
+    // hold it shut. The state stays fail-closed until the first snapshot lands.
+    await waitForInitialSecurityRefresh(initialSecurity);
     await new Promise<void>((resolve, reject) => {
       const onError = (error: Error): void => reject(error);
       server.once('error', onError);
@@ -861,7 +875,6 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     // supervisor.json is authoritative; server.json is written after it (and
     // reconciled here for a start that follows a lagging previous one).
     await reconcileServerJson(STATE_DIR, state, base);
-    security.start();
     startupPhase = false;
   } catch (error) {
     if (stopping || cleaningUp) return;

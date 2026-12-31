@@ -17,15 +17,22 @@ test.after(async () => {
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
-const { applyAuthSecurityOverlay, checkHttpAccess, checkPairAccess, clearAuthSecurityOverlay, requestSource } =
-  await import('../http/auth.js');
-const { resetPublicStateForTests, snapshotPublicAccess } = await import('../state/public-access.js');
+const {
+  applyAuthSecurityOverlay,
+  checkHttpAccess,
+  checkPairAccess,
+  clearAuthSecurityOverlay,
+  requestSource,
+  setDynamicOrigins,
+} = await import('../http/auth.js');
+const { applyPublicState, resetPublicStateForTests, snapshotPublicAccess } = await import('../state/public-access.js');
 const { applySecurityStateSnapshot, buildSecurityStateSnapshot, isSecurityStateSnapshot } = await import('./state.js');
-const { SupervisorSecurity } = await import('../supervisor/security.js');
+const { SupervisorSecurity, waitForInitialSecurityRefresh } = await import('../supervisor/security.js');
 
 test.beforeEach(() => {
   clearAuthSecurityOverlay();
   resetPublicStateForTests();
+  setDynamicOrigins([]);
 });
 
 function unixRequest(headers: Record<string, string>): Request {
@@ -69,6 +76,57 @@ test('Supervisor metadata is the only trusted source for internal requests', asy
   const pair = checkPairAccess(remote);
   assert.equal(pair.ok, false);
   assert.equal(pair.status, 403);
+});
+
+test('before the first snapshot tailnet/LAN owner requests fail closed and recover after it lands', async () => {
+  applyAuthSecurityOverlay({
+    dynamicOrigins: [],
+    configuredOrigins: [],
+    allowedHostnames: ['localhost', '127.0.0.1', '::1'],
+    allowedPorts: ['8787'],
+    ownAddresses: ['127.0.0.1', '::1'],
+  });
+  const tailnetOwner = unixRequest({
+    'x-hermit-supervisor-internal': '1',
+    'x-hermit-supervisor-peer': '100.64.0.9',
+    'x-hermit-supervisor-host': '100.64.0.9:8787',
+    'x-hermit-supervisor-origin': 'http://100.64.0.9:8787',
+    authorization: `Bearer ${TEST_TOKEN}`,
+  });
+  const before = await checkHttpAccess(tailnetOwner);
+  assert.equal(before.ok, false);
+  assert.equal(before.status, 403);
+
+  const snapshot = buildSecurityStateSnapshot(1);
+  snapshot.publicAccess = {
+    funnelOrigins: [],
+    publicOrigins: [],
+    publicHosts: [],
+    secretRequired: false,
+    probeOk: true,
+  };
+  snapshot.auth = {
+    dynamicOrigins: ['http://100.64.0.9:8787', 'https://node.example'],
+    configuredOrigins: [],
+    allowedHostnames: ['localhost', '127.0.0.1', '::1', '100.64.0.9', 'node.example'],
+    allowedPorts: ['8787', '443', '5298'],
+    ownAddresses: ['127.0.0.1', '::1', '100.64.0.9'],
+  };
+  applySecurityStateSnapshot(snapshot);
+  const afterTailnet = await checkHttpAccess(tailnetOwner);
+  assert.equal(afterTailnet.ok, true);
+  assert.equal(afterTailnet.status, 200);
+
+  const magicDnsOwner = unixRequest({
+    'x-hermit-supervisor-internal': '1',
+    'x-hermit-supervisor-peer': '100.64.0.9',
+    'x-hermit-supervisor-host': 'node.example',
+    'x-hermit-supervisor-origin': 'https://node.example',
+    authorization: `Bearer ${TEST_TOKEN}`,
+  });
+  const afterMagicDns = await checkHttpAccess(magicDnsOwner);
+  assert.equal(afterMagicDns.ok, true);
+  assert.equal(afterMagicDns.status, 200);
 });
 
 test('applied security snapshots drive public mode, origins and local-address checks', async () => {
@@ -173,6 +231,141 @@ test('SupervisorSecurity publishes versioned snapshots and validates IPC params'
     );
     assert.ok(events.filter((entry) => entry.message === 'security_state_refreshed').length >= 3);
   } finally {
+    controller.stop();
+  }
+});
+
+test('SupervisorSecurity waits for the first refresh at most the bounded window and stays fail-closed', async () => {
+  const calls: Array<{ force: boolean | undefined }> = [];
+  let resolveProbe!: (status: Awaited<ReturnType<typeof import('../http/remote.js').refreshAllowedOrigins>>) => void;
+  const probe = new Promise<Awaited<ReturnType<typeof import('../http/remote.js').refreshAllowedOrigins>>>(
+    (resolve) => {
+      resolveProbe = resolve;
+    },
+  );
+  const published: number[] = [];
+  const controller = new SupervisorSecurity({
+    port: 8787,
+    log: { logAlways: () => undefined },
+    publish: (snapshot) => published.push(snapshot.version),
+    refreshAllowedOrigins: async (_port, force) => {
+      calls.push({ force });
+      return probe;
+    },
+  });
+  try {
+    const initial = controller.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]?.force, false);
+    const failClosed = controller.currentSnapshot();
+    assert.equal(failClosed.publicAccess.secretRequired, true);
+    assert.deepEqual(failClosed.auth.dynamicOrigins, []);
+
+    const started = Date.now();
+    const completed = await waitForInitialSecurityRefresh(initial);
+    const elapsed = Date.now() - started;
+    assert.equal(completed, false);
+    assert.ok(elapsed >= 600 && elapsed < 1500, `bounded wait took ${elapsed}ms`);
+    assert.equal(controller.currentSnapshot().publicAccess.secretRequired, true);
+    assert.deepEqual(published, []);
+
+    // The slow probe lands later: origins/public mode update only then.
+    setDynamicOrigins(['http://100.64.0.9:8787', 'https://node.example']);
+    applyPublicState({ funnelOrigins: [], envOrigins: [], probeOk: true, tailnetHttpsHosts: [] });
+    resolveProbe({
+      installed: true,
+      online: true,
+      ip4: '100.64.0.9',
+      dnsName: 'node.example',
+      origins: ['http://100.64.0.9:8787', 'https://node.example'],
+      peers: [],
+    });
+    const snapshot = await initial;
+    assert.equal(snapshot.publicAccess.secretRequired, false);
+    assert.deepEqual(snapshot.auth.dynamicOrigins, ['http://100.64.0.9:8787', 'https://node.example']);
+    assert.deepEqual(published, [snapshot.version]);
+    assert.equal(controller.currentSnapshot().publicAccess.secretRequired, false);
+  } finally {
+    controller.stop();
+    setDynamicOrigins([]);
+  }
+});
+
+test('SupervisorSecurity start resolves within the bounded window when the probe is fast', async () => {
+  const controller = new SupervisorSecurity({
+    port: 8787,
+    log: { logAlways: () => undefined },
+    publish: () => undefined,
+    refreshAllowedOrigins: async () => ({
+      installed: true,
+      online: true,
+      ip4: '100.64.0.9',
+      origins: ['http://100.64.0.9:8787'],
+      peers: [],
+    }),
+  });
+  try {
+    const initial = controller.start();
+    const started = Date.now();
+    assert.equal(await waitForInitialSecurityRefresh(initial), true);
+    assert.ok(Date.now() - started < 600);
+    const snapshot = await initial;
+    assert.equal(snapshot.version, 1);
+  } finally {
+    controller.stop();
+  }
+});
+
+test('origin rejections share a 5s debounce and force a refresh', async () => {
+  const calls: boolean[] = [];
+  const events: Array<Record<string, unknown>> = [];
+  const controller = new SupervisorSecurity({
+    port: 8787,
+    log: {
+      logAlways: (_level, message, data) => {
+        if (message === 'security_state_refreshed' && data) events.push(data);
+      },
+    },
+    publish: () => undefined,
+    refreshAllowedOrigins: async (_port, force) => {
+      calls.push(force === true);
+      return { installed: true, online: true, origins: [], peers: [] };
+    },
+  });
+  const originalNow = Date.now;
+  let now = 2_000_000;
+  Date.now = () => now;
+  try {
+    const initial = controller.start();
+    await initial;
+    assert.deepEqual(calls, [false]);
+
+    const reject = (): void => {
+      const pair = checkPairAccess(
+        unixRequest({
+          'x-hermit-supervisor-internal': '1',
+          'x-hermit-supervisor-peer': '100.64.0.9',
+          'x-hermit-supervisor-host': 'evil.example',
+        }),
+      );
+      assert.equal(pair.status, 403);
+    };
+    reject();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(calls, [false, true]);
+    for (let index = 0; index < 4; index += 1) reject();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(calls, [false, true]);
+
+    now += 5_001;
+    reject();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(calls, [false, true, true]);
+    assert.equal(events.filter((entry) => entry.reason === 'origin_rejected').length, 2);
+    assert.ok(events.some((entry) => entry.reason === 'startup' && entry.result === 'ok'));
+  } finally {
+    Date.now = originalNow;
     controller.stop();
   }
 });

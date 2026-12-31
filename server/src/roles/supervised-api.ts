@@ -14,8 +14,9 @@ import { processIdentityOf } from '../process/tree.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 import { setAuditSink, type AuditSink } from '../state/audit.js';
+import { ORIGIN_REJECTED_DEBOUNCE_MS } from '../supervisor/security.js';
 import { readSupervisorState } from '../supervisor/state.js';
-import { applyFailClosedAuthOverlay } from '../http/auth.js';
+import { applyFailClosedAuthOverlay, setOriginRejectedHandler } from '../http/auth.js';
 import {
   applySecurityStateSnapshot,
   isSecurityStateMessage,
@@ -39,7 +40,7 @@ interface QueuedAudit {
   bytes: number;
 }
 
-class ApiBridge implements SupervisedApiBridge, AuditSink {
+export class ApiBridge implements SupervisedApiBridge, AuditSink {
   readonly apiBootId = BOOT_ID;
   readonly supervisorPid: number | null;
   private countsGetter: (() => ApiCounts) | null = null;
@@ -59,6 +60,7 @@ class ApiBridge implements SupervisedApiBridge, AuditSink {
   private auditInflight = false;
   private auditClosed = false;
   private auditWaiters: Array<() => void> = [];
+  private lastOriginRejectedAt = 0;
 
   constructor(
     private readonly client: IpcClient,
@@ -70,6 +72,9 @@ class ApiBridge implements SupervisedApiBridge, AuditSink {
     // Until the first Supervisor snapshot arrives, only loopback is trusted
     // and public mode stays on.
     applyFailClosedAuthOverlay();
+    // Forwarded requests are checked in this process; report rejections back
+    // so the Supervisor can re-probe instead of waiting for its periodic timer.
+    setOriginRejectedHandler(() => this.handleOriginRejected());
     client.onMessage((raw) => this.onMessage(raw));
     client.onClose(() => {
       this.dropAuditQueue();
@@ -77,6 +82,22 @@ class ApiBridge implements SupervisedApiBridge, AuditSink {
       this.lost = true;
       this.lostHandler?.();
     });
+  }
+
+  /**
+   * Debounced, fire-and-forget notice to the Supervisor: a clean 403 must not
+   * wait for the probe, and a stream of bogus Origins must not flood IPC.
+   */
+  private handleOriginRejected(): void {
+    if (this.closed || this.lost) return;
+    const now = Date.now();
+    if (now - this.lastOriginRejectedAt < ORIGIN_REJECTED_DEBOUNCE_MS) return;
+    this.lastOriginRejectedAt = now;
+    try {
+      this.client.send({ type: 'security.origin_rejected', apiBootId: this.apiBootId, pid: process.pid });
+    } catch {
+      /* a closed channel must never turn a clean 403 into a 500 */
+    }
   }
 
   private resolveAuditWaiters(): void {
@@ -244,6 +265,7 @@ class ApiBridge implements SupervisedApiBridge, AuditSink {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    setOriginRejectedHandler(null);
     this.dropAuditQueue();
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
