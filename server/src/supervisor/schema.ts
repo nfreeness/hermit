@@ -1,0 +1,250 @@
+/**
+ * Minimal P2a `runtime/supervisor.json` schema and validator.
+ *
+ * Kept dependency-free so entry dispatch can decide the F2a auto path before
+ * loading any server boot module.
+ */
+import path from 'node:path';
+
+export const SUPERVISOR_STATE_VERSION = 1;
+export const SUPERVISOR_STATE_RELATIVE = 'runtime/supervisor.json';
+
+export function supervisorStatePath(stateDir: string): string {
+  return path.join(path.resolve(stateDir), ...SUPERVISOR_STATE_RELATIVE.split('/'));
+}
+
+export interface SupervisorOwner {
+  pid: number;
+  bootId: string;
+  startedAt: string;
+  processStart?: string;
+}
+
+export interface ActiveRelease {
+  /** Startup anchor directory the release was resolved from. */
+  releaseAnchor: string;
+  /** Placeholder build key for P2a; equals the anchor runtime identity. */
+  releaseBuildKey: string;
+  buildId: string;
+  version: string;
+  apiDir: string;
+  webDir: string;
+  runtimeBuildKey?: string;
+  runtimeBuiltAt?: string;
+  runtimePlatform?: string;
+  runtimeArch?: string;
+  runtimeLauncher?: 'node' | 'electron';
+}
+
+export interface SupervisorApiRecord {
+  apiBootId: string;
+  pid: number;
+  processStart?: string;
+  buildKey: string;
+  state: 'starting' | 'ready' | 'draining' | 'stopped';
+  socketPath?: string;
+  startedAt?: string;
+  rollbackTarget: null;
+}
+
+export interface WriteLeaseHolder {
+  apiBootId: string;
+  pid: number;
+  buildKey: string;
+}
+
+export type WriteLeaseState = 'free' | 'granted' | 'held' | 'releasing';
+
+export interface WriteLease {
+  epoch: number;
+  state: WriteLeaseState;
+  holder: WriteLeaseHolder | null;
+}
+
+export interface HandoffRecord {
+  state: 'stable' | 'prepared' | 'committed' | 'failed';
+  [key: string]: unknown;
+}
+
+export interface SupervisorState {
+  version: 1;
+  owner: SupervisorOwner;
+  supervisorBuildKey: string;
+  activeRelease: ActiveRelease;
+  api: SupervisorApiRecord | null;
+  runners: unknown[];
+  nextGeneration: number;
+  writeLease: WriteLease;
+  attempt: Record<string, unknown> | null;
+  trial: Record<string, unknown> | null;
+  handoff: HandoffRecord;
+  lastRollback: Record<string, unknown> | null;
+  ipcSocketPath: string;
+  apiSocketPath: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === 'string';
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function parseOwner(raw: unknown): SupervisorOwner | null {
+  if (!isRecord(raw)) return null;
+  if (!isPositiveInt(raw.pid) || !isNonEmptyString(raw.bootId) || !isNonEmptyString(raw.startedAt)) return null;
+  if (raw.processStart !== undefined && !isNonEmptyString(raw.processStart)) return null;
+  return {
+    pid: raw.pid,
+    bootId: raw.bootId,
+    startedAt: raw.startedAt,
+    ...(typeof raw.processStart === 'string' ? { processStart: raw.processStart } : {}),
+  };
+}
+
+function parseActiveRelease(raw: unknown): ActiveRelease | null {
+  if (!isRecord(raw)) return null;
+  if (
+    !isNonEmptyString(raw.releaseAnchor) ||
+    !isString(raw.releaseBuildKey) ||
+    !isString(raw.buildId) ||
+    !isString(raw.version) ||
+    !isNonEmptyString(raw.apiDir) ||
+    !isNonEmptyString(raw.webDir)
+  ) {
+    return null;
+  }
+  for (const field of ['runtimeBuildKey', 'runtimeBuiltAt', 'runtimePlatform', 'runtimeArch'] as const) {
+    if (raw[field] !== undefined && !isNonEmptyString(raw[field])) return null;
+  }
+  if (raw.runtimeLauncher !== undefined && raw.runtimeLauncher !== 'node' && raw.runtimeLauncher !== 'electron') {
+    return null;
+  }
+  return {
+    releaseAnchor: raw.releaseAnchor,
+    releaseBuildKey: raw.releaseBuildKey,
+    buildId: raw.buildId,
+    version: raw.version,
+    apiDir: raw.apiDir,
+    webDir: raw.webDir,
+    ...(typeof raw.runtimeBuildKey === 'string' ? { runtimeBuildKey: raw.runtimeBuildKey } : {}),
+    ...(typeof raw.runtimeBuiltAt === 'string' ? { runtimeBuiltAt: raw.runtimeBuiltAt } : {}),
+    ...(typeof raw.runtimePlatform === 'string' ? { runtimePlatform: raw.runtimePlatform } : {}),
+    ...(typeof raw.runtimeArch === 'string' ? { runtimeArch: raw.runtimeArch } : {}),
+    ...(raw.runtimeLauncher === 'node' || raw.runtimeLauncher === 'electron'
+      ? { runtimeLauncher: raw.runtimeLauncher }
+      : {}),
+  };
+}
+
+function parseApiRecord(raw: unknown): SupervisorApiRecord | null {
+  if (!isRecord(raw)) return null;
+  if (!isNonEmptyString(raw.apiBootId) || !isPositiveInt(raw.pid) || !isString(raw.buildKey)) return null;
+  if (raw.state !== 'starting' && raw.state !== 'ready' && raw.state !== 'draining' && raw.state !== 'stopped') {
+    return null;
+  }
+  if (raw.socketPath !== undefined && !isNonEmptyString(raw.socketPath)) return null;
+  if (raw.startedAt !== undefined && !isNonEmptyString(raw.startedAt)) return null;
+  if (raw.processStart !== undefined && !isNonEmptyString(raw.processStart)) return null;
+  if (raw.rollbackTarget !== null) return null;
+  return {
+    apiBootId: raw.apiBootId,
+    pid: raw.pid,
+    buildKey: raw.buildKey,
+    state: raw.state,
+    rollbackTarget: null,
+    ...(typeof raw.processStart === 'string' ? { processStart: raw.processStart } : {}),
+    ...(typeof raw.socketPath === 'string' ? { socketPath: raw.socketPath } : {}),
+    ...(typeof raw.startedAt === 'string' ? { startedAt: raw.startedAt } : {}),
+  };
+}
+
+function parseLease(raw: unknown): WriteLease | null {
+  if (!isRecord(raw)) return null;
+  if (!isNonNegativeInt(raw.epoch)) return null;
+  if (raw.state !== 'free' && raw.state !== 'granted' && raw.state !== 'held' && raw.state !== 'releasing') {
+    return null;
+  }
+  let holder: WriteLeaseHolder | null = null;
+  if (raw.holder !== null && raw.holder !== undefined) {
+    if (!isRecord(raw.holder)) return null;
+    if (!isNonEmptyString(raw.holder.apiBootId) || !isPositiveInt(raw.holder.pid) || !isString(raw.holder.buildKey)) {
+      return null;
+    }
+    holder = {
+      apiBootId: raw.holder.apiBootId,
+      pid: raw.holder.pid,
+      buildKey: raw.holder.buildKey,
+    };
+  }
+  if (raw.state === 'held' && holder === null) return null;
+  return { epoch: raw.epoch, state: raw.state, holder };
+}
+
+function parseHandoff(raw: unknown): HandoffRecord | null {
+  if (!isRecord(raw)) return null;
+  if (raw.state !== 'stable' && raw.state !== 'prepared' && raw.state !== 'committed' && raw.state !== 'failed') {
+    return null;
+  }
+  return raw as HandoffRecord;
+}
+
+/** Return a normalized state when structurally valid; null otherwise. */
+export function parseSupervisorState(raw: unknown): SupervisorState | null {
+  if (!isRecord(raw)) return null;
+  if (raw.version !== SUPERVISOR_STATE_VERSION) return null;
+  const owner = parseOwner(raw.owner);
+  if (!owner) return null;
+  if (!isString(raw.supervisorBuildKey)) return null;
+  const activeRelease = parseActiveRelease(raw.activeRelease);
+  if (!activeRelease) return null;
+  let api: SupervisorApiRecord | null = null;
+  if (raw.api !== null && raw.api !== undefined) {
+    api = parseApiRecord(raw.api);
+    if (!api) return null;
+  }
+  if (!Array.isArray(raw.runners)) return null;
+  if (!isNonNegativeInt(raw.nextGeneration)) return null;
+  const writeLease = parseLease(raw.writeLease);
+  if (!writeLease) return null;
+  if (raw.attempt !== null && raw.attempt !== undefined && !isRecord(raw.attempt)) return null;
+  if (raw.trial !== null && raw.trial !== undefined && !isRecord(raw.trial)) return null;
+  const handoff = parseHandoff(raw.handoff);
+  if (!handoff) return null;
+  if (raw.lastRollback !== null && raw.lastRollback !== undefined && !isRecord(raw.lastRollback)) return null;
+  if (!isNonEmptyString(raw.ipcSocketPath)) return null;
+  if (raw.apiSocketPath !== null && raw.apiSocketPath !== undefined && !isString(raw.apiSocketPath)) return null;
+  return {
+    version: SUPERVISOR_STATE_VERSION,
+    owner,
+    supervisorBuildKey: raw.supervisorBuildKey,
+    activeRelease,
+    api,
+    runners: raw.runners,
+    nextGeneration: raw.nextGeneration,
+    writeLease,
+    attempt: isRecord(raw.attempt) ? raw.attempt : null,
+    trial: isRecord(raw.trial) ? raw.trial : null,
+    handoff,
+    lastRollback: isRecord(raw.lastRollback) ? raw.lastRollback : null,
+    ipcSocketPath: raw.ipcSocketPath,
+    apiSocketPath: typeof raw.apiSocketPath === 'string' ? raw.apiSocketPath : null,
+  };
+}
+
+export function isValidSupervisorState(raw: unknown): boolean {
+  return parseSupervisorState(raw) !== null;
+}

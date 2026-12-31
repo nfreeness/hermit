@@ -24,6 +24,26 @@ import { isLoopbackHost, isPublicHost, publicMode } from '../state/public-access
 let activeToken = getToken();
 
 /**
+ * Internal header the Supervisor writes after stripping any client-supplied
+ * value. Only trusted when the API is reached over the internal Unix socket
+ * (no socket peer address), so legacy TCP requests can never spoof it.
+ */
+export const SUPERVISOR_PEER_HEADER = 'x-hermit-supervisor-peer';
+
+/** Socket peer address, falling back to the Supervisor-injected peer on Unix sockets. */
+export function requestPeerAddress(req: IncomingMessage | Request): string | undefined {
+  const remote = req.socket?.remoteAddress;
+  if (remote) return remote;
+  const raw = req.headers[SUPERVISOR_PEER_HEADER];
+  const header = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof header === 'string') {
+    const value = header.trim();
+    if (value.length > 0) return value;
+  }
+  return undefined;
+}
+
+/**
  * Replace the token and return the new value. Callers must also close live
  * WebSocket/terminal sessions: those were authenticated at handshake time and
  * would otherwise keep their access.
@@ -323,7 +343,7 @@ export function sourceAllowed(address: string | undefined): boolean {
  * other proxy, not the client.
  */
 export function clientAddress(req: IncomingMessage | Request): string | undefined {
-  const remote = req.socket?.remoteAddress;
+  const remote = requestPeerAddress(req);
   const forwarded = req.headers['x-forwarded-for'];
   if (isLoopback(remote) && typeof forwarded === 'string' && forwarded.trim()) {
     const entries = forwarded
@@ -385,7 +405,7 @@ export function isLocalRequest(req: IncomingMessage | Request): boolean {
  * the application-layer gate (secret + token) instead of the network gate.
  */
 export function sourceAllowedForRequest(req: IncomingMessage | Request): boolean {
-  const peer = req.socket?.remoteAddress;
+  const peer = requestPeerAddress(req);
   if (!isLoopback(peer)) return sourceAllowed(peer);
   if (isPublicHost(req.headers.host)) return true;
   // Everything else on loopback keeps the old meaning: Vite's `xfwd` makes a
@@ -538,7 +558,7 @@ export function originAllowed(origin: string | undefined, hostHeader: string | u
   return true;
 }
 
-interface AccessDecision {
+export interface AccessDecision {
   ok: boolean;
   status: number;
   error?: string;
@@ -598,7 +618,12 @@ export function checkPairAccess(req: IncomingMessage | Request): AccessDecision 
   return { ok: true, status: 200 };
 }
 
-export async function checkHttpAccess(req: Request): Promise<AccessDecision> {
+export async function checkApiRequestAccess(
+  req: IncomingMessage,
+  method: string,
+  requestPath: string,
+  query: Record<string, unknown>,
+): Promise<AccessDecision> {
   const source = clientAddress(req);
   if (!sourceAllowedForRequest(req)) {
     noteSourceRejected(source);
@@ -616,30 +641,30 @@ export async function checkHttpAccess(req: Request): Promise<AccessDecision> {
   // No loopback exemption: every /api call needs a key, on every interface.
   // The one exception is a duplicate local rotation: it presents the token the
   // first click retired, and the route answers with the current one.
-  if (req.method === 'POST' && req.path === '/token/rotate' && isRetiredOwnerRequest(req)) {
+  if (method === 'POST' && requestPath === '/token/rotate' && isRetiredOwnerRequest(req)) {
     return { ok: true, status: 200 };
   }
   // An `<img>` cannot send a header. Its URL carries a signature bound to that
   // one immutable attachment, so reading it does not require the long-lived
   // key to sit in the page. Source, Origin and Host checks already ran above.
-  if (req.method === 'GET' && req.path.startsWith('/attachments/')) {
-    const id = req.path.slice('/attachments/'.length);
-    if (!id.includes('/') && verifyAttachmentSignature(id, req.query?.sig)) {
+  if (method === 'GET' && requestPath.startsWith('/attachments/')) {
+    const id = requestPath.slice('/attachments/'.length);
+    if (!id.includes('/') && verifyAttachmentSignature(id, query.sig)) {
       return { ok: true, status: 200 };
     }
   }
   // A plugin logo is the same shape: an `<img>` URL. The signature covers the
   // path, size and mtime, so this reads one unmodified icon and nothing else.
-  if (req.method === 'GET' && req.path === '/extensions/icon') {
-    if (await extensionIconRefAsync(req.query as Record<string, unknown>)) {
+  if (method === 'GET' && requestPath === '/extensions/icon') {
+    if (await extensionIconRefAsync(query)) {
       return { ok: true, status: 200 };
     }
   }
   // A file-preview image is the same shape. The preview response mints the URL
   // only after the normal path policy passed, and the signature keeps it bound
   // to that one image and unmodified bytes.
-  if (req.method === 'GET' && req.path === '/files/image') {
-    if (await fileImageRefAsync(req.query as Record<string, unknown>)) {
+  if (method === 'GET' && requestPath === '/files/image') {
+    if (await fileImageRefAsync(query)) {
       return { ok: true, status: 200 };
     }
   }
@@ -655,6 +680,10 @@ export async function checkHttpAccess(req: Request): Promise<AccessDecision> {
     return { ok: false, status: 503, error: 'device store unavailable' };
   }
   return { ok: false, status: 401, error: 'unauthorized' };
+}
+
+export async function checkHttpAccess(req: Request): Promise<AccessDecision> {
+  return checkApiRequestAccess(req, req.method, req.path, (req.query ?? {}) as Record<string, unknown>);
 }
 
 interface UpgradeDecision {

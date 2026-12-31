@@ -369,6 +369,73 @@ export function releaseInstanceLock(): void {
   }
 }
 
+export interface InstanceConflict {
+  reason: 'instance_lock_live' | 'server_json_live' | 'port_hermit' | 'instance_lock_acquire_failed';
+  message: string;
+}
+
+/**
+ * Check for a conflicting live instance and take the instance lock.
+ *
+ * Returns null after acquiring the exclusive lock; otherwise returns the
+ * stable reason and message without exiting, so callers can log before using
+ * `exitInstanceBusy`.
+ */
+export async function detectInstanceConflict(identity: InstanceLock): Promise<InstanceConflict | null> {
+  const lock = readInstanceLock();
+  if (lock.state === 'live') {
+    return {
+      reason: 'instance_lock_live',
+      message:
+        `[hermit] 已有实例在运行（pid=${lock.lock.pid}）。` +
+        `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
+    };
+  }
+
+  const existing = readInstance();
+  if (
+    existing &&
+    recordedProcessAlive(existing.pid, existing.processStart, existing.startedAt, {
+      requireHermitCommand: true,
+    })
+  ) {
+    const result = await probeInstance(existing.port || PORT);
+    const state = result === 'shuttingDown' ? '（正在关闭）' : '';
+    return {
+      reason: 'server_json_live',
+      message:
+        `[hermit] 已有实例在运行${state}（pid=${existing.pid}, port=${existing.port}）。` +
+        `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
+    };
+  }
+
+  // `server.json` may have been deleted while the server kept running.
+  const portResult = await probeInstance(PORT);
+  if (portResult === 'hermit' || portResult === 'unauthorized' || portResult === 'shuttingDown') {
+    return {
+      reason: 'port_hermit',
+      message: `[hermit] 端口 ${PORT} 上已有 Hermit 实例在运行。先停止它，或换一个 PORT。`,
+    };
+  }
+
+  if (!acquireInstanceLock(identity)) {
+    const current = readInstanceLock();
+    if (current.state === 'live') {
+      return {
+        reason: 'instance_lock_live',
+        message:
+          `[hermit] 已有实例在运行（pid=${current.lock.pid}）。` +
+          `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
+      };
+    }
+    return {
+      reason: 'instance_lock_acquire_failed',
+      message: `[hermit] 无法取得实例锁 ${INSTANCE_LOCK_FILE}，另一个实例可能正在启动。`,
+    };
+  }
+  return null;
+}
+
 /**
  * Refuse to start when this `STATE_DIR` or port already has a Hermit server,
  * then take exclusive ownership of `STATE_DIR`.
@@ -387,51 +454,8 @@ export function releaseInstanceLock(): void {
  * Exits the process with `EXIT_INSTANCE_BUSY` when another instance owns it.
  */
 export async function assertNoLiveInstance(identity: InstanceLock): Promise<void> {
-  const lock = readInstanceLock();
-  if (lock.state === 'live') {
-    exitInstanceBusy(
-      'instance_lock_live',
-      `[hermit] 已有实例在运行（pid=${lock.lock.pid}）。` +
-        `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
-    );
-  }
-
-  const existing = readInstance();
-  if (
-    existing &&
-    recordedProcessAlive(existing.pid, existing.processStart, existing.startedAt, {
-      requireHermitCommand: true,
-    })
-  ) {
-    const result = await probeInstance(existing.port || PORT);
-    const state = result === 'shuttingDown' ? '（正在关闭）' : '';
-    exitInstanceBusy(
-      'server_json_live',
-      `[hermit] 已有实例在运行${state}（pid=${existing.pid}, port=${existing.port}）。` +
-        `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
-    );
-  }
-
-  // `server.json` may have been deleted while the server kept running.
-  const portResult = await probeInstance(PORT);
-  if (portResult === 'hermit' || portResult === 'unauthorized' || portResult === 'shuttingDown') {
-    exitInstanceBusy('port_hermit', `[hermit] 端口 ${PORT} 上已有 Hermit 实例在运行。先停止它，或换一个 PORT。`);
-  }
-
-  if (!acquireInstanceLock(identity)) {
-    const current = readInstanceLock();
-    if (current.state === 'live') {
-      exitInstanceBusy(
-        'instance_lock_live',
-        `[hermit] 已有实例在运行（pid=${current.lock.pid}）。` +
-          `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
-      );
-    }
-    exitInstanceBusy(
-      'instance_lock_acquire_failed',
-      `[hermit] 无法取得实例锁 ${INSTANCE_LOCK_FILE}，另一个实例可能正在启动。`,
-    );
-  }
+  const conflict = await detectInstanceConflict(identity);
+  if (conflict) exitInstanceBusy(conflict.reason, conflict.message);
 }
 
 export function claimInstance(runtime: ServerRuntime): InstanceInfo {

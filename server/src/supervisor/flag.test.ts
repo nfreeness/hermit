@@ -1,0 +1,115 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  featureFlagsInvalidMessage,
+  parseSupervisorFlag,
+  resetSupervisorFlagForTests,
+  resolveSupervisorDecision,
+  validateSupervisorFlags,
+  warnInvalidSupervisorFlag,
+} from './flag.js';
+
+test('HERMIT_SUPERVISOR parses into the documented tri-state', () => {
+  assert.deepEqual(parseSupervisorFlag(undefined), { mode: 'auto' });
+  assert.deepEqual(parseSupervisorFlag(''), { mode: 'auto' });
+  assert.deepEqual(parseSupervisorFlag('   '), { mode: 'auto' });
+  assert.deepEqual(parseSupervisorFlag('1'), { mode: 'on' });
+  assert.deepEqual(parseSupervisorFlag('true'), { mode: 'on' });
+  assert.deepEqual(parseSupervisorFlag(' TRUE '), { mode: 'on' });
+  assert.deepEqual(parseSupervisorFlag('0'), { mode: 'off' });
+  assert.deepEqual(parseSupervisorFlag('false'), { mode: 'off' });
+  assert.deepEqual(parseSupervisorFlag('yes'), { mode: 'off', invalidValue: 'yes' });
+  assert.deepEqual(parseSupervisorFlag('2'), { mode: 'off', invalidValue: '2' });
+});
+
+test('explicit on requires F1 runner storage; other modes validate cleanly', () => {
+  assert.deepEqual(validateSupervisorFlags({ HERMIT_SUPERVISOR: '1' }), {
+    ok: false,
+    reason: 'supervisor_requires_runner_storage',
+    flags: ['HERMIT_SUPERVISOR', 'HERMIT_RUNNER_STORAGE'],
+  });
+  assert.deepEqual(validateSupervisorFlags({ HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: '0' }), {
+    ok: false,
+    reason: 'supervisor_requires_runner_storage',
+    flags: ['HERMIT_SUPERVISOR', 'HERMIT_RUNNER_STORAGE'],
+  });
+  assert.deepEqual(validateSupervisorFlags({ HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: 'true' }), { ok: true });
+  assert.deepEqual(validateSupervisorFlags({ HERMIT_SUPERVISOR: '0' }), { ok: true });
+  assert.deepEqual(validateSupervisorFlags({}), { ok: true });
+});
+
+test('resolveSupervisorDecision covers off, on, auto and invalid combinations', () => {
+  const none = { migrationCommitted: false, supervisorStateValid: false };
+  assert.deepEqual(resolveSupervisorDecision({}, none), { decision: { kind: 'legacy' } });
+  assert.deepEqual(
+    resolveSupervisorDecision({ HERMIT_SUPERVISOR: '0' }, { migrationCommitted: true, supervisorStateValid: true }),
+    {
+      decision: { kind: 'legacy' },
+    },
+  );
+  assert.deepEqual(
+    resolveSupervisorDecision({ HERMIT_SUPERVISOR: 'false' }, { migrationCommitted: true, supervisorStateValid: true }),
+    {
+      decision: { kind: 'legacy' },
+    },
+  );
+  assert.deepEqual(resolveSupervisorDecision({ HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: '1' }, none), {
+    decision: { kind: 'supervisor' },
+  });
+  assert.deepEqual(resolveSupervisorDecision({ HERMIT_SUPERVISOR: '1' }, none), {
+    decision: {
+      kind: 'reject',
+      code: 'feature_flags_invalid',
+      reason: 'supervisor_requires_runner_storage',
+      flags: ['HERMIT_SUPERVISOR', 'HERMIT_RUNNER_STORAGE'],
+    },
+  });
+  assert.deepEqual(resolveSupervisorDecision({}, { migrationCommitted: true, supervisorStateValid: false }), {
+    decision: { kind: 'supervisor' },
+  });
+  assert.deepEqual(resolveSupervisorDecision({}, { migrationCommitted: false, supervisorStateValid: true }), {
+    decision: { kind: 'supervisor' },
+  });
+  assert.deepEqual(
+    resolveSupervisorDecision({ HERMIT_SUPERVISOR: 'bogus' }, { migrationCommitted: true, supervisorStateValid: true }),
+    {
+      decision: { kind: 'legacy' },
+      invalidValue: 'bogus',
+    },
+  );
+});
+
+test('invalid value warning logs flag + value once per distinct value', () => {
+  resetSupervisorFlagForTests();
+  const calls: Array<{ message: string; data?: Record<string, unknown> }> = [];
+  const log = {
+    warn(message: string, data?: Record<string, unknown>) {
+      calls.push({ message, ...(data ? { data } : {}) });
+    },
+  };
+  warnInvalidSupervisorFlag(log, 'bogus');
+  warnInvalidSupervisorFlag(log, 'bogus');
+  warnInvalidSupervisorFlag(log, 'other');
+  warnInvalidSupervisorFlag(log, 'other');
+  assert.deepEqual(calls, [
+    { message: 'feature_flag_invalid', data: { flag: 'HERMIT_SUPERVISOR', value: 'bogus' } },
+    { message: 'feature_flag_invalid', data: { flag: 'HERMIT_SUPERVISOR', value: 'other' } },
+  ]);
+  resetSupervisorFlagForTests();
+  warnInvalidSupervisorFlag(log, 'bogus');
+  assert.equal(calls.length, 3);
+  resetSupervisorFlagForTests();
+});
+
+test('feature_flags_invalid stderr message carries codes and flags', () => {
+  const message = featureFlagsInvalidMessage({
+    kind: 'reject',
+    code: 'feature_flags_invalid',
+    reason: 'supervisor_requires_runner_storage',
+    flags: ['HERMIT_SUPERVISOR', 'HERMIT_RUNNER_STORAGE'],
+  });
+  assert.match(
+    message,
+    /^\[hermit\] feature_flags_invalid: HERMIT_SUPERVISOR,HERMIT_RUNNER_STORAGE（supervisor_requires_runner_storage）$/,
+  );
+});
