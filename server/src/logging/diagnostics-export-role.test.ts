@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -36,6 +36,21 @@ async function exportEntries(
       (value) => JSON.parse(value) as { source: string; ts: string; msg: string; bindings: Record<string, unknown> },
     );
   return { manifest, entries };
+}
+
+function writeLog(file: string, content: string, mtimeMs: number): void {
+  writeFileSync(file, content);
+  utimesSync(file, new Date(mtimeMs), new Date(mtimeMs));
+}
+
+function emptyLogFiles(dir: string): Record<'server' | 'client' | 'desktop', string> {
+  const logsDir = path.join(dir, 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  return {
+    server: path.join(logsDir, 'server.jsonl'),
+    client: path.join(logsDir, 'client.jsonl'),
+    desktop: path.join(logsDir, 'desktop.log'),
+  };
 }
 
 function writeRoleFixtures(): { logsDir: string; files: Record<'server' | 'client' | 'desktop', string> } {
@@ -105,4 +120,159 @@ test('supervised role logs share the server byte cap and keep the newest bytes',
     times,
     [...times].sort((left, right) => left - right),
   );
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+test('multi-base export keeps the newest rotated segment ahead of a stale gen0 base file', async () => {
+  const dir = mkdtempSync(path.join(root, 'mtime-order-'));
+  const files = emptyLogFiles(dir);
+  const logsDir = path.dirname(files.server);
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const oldContent =
+    line('2026-01-01T00:00:00.000Z', 'api_old_a', 'api') + line('2026-01-01T00:00:01.000Z', 'api_old_b', 'api');
+  const rotatedContent =
+    line('2026-01-01T00:00:04.000Z', 'api_cur_rotated_a', 'api') +
+    line('2026-01-01T00:00:05.000Z', 'api_cur_rotated_b', 'api');
+  const activeContent = line('2026-01-01T00:00:06.000Z', 'api_cur_active', 'api');
+  const supervisorContent = line('2026-01-01T00:00:07.000Z', 'sup_cur_active', 'supervisor');
+  writeLog(path.join(logsDir, 'api-old.jsonl'), oldContent, now - 5 * DAY_MS);
+  writeLog(path.join(logsDir, 'api-cur.jsonl.1'), rotatedContent, now - 60_000);
+  writeLog(path.join(logsDir, 'api-cur.jsonl'), activeContent, now);
+  writeLog(path.join(logsDir, 'supervisor-cur.jsonl'), supervisorContent, now);
+
+  const budget =
+    Buffer.byteLength(activeContent) + Buffer.byteLength(supervisorContent) + Buffer.byteLength(rotatedContent);
+  const result = await exportEntries({
+    sources: ['server'],
+    files,
+    keep: 1,
+    serverRoleLogDir: logsDir,
+    maxBytesPerSource: budget,
+    maxTotalBytes: 10_000,
+  });
+  const msgs = result.entries.map((entry) => entry.msg);
+  assert.ok(msgs.includes('api_cur_rotated_a'));
+  assert.ok(msgs.includes('api_cur_rotated_b'));
+  assert.ok(msgs.includes('api_cur_active'));
+  assert.ok(msgs.includes('sup_cur_active'));
+  assert.equal(msgs.includes('api_old_a'), false);
+  assert.equal(msgs.includes('api_old_b'), false);
+  assert.equal(result.manifest.sources.server.truncated, true);
+  assert.equal(result.manifest.sources.server.available, true);
+  const times = result.entries.map((entry) => Date.parse(entry.ts));
+  assert.deepEqual(
+    times,
+    [...times].sort((left, right) => left - right),
+  );
+});
+
+test('mixed legacy and role bases prefer the newer rotated role segment over a stale legacy file', async () => {
+  const dir = mkdtempSync(path.join(root, 'legacy-mix-'));
+  const files = emptyLogFiles(dir);
+  const logsDir = path.dirname(files.server);
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const legacyContent =
+    line('2026-01-01T00:00:00.000Z', 'legacy_old_a') + line('2026-01-01T00:00:01.000Z', 'legacy_old_b');
+  const rotatedContent =
+    line('2026-01-01T00:00:04.000Z', 'rotated_new_a', 'api') + line('2026-01-01T00:00:05.000Z', 'rotated_new_b', 'api');
+  const activeContent = line('2026-01-01T00:00:06.000Z', 'api_active_new', 'api');
+  const supervisorContent = line('2026-01-01T00:00:07.000Z', 'supervisor_active_new', 'supervisor');
+  writeLog(files.server, legacyContent, now - 5 * DAY_MS);
+  writeLog(path.join(logsDir, 'api-cur.jsonl.1'), rotatedContent, now - 60_000);
+  writeLog(path.join(logsDir, 'api-cur.jsonl'), activeContent, now);
+  writeLog(path.join(logsDir, 'supervisor-cur.jsonl'), supervisorContent, now);
+
+  const budget =
+    Buffer.byteLength(activeContent) + Buffer.byteLength(supervisorContent) + Buffer.byteLength(rotatedContent);
+  const result = await exportEntries({
+    sources: ['server'],
+    files,
+    keep: 1,
+    serverRoleLogDir: logsDir,
+    maxBytesPerSource: budget,
+    maxTotalBytes: 10_000,
+  });
+  const msgs = result.entries.map((entry) => entry.msg);
+  assert.ok(msgs.includes('rotated_new_a'));
+  assert.ok(msgs.includes('rotated_new_b'));
+  assert.ok(msgs.includes('api_active_new'));
+  assert.ok(msgs.includes('supervisor_active_new'));
+  assert.equal(msgs.includes('legacy_old_a'), false);
+  assert.equal(msgs.includes('legacy_old_b'), false);
+  assert.equal(result.manifest.sources.server.truncated, true);
+});
+
+test('single-base rotation keeps the newest generations within the byte budget', async () => {
+  const dir = mkdtempSync(path.join(root, 'single-base-'));
+  const files = emptyLogFiles(dir);
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const gen2 = line('2026-01-01T00:00:00.000Z', 'server_gen2');
+  const gen1 = line('2026-01-01T00:00:01.000Z', 'server_gen1');
+  const active = line('2026-01-01T00:00:02.000Z', 'server_active');
+  writeLog(`${files.server}.2`, gen2, now - 120_000);
+  writeLog(`${files.server}.1`, gen1, now - 60_000);
+  writeLog(files.server, active, now);
+
+  const budget = Buffer.byteLength(active) + Buffer.byteLength(gen1);
+  const result = await exportEntries({
+    sources: ['server'],
+    files,
+    keep: 2,
+    maxBytesPerSource: budget,
+    maxTotalBytes: 10_000,
+  });
+  assert.deepEqual(
+    result.entries.map((entry) => entry.msg),
+    ['server_gen1', 'server_active'],
+  );
+  assert.equal(result.manifest.sources.server.truncated, true);
+});
+
+test('single-base equal mtimes keep the active file ahead of rotated generations', async () => {
+  const dir = mkdtempSync(path.join(root, 'single-base-tie-'));
+  const files = emptyLogFiles(dir);
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const gen1 = line('2026-01-01T00:00:01.000Z', 'server_gen1');
+  const active = line('2026-01-01T00:00:02.000Z', 'server_active');
+  writeLog(`${files.server}.1`, gen1, now);
+  writeLog(files.server, active, now);
+
+  const result = await exportEntries({
+    sources: ['server'],
+    files,
+    keep: 1,
+    maxBytesPerSource: Buffer.byteLength(active),
+    maxTotalBytes: 10_000,
+  });
+  assert.deepEqual(
+    result.entries.map((entry) => entry.msg),
+    ['server_active'],
+  );
+  assert.equal(result.manifest.sources.server.truncated, true);
+});
+
+test('a rotated role segment newer by mtime still reads in append order', async () => {
+  const dir = mkdtempSync(path.join(root, 'append-order-'));
+  const files = emptyLogFiles(dir);
+  const logsDir = path.dirname(files.server);
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const rotatedContent =
+    line('2026-01-01T00:00:04.000Z', 'api_cur_rotated_a', 'api') +
+    line('2026-01-01T00:00:05.000Z', 'api_cur_rotated_b', 'api');
+  const activeContent = line('2026-01-01T00:00:06.000Z', 'api_cur_active', 'api');
+  writeLog(path.join(logsDir, 'api-cur.jsonl'), activeContent, now - 60_000);
+  writeLog(path.join(logsDir, 'api-cur.jsonl.1'), rotatedContent, now);
+
+  const result = await exportEntries({
+    sources: ['server'],
+    files,
+    keep: 1,
+    serverRoleLogDir: logsDir,
+  });
+  assert.deepEqual(
+    result.entries.map((entry) => entry.msg),
+    ['api_cur_rotated_a', 'api_cur_rotated_b', 'api_cur_active'],
+  );
+  assert.equal(result.manifest.sources.server.truncated, false);
 });

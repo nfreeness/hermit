@@ -125,7 +125,8 @@ function withinRange(ts: string, sinceMs: number | undefined, untilMs: number | 
 /**
  * Split one source's raw bytes into the segments that fit the budget, newest
  * first so a cap always drops the oldest data. Each base file becomes one
- * stream in append order (`.keep` → … → `.1` → active).
+ * stream in append order (`.keep` → … → `.1` → active), regardless of the
+ * order its files were picked for the budget.
  */
 function planSource(
   source: ServerLogSource,
@@ -169,14 +170,16 @@ function planSource(
       }
     }
   }
-  // Newer generations across all base files first; within a generation, the
-  // most recently written file first.
+  // Most recently written file across all bases first, so a stale unrotated
+  // file from an earlier boot never outranks the current boot's rotated
+  // segments. Generation and base index only break mtime ties, which keeps
+  // single-base rotation active-first.
   candidates.sort(
     (left, right) =>
-      left.generation - right.generation || right.mtimeMs - left.mtimeMs || left.baseIndex - right.baseIndex,
+      right.mtimeMs - left.mtimeMs || left.generation - right.generation || left.baseIndex - right.baseIndex,
   );
 
-  const takenByBase: Segment[][] = activeFiles.map(() => []);
+  const takenByBase: Array<Array<{ generation: number; segment: Segment }>> = activeFiles.map(() => []);
   let remaining = budget;
   for (const candidate of candidates) {
     if (remaining <= 0) {
@@ -185,15 +188,20 @@ function planSource(
     }
     const take = Math.min(candidate.size, remaining);
     takenByBase[candidate.baseIndex]!.push({
-      file: candidate.file,
-      start: candidate.size - take,
-      end: candidate.size,
+      generation: candidate.generation,
+      segment: {
+        file: candidate.file,
+        start: candidate.size - take,
+        end: candidate.size,
+      },
     });
     remaining -= take;
     if (take < candidate.size) plan.truncated = true;
   }
   for (const taken of takenByBase) {
-    if (taken.length > 0) plan.streams.push(taken.reverse());
+    if (taken.length === 0) continue;
+    taken.sort((left, right) => right.generation - left.generation);
+    plan.streams.push(taken.map((item) => item.segment));
   }
   return { plan, used: budget - remaining };
 }
