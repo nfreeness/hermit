@@ -140,6 +140,15 @@
 11. F2a 关闭回归：每组 P2a 改动都要以 `HERMIT_SUPERVISOR=0`（或未设且隔离目录无迁移/状态）跑一次旧单进程启动、健康、会话读写、显式停止与桌面/CLI 附着，确认无角色日志、无 API 子进程、`server.json`/`instance.lock`/`last-run.json` 行为同旧版。
 12. 默认值检查点：当前默认保持关。将来改为默认开前，需在报告与 PR 中附齐 G1 探针、`perf:gate`、桌面启动与内存检查点（完整 nightly，不以短跑代替）、`pnpm verify` 证据，并同步更新文档默认值说明；证据要求见 [DEVELOPMENT.md](DEVELOPMENT.md#p2a-角色入口与-f2a-开关)。
 13. 真实回合登记：P2a 验证（入口、接管、写权、恢复、旧壳探针、便携场景 7、桌面附着）均不调用模型，真实模型回合上限为 0；如某次改动额外需要真实会话验证，按「真实模型回合」规则在任务书一次列全路径与次数。
+### 前置探针（旧壳 0.2.4 与内部 IPC）
+
+探针脚本位置、产物构建与隔离要求见 [DEVELOPMENT.md](DEVELOPMENT.md#前置探针)；证据与报告写 `tmp/`，不进仓库。
+
+1. 内部 socket：按字节长度判断路径（macOS `sun_path` 上限 104 字节，105 起 `bind` 报 `EINVAL`；固定便携 Node（版本以 `desktop/node-runtime.json` 为准）与系统一致，本机 Node 26 的 253 字节放宽不构成产品约束），含中文/空格/emoji 路径用 `Buffer.byteLength` 计算；超长时回退 `<tmpdir>/hermit-ipc-<uid>`（0700、属主/类型/非 symlink 校验），回退后仍超长再降到 `/private/tmp/hermit-ipc-<uid>`；socket 文件 `chmod 0600`，`close()` 后自动 unlink；崩溃残留只删 `lstat` 为 socket、属主当前 uid 且 `connect` 返回 `ECONNREFUSED`/`ENOENT` 的项，普通文件与 symlink 不删。Linux 的 108 字节 `sun_path` 与共享 `/tmp` 回退目录、Windows 命名管道规则只做代码/规则核对，未在对应宿主实测，报告须写明。
+2. handle 传递：子进程收到的 `net.Server` 已处于 listening，不得再次 `listen()`（同步抛 `ERR_SERVER_ALREADY_LISTEN`）；父进程退出/关闭自己的副本后端口仍可 accept、已接受连接不断；两阶段交接链记录交接窗口内连接失败数、connect/rtt/切换间隔的 min/median/max 与候选启动失败时旧持有继续服务；一条 IPC 消息只支持一个 handle，多个需分次发送。Node 没有有效的「暂停 accept」API（`_handle.readStop()` 不停止 accept），交接只能由旧持有保持 accept 到候选就绪后 `close()` 自己的副本。Windows 的 IPC handle 传递与命名管道权限未实测，报告须写明。
+3. 旧壳 0.2.4 探针：命令行识别矩阵（无角色与 `--role=supervisor` 的 `src/index.ts` 识别为 Hermit server，`roles/*.ts` 角色入口与 `cli/index.ts` 不识别、`requireHermitCommand:true` 路径判 `stale`）、`upgrade.json` v1 解析与读写（未知字段经 `parseUpgradeState` 回写会被丢弃）、`/api/health` 与 `/api/server/stop` 鉴权（无认证 401，仅 `?token=` 查询参数 403 `local_owner_required`）、`intent:'switch'` 停止写 stop marker 并触发 adopted 壳在下一个 10s 巡检点自恢复、10s 巡检不误判且不改写 `server.json`/`upgrade.json`、自动切换要求旧 layout 完整可回滚、旧 GC dry-run 保护集（不读 `supervisor.json`/不计 roles 引用）；探针默认 0 次真实模型回合。
+4. 结果标注口径：每条结论注明「实测」（写清宿主、Node/工具版本、实际命令或证据文件）、「仅代码核对」或「未验证」（写原因与归属）；未在对应平台实跑的（Windows/Linux 权限与 handle 传递、非 macOS 宿主）不得记为已验证；结论由真实运行输出背书，不采信脚本说明或自述。
+5. 真实模型回合：探针默认不跑；会调用模型的探针路径按上文「真实模型回合」在任务书一次列全路径与回合次数上限。
 
 ### iOS / Android 原生壳 / 桥
 

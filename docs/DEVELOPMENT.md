@@ -202,6 +202,15 @@ pnpm merge:main      # 同上并推送 main；仅在明确要求同步远端/发
 - 开启时服务端按 epoch 2 声明 `protocolEpoch: 2` 与 epoch 2 能力表，`client_state.capabilities` 走 v2 校验（未知过滤、去重、逻辑上限 32、硬上限 64），`run_resync` 接受 `cursor`/`reset` 并回显 `reset:true`；协议语义见 [ARCHITECTURE.md §4.1](ARCHITECTURE.md#websocket-ws)。
 - 测试代码用构造选项显式开启：`new Hub(..., { protocolV2: true })`、`apiRouter({ ...deps, protocolV2: true })`；显式选项优先于环境变量，未传时分别读取 `HERMIT_PROTOCOL_V2`。`protocol-flag.test.ts` 覆盖解析与日志，`hub-capabilities-v2.test.ts`、`protocol-epoch.test.ts` 覆盖开启/关闭两条路径。
 
+### 前置探针
+
+旧壳（0.2.4）与内部 IPC 的前置探针脚本放在已忽略的 `tmp/`（`tmp/p0-v024-probe/scripts/`、`tmp/p0-prototype/`），不进仓库、不随产品分发，也不替代 `tests/` 的回归测试；证据 JSON、原始结果与报告同样写 `tmp/`。
+
+- **隔离**：每次运行用 `mkdtemp` 建独立临时根，把 `HERMIT_STATE_DIR`/`HERMIT_DATA_DIR`/`HERMIT_DESKTOP_HOME` 指向该根，`PORT`/`HERMIT_DESKTOP_PORT` 用空闲端口，`CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`CLAUDE_BIN` 指向隔离路径；不写 `~/.hermit-ai`、`~/.claude`、`~/.codex`。启动被测 server 前先清掉环境中的全部 ambient `HERMIT_*`（尤其 `HERMIT_RUNTIME_BUILD_KEY`/`HERMIT_RUNTIME_BUILT_AT`/`HERMIT_RELEASE_HOOK`）与 `PORT`/`HOST`、`CLAUDE_*`/`CODEX_*`、`ELECTRON_RUN_AS_NODE`，再显式传入受控变量，避免污染运行时身份。清理只按记录的 pid 与唯一隔离根匹配（进程命令行含临时根），不按进程名批量杀。
+- **0.2.4 产物与校验**：优先用仓库 tag `v0.2.4` 自建（不下载已发布 DMG）：`git archive v0.2.4 | tar -x -C <临时目录>` 后 `pnpm install --frozen-lockfile`、`pnpm runtime:dist`、`pnpm desktop:dist:arm64:fast`，另解压便携归档供 CLI 探针使用。便携归档、App 二进制与 stage manifest 的 SHA-256 记入探针目录的 `artifacts/manifest.json`，便携归档保留在 `artifacts/`，App 按命令重建；探针用 0.2.4 检出里的 `server/node_modules/.bin/tsx`（根 `node_modules` 不含 tsx）。fast 构建的 App 未公证，不是发布包。
+- **运行**：`node tmp/p0-v024-probe/scripts/probe.mjs --worktree=<仓库> --v024-dir=<0.2.4 检出> --app=<检出>/desktop/dist/mac-arm64/Hermit.app --archive=<解压归档>`（`--only`/`--scenario` 见其 `README.md`）；内部 socket 与 handle 原型用固定便携 Node（版本以 `desktop/node-runtime.json` 为准，如 `~/.hermit-ai/runtime/node/current/bin/node`）运行 `tmp/p0-prototype/socket-proto.mjs`、`boundary.mjs 102 103 104 105 106`、`STEPS=25 RUNS=2 handle-handoff.mjs` 等。本机 Node 26 的 `sun_path` 放宽不代表产品固定 Node 行为。
+- **真实模型回合**：探针默认 0 次真实模型回合（不调用模型）；若探针路径会触发真实模型回合，按 [VERIFY.md 真实模型回合](VERIFY.md#真实模型回合) 在任务书一次列全路径与回合次数上限。
+
 ## 4. 代码约定
 
 长期不变量与工作流以根目录 [AGENTS.md](../AGENTS.md) 为准，这里不重复。只补几条测试/协议/提交约定：
