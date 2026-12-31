@@ -259,7 +259,8 @@ export class IpcConnection {
 
 /** Reply to a request `id`; returns false when the frame could not be queued. */
 export function sendIpcResult(connection: IpcConnection, id: string, result?: unknown): boolean {
-  const response: IpcResponseOk = result === undefined ? { type: 'response', id, ok: true } : { type: 'response', id, ok: true, result };
+  const response: IpcResponseOk =
+    result === undefined ? { type: 'response', id, ok: true } : { type: 'response', id, ok: true, result };
   return connection.send(response);
 }
 
