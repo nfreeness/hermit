@@ -28,11 +28,13 @@ import type {
 } from '@hermit/protocol';
 import {
   AGENT_BACKENDS,
+  BASELINE_PROTOCOL_EPOCH,
   isEffortLevel,
   isKnownEffortLevel,
   LOG_SCOPES,
-  SERVER_CAPABILITIES,
+  PROTOCOL_EPOCH,
   SERVER_LOG_SOURCES,
+  serverCapabilitiesAtEpoch,
 } from '@hermit/protocol';
 import { MAX_SEARCH_PAGE_SIZE } from '@hermit/protocol/search';
 import { SIDEBAR_LIMITS } from '@hermit/protocol';
@@ -69,6 +71,7 @@ import {
   setLogLevelOverride,
 } from '../logging/config.js';
 import { CodedError, errorMessage } from '../coded-error.js';
+import { protocolV2Enabled } from '../protocol-flag.js';
 import type { RunManager } from '../agent/run-manager.js';
 import {
   backendOfSession,
@@ -330,6 +333,8 @@ interface ApiDeps {
   requestStop?: (info: ServerStopInfo) => void;
   /** Test seam: logger that receives stop route events. */
   stopLog?: Logger;
+  /** Test switch; default reads HERMIT_PROTOCOL_V2 (off unless explicitly set). */
+  protocolV2?: boolean;
 }
 
 export interface ServerStopInfo {
@@ -701,6 +706,8 @@ export function apiRouter(deps: ApiDeps): Router {
   const clientLogAudit = deps.clientLogAudit ?? createLogger({}, 'http');
   const diagnosticsLog = createLogger({}, 'http');
   const stopLog = deps.stopLog ?? diagnosticsLog;
+  const protocolV2On = (): boolean => deps.protocolV2 ?? protocolV2Enabled(diagnosticsLog);
+  const protocolEpoch = (): number => (protocolV2On() ? PROTOCOL_EPOCH : BASELINE_PROTOCOL_EPOCH);
   const stopCounts = () => ({
     activeRuns: deps.runManager.openRunCount(),
     activeTasks: deps.runManager.activeTaskCount(),
@@ -892,6 +899,7 @@ export function apiRouter(deps: ApiDeps): Router {
       // reconnect grace window: closing the window is what stops them.
       activeTerminals: deps.activeTerminals?.() ?? 0,
       terminalDisabled: process.env.HERMIT_TERMINAL_DISABLED === '1',
+      ...(protocolV2On() ? { protocolEpoch: PROTOCOL_EPOCH } : {}),
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
     });
@@ -1308,7 +1316,8 @@ export function apiRouter(deps: ApiDeps): Router {
         buildId: deps.runtime.buildId,
         port: deps.runtime.port,
         ...(agentSdkVersion ? { agentSdkVersion } : {}),
-        capabilities: [...SERVER_CAPABILITIES],
+        ...(protocolV2On() ? { protocolEpoch: PROTOCOL_EPOCH } : {}),
+        capabilities: [...serverCapabilitiesAtEpoch(protocolEpoch())],
         serverTime: serverNow(),
         timeZone: SERVER_TIME_ZONE,
       });

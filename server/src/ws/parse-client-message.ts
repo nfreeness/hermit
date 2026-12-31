@@ -1,5 +1,17 @@
-import type { ClientMsg, PermissionMode, TermClientMsg } from '@hermit/protocol';
-import { CLIENT_CAPABILITIES, isEffortLevel, isOrder } from '@hermit/protocol';
+import type {
+  ClientCapabilitiesIssue,
+  ClientCapability,
+  ClientMsg,
+  PermissionMode,
+  TermClientMsg,
+} from '@hermit/protocol';
+import {
+  CAPABILITIES_LEGACY_MAX,
+  CLIENT_CAPABILITIES,
+  isEffortLevel,
+  isOrder,
+  normalizeClientCapabilitiesV2,
+} from '@hermit/protocol';
 
 /**
  * Runtime validation for frames arriving on a WebSocket.
@@ -23,7 +35,6 @@ export const CLIENT_TEXT_MAX = 10 * 1024 * 1024;
 const IMAGES_MAX = 64;
 const IMAGE_URL_MAX = 1024;
 const ANSWERS_MAX = 64;
-const CAPABILITIES_MAX = 16;
 /**
  * WebSocket frames above this are rejected by `ws` before JSON parsing.
  * Worst-case JSON escaping of a single code unit (control chars or lone
@@ -37,12 +48,26 @@ const CAPABILITIES_MAX = 16;
 export const WS_MAX_PAYLOAD_BYTES = CLIENT_TEXT_MAX * 6 + 4 * 1024 * 1024;
 const CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(CLIENT_CAPABILITIES);
 
-interface ValidateContext {
-  textUsed: number;
+export interface ParseClientMessageOptions {
+  /**
+   * P0 protocol v2 switch: validate `client_state.capabilities` with the v2
+   * table (filter unknown, cap 32, structural hard limit 64) and accept the
+   * optional `run_resync.cursor`/`reset` fields. Off keeps the 0.2.4 parser.
+   */
+  protocolV2?: boolean;
+  /** Called when a capability list is truncated or rejected, for structured logging. */
+  onCapabilityIssue?: (issue: ClientCapabilitiesIssue) => void;
 }
 
-function createValidateContext(): ValidateContext {
-  return { textUsed: 0 };
+interface ValidateContext {
+  textUsed: number;
+  protocolV2: boolean;
+  capabilityIssue?: ClientCapabilitiesIssue;
+  normalizedCapabilities?: ClientCapability[];
+}
+
+function createValidateContext(protocolV2: boolean): ValidateContext {
+  return { textUsed: 0, protocolV2 };
 }
 
 /**
@@ -178,8 +203,32 @@ function isSessionRef(ctx: ValidateContext, value: unknown): value is string | n
 
 function isClientCapabilities(value: unknown): boolean {
   if (value === undefined) return true;
-  if (!Array.isArray(value) || value.length > CAPABILITIES_MAX) return false;
+  if (!Array.isArray(value) || value.length > CAPABILITIES_LEGACY_MAX) return false;
   return value.every((entry) => typeof entry === 'string' && CLIENT_CAPABILITY_SET.has(entry));
+}
+
+function isV2ClientCapabilities(ctx: ValidateContext, value: unknown): boolean {
+  if (value === undefined) return true;
+  const result = normalizeClientCapabilitiesV2(value);
+  if (!result.ok) {
+    ctx.capabilityIssue = result.issue;
+    return false;
+  }
+  ctx.normalizedCapabilities = result.capabilities;
+  if (result.issue) ctx.capabilityIssue = result.issue;
+  return true;
+}
+
+function isResyncCursor(value: unknown): boolean {
+  if (!isObj(value)) return false;
+  return (
+    typeof value.runnerGeneration === 'number' &&
+    Number.isInteger(value.runnerGeneration) &&
+    value.runnerGeneration >= 1 &&
+    typeof value.seq === 'number' &&
+    Number.isInteger(value.seq) &&
+    value.seq >= 0
+  );
 }
 
 const WATCH_IDS_MAX = 60;
@@ -305,7 +354,12 @@ function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
     case 'queue_clear':
       return isSessionRef(ctx, message.sessionId) && isOptId(ctx, message.runId);
     case 'run_resync':
-      return isId(ctx, message.runId) && isOptId(ctx, message.resyncId);
+      return (
+        isId(ctx, message.runId) &&
+        isOptId(ctx, message.resyncId) &&
+        (!ctx.protocolV2 ||
+          ((message.cursor === undefined || isResyncCursor(message.cursor)) && isOptBool(message.reset)))
+      );
     case 'run_resync_cancel':
       return isId(ctx, message.resyncId);
     case 'client_state':
@@ -314,7 +368,9 @@ function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
         isOptBool(message.focused) &&
         isOptBool(message.viewingOnly) &&
         (message.sessionId === undefined || isSessionRef(ctx, message.sessionId)) &&
-        isClientCapabilities(message.capabilities)
+        (ctx.protocolV2
+          ? isV2ClientCapabilities(ctx, message.capabilities)
+          : isClientCapabilities(message.capabilities))
       );
     case 'session_watch':
       return (
@@ -370,7 +426,19 @@ function isTerminalMessageBody(message: Obj, ctx: ValidateContext): boolean {
   }
 }
 
-function parse(raw: string, accepts: (message: Obj, ctx: ValidateContext) => boolean): Obj | null {
+function notifyCapabilityIssue(options: ParseClientMessageOptions, issue: ClientCapabilitiesIssue): void {
+  try {
+    options.onCapabilityIssue?.(issue);
+  } catch {
+    /* diagnostics must never fail the parser */
+  }
+}
+
+function parse(
+  raw: string,
+  accepts: (message: Obj, ctx: ValidateContext) => boolean,
+  options: ParseClientMessageOptions = {},
+): Obj | null {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -378,11 +446,18 @@ function parse(raw: string, accepts: (message: Obj, ctx: ValidateContext) => boo
     return null;
   }
   if (!isObj(value) || typeof value.type !== 'string') return null;
-  return accepts(value, createValidateContext()) ? value : null;
+  const ctx = createValidateContext(options.protocolV2 === true);
+  const accepted = accepts(value, ctx);
+  if (ctx.capabilityIssue) notifyCapabilityIssue(options, ctx.capabilityIssue);
+  if (!accepted) return null;
+  if (ctx.normalizedCapabilities !== undefined) {
+    return { ...value, capabilities: ctx.normalizedCapabilities };
+  }
+  return value;
 }
 
-export function parseClientMessage(raw: string): ClientMsg | null {
-  return parse(raw, isClientMessageBody) as ClientMsg | null;
+export function parseClientMessage(raw: string, options?: ParseClientMessageOptions): ClientMsg | null {
+  return parse(raw, isClientMessageBody, options) as ClientMsg | null;
 }
 
 export function parseTermClientMessage(raw: string): TermClientMsg | null {

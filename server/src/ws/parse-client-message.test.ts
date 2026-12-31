@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ClientMsg, TermClientMsg } from '@hermit/protocol';
+import type { ClientCapabilitiesIssue, ClientMsg, TermClientMsg } from '@hermit/protocol';
+import { CAPABILITIES_MAX, CLIENT_CAPABILITIES, clientCapabilitiesAtEpoch } from '@hermit/protocol';
 import {
   CLIENT_TEXT_MAX,
   WS_MAX_PAYLOAD_BYTES,
@@ -273,4 +274,121 @@ test('terminal messages use their own schema', () => {
   // A chat message is not a terminal message, even though both are JSON objects.
   assert.equal(parseTermClientMessage(JSON.stringify(run)), null);
   assert.equal(parseClientMessage(JSON.stringify(create)), null);
+});
+
+test('protocol v2 client_state filters unknown capabilities and applies 31/32/33/65 boundaries', () => {
+  const known = [...clientCapabilitiesAtEpoch(2)];
+  assert.equal(CAPABILITIES_MAX, 32);
+  const padTo = (length: number): string[] => {
+    const out: string[] = [...known];
+    while (out.length < length) out.push(`future_${out.length}`);
+    return out;
+  };
+  const parseV2 = (capabilities: unknown) => {
+    const issues: ClientCapabilitiesIssue[] = [];
+    const parsed = parseClientMessage(JSON.stringify({ type: 'client_state', visible: true, capabilities }), {
+      protocolV2: true,
+      onCapabilityIssue: (issue) => issues.push(issue),
+    });
+    return { parsed, issues };
+  };
+
+  for (const length of [31, 32]) {
+    const { parsed, issues } = parseV2(padTo(length));
+    assert.ok(parsed && parsed.type === 'client_state');
+    if (parsed && parsed.type === 'client_state') assert.deepEqual(parsed.capabilities, known);
+    assert.deepEqual(issues, []);
+  }
+  for (const length of [33, 64]) {
+    const { parsed, issues } = parseV2(padTo(length));
+    assert.ok(parsed && parsed.type === 'client_state');
+    if (parsed && parsed.type === 'client_state') assert.deepEqual(parsed.capabilities, known);
+    assert.deepEqual(issues, [{ kind: 'truncated', received: length, kept: known.length }]);
+  }
+  const tooLong = parseV2(padTo(65));
+  assert.equal(tooLong.parsed, null);
+  assert.deepEqual(tooLong.issues, [{ kind: 'rejected', reason: 'too_long', received: 65 }]);
+
+  for (const [capabilities, reason] of [
+    [[...known, 7], 'non_string'],
+    [['resync', null], 'non_string'],
+    [null, 'not_array'],
+    ['resync', 'not_array'],
+    [{}, 'not_array'],
+  ] as const) {
+    const { parsed, issues } = parseV2(capabilities);
+    assert.equal(parsed, null, JSON.stringify(capabilities));
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0]!.kind, 'rejected');
+    if (issues[0]!.kind === 'rejected') assert.equal(issues[0]!.reason, reason);
+  }
+
+  // Unknown names are ignored without error and known names keep registry order.
+  const reversed = [...known].reverse();
+  const filtered = parseV2(['future_capability', ...reversed, 'another_future']);
+  assert.ok(filtered.parsed && filtered.parsed.type === 'client_state');
+  if (filtered.parsed && filtered.parsed.type === 'client_state') assert.deepEqual(filtered.parsed.capabilities, known);
+  assert.deepEqual(filtered.issues, []);
+
+  const unknownOnly = parseV2(['future_a', 'future_b']);
+  assert.ok(unknownOnly.parsed && unknownOnly.parsed.type === 'client_state');
+  if (unknownOnly.parsed && unknownOnly.parsed.type === 'client_state')
+    assert.deepEqual(unknownOnly.parsed.capabilities, []);
+  assert.deepEqual(unknownOnly.issues, []);
+
+  // The 0.2.4 whitelist still passes unchanged under v2.
+  const legacyList = parseV2([...CLIENT_CAPABILITIES]);
+  assert.ok(legacyList.parsed && legacyList.parsed.type === 'client_state');
+  if (legacyList.parsed && legacyList.parsed.type === 'client_state') {
+    assert.deepEqual(legacyList.parsed.capabilities, [...CLIENT_CAPABILITIES]);
+  }
+  assert.deepEqual(legacyList.issues, []);
+
+  // Visibility-only updates omit capabilities and stay valid.
+  const visibilityOnly = { type: 'client_state', visible: false };
+  assert.deepEqual(parseClientMessage(JSON.stringify(visibilityOnly), { protocolV2: true }), visibilityOnly);
+});
+
+test('protocol v2 validates run_resync cursor and reset fields; legacy parsing ignores unknown extras', () => {
+  const valid = {
+    type: 'run_resync' as const,
+    runId: 'r1',
+    resyncId: 'rs1',
+    cursor: { runnerGeneration: 2, seq: 0 },
+    reset: true,
+  };
+  assert.deepEqual(parseClientMessage(JSON.stringify(valid), { protocolV2: true }), valid);
+  assert.deepEqual(parseClientMessage(JSON.stringify({ ...valid, reset: false }), { protocolV2: true }), {
+    ...valid,
+    reset: false,
+  });
+  const withoutCursor = { type: 'run_resync' as const, runId: 'r1', resyncId: 'rs1', reset: true };
+  assert.deepEqual(parseClientMessage(JSON.stringify(withoutCursor), { protocolV2: true }), withoutCursor);
+
+  for (const invalid of [
+    { cursor: null },
+    { cursor: [] },
+    { cursor: {} },
+    { cursor: { runnerGeneration: 0, seq: 0 } },
+    { cursor: { runnerGeneration: -1, seq: 0 } },
+    { cursor: { runnerGeneration: 1.5, seq: 0 } },
+    { cursor: { runnerGeneration: '1', seq: 0 } },
+    { cursor: { runnerGeneration: 1, seq: -1 } },
+    { cursor: { runnerGeneration: 1, seq: 1.5 } },
+    { cursor: { runnerGeneration: 1, seq: '0' } },
+    { cursor: { runnerGeneration: 1 } },
+    { reset: 'true' },
+    { reset: 1 },
+    { reset: null },
+  ]) {
+    assert.equal(
+      parseClientMessage(JSON.stringify({ type: 'run_resync', runId: 'r1', ...invalid }), { protocolV2: true }),
+      null,
+      JSON.stringify(invalid),
+    );
+  }
+
+  // Default (0.2.4) parser ignores extra fields instead of rejecting the request.
+  const legacy = { type: 'run_resync', runId: 'r1', cursor: 'bad', reset: 'bad' };
+  assert.deepEqual(parseClientMessage(JSON.stringify(legacy)), legacy);
 });

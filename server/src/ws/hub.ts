@@ -17,13 +17,19 @@ import type {
 } from '@hermit/protocol';
 import { compareOrder, isEffortLevel, orderAfter, orderEquals } from '@hermit/protocol';
 import {
+  BASELINE_PROTOCOL_EPOCH,
+  CAPABILITIES_HARD_MAX,
+  CAPABILITIES_MAX,
   CLIENT_CAPABILITIES,
   CLOSE_OUTBOUND_OVERFLOW,
   FRAME_CHUNKS_CAPABILITY,
+  PROTOCOL_EPOCH,
   RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION,
   SESSION_TAIL_CAPABILITY,
-  SERVER_CAPABILITIES,
   VIEW_SUBSCRIPTION_CAPABILITY,
+  clientCapabilitiesAtEpoch,
+  serverCapabilitiesAtEpoch,
+  type ClientCapabilitiesIssue,
   type RunResyncErrorCode,
 } from '@hermit/protocol';
 import type { RunResyncSink } from '../agent/run-spool.js';
@@ -79,6 +85,7 @@ import { attachmentByIdAsync } from '../state/attachments.js';
 import { getTelemetry } from '../state/telemetry.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
 import { parseClientMessage, WS_MAX_PAYLOAD_BYTES } from './parse-client-message.js';
+import { protocolV2Enabled } from '../protocol-flag.js';
 import { registeredProjectPathAsync } from '../http/paths.js';
 import {
   CONNECTION_TIMEOUT_MS,
@@ -126,6 +133,7 @@ const PERMISSION_MODES = new Set<PermissionMode>([
   'auto',
 ]);
 const CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(CLIENT_CAPABILITIES);
+const CLIENT_CAPABILITY_SET_V2: ReadonlySet<string> = new Set(clientCapabilitiesAtEpoch(PROTOCOL_EPOCH));
 
 function queryCapabilities(req: IncomingMessage): string[] {
   let raw: string | null = null;
@@ -380,6 +388,7 @@ export class Hub {
   private readonly outboundLimits: WsOutboundLimits;
   private readonly log: Logger;
   private readonly connectionThrottle: ConnectionEventThrottle;
+  private readonly protocolV2: boolean;
   private tailWatcherIdleListener: ((sessionId: string) => void) | null = null;
 
   constructor(
@@ -396,12 +405,15 @@ export class Hub {
       controls?: RunManagerControlPort;
       log?: Logger;
       connectionThrottle?: ConnectionEventThrottle;
+      /** Test switch; default reads HERMIT_PROTOCOL_V2 (off unless explicitly set). */
+      protocolV2?: boolean;
     } = {},
   ) {
     this.runManager = runManager;
     this.controls = options.controls ?? null;
     this.outboundLimits = { ...DEFAULT_WS_OUTBOUND_LIMITS, ...options.outbound };
     this.log = options.log ? options.log.child({}, 'ws') : createLogger({}, 'ws');
+    this.protocolV2 = options.protocolV2 ?? protocolV2Enabled(this.log);
     this.connectionThrottle = options.connectionThrottle ?? new ConnectionEventThrottle();
     this.wss = new WebSocketServer({ noServer: true, maxPayload: options.maxPayload ?? WS_MAX_PAYLOAD_BYTES });
     this.interrupted = takeInterruptedRuns().map((run) => ({
@@ -674,6 +686,9 @@ export class Hub {
       frames: 0,
     };
     state.resyncs.set(resyncId, resync);
+    // P0: `reset: true` already runs the full snapshot path; echo the marker
+    // only when protocol v2 is enabled so default production output matches 0.2.4.
+    const resetRequested = this.protocolV2 && message.reset === true;
     const current = (id: string): ActiveClientResync | undefined =>
       this.clients.get(ws) === state ? state.resyncs?.get(id) : undefined;
     const sink: RunResyncSink = {
@@ -681,7 +696,8 @@ export class Hub {
         const entry = current(frame.resyncId);
         if (!entry) return;
         entry.frames += 1;
-        this.enqueueMessage(ws, frame, () => this.runManager.ackRunResync(frame.resyncId, -1));
+        const outgoing = resetRequested ? { ...frame, reset: true as const } : frame;
+        this.enqueueMessage(ws, outgoing, () => this.runManager.ackRunResync(frame.resyncId, -1));
       },
       onChunk: (frame) => {
         const entry = current(frame.resyncId);
@@ -1320,7 +1336,8 @@ export class Hub {
       interrupted: this.interrupted,
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
-      capabilities: [...SERVER_CAPABILITIES],
+      capabilities: [...serverCapabilitiesAtEpoch(this.protocolV2 ? PROTOCOL_EPOCH : BASELINE_PROTOCOL_EPOCH)],
+      ...(this.protocolV2 ? { protocolEpoch: PROTOCOL_EPOCH } : {}),
       connectionId: record.id,
       ...(orderEpoch ? { orderEpoch } : {}),
     };
@@ -1329,7 +1346,10 @@ export class Hub {
     ws.on('message', (raw) => {
       this.touch(ws);
       // The socket is a wire boundary: TypeScript types do not validate JSON.
-      const message = parseClientMessage(raw.toString());
+      const message = parseClientMessage(raw.toString(), {
+        protocolV2: this.protocolV2,
+        onCapabilityIssue: (issue) => this.logCapabilityIssue(ws, issue),
+      });
       if (!message) return;
       void this.onMessage(ws, message);
     });
@@ -2649,6 +2669,23 @@ export class Hub {
   private wsLog(ws: WebSocket, bindings: Record<string, string | undefined> = {}): Logger {
     return this.stateLog(this.clients.get(ws), bindings);
   }
+
+  private logCapabilityIssue(ws: WebSocket, issue: ClientCapabilitiesIssue): void {
+    try {
+      const logger = this.stateLog(this.clients.get(ws));
+      if (issue.kind === 'truncated') {
+        logger.warn('ws_capabilities_truncated', { received: issue.received, kept: issue.kept, max: CAPABILITIES_MAX });
+      } else {
+        logger.warn('ws_capabilities_rejected', {
+          reason: issue.reason,
+          ...(issue.received !== undefined ? { received: issue.received } : {}),
+          hardMax: CAPABILITIES_HARD_MAX,
+        });
+      }
+    } catch {
+      /* diagnostics only */
+    }
+  }
   private logAction(ws: WebSocket, action: string, data: Record<string, unknown> = {}): void {
     try {
       const state = this.clients.get(ws);
@@ -2788,9 +2825,10 @@ export class Hub {
           // handler defensive so only capabilities this server implements
           // enter the negotiated set. Union with the upgrade-query declaration
           // so a later client_state cannot drop `frame_chunks`.
+          const allowed = this.protocolV2 ? CLIENT_CAPABILITY_SET_V2 : CLIENT_CAPABILITY_SET;
           const negotiated = new Set(state.capabilities ?? []);
           for (const capability of message.capabilities) {
-            if (typeof capability === 'string' && CLIENT_CAPABILITY_SET.has(capability)) negotiated.add(capability);
+            if (typeof capability === 'string' && allowed.has(capability)) negotiated.add(capability);
           }
           state.capabilities = negotiated;
         }
