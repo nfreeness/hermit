@@ -200,12 +200,7 @@ import { evaluateLegacyEntryGate, MigrationError, runStartupMigration } from './
 import { getSupervisedApiBridge } from './roles/api-context.js';
 import { listenWithIpcFallback } from './ipc/paths.js';
 import { classifySupervisorLost } from './supervisor/api-lifecycle.js';
-import {
-  clearGrantAcceptance,
-  getWriterLease,
-  isWriterGateDraining,
-  writerGateDeniedCode,
-} from './supervisor/writer-gate.js';
+import { getWriterLease, isWriterGateDraining, writerGateDeniedCode } from './supervisor/writer-gate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const supervised = getSupervisedApiBridge();
@@ -2380,28 +2375,20 @@ async function handleSupervisorLost(): Promise<void> {
     role: supervised?.isTrial() ? 'trial' : 'active',
     draining: isWriterGateDraining(),
   });
-  const windowMs = action === 'retry_exit' ? retryMs * retryAttempts : waitMs;
-  if (action === 'wait_bounded' && lease?.state === 'granted') {
-    // S-e: stay waiting for activation; never self-activate while detached.
-    clearGrantAcceptance();
+  if (action === 'retry_exit') {
+    // Trial / draining non-holder: finite retries then exit.
+    setTimeout(() => void shutdown('ipc_disconnect', 1), retryMs * retryAttempts);
+    return;
   }
-  // S-e: try bounded reconnection to a new Supervisor keeping the same
-  // apiBootId/pid/role. On success the API continues in place; on timeout
-  // retry_exit processes exit and holders drain before exiting.
-  void (supervised?.reconnectUntil?.(Date.now() + windowMs, () => shuttingDown) ?? Promise.resolve(false))
-    .then(async (reconnected) => {
-      if (reconnected || shuttingDown) return;
-      if (action === 'retry_exit') {
-        await shutdown('ipc_disconnect', 1);
-        return;
-      }
-      const latestState = getWriterLease()?.state ?? null;
-      if (latestState === 'releasing' || latestState === 'held') await drainSupervisedWriters();
+  // S-e: holder (held/releasing/granted) and free active APIs stay alive and
+  // do not self-downgrade / self-activate; wait bounded for a new Supervisor.
+  const state = lease?.state ?? null;
+  setTimeout(() => {
+    void (async () => {
+      if (state === 'releasing' || state === 'held') await drainSupervisedWriters();
       await shutdown('ipc_disconnect', 1);
-    })
-    .catch(() => {
-      if (!shuttingDown) void shutdown('ipc_disconnect', 1);
-    });
+    })();
+  }, waitMs);
 }
 
 if (supervised) {

@@ -498,13 +498,6 @@ export class RunSpoolManager {
     if (canWritePersistentState()) cleanupOrphanRunSpools(options.stateDir ?? STATE_DIR);
   }
 
-  /** Remove leftover spools from earlier boots; only a writer may call this. */
-  cleanupOrphanSpools(): number {
-    if (this.closed) return 0;
-    if (!canWritePersistentState()) return 0;
-    return cleanupOrphanRunSpools(path.dirname(this.spoolDir));
-  }
-
   get memoryLimitBytes(): number {
     return this.limits.memoryLimitBytes;
   }

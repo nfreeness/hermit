@@ -548,7 +548,6 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     reject: (error: Error) => void;
   } | null = null;
   let recoverySessionListener: ((session: IpcClientSession) => void) | null = null;
-  let recoveryClientReadyHandler: ((session: IpcClientSession) => void) | null = null;
 
   function envNumber(name: string, fallback: number): number {
     const raw = process.env[name];
@@ -1724,11 +1723,6 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       });
       return;
     }
-    if (raw.type === 'api.reconnected') {
-      session.connection.send({ type: 'security.state', snapshot: security.currentSnapshot() });
-      session.connection.send(writeLeasePush(leaseManager.current));
-      recoveryClientReadyHandler?.(session);
-    }
   }
 
   async function runRecoveryApi(plan: RecoveryPlan): Promise<void> {
@@ -1763,17 +1757,6 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         state: leaseManager.current.state,
         result: 'connected',
       });
-    };
-    recoveryClientReadyHandler = (session) => {
-      if (session.hello.bootId !== targetId || session.hello.pid !== target.pid) return;
-      const current = leaseManager.current;
-      if (plan.action === 'resume_granted') {
-        void leaseManager.resendGrant();
-      } else if (plan.action === 'resume_releasing') {
-        session.connection.send({ type: 'api.drainWrite', epoch: current.epoch });
-      } else if (plan.action === 'regrant_active') {
-        if (current.state === 'free') void leaseManager.grant(holder, 'recovery');
-      }
     };
     const deadline = Date.now() + timeoutMs;
     const waitUntil = async (predicate: () => boolean, label: string): Promise<void> => {
@@ -1833,7 +1816,6 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       apiReady = true;
       lastApiStatsAt = Date.now();
       recoverySessionListener = null;
-      recoveryClientReadyHandler = null;
       log.logAlways('info', 'api_recovered', {
         action: plan.action,
         apiBootId: targetId,
@@ -1854,7 +1836,6 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       // Recovery timeout/failure: confirm every surviving verified API exited
       // before releasing the lease and spawning a fresh API.
       recoverySessionListener = null;
-      recoveryClientReadyHandler = null;
       for (const api of liveApis) {
         if (!api.alive || !api.identityMatches) continue;
         if (api.apiBootId !== targetId && !recoveredApis.has(api.apiBootId)) continue;

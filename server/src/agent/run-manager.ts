@@ -720,7 +720,6 @@ export class RunManager {
    */
   reloadQueuesForWriterActivation(): void {
     this.queues.clear();
-    this.spool.cleanupOrphanSpools();
     this.restoreQueues();
   }
 
