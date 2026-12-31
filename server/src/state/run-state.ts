@@ -1,5 +1,6 @@
-import { RUNS_FILE, readJson, writeJsonAtomic } from '../config.js';
+import { readJson, writeJsonAtomic } from '../config.js';
 import { bumpRuntimeVersion } from './runtime-version.js';
+import { runsFilePath } from '../runner/paths.js';
 
 /**
  * A tiny crash breadcrumb: runs that were live when the process died. The
@@ -11,13 +12,13 @@ interface RunStateFile {
 }
 
 function load(): RunStateFile {
-  const value = readJson<RunStateFile>(RUNS_FILE, { runs: [] });
+  const value = readJson<RunStateFile>(runsFilePath(), { runs: [] });
   return value && Array.isArray(value.runs) ? value : { runs: [] };
 }
 
 function save(value: RunStateFile): void {
   try {
-    writeJsonAtomic(RUNS_FILE, value);
+    writeJsonAtomic(runsFilePath(), value);
   } catch {
     /* best effort */
   }

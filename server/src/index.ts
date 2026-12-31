@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import compression from 'compression';
 import express from 'express';
-import type { ServerMsg } from '@hermit/protocol';
+import type { AgentBackend, ContextUsage, ServerMsg, SessionActivity } from '@hermit/protocol';
 import {
   backendOfSession,
   harnessForBackend,
@@ -24,7 +24,8 @@ import './codex/backend.js';
 import { backgroundJobsDir, getBackgroundJobsSnapshot, refreshBackgroundJobsAsync } from './claude/background-jobs.js';
 import { noteSessionFileEvent } from './read-model/session-index.js';
 import { SessionControlService } from './agent/session-control.js';
-import { RunManager } from './agent/run-manager.js';
+import { RunManager, type RunManagerCallbacks } from './agent/run-manager.js';
+import type { SessionPromptBinding } from './agent/harness.js';
 import { SideQuestionManager } from './agent/side-question.js';
 import { transcriptRunCallbacks } from './agent/run-callbacks.js';
 import { setExactSessionMetaLoader } from './agent/session-meta.js';
@@ -77,6 +78,8 @@ import { watchCodexSessions } from './codex/watch.js';
 import { refreshWriterLocks, writerLocksDir } from './codex/control.js';
 import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
 import {
+  applyRuntimeState,
+  applySessionEffort,
   clearSessionOrigin,
   getSessionState,
   initializeAppState,
@@ -86,7 +89,14 @@ import {
   setSessionEffort,
   setUnread,
 } from './state/app-state.js';
-import { flushTurnDurations, loadTurnDurations, setTurnDurationListener } from './state/turn-durations.js';
+import { recordTurn as recordTelemetryTurn } from './state/telemetry.js';
+import {
+  flushTurnDurations,
+  loadTurnDurations,
+  readTurnDurations,
+  recordTurnDuration as recordStateTurnDuration,
+  setTurnDurationListener,
+} from './state/turn-durations.js';
 import { preloadTaskInventory, setTaskInventoryChangeListener } from './state/task-inventory.js';
 import {
   initUnreadTail,
@@ -130,7 +140,11 @@ import {
   markCrashExit,
 } from './logging/lifecycle.js';
 import { BOOT_ID, createLogger, flushLogs } from './logging/index.js';
-import { clearSessionOriginWithLog, recordSessionOriginWithLog } from './state/session-origin-log.js';
+import {
+  clearSessionOriginWithLog,
+  recordSessionOriginWithLog,
+  sessionOriginErrorCode,
+} from './state/session-origin-log.js';
 import { contentSecurityPolicy, inlineScriptHashes, securityHeaders, shellDelivery } from '@hermit/web-shell';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
@@ -161,6 +175,11 @@ import { resolveServerRuntimeIdentity } from './state/runtime-marker.js';
 import { TerminalGateway } from './terminal/gateway.js';
 import type { TrackedTerminal } from './terminal/manager.js';
 import { Hub } from './ws/hub.js';
+import { runnerStorageEnabled } from './runner/flag.js';
+import { outboxAckFilePath, runnerGeneration } from './runner/paths.js';
+import { RunnerDomain } from './runner/writeback.js';
+import { OutboxConsumer, createCoreOutboxHandlers, type OutboxHandler } from './runner/applier.js';
+import { errorReason } from './runner/outbox.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST = path.resolve(__dirname, '../../web/dist');
@@ -314,161 +333,482 @@ setExactSessionMetaLoader(async (sessionId) => {
 });
 /** Turn-end settle windows: late writes after turn_end get one bounded reparse. */
 const turnEndRefresh = createTurnEndRefreshWindow();
-const runManager = new RunManager(
-  {
-    broadcast: (message: ServerMsg) => hub?.broadcast(message),
-    // A run wrote jsonl rows: reparse those sessions before broadcasting.
-    onSessionChanged: (ids: string[]) => {
-      for (const id of ids) controls.onTranscriptChanged(id);
-      notifyReadModel(ids, { reparse: true });
-    },
-    onSessionActivity: (sessionId, activity) => hub?.notifySessionActivity(sessionId, activity),
-    onSessionStateChanged: (sessionId) => hub?.notifySessionStateChanged([sessionId]),
-    onTurnEnd: (sessionId, info) => {
-      // A Codex rollout can be written again long after this turn's
-      // `task_complete`; remember the turn id so the external tracker does not
-      // read that later flush as an external completion.
-      externalTracker.markHandled(sessionId, info.turnId);
-      // The final jsonl write of this turn can arrive after the watcher's
-      // debounce. Suppress it before the aborted/viewer checks: it is Hermit's
-      // own write, not an external turn.
-      suppressAutoUnread(sessionId);
-      // Remember the file version this turn ended at so a later watcher
-      // flush can re-parse rows that the runtime wrote after turn_end.
-      if (!shuttingDown) {
-        markTurnEndBaseline(
-          turnEndRefresh,
-          sessionId,
-          () => getSnapshot().sessions.get(sessionId)?.file,
-          () => transcripts.transcriptFile?.(sessionId),
-          Date.now(),
-        );
-      }
-      // A turn the user stopped, or one aborted because the server is going
-      // down, is not new content. `abortAllAndWait` fires this for every run.
-      if (info.aborted || shuttingDown) return;
-      try {
-        if (hasVisibleViewer(sessionId)) return;
-        const state = getSessionState(sessionId);
-        if (state.unreadAt || state.archivedAt) return;
-        void noteTurnEndUnread(sessionId, info.turnId ? { turnId: info.turnId } : {}).catch((error) => {
-          console.error('[unread] 标记失败', error);
+const runnerStorage = runnerStorageEnabled(createLogger({}, 'server'));
+const runnerGenerationNumber = runnerGeneration();
+const runnerLog = createLogger({}, 'run');
+let outboxConsumer: OutboxConsumer | null = null;
+let outboxDrainScheduled = false;
+let outboxRetryTimer: NodeJS.Timeout | null = null;
+let outboxRetryDelayMs = 1000;
+
+function scheduleOutboxRetry(): void {
+  if (outboxRetryTimer) return;
+  const delay = outboxRetryDelayMs;
+  outboxRetryDelayMs = Math.min(outboxRetryDelayMs * 2, 30_000);
+  outboxRetryTimer = setTimeout(() => {
+    outboxRetryTimer = null;
+    scheduleOutboxDrain();
+  }, delay);
+  outboxRetryTimer.unref?.();
+}
+
+function scheduleOutboxDrain(): void {
+  if (!outboxConsumer || outboxDrainScheduled) return;
+  outboxDrainScheduled = true;
+  queueMicrotask(() => {
+    outboxDrainScheduled = false;
+    const consumer = outboxConsumer;
+    if (!consumer) return;
+    void consumer.drain().then(
+      () => {
+        if (outboxRetryTimer) {
+          clearTimeout(outboxRetryTimer);
+          outboxRetryTimer = null;
+        }
+        outboxRetryDelayMs = 1000;
+      },
+      (error: unknown) => {
+        runnerLog.warn('runner_outbox_drain_failed', {
+          generation: runnerGenerationNumber,
+          reason: errorReason(error),
+          result: 'failed',
         });
-      } catch (error) {
-        console.error('[unread] 标记失败', error);
-      }
-    },
-    ...transcriptRunCallbacks(getInteractivePool()),
-    readGoalTranscript: (sessionId) => transcripts.readGoalTranscript?.(sessionId),
-    readGoalSummary: (sessionId) => {
-      const session = getSnapshot().sessions.get(sessionId);
-      return session ? { goal: session.summary.goal ?? null, version: session.key } : undefined;
-    },
-    currentGoalVersion: (sessionId) => {
-      const file = transcripts.transcriptFile?.(sessionId);
-      if (!file) return null;
-      try {
-        const stat = statSync(file);
-        return `${stat.mtimeMs}:${stat.size}`;
-      } catch {
-        return null;
-      }
-    },
-    readSessionEffort: (sessionId: string) => {
-      const state = getSessionState(sessionId);
-      return state.preferredEffort !== undefined ? state.preferredEffort : state.effort;
-    },
-    onSessionBackend: (sessionId, backend) => {
-      if (getSessionState(sessionId).backend === backend) return;
-      void setSessionBackend(sessionId, backend).catch((error) => {
-        console.warn('[state] 保存会话后端失败', error);
+        scheduleOutboxRetry();
+      },
+    );
+  });
+}
+
+const runnerDomain = runnerStorage
+  ? new RunnerDomain({
+      generation: runnerGenerationNumber,
+      log: runnerLog,
+      onPublish: scheduleOutboxDrain,
+    })
+  : null;
+
+type TurnEndInfo = { aborted: boolean; error?: string; turnId?: string; runId?: string };
+
+async function handleTurnEnd(sessionId: string, info: TurnEndInfo): Promise<void> {
+  // A Codex rollout can be written again long after this turn's
+  // `task_complete`; remember the turn id so the external tracker does not
+  // read that later flush as an external completion.
+  externalTracker.markHandled(sessionId, info.turnId);
+  // The final jsonl write of this turn can arrive after the watcher's
+  // debounce. Suppress it before the aborted/viewer checks: it is Hermit's
+  // own write, not an external turn.
+  suppressAutoUnread(sessionId);
+  // Remember the file version this turn ended at so a later watcher
+  // flush can re-parse rows that the runtime wrote after turn_end.
+  if (!shuttingDown) {
+    markTurnEndBaseline(
+      turnEndRefresh,
+      sessionId,
+      () => getSnapshot().sessions.get(sessionId)?.file,
+      () => transcripts.transcriptFile?.(sessionId),
+      Date.now(),
+    );
+  }
+  // A turn the user stopped, or one aborted because the server is going
+  // down, is not new content. `abortAllAndWait` fires this for every run.
+  if (info.aborted || shuttingDown) return;
+  try {
+    if (hasVisibleViewer(sessionId)) return;
+    const state = getSessionState(sessionId);
+    if (state.unreadAt || state.archivedAt) return;
+    await noteTurnEndUnread(sessionId, info.turnId ? { turnId: info.turnId } : {});
+  } catch (error) {
+    console.error('[unread] 标记失败', error);
+  }
+}
+
+const apiCallbacks: RunManagerCallbacks = {
+  broadcast: (message: ServerMsg) => hub?.broadcast(message),
+  // A run wrote jsonl rows: reparse those sessions before broadcasting.
+  onSessionChanged: (ids: string[]) => {
+    for (const id of ids) controls.onTranscriptChanged(id);
+    notifyReadModel(ids, { reparse: true });
+  },
+  onSessionActivity: (sessionId, activity) => hub?.notifySessionActivity(sessionId, activity),
+  onSessionStateChanged: (sessionId) => hub?.notifySessionStateChanged([sessionId]),
+  onTurnEnd: (sessionId, info) => {
+    void handleTurnEnd(sessionId, info);
+  },
+  ...transcriptRunCallbacks(getInteractivePool()),
+  readGoalTranscript: (sessionId) => transcripts.readGoalTranscript?.(sessionId),
+  readGoalSummary: (sessionId) => {
+    const session = getSnapshot().sessions.get(sessionId);
+    return session ? { goal: session.summary.goal ?? null, version: session.key } : undefined;
+  },
+  currentGoalVersion: (sessionId) => {
+    const file = transcripts.transcriptFile?.(sessionId);
+    if (!file) return null;
+    try {
+      const stat = statSync(file);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return null;
+    }
+  },
+  readSessionEffort: (sessionId: string) => {
+    const state = getSessionState(sessionId);
+    return state.preferredEffort !== undefined ? state.preferredEffort : state.effort;
+  },
+  onSessionBackend: (sessionId, backend) => {
+    if (getSessionState(sessionId).backend === backend) return;
+    void setSessionBackend(sessionId, backend).catch((error) => {
+      console.warn('[state] 保存会话后端失败', error);
+    });
+  },
+  // The next new draft starts from the selection this conversation was
+  // created with. Writing the account memory here, once per session, keeps
+  // switching model mid-conversation from rewriting it.
+  onSessionCreated: (_sessionId, selection) => {
+    void savePreferences({
+      lastBackend: selection.backend,
+      lastSelection: { [selection.backend]: { model: selection.model, effort: selection.effort } },
+    })
+      .then((preferences) => hub.broadcast({ type: 'preferences_changed', preferences }))
+      .catch((error) => {
+        console.warn('[preferences] 保存最近选择失败', error);
       });
+  },
+  // Codex has no title RPC: its desktop client starts an ephemeral thread,
+  // asks the model to name the first prompt, and writes the name back. Only
+  // new Hermit-created sessions reach here; an existing session's native
+  // name is never touched, and a failure leaves the prompt-derived title.
+  onSessionFirstTurn: (info) => {
+    if (info.backend !== 'codex') return;
+    void generateCodexSessionTitle(info)
+      .then((title) => {
+        // `thread/name/set` only updates the runtime's name index; the
+        // rollout bytes are unchanged, so a reparse would find nothing new
+        // and never broadcast the new title.
+        if (title) notifyReadModel([info.sessionId], { reparse: false });
+      })
+      .catch((error) => {
+        console.warn('[codex] 自动标题失败', error);
+      });
+  },
+  // A run-created session is Hermit's own record as soon as the runtime names
+  // it, before the transcript has substantive rows. Broadcast after the write
+  // so a client that looked while the session was still invisible gets it.
+  onSessionAdopted: (sessionId, origin) => {
+    void recordSessionOriginWithLog({
+      log: createLogger({}, 'state'),
+      sessionId,
+      origin: {
+        backend: origin.backend,
+        projectPath: origin.cwd,
+        titleSeed: origin.titleSeed,
+        startedAt: origin.startedAt,
+        runId: origin.runId,
+        ...(origin.replaceTitle ? { replaceTitle: true } : {}),
+      },
+      record: recordSessionOrigin,
+      onRecorded: () => {
+        hub?.notifySessionsChanged([sessionId]);
+      },
+    });
+  },
+  onSessionReleased: (sessionId) => {
+    void clearSessionOriginWithLog({
+      log: createLogger({}, 'state'),
+      sessionId,
+      clear: clearSessionOrigin,
+      onCleared: () => {
+        hub?.notifySessionsChanged([sessionId]);
+      },
+    });
+  },
+  onEffortChanged: (sessionId, value) => {
+    const current = getSessionState(sessionId);
+    const preferredChanged = value.preferredEffort !== undefined && current.preferredEffort !== value.preferredEffort;
+    const appliedChanged = value.effort !== undefined && current.effort !== value.effort;
+    if (!preferredChanged && !appliedChanged) return;
+    if (preferredChanged) {
+      void setSessionEffort(sessionId, value.preferredEffort ?? null).catch((error) => {
+        console.warn('[state] 保存会话推理等级失败', error);
+      });
+    }
+    if (appliedChanged) {
+      void setSessionAppliedEffort(sessionId, value.effort ?? null).catch((error) => {
+        console.warn('[state] 保存实际推理等级失败', error);
+      });
+    }
+    notifyReadModel([sessionId], { reparse: false });
+  },
+  isSessionBusy: (sessionId) => sideQuestions.isRunning(sessionId),
+};
+
+const outboxCallbacks: RunManagerCallbacks = runnerDomain
+  ? {
+      ...apiCallbacks,
+      onSessionChanged: (ids) => {
+        if (ids.length === 0) return;
+        runnerDomain.emit({
+          type: 'session.transcriptChanged',
+          critical: false,
+          payload: { sessionIds: ids },
+        });
+      },
+      onSessionActivity: (sessionId, activity) => {
+        runnerDomain.emit({
+          type: 'session.activity',
+          sessionId,
+          critical: false,
+          payload: { sessionId, activity },
+        });
+      },
+      onSessionStateChanged: (sessionId) => {
+        runnerDomain.emit({
+          type: 'session.stateChanged',
+          sessionId,
+          critical: false,
+          payload: { sessionId },
+        });
+      },
+      onTurnEnd: (sessionId, info) => {
+        runnerDomain.emit({
+          type: 'run.turnEnd',
+          sessionId,
+          ...(info.runId ? { runId: info.runId } : {}),
+          critical: true,
+          payload: {
+            sessionId,
+            ...(info.runId ? { runId: info.runId } : {}),
+            ...(info.turnId ? { turnId: info.turnId } : {}),
+            aborted: info.aborted,
+            ...(info.error ? { error: info.error } : {}),
+          },
+        });
+      },
+      onSessionBackend: (sessionId, backend) => {
+        runnerDomain.emit({
+          type: 'session.backend.changed',
+          sessionId,
+          critical: true,
+          payload: { sessionId, backend },
+        });
+      },
+      onSessionCreated: (sessionId, selection) => {
+        runnerDomain.emit({
+          type: 'session.created',
+          sessionId,
+          critical: true,
+          payload: { sessionId, selection },
+        });
+      },
+      onSessionFirstTurn: (info) => {
+        runnerDomain.emit({
+          type: 'session.firstTurn',
+          sessionId: info.sessionId,
+          critical: true,
+          payload: { ...info },
+        });
+      },
+      onSessionAdopted: (sessionId, origin) => {
+        runnerDomain.emit({
+          type: 'session.origin.record',
+          sessionId,
+          runId: origin.runId,
+          critical: true,
+          payload: { sessionId, origin },
+        });
+      },
+      onSessionReleased: (sessionId) => {
+        runnerDomain.emit({
+          type: 'session.origin.clear',
+          sessionId,
+          critical: true,
+          payload: { sessionId },
+        });
+      },
+      onEffortChanged: (sessionId, value) => {
+        runnerDomain.persistEffort(sessionId, value);
+      },
+    }
+  : apiCallbacks;
+
+const runManager = new RunManager(outboxCallbacks, startRunFor, promptStore, undefined, {
+  writeback: runnerDomain ?? undefined,
+});
+hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractivePool());
+
+if (runnerDomain) {
+  const domain = runnerDomain;
+  const coreHandlers = createCoreOutboxHandlers({
+    recordTurn: (sessionId, costUsd, durationMs, eventId) => {
+      recordTelemetryTurn(sessionId, costUsd, durationMs, eventId);
     },
-    // The next new draft starts from the selection this conversation was
-    // created with. Writing the account memory here, once per session, keeps
-    // switching model mid-conversation from rewriting it.
-    onSessionCreated: (_sessionId, selection) => {
-      void savePreferences({
+    recordTurnDuration: async (sessionId, turnId, workedMs) => {
+      recordStateTurnDuration(sessionId, turnId, workedMs);
+      await flushTurnDurations();
+      if (readTurnDurations(sessionId)[turnId] !== Math.round(workedMs)) {
+        throw new Error('turn_duration_write_failed');
+      }
+    },
+    applyRuntimeState: (sessionId, input) =>
+      applyRuntimeState(sessionId, { ...input, context: input.context as ContextUsage | null }),
+    applySessionEffort: (sessionId, input) => applySessionEffort(sessionId, input),
+    savePromptBinding: (sessionId, binding) => {
+      promptStore.saveBinding(sessionId, binding as SessionPromptBinding);
+    },
+  });
+  const extraHandlers: Record<string, OutboxHandler> = {
+    'session.created': async (event) => {
+      const payload = (event.payload ?? {}) as {
+        selection?: { backend: AgentBackend; model: string | null; effort: string | null };
+      };
+      const selection = payload.selection;
+      if (!selection) return;
+      const preferences = await savePreferences({
         lastBackend: selection.backend,
         lastSelection: { [selection.backend]: { model: selection.model, effort: selection.effort } },
-      })
-        .then((preferences) => hub.broadcast({ type: 'preferences_changed', preferences }))
-        .catch((error) => {
-          console.warn('[preferences] 保存最近选择失败', error);
-        });
+      });
+      hub.broadcast({ type: 'preferences_changed', preferences });
     },
-    // Codex has no title RPC: its desktop client starts an ephemeral thread,
-    // asks the model to name the first prompt, and writes the name back. Only
-    // new Hermit-created sessions reach here; an existing session's native
-    // name is never touched, and a failure leaves the prompt-derived title.
-    onSessionFirstTurn: (info) => {
-      if (info.backend !== 'codex') return;
-      void generateCodexSessionTitle(info)
-        .then((title) => {
-          // `thread/name/set` only updates the runtime's name index; the
-          // rollout bytes are unchanged, so a reparse would find nothing new
-          // and never broadcast the new title.
-          if (title) notifyReadModel([info.sessionId], { reparse: false });
-        })
-        .catch((error) => {
-          console.warn('[codex] 自动标题失败', error);
-        });
+    'session.backend.changed': async (event) => {
+      const payload = (event.payload ?? {}) as { backend?: AgentBackend };
+      if (!event.sessionId || !payload.backend) return;
+      if (getSessionState(event.sessionId).backend === payload.backend) return;
+      await setSessionBackend(event.sessionId, payload.backend);
     },
-    // A run-created session is Hermit's own record as soon as the runtime names
-    // it, before the transcript has substantive rows. Broadcast after the write
-    // so a client that looked while the session was still invisible gets it.
-    onSessionAdopted: (sessionId, origin) => {
-      void recordSessionOriginWithLog({
-        log: createLogger({}, 'state'),
-        sessionId,
-        origin: {
+    'session.origin.record': async (event) => {
+      const payload = (event.payload ?? {}) as {
+        origin?: {
+          backend: AgentBackend;
+          cwd: string;
+          titleSeed: string;
+          startedAt: string;
+          runId: string;
+          replaceTitle?: boolean;
+        };
+      };
+      const origin = payload.origin;
+      if (!event.sessionId || !origin) return;
+      const log = createLogger({}, 'state').child({ sessionId: event.sessionId });
+      try {
+        await recordSessionOrigin(event.sessionId, {
           backend: origin.backend,
           projectPath: origin.cwd,
           titleSeed: origin.titleSeed,
           startedAt: origin.startedAt,
           runId: origin.runId,
           ...(origin.replaceTitle ? { replaceTitle: true } : {}),
-        },
-        record: recordSessionOrigin,
-        onRecorded: () => {
-          hub?.notifySessionsChanged([sessionId]);
-        },
+        });
+        log.info('session_origin_recorded', { runId: origin.runId });
+        hub?.notifySessionsChanged([event.sessionId]);
+      } catch (error) {
+        log.warn('session_origin_record_failed', {
+          runId: origin.runId,
+          code: sessionOriginErrorCode(error),
+        });
+        throw error;
+      }
+    },
+    'session.origin.clear': async (event) => {
+      if (!event.sessionId) return;
+      const log = createLogger({}, 'state').child({ sessionId: event.sessionId });
+      try {
+        const cleared = await clearSessionOrigin(event.sessionId);
+        if (!cleared) return;
+        log.info('session_origin_cleared');
+        hub?.notifySessionsChanged([event.sessionId]);
+      } catch (error) {
+        log.warn('session_origin_clear_failed', { code: sessionOriginErrorCode(error) });
+        throw error;
+      }
+    },
+    'session.firstTurn': (event) => {
+      const payload = (event.payload ?? {}) as {
+        sessionId?: string;
+        backend?: AgentBackend;
+        cwd?: string;
+        text?: string;
+        model?: string;
+      };
+      if (
+        !payload.sessionId ||
+        !payload.backend ||
+        typeof payload.cwd !== 'string' ||
+        typeof payload.text !== 'string'
+      ) {
+        return;
+      }
+      apiCallbacks.onSessionFirstTurn?.({
+        sessionId: payload.sessionId,
+        backend: payload.backend,
+        cwd: payload.cwd,
+        text: payload.text,
+        ...(payload.model !== undefined ? { model: payload.model } : {}),
       });
     },
-    onSessionReleased: (sessionId) => {
-      void clearSessionOriginWithLog({
-        log: createLogger({}, 'state'),
-        sessionId,
-        clear: clearSessionOrigin,
-        onCleared: () => {
-          hub?.notifySessionsChanged([sessionId]);
-        },
+    'session.transcriptChanged': (event) => {
+      const payload = (event.payload ?? {}) as { sessionIds?: string[] };
+      const ids = Array.isArray(payload.sessionIds) ? payload.sessionIds : [];
+      if (ids.length > 0) apiCallbacks.onSessionChanged(ids);
+    },
+    'session.activity': (event) => {
+      const payload = (event.payload ?? {}) as { sessionId?: string; activity?: SessionActivity | null };
+      const sessionId = event.sessionId ?? payload.sessionId;
+      if (!sessionId) return;
+      apiCallbacks.onSessionActivity?.(sessionId, payload.activity ?? null);
+    },
+    'session.stateChanged': (event) => {
+      if (event.sessionId) apiCallbacks.onSessionStateChanged?.(event.sessionId);
+    },
+    'run.turnEnd': async (event) => {
+      const payload = (event.payload ?? {}) as {
+        sessionId?: string;
+        turnId?: string;
+        runId?: string;
+        aborted?: boolean;
+        error?: string;
+      };
+      const sessionId = event.sessionId ?? payload.sessionId;
+      if (!sessionId) return;
+      await handleTurnEnd(sessionId, {
+        aborted: payload.aborted === true,
+        ...(payload.error ? { error: payload.error } : {}),
+        ...(payload.turnId ? { turnId: payload.turnId } : {}),
+        ...(payload.runId ? { runId: payload.runId } : {}),
       });
     },
-    onEffortChanged: (sessionId, value) => {
-      const current = getSessionState(sessionId);
-      const preferredChanged = value.preferredEffort !== undefined && current.preferredEffort !== value.preferredEffort;
-      const appliedChanged = value.effort !== undefined && current.effort !== value.effort;
-      if (!preferredChanged && !appliedChanged) return;
-      if (preferredChanged) {
-        void setSessionEffort(sessionId, value.preferredEffort ?? null).catch((error) => {
-          console.warn('[state] 保存会话推理等级失败', error);
-        });
-      }
-      if (appliedChanged) {
-        void setSessionAppliedEffort(sessionId, value.effort ?? null).catch((error) => {
-          console.warn('[state] 保存实际推理等级失败', error);
-        });
-      }
-      notifyReadModel([sessionId], { reparse: false });
+    'session.effort.changed': (event) => {
+      if (event.sessionId) notifyReadModel([event.sessionId], { reparse: false });
     },
-    isSessionBusy: (sessionId) => sideQuestions.isRunning(sessionId),
-  },
-  startRunFor,
-  promptStore,
-);
-hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractivePool());
-setTaskInventoryChangeListener((sessionId) => hub?.notifySessionStateChanged([sessionId]));
+    'tasks.inventory.changed': (event) => {
+      if (event.sessionId) hub?.notifySessionStateChanged([event.sessionId]);
+    },
+  };
+  outboxConsumer = new OutboxConsumer({
+    generation: runnerGenerationNumber,
+    outboxFile: domain.outbox.outboxFile,
+    metaFile: domain.outbox.metaFile,
+    ackFile: outboxAckFilePath(),
+    handlers: coreHandlers,
+    extraHandlers,
+    log: runnerLog,
+    compact: (appliedSeq) => {
+      domain.outbox.compact(appliedSeq);
+    },
+  });
+  scheduleOutboxDrain();
+}
+
+setTaskInventoryChangeListener((sessionId) => {
+  if (runnerDomain) {
+    runnerDomain.emit({
+      type: 'tasks.inventory.changed',
+      sessionId,
+      critical: true,
+      payload: { sessionId },
+    });
+    return;
+  }
+  hub?.notifySessionStateChanged([sessionId]);
+});
 initUnreadTail({
   hasTailWatchers: (sessionId) => hub.tailWatcherCount(sessionId) > 0,
   hasCoveredViewer: (sessionId, targetOrder) => hub.hasCoveredViewer(sessionId, targetOrder),
@@ -1548,6 +1888,16 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
     runManager.shutdown();
   } catch {
     /* ignore */
+  }
+  try {
+    if (outboxRetryTimer) {
+      clearTimeout(outboxRetryTimer);
+      outboxRetryTimer = null;
+    }
+    runnerDomain?.flush();
+    if (outboxConsumer) await outboxConsumer.drain();
+  } catch {
+    /* shutdown still proceeds; unacked events replay on the next boot */
   }
   // Every run has settled (aborted) by now; close the resident Codex
   // connections before the process sweep, so a crash-looking exit is not

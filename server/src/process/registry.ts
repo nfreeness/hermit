@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { readFile as readFileAsync } from 'node:fs/promises';
-import { PROCESSES_FILE, readJson, writeJsonAtomic } from '../config.js';
+import { readJson, writeJsonAtomic } from '../config.js';
+import { processesFilePath } from '../runner/paths.js';
 import {
   executableOf,
   groupAlive,
@@ -63,12 +64,12 @@ function recordsOf(file: RegistryFile): ProcessRecord[] {
 }
 
 function read(): ProcessRecord[] {
-  return recordsOf(readJson<RegistryFile>(PROCESSES_FILE, { processes: [] }));
+  return recordsOf(readJson<RegistryFile>(processesFilePath(), { processes: [] }));
 }
 
 async function readAsync(): Promise<ProcessRecord[]> {
   try {
-    const file = JSON.parse(await readFileAsync(PROCESSES_FILE, 'utf8')) as RegistryFile;
+    const file = JSON.parse(await readFileAsync(processesFilePath(), 'utf8')) as RegistryFile;
     return recordsOf(file);
   } catch {
     return [];
@@ -76,12 +77,13 @@ async function readAsync(): Promise<ProcessRecord[]> {
 }
 
 function write(records: ProcessRecord[]): void {
+  const file = processesFilePath();
   if (records.length === 0) {
     // Leave an empty registry behind rather than a stale one.
-    if (existsSync(PROCESSES_FILE)) writeJsonAtomic(PROCESSES_FILE, { processes: [] });
+    if (existsSync(file)) writeJsonAtomic(file, { processes: [] });
     return;
   }
-  writeJsonAtomic(PROCESSES_FILE, { processes: records });
+  writeJsonAtomic(file, { processes: records });
 }
 
 export function list(): ProcessRecord[] {

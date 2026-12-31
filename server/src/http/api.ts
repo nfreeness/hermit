@@ -4283,7 +4283,10 @@ export function apiRouter(deps: ApiDeps): Router {
       const stored = readTaskInventory(id);
       const current = live ?? deps.runManager.taskSnapshot(id);
       const stale = !current && (stored?.tasks.some((task) => task.status === 'running') ?? false);
-      const tasks = stale && stored ? markStaleTasks(stored.tasks) : (current ?? stored?.tasks ?? []);
+      const tasks =
+        stale && stored
+          ? (deps.runManager.markStaleTasks?.(stored.tasks) ?? markStaleTasks(stored.tasks))
+          : (current ?? stored?.tasks ?? []);
       const inventory: TaskInventory = {
         tasks,
         stale,
@@ -4623,7 +4626,8 @@ export function apiRouter(deps: ApiDeps): Router {
         // delete removes the transcript and Hermit's record with it.
         if (stored || runtimeFile) await deleteSessionAction(sessionId, prompts, actionDeps);
         else await deleteSessionRecord(sessionId, prompts, actionDeps);
-        clearTaskInventory(sessionId);
+        if (deps.runManager.clearTaskInventory) deps.runManager.clearTaskInventory(sessionId);
+        else clearTaskInventory(sessionId);
         deps.runManager.releaseLiveRun?.(sessionId);
         noteUnreadCancelled(sessionId);
         clearModelTail(sessionId);

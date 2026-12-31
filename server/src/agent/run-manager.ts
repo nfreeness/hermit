@@ -26,16 +26,22 @@ import type {
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
 import { getCapabilities, setCapabilities } from './capabilities.js';
 import type { PermissionModeAvailability } from '../claude/settings.js';
-import { QUEUE_FILE, isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
+import { isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
 import { CodedError } from '../coded-error.js';
 import { createLogger, type Logger } from '../logging/index.js';
 import type { ConnectionOrigin } from '../logging/connection-log.js';
-import { getSessionState, setSessionContext, setSessionModeState } from '../state/app-state.js';
+import { getSessionState } from '../state/app-state.js';
 import { attachmentsByIdsAsync } from '../state/attachments.js';
 import { markRunEnded, markRunStarted } from '../state/run-state.js';
-import { recordTaskInventory, settleTaskInventory, taskDisplayKey } from '../state/task-inventory.js';
-import { recordTurn } from '../state/telemetry.js';
-import { recordTurnDuration } from '../state/turn-durations.js';
+import {
+  clearTaskInventory as clearSessionInventory,
+  markStaleTasks as markStaleTaskList,
+  recordTaskInventory,
+  settleTaskInventory,
+  taskDisplayKey,
+} from '../state/task-inventory.js';
+import { queueFilePath, runSpoolStateDir } from '../runner/paths.js';
+import { createLegacyRunnerWriteback, type RunnerWriteback } from '../runner/writeback.js';
 import {
   RunLiveAccumulator,
   isRunItemEvent,
@@ -191,7 +197,7 @@ export interface RunManagerControlPort {
 const HELD_MESSAGE = '会话正在被占用，暂时不能在这里继续。';
 const UNKNOWN_MESSAGE = '暂时无法确认会话状态，请稍后再试。';
 
-interface RunManagerCallbacks {
+export interface RunManagerCallbacks {
   broadcast: (message: ServerMsg) => void;
   onSessionChanged: (ids: string[]) => void;
   /** Dynamic session state changed (tasks/context); tail watchers refresh state. */
@@ -208,7 +214,7 @@ interface RunManagerCallbacks {
    * fetches in response. `aborted` lets the listener skip a turn the user
    * stopped or the server interrupted on shutdown.
    */
-  onTurnEnd?: (sessionId: string, info: { aborted: boolean; error?: string; turnId?: string }) => void;
+  onTurnEnd?: (sessionId: string, info: { aborted: boolean; error?: string; turnId?: string; runId?: string }) => void;
   /**
    * Goal recorded in the session transcript. `/goal clear` and other local
    * commands change it without an `active_goal` event, so the manager reads it
@@ -627,6 +633,7 @@ export class RunManager {
   /** The effort each conversation last ran under, for queued release. */
   private sessionEfforts = new Map<string, string | null>();
   private baseLog: Logger;
+  private writeback: RunnerWriteback;
 
   constructor(
     callbacks: RunManagerCallbacks,
@@ -640,11 +647,13 @@ export class RunManager {
      * the runtime's `InputProfile`.
      */
     private lower: (request: LowerInputRequest) => LoweredInput = lowerComposerInput,
-    options: { spool?: RunSpoolOptions; log?: Logger } = {},
+    options: { spool?: RunSpoolOptions; log?: Logger; writeback?: RunnerWriteback } = {},
   ) {
     this.baseLog = options.log ? options.log.child({}, 'run') : createLogger({}, 'run');
     this.callbacks = callbacks;
+    this.writeback = options.writeback ?? createLegacyRunnerWriteback(prompts);
     this.spool = new RunSpoolManager({
+      stateDir: runSpoolStateDir(),
       ...options.spool,
       onFailure: (runId, reason) => this.terminateRunForResourceLimit(runId, reason),
     });
@@ -701,7 +710,7 @@ export class RunManager {
   }
 
   private restoreQueues(): void {
-    const value = readJson<QueueFile>(QUEUE_FILE, { queues: [] });
+    const value = readJson<QueueFile>(queueFilePath(), { queues: [] });
     if (!value || !Array.isArray(value.queues)) return;
     for (const stored of value.queues) {
       if (!stored || !Array.isArray(stored.items) || stored.items.length === 0) continue;
@@ -798,7 +807,7 @@ export class RunManager {
       });
     }
     try {
-      writeJsonAtomic(QUEUE_FILE, { queues } satisfies QueueFile);
+      writeJsonAtomic(queueFilePath(), { queues } satisfies QueueFile);
     } catch (error) {
       this.baseLog.warn('queue_persist_failed', {
         error: error instanceof Error ? error.message : String(error),
@@ -1005,7 +1014,10 @@ export class RunManager {
     // binding before the turn can end, so a resume never falls back to none.
     if ((idChanged || fresh) && entry.promptBinding) {
       try {
-        this.prompts.saveBinding(sessionId, entry.promptBinding);
+        this.writeback.savePromptBinding(sessionId, entry.promptBinding, {
+          runId: entry.runId,
+          turn: entry.turnUuid,
+        });
       } catch (error) {
         const code = error instanceof PromptStoreError ? error.code : 'system_prompt_binding_write_failed';
         this.callbacks.broadcast({
@@ -1782,7 +1794,7 @@ export class RunManager {
     // duration and write no Hermit record.
     const workedMs = hermit ? entry.clock.activeMs : (overrideMs ?? entry.clock.activeMs);
     if (entry.sessionId && entry.turnUuid && hermit) {
-      recordTurnDuration(entry.sessionId, entry.turnUuid, workedMs);
+      this.writeback.recordTurnDuration(entry.sessionId, entry.turnUuid, workedMs);
     }
     return workedMs;
   }
@@ -1973,7 +1985,7 @@ export class RunManager {
   ): Promise<boolean> {
     const write = (this.sessionModeWrites.get(sessionId) ?? 0) + 1;
     this.sessionModeWrites.set(sessionId, write);
-    await setSessionModeState(
+    await this.writeback.setSessionMode(
       sessionId,
       { permissionMode, planBaseMode, bypassAvailable },
       () => this.sessionModeWrites.get(sessionId) === write,
@@ -2105,6 +2117,7 @@ export class RunManager {
   private dispatchNext(sessionId: string | null, runId?: string | null): string | null {
     const key = this.queueKey(sessionId, runId);
     if (!key) return null;
+    if (this.writeback.isDispatchPaused()) return null;
     if (sessionId && this.hasPendingEditGate(sessionId)) return null;
     // A side question can start after `turn_end` released the session but
     // before this timer runs; starting now would put two Claude processes on
@@ -2613,6 +2626,9 @@ export class RunManager {
     if (this.runs.has(input.runId)) {
       return { ok: false, error: '这次运行已存在', code: 'run_exists' };
     }
+    if (this.writeback.isDispatchPaused()) {
+      return { ok: false, error: '写回队列已满，暂时无法开始新的运行', code: 'server_busy' };
+    }
     if (input.sessionId && this.hasPendingEditGate(input.sessionId)) {
       return {
         ok: false,
@@ -2884,7 +2900,8 @@ export class RunManager {
       },
       onContext: (sessionId, usage) => {
         entry.context = usage;
-        void setSessionContext(sessionId, usage)
+        void this.writeback
+          .setSessionContext(sessionId, usage)
           .then(() => {
             this.callbacks.onSessionStateChanged?.(sessionId);
           })
@@ -3523,7 +3540,7 @@ export class RunManager {
           aborted: message.aborted === true,
           runElapsedMs: Date.now() - Date.parse(entry.startedAt),
         });
-        recordTurn(entry.sessionId, message.costUsd, message.durationMs);
+        this.writeback.recordTurn(entry.sessionId, message.costUsd, message.durationMs);
         // A turn can finish without a live assistant block (a tool-only turn
         // or a runtime that reports only the completed turn). A clean end is
         // still early enough to name a new session; a failed or stopped first
@@ -3545,6 +3562,7 @@ export class RunManager {
             aborted: message.aborted === true,
             ...(message.error ? { error: message.error } : {}),
             turnId: entry.turnUuid,
+            runId: entry.runId,
           });
           this.callbacks.onSessionChanged([entry.sessionId]);
         }
@@ -3711,6 +3729,7 @@ export class RunManager {
         aborted: gate.aborted,
         ...(entry.error ? { error: entry.error } : {}),
         turnId: entry.turnUuid,
+        runId: entry.runId,
       });
     }
   }
@@ -4100,6 +4119,18 @@ export class RunManager {
     if (!entry || !entry.handle.tasks) return null;
     if (entry.endedAt && entry.handle.tasks.liveCount() === 0) return null;
     return entry.handle.tasks.snapshot();
+  }
+
+  /**
+   * Task-inventory ownership entry for the API. The Runner domain owns the
+   * directory; API reads/marks/clears go through here instead of touching it.
+   */
+  markStaleTasks(tasks: readonly BackgroundTaskInfo[]): BackgroundTaskInfo[] {
+    return markStaleTaskList(tasks);
+  }
+
+  clearTaskInventory(sessionId: string): void {
+    clearSessionInventory(sessionId);
   }
 
   /**
@@ -4544,6 +4575,7 @@ export class RunManager {
     }
     for (const accumulator of this.liveRuns.values()) accumulator.clear();
     this.liveRuns.clear();
+    this.writeback.flush();
     this.spool.close();
     this.runs.clear();
     this.runBySession.clear();

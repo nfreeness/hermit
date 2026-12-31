@@ -2,7 +2,8 @@ import { rmSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { BackgroundTaskInfo } from '@hermit/protocol';
-import { DATA_DIR, writeJsonAtomic } from '../config.js';
+import { writeJsonAtomic } from '../config.js';
+import { taskInventoryDirPath } from '../runner/paths.js';
 
 /**
  * The last task inventory each session reported, kept outside the transcript
@@ -17,7 +18,6 @@ interface StoredTaskInventory {
   updatedAt: string;
 }
 
-const INVENTORY_DIR = path.join(DATA_DIR, 'task-inventory');
 /** Session ids are UUIDs; the pattern also keeps the path from escaping. */
 const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_SETTLED = 100;
@@ -75,7 +75,7 @@ function notifyChange(sessionId: string): void {
 }
 
 function fileFor(sessionId: string): string | null {
-  return SAFE_SESSION_ID.test(sessionId) ? path.join(INVENTORY_DIR, `${sessionId}.json`) : null;
+  return SAFE_SESSION_ID.test(sessionId) ? path.join(taskInventoryDirPath(), `${sessionId}.json`) : null;
 }
 
 /** Running tasks are never dropped; settled history is capped like the panel. */
@@ -154,7 +154,7 @@ export function flushTaskInventory(): void {
 export async function preloadTaskInventory(): Promise<void> {
   let names: string[];
   try {
-    names = await readdir(INVENTORY_DIR);
+    names = await readdir(taskInventoryDirPath());
   } catch {
     return;
   }
