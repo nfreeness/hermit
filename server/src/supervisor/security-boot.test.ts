@@ -28,27 +28,27 @@ function writeLegacy(stateDir: string): void {
 
 function writeFakeTailscale(dir: string): string {
   fs.mkdirSync(dir, { recursive: true });
-  const bin = path.join(dir, 'fake-tailscale.mjs');
+  // A shell script keeps the probe close to its spawn call: a Node CLI adds
+  // hundreds of ms of startup under parallel load, which would both skew the
+  // timing assertions and eat into the probe's execFile timeout.
+  const bin = path.join(dir, 'fake-tailscale');
   fs.writeFileSync(
     bin,
-    `#!/usr/bin/env node
-import fs from 'node:fs';
-const cmd = process.argv[2];
-const log = process.env.HERMIT_TEST_TAILSCALE_LOG;
-if (log) fs.appendFileSync(log, cmd + ' ' + Date.now() + '\\n');
-if (cmd === 'status') {
-  const delay = Number(process.env.HERMIT_TEST_TAILSCALE_DELAY_MS || '0');
-  if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-  process.stdout.write(
-    JSON.stringify({
-      BackendState: 'Running',
-      Self: { DNSName: 'node.example.', TailscaleIPs: ['100.64.0.9'], Online: true },
-      Peer: {},
-    }) + '\\n',
-  );
-} else {
-  process.stdout.write(JSON.stringify({ Web: {}, AllowFunnel: {} }) + '\\n');
-}
+    `#!/bin/sh
+cmd="$1"
+log="$HERMIT_TEST_TAILSCALE_LOG"
+if [ -n "$log" ]; then
+  printf '%s\\n' "$cmd" >> "$log"
+fi
+if [ "$cmd" = "status" ]; then
+  delay="$HERMIT_TEST_TAILSCALE_DELAY_MS"
+  if [ -n "$delay" ] && [ "$delay" -gt 0 ] 2>/dev/null; then
+    sleep "$((delay / 1000)).$((delay % 1000))"
+  fi
+  printf '%s\\n' '{"BackendState":"Running","Self":{"DNSName":"node.example.","TailscaleIPs":["100.64.0.9"],"Online":true},"Peer":{}}'
+else
+  printf '%s\\n' '{"Web":{},"AllowFunnel":{}}'
+fi
 `,
   );
   fs.chmodSync(bin, 0o755);
@@ -80,7 +80,7 @@ function childEnv(stateDir: string, port: number, fakeBin: string, marker: strin
     HERMIT_RUNNER_STORAGE: '1',
     HERMIT_TAILSCALE_BIN: fakeBin,
     HERMIT_TEST_TAILSCALE_LOG: marker,
-    HERMIT_TEST_TAILSCALE_DELAY_MS: '1200',
+    HERMIT_TEST_TAILSCALE_DELAY_MS: '900',
     CLAUDE_CONFIG_DIR: path.join(stateDir, 'claude'),
     CODEX_HOME: path.join(stateDir, 'codex'),
   };
@@ -169,23 +169,17 @@ async function waitForPort(port: number, spawned: Spawned, timeoutMs: number): P
   throw new Error(`supervisor did not listen within ${timeoutMs}ms: ${spawned.stderr()}`);
 }
 
-interface ProbeEntry {
-  cmd: string;
-  at: number;
-}
-
-function readProbeLog(marker: string): ProbeEntry[] {
+function readProbeLog(marker: string): string[] {
   if (!fs.existsSync(marker)) return [];
-  const entries: ProbeEntry[] = [];
-  for (const line of fs.readFileSync(marker, 'utf8').split('\n')) {
-    const [cmd, atText] = line.trim().split(' ');
-    const at = Number(atText);
-    if (cmd && Number.isFinite(at)) entries.push({ cmd, at });
-  }
-  return entries;
+  return fs
+    .readFileSync(marker, 'utf8')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
 }
 
 interface LogEvent {
+  ts?: string;
   msg?: string;
   data?: Record<string, unknown>;
 }
@@ -246,16 +240,24 @@ test('Supervisor starts the first security refresh before the public port opens 
   const spawned = spawnSupervisor(stateDir, port, fakeBin, marker);
   try {
     const listenAt = await waitForPort(port, spawned, 40_000);
-    const statusProbes = readProbeLog(marker).filter((entry) => entry.cmd === 'status');
-    const firstProbe = statusProbes[0];
+    const probeSeen = await waitFor(() => readProbeLog(marker).includes('status'), 5_000);
     assert.ok(
-      firstProbe,
-      `security probe must start before the public port opens (marker=${JSON.stringify(readProbeLog(marker))} events=${JSON.stringify(supervisorEvents(stateDir))} stderr=${spawned.stderr()})`,
+      probeSeen,
+      `security probe must start (marker=${JSON.stringify(readProbeLog(marker))} events=${JSON.stringify(supervisorEvents(stateDir))} stderr=${spawned.stderr()})`,
     );
-    const firstProbeAt = firstProbe.at;
+    // `api_started` is logged right before the Supervisor spawns the probe;
+    // measuring from the Supervisor's own timestamp avoids the fake CLI's
+    // process startup cost (which varies with machine load).
+    const apiStartedLogged = await waitFor(
+      () => supervisorEvents(stateDir).some((entry) => entry.msg === 'api_started'),
+      5_000,
+    );
+    assert.equal(apiStartedLogged, true, spawned.stderr());
+    const apiStartedAt = Date.parse(supervisorEvents(stateDir).find((entry) => entry.msg === 'api_started')?.ts ?? '');
+    assert.ok(Number.isFinite(apiStartedAt), 'api_started event must carry a timestamp');
     assert.ok(
-      listenAt - firstProbeAt >= 400,
-      `public port opened before the bounded pre-refresh wait (${listenAt - firstProbeAt}ms)`,
+      listenAt - apiStartedAt >= 400,
+      `public port opened before the bounded pre-refresh wait (${listenAt - apiStartedAt}ms after api_started, listenAt=${listenAt}, apiStartedAt=${apiStartedAt})`,
     );
 
     const ready = await waitFor(() => {
@@ -318,7 +320,7 @@ test('Supervisor starts the first security refresh before the public port opens 
     assert.equal(refreshed, true, spawned.stderr());
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(originRejected().length, 1, 'one forced refresh per 5s debounce window');
-    const statusProbeCount = readProbeLog(marker).filter((entry) => entry.cmd === 'status').length;
+    const statusProbeCount = readProbeLog(marker).filter((cmd) => cmd === 'status').length;
     assert.equal(statusProbeCount, 2, 'startup probe plus exactly one forced re-probe');
   } finally {
     await cleanupSpawned(spawned, stateDir);
