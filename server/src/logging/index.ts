@@ -94,8 +94,9 @@ configureBootLifecycle({
   owner: OWNER,
   buildId: RUNTIME_IDENTITY.buildId ?? (process.env.HERMIT_BUILD_ID || ''),
   ...(SUPERVISOR_BOOT_ID ? { supervisorBootId: SUPERVISOR_BOOT_ID } : {}),
-  // Only the active API (or legacy single process) owns `logs/last-run.json`.
-  writeMarker: LOG_ROLE !== 'supervisor',
+  // Only the legacy single process starts with marker ownership; the active
+  // supervised API enables it when it is granted the write lease.
+  writeMarker: LOG_ROLE === 'legacy',
   ...(RUNTIME_IDENTITY.runtimeBuildKey ? { runtimeBuildKey: RUNTIME_IDENTITY.runtimeBuildKey } : {}),
   ...(RUNTIME_IDENTITY.runtimePlatform ? { runtimePlatform: RUNTIME_IDENTITY.runtimePlatform } : {}),
   ...(RUNTIME_IDENTITY.runtimeArch ? { runtimeArch: RUNTIME_IDENTITY.runtimeArch } : {}),

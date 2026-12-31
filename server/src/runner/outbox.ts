@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { Logger } from '../logging/logger.js';
 import { outboxFilePath, outboxMetaFilePath } from './paths.js';
+import { assertCanWritePersistentState } from '../supervisor/writer-gate.js';
 
 /**
  * Runner -> API writeback outbox.
@@ -72,6 +73,7 @@ export interface OutboxStorage {
 }
 
 function atomicWriteDefault(file: string, content: string): void {
+  assertCanWritePersistentState();
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -96,6 +98,7 @@ export const defaultOutboxStorage: OutboxStorage = {
     }
   },
   appendLine(file: string, line: string): void {
+    assertCanWritePersistentState();
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     appendFileSync(file, line, { encoding: 'utf8', mode: 0o600 });
   },

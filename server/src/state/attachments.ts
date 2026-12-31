@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { ImageMediaType, ImageRef, ServerErrorCode } from '@hermit/protocol';
 import { ATTACHMENTS_DIR, ensureStateDir } from '../config.js';
 import { attachmentUrl } from '../http/attachment-signature.js';
+import { assertCanWritePersistentState } from '../supervisor/writer-gate.js';
 
 const MAX_BYTES = 10 * 1024 * 1024;
 const ID_PATTERN = /^[a-f0-9]{64}$/;
@@ -92,6 +93,7 @@ interface SaveResult {
 }
 
 export function saveAttachmentBuffer(buffer: Buffer, name?: string): SaveResult {
+  assertCanWritePersistentState();
   if (!buffer.length) return { error: '图片为空', code: 'image_empty' };
   if (buffer.length > MAX_BYTES) {
     return { error: '单张图片不能超过 10MB', code: 'image_too_large' };
@@ -108,6 +110,7 @@ export function saveAttachmentBuffer(buffer: Buffer, name?: string): SaveResult 
 }
 
 export function saveAttachmentBase64(base64: string, mediaTypeHint?: string, name?: string): ImageRef | null {
+  assertCanWritePersistentState();
   let buffer: Buffer;
   try {
     buffer = Buffer.from(base64, 'base64');
@@ -132,6 +135,7 @@ export function saveAttachmentBase64(base64: string, mediaTypeHint?: string, nam
  * worker/parse paths (they never run on the HTTP or broadcast loop).
  */
 export async function saveAttachmentBufferAsync(buffer: Buffer, name?: string): Promise<SaveResult> {
+  assertCanWritePersistentState();
   const checked = validateBuffer(buffer);
   if (!('mediaType' in checked)) return checked;
   const { mediaType } = checked;
@@ -146,6 +150,7 @@ export async function saveAttachmentBase64Async(
   mediaTypeHint?: string,
   name?: string,
 ): Promise<ImageRef | null> {
+  assertCanWritePersistentState();
   let buffer: Buffer;
   try {
     buffer = Buffer.from(base64, 'base64');

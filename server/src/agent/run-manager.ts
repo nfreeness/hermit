@@ -712,6 +712,17 @@ export class RunManager {
     return null;
   }
 
+  /**
+   * Writer activation reload: the queue file may have been created/moved by
+   * the F1 migration after this process loaded it in read-only mode. Activation
+   * happens before the API serves writes, so replacing the restored queues is
+   * safe; nothing queued before a restart auto-runs.
+   */
+  reloadQueuesForWriterActivation(): void {
+    this.queues.clear();
+    this.restoreQueues();
+  }
+
   private restoreQueues(): void {
     const value = readJson<QueueFile>(queueFilePath(), { queues: [] });
     if (!value || !Array.isArray(value.queues)) return;

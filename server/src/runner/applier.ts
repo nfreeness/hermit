@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { Logger } from '../logging/logger.js';
 import { writeJsonAtomic } from '../config.js';
+import { canWritePersistentState } from '../supervisor/writer-gate.js';
 import {
   defaultOutboxStorage,
   errorReason,
@@ -262,6 +263,17 @@ export class OutboxConsumer {
 
   private async runDrain(generationState: GenerationState): Promise<DrainSummary> {
     const ack = readOutboxAckFile(this.options.ackFile);
+    if (!canWritePersistentState()) {
+      const existing = ack.generations[String(this.generation)];
+      return {
+        generation: this.generation,
+        applied: 0,
+        skipped: 0,
+        appliedSeq: existing?.appliedSeq ?? 0,
+        appliedCriticalSeq: existing?.appliedCriticalSeq ?? 0,
+        closed: Boolean(existing?.closed),
+      };
+    }
     const key = String(this.generation);
     const entry: OutboxAckGeneration = ack.generations[key]
       ? {

@@ -305,3 +305,10 @@ export function getDetailClock(): DetailClock {
 export function hasDetailClock(): boolean {
   return singleton !== null;
 }
+
+/** Close the writer SQLite handle on drain/release and before reload. */
+export function closeDetailClockForWriter(): void {
+  const current = singleton;
+  singleton = null;
+  current?.close();
+}

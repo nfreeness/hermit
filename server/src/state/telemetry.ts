@@ -1,5 +1,6 @@
 import type { Telemetry } from '@hermit/protocol';
 import { STATE_DIR, readJson, writeJsonAtomic } from '../config.js';
+import { canWritePersistentState } from '../supervisor/writer-gate.js';
 import path from 'node:path';
 
 const FILE = path.join(STATE_DIR, 'telemetry.json');
@@ -71,6 +72,7 @@ export function recordTurn(
     applied.push(eventId);
     if (applied.length > MAX_APPLIED_EVENT_IDS) applied.splice(0, applied.length - MAX_APPLIED_EVENT_IDS);
   }
+  if (!canWritePersistentState()) return;
   try {
     writeJsonAtomic(FILE, value);
   } catch {
@@ -80,5 +82,10 @@ export function recordTurn(
 
 /** Test seam: drop the module cache so a later read simulates a restart. */
 export function __resetTelemetryForTests(): void {
+  cached = null;
+}
+
+/** Writer activation reloads telemetry from disk. */
+export function reloadTelemetryForWriter(): void {
   cached = null;
 }

@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import { STATE_DIR, writeJsonAtomicAsync } from '../config.js';
+import { canWritePersistentState } from '../supervisor/writer-gate.js';
 import { audit } from './audit.js';
 
 /**
@@ -245,6 +246,12 @@ async function saveAsync(file: DevicesFile): Promise<void> {
   }
 }
 
+/** Writer activation reloads the device table (cache may predate the grant). */
+export function resetDevicesCacheForWriter(): void {
+  cache = null;
+  loadFailed = false;
+}
+
 function serializedWrite<T>(run: () => Promise<T>): Promise<T> {
   const next = writeQueue.then(run, run);
   writeQueue = next.then(
@@ -391,6 +398,7 @@ export function removeDevice(id: string): Promise<DeviceRecord | null> {
  * — and only writes when something actually changed.
  */
 export function rememberDeviceOrigin(id: string, origin: DeviceOrigin): Promise<void> {
+  if (!canWritePersistentState()) return Promise.resolve();
   return serializedWrite(async () => {
     const file = await writableFileAsync();
     const device = file.devices.find((item) => item.id === id);
@@ -431,6 +439,7 @@ const TOUCH_INTERVAL_MS = 60_000;
 export const TOUCH_ON_CLOSE_MS = 5_000;
 
 export function touchDevice(id: string, minIntervalMs: number = TOUCH_INTERVAL_MS): Promise<void> {
+  if (!canWritePersistentState()) return Promise.resolve();
   return serializedWrite(async () => {
     const now = Date.now();
     if (now - (lastTouch.get(id) ?? 0) < minIntervalMs) return;

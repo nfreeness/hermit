@@ -47,11 +47,13 @@ import {
   ensureStateDir,
   getPreferences,
   getToken,
+  getTokenReadOnly,
   isPermissionMode,
   initializeConfigRecovery,
   inspectAndRepairConfigLocked,
   loadConfig,
   readConfigState,
+  reloadTokenForWriter,
   savePreferences,
   withFileLock,
 } from './config.js';
@@ -78,18 +80,22 @@ import { watchCodexSessions } from './codex/watch.js';
 import { refreshWriterLocks, writerLocksDir } from './codex/control.js';
 import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
 import {
+  activateAppStateWriter,
   applyRuntimeState,
   applySessionEffort,
   clearSessionOrigin,
+  deactivateAppStateWriter,
+  flushAppState,
   getSessionState,
   initializeAppState,
+  initializeAppStateReadOnly,
   recordSessionOrigin,
   setSessionAppliedEffort,
   setSessionBackend,
   setSessionEffort,
   setUnread,
 } from './state/app-state.js';
-import { recordTurn as recordTelemetryTurn } from './state/telemetry.js';
+import { recordTurn as recordTelemetryTurn, reloadTelemetryForWriter } from './state/telemetry.js';
 import {
   flushTurnDurations,
   loadTurnDurations,
@@ -117,13 +123,14 @@ import { classifyAppendAsync } from './read-model/freshness.js';
 import { getSnapshot, knownProjectPaths } from './read-model/model.js';
 import { createPerfObserver } from './observability/perf.js';
 import { getInteractivePool } from './transcript/interactive-pool.js';
-import { initDetailClock } from './transcript/detail-clock.js';
-import { initDetailVersions } from './transcript/detail-version.js';
+import { closeDetailClockForWriter, initDetailClock } from './transcript/detail-clock.js';
+import { initDetailVersions, resetDetailVersionsForWriter } from './transcript/detail-version.js';
 import { shutdownScanPool, trimIdleScanPool } from './costs/worker-pool.js';
 import { apiRouter } from './http/api.js';
 import {
   attachIdentity,
   checkUpgrade,
+  reloadAuthTokenForWriter,
   rotateTokenUnlessDuplicate,
   setDynamicOrigins,
   setOriginRejectedHandler,
@@ -134,6 +141,7 @@ import { requestLogMiddleware } from './http/request-log.js';
 import {
   abortBoot,
   commitBoot,
+  enableBootMarker,
   inspectPreviousBoot,
   logUnhandledRejection,
   markCleanExit,
@@ -157,7 +165,7 @@ import {
   type ProcessSnapshot,
 } from './process/tree.js';
 import { audit, flushAudit } from './state/audit.js';
-import { LEGACY_DEVICE_ID, onDevicesChanged, removeDevice } from './state/devices.js';
+import { LEGACY_DEVICE_ID, onDevicesChanged, removeDevice, resetDevicesCacheForWriter } from './state/devices.js';
 import { discardLegacyWsTickets } from './state/ws-tickets.js';
 import {
   assertNoLiveInstance,
@@ -185,6 +193,8 @@ import { ExportActivity } from './runner/idle.js';
 import { evaluateLegacyEntryGate, MigrationError, runStartupMigration } from './runner/migration.js';
 import { getSupervisedApiBridge } from './roles/api-context.js';
 import { listenWithIpcFallback } from './ipc/paths.js';
+import { classifySupervisorLost } from './supervisor/api-lifecycle.js';
+import { getWriterLease, isWriterGateDraining, writerGateDeniedCode } from './supervisor/writer-gate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const supervised = getSupervisedApiBridge();
@@ -201,8 +211,10 @@ const SHELL_CSP = contentSecurityPolicy(SHELL_HASHES);
 const PLAIN_CSP = contentSecurityPolicy();
 
 ensureStateDir();
-// Make sure the token exists (first run), but never print its value.
-getToken();
+// Legacy creates the token on first run; supervised API boots read-only until
+// granted the write lease (reloadTokenForWriter persists it on activation).
+if (supervised) getTokenReadOnly();
+else getToken();
 
 const runtimeIdentity = resolveServerRuntimeIdentity({
   entryPath: path.join(__dirname, 'index.ts'),
@@ -408,36 +420,42 @@ if (!supervised) {
   }
 }
 
-// P1b: legacy entry gate (F1 off) and first-boot migration (F1 on). Both run
-// after this process owns instance.lock (so export-legacy sees a live server
-// and refuses under ops.lock) and before RunnerDomain/RunManager read
-// queue/runs/spool.
-if (runnerStorage) {
-  try {
-    await runStartupMigration({
-      stateDir: STATE_DIR,
-      dataDir: DATA_DIR,
-      generation: runnerGenerationNumber,
-      selfPid: supervised?.supervisorPid ?? process.pid,
-      log: runnerLog,
-    });
-  } catch (error) {
-    const code = error instanceof MigrationError ? error.code : 'state_migration_failed';
-    const message = error instanceof Error ? error.message : '迁移失败';
-    console.error(`[hermit] ${code}: ${message}`);
-    releaseInstanceLock();
-    await flushLogs();
-    process.exit(1);
-  }
-} else {
-  const gate = await evaluateLegacyEntryGate(STATE_DIR, { dataDir: DATA_DIR });
-  if (!gate.allowed) {
-    console.error(`[hermit] ${gate.code ?? 'state_migration_committed'}: ${gate.message ?? '旧布局已迁移，拒绝启动'}`);
-    releaseInstanceLock();
-    if (supervised) await flushLogs();
-    process.exit(1);
+// P1b: legacy entry gate (F1 off) and first-boot migration (F1 on). F2a on
+// defers these to the API's write-lease grant (after grantWrite, before
+// activateWriter); legacy runs them after owning instance.lock and before
+// RunnerDomain/RunManager read queue/runs/spool.
+async function runMigrationOrEntryGate(): Promise<void> {
+  if (runnerStorage) {
+    try {
+      await runStartupMigration({
+        stateDir: STATE_DIR,
+        dataDir: DATA_DIR,
+        generation: runnerGenerationNumber,
+        selfPid: supervised?.supervisorPid ?? process.pid,
+        log: runnerLog,
+      });
+    } catch (error) {
+      const code = error instanceof MigrationError ? error.code : 'state_migration_failed';
+      const message = error instanceof Error ? error.message : '迁移失败';
+      console.error(`[hermit] ${code}: ${message}`);
+      releaseInstanceLock();
+      await flushLogs();
+      process.exit(1);
+    }
+  } else {
+    const gate = await evaluateLegacyEntryGate(STATE_DIR, { dataDir: DATA_DIR });
+    if (!gate.allowed) {
+      console.error(
+        `[hermit] ${gate.code ?? 'state_migration_committed'}: ${gate.message ?? '旧布局已迁移，拒绝启动'}`,
+      );
+      releaseInstanceLock();
+      await flushLogs();
+      process.exit(1);
+    }
   }
 }
+
+if (!supervised) await runMigrationOrEntryGate();
 
 const runnerDomain = runnerStorage
   ? new RunnerDomain({
@@ -1013,6 +1031,24 @@ app.use((_req, res, next) => {
 app.use('/api', requestLogMiddleware);
 
 app.use('/api', createApiGate({ isDraining: () => shuttingDown }));
+
+// Writer gate: new mutating requests against a trial / non-holder API answer
+// 503 api_not_writer; the old holder in normal draining answers api_draining.
+app.use('/api', (req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+  const code = writerGateDeniedCode();
+  if (!code) {
+    next();
+    return;
+  }
+  res.status(503).json({
+    error: code === 'api_draining' ? 'API 正在排空' : 'API 暂无写权限',
+    code,
+  });
+});
 
 app.use(
   '/api',
@@ -2063,37 +2099,42 @@ if (!supervised) {
 
 // The instance guard already ran and took the exclusive lock above (before the
 // migration/gate). The orphan sweep must happen before listen: sweeping a live
-// instance's children would kill its runs.
-await sweepOrphans();
-// Read the previous run's marker and last log line before this boot writes
-// anything new, then commit: boot_unclean -> log_config_invalid -> new marker
-// -> bootCommitted -> server_started. Only after commit may exit handlers run.
-const previousBoot = inspectPreviousBoot();
-commitBoot(previousBoot);
-// This boot owns the state directory now: an old explicit-stop marker is
-// stale, and a crash or unclean exit must not leave it for shell recovery.
-// The Supervisor owns the stop marker in supervised mode.
-if (!supervised) removeServerStopMarker(STOP_MARKER_FILE);
+// instance's children would kill its runs. A supervised API defers sweep,
+// marker commit, SQLite handles and writers until it holds the write lease.
+if (!supervised) {
+  await sweepOrphans();
+  // Read the previous run's marker and last log line before this boot writes
+  // anything new, then commit: boot_unclean -> log_config_invalid -> new marker
+  // -> bootCommitted -> server_started. Only after commit may exit handlers run.
+  const previousBoot = inspectPreviousBoot();
+  commitBoot(previousBoot);
+  removeServerStopMarker(STOP_MARKER_FILE);
+}
 registerProcessHandlers();
 try {
-  // The persistent HLC clock and version registry must be usable before any
-  // connection can be served; a clock failure fails boot instead of serving
-  // with an in-memory-only order clock.
-  initDetailClock();
-  initDetailVersions();
-  await loadTurnDurations();
-  await initializeConfigRecovery();
-  await preloadTaskInventory();
-  initializeAppState();
-  watchedConfigSignature = configStateSignature();
+  if (supervised) {
+    // Read-only trial / pre-grant load: validate and populate in-memory views
+    // without touching config recovery, SQLite handles, watchers or markers.
+    await loadTurnDurations();
+    initializeAppStateReadOnly();
+    readConfigState();
+    await preloadTaskInventory();
+    watchedConfigSignature = configStateSignature();
+  } else {
+    initDetailClock();
+    initDetailVersions();
+    await loadTurnDurations();
+    await initializeConfigRecovery();
+    await preloadTaskInventory();
+    initializeAppState();
+    watchedConfigSignature = configStateSignature();
 
-  // Seed the Host/Origin allow-list before the first request can arrive: a phone
-  // holding the MagicDNS URL reconnects immediately after a restart, and a
-  // missing origin turns a still-valid pairing code into a 403. Bounded, though:
-  // a wedged `tailscale` CLI must not hold the port shut — the probe keeps
-  // running in the background and the periodic refresh picks its answer up.
-  // In supervised mode the Supervisor owns that probe and pushes the snapshot.
-  if (!supervised) {
+    // Seed the Host/Origin allow-list before the first request can arrive: a phone
+    // holding the MagicDNS URL reconnects immediately after a restart, and a
+    // missing origin turns a still-valid pairing code into a 403. Bounded, though:
+    // a wedged `tailscale` CLI must not hold the port shut — the probe keeps
+    // running in the background and the periodic refresh picks its answer up.
+    // In supervised mode the Supervisor owns that probe and pushes the snapshot.
     await Promise.race([
       refreshAllowedOrigins(PORT).catch((error: unknown) => {
         console.warn('[remote] 启动时探测远程入口失败', error);
@@ -2110,13 +2151,9 @@ try {
 }
 // Guard and state initialization are complete (including
 // `initializeAppState`/`ensureWatcher`); the outbox consumer may start now.
-outboxBootGate.markReady();
+if (!supervised) outboxBootGate.markReady();
 
-function onListening(): void {
-  listening = true;
-  if (!supervised) claimInstance(runtime);
-  startKeepAwake();
-
+function startRuntimeWorkers(): void {
   // Fetching and indexing the remote price snapshot is a one-time cost that
   // would otherwise land on the first cost page, competing with its scan.
   warmPricing();
@@ -2136,6 +2173,7 @@ function onListening(): void {
   // The outbox consumer writes state.json/config.json/ack and replays the
   // previous boot's events; start it only after the instance guard, state
   // initialization and the read model are in place.
+  outboxConsumer = null;
   outboxBootGate.start(() => {
     if (!runnerDomain) return;
     outboxConsumer = createRunnerOutboxConsumer(runnerDomain);
@@ -2158,6 +2196,33 @@ function onListening(): void {
       });
     })
     .catch(() => undefined);
+
+  // Watchers rebuild themselves with backoff if the directory is missing or
+  // the underlying handle is lost.
+  startWatching();
+
+  // Warm every registered runtime's model/command list for configured
+  // projects, one at a time, so the new-conversation picker is ready before
+  // the first run. The loop lives in the capability store and goes through the
+  // harness registry: a third backend needs no change here.
+  setTimeout(() => {
+    void warmAllCapabilities(loadConfig().projects.map((project) => project.path)).catch(() => {
+      // Startup warm-up is best effort; the picker retries on its own request.
+    });
+    // The skill/command projections are read by both the extension page and
+    // the composer; warming them here means a page visit paints the last list
+    // instead of spawning a runtime. It scans the same project set the
+    // extension page asks for, so the warm snapshot is not for another scope.
+    void warmInventories([...knownProjectPaths()]).catch(() => {
+      // A warm-up failure leaves the previous projection; the first read retries.
+    });
+  }, 600).unref?.();
+}
+
+function onListening(options: { startWorkers?: boolean } = {}): void {
+  listening = true;
+  if (!supervised) claimInstance(runtime);
+  startKeepAwake();
 
   // Non-blocking: probe the tailnet so its origins are allow-listed (and the
   // HTTPS self-probe can pass) before the first settings request arrives. The
@@ -2211,26 +2276,98 @@ function onListening(): void {
     console.log('终端：已按要求关闭');
   }
 
-  // Watchers rebuild themselves with backoff if the directory is missing or
-  // the underlying handle is lost.
-  startWatching();
+  if (options.startWorkers !== false) startRuntimeWorkers();
+}
 
-  // Warm every registered runtime's model/command list for configured
-  // projects, one at a time, so the new-conversation picker is ready before
-  // the first run. The loop lives in the capability store and goes through the
-  // harness registry: a third backend needs no change here.
+/**
+ * Stop write workers and close writable SQLite handles before releasing or
+ * reloading the lease. Reads already in memory stay available while the old
+ * API drains; HTTP writes are refused by the writer gate.
+ */
+async function deactivateSupervisedWriters(): Promise<void> {
+  try {
+    await flushAppState();
+  } catch {
+    /* best effort during drain */
+  }
+  try {
+    await flushTurnDurations();
+  } catch {
+    /* best effort during drain */
+  }
+  deactivateAppStateWriter();
+  if (outboxRetryTimer) {
+    clearTimeout(outboxRetryTimer);
+    outboxRetryTimer = null;
+  }
+  outboxConsumer = null;
+  await Promise.allSettled([shutdownReadModel(), shutdownCosts()]);
+  closeDetailClockForWriter();
+  resetDetailVersionsForWriter();
+}
+
+/**
+ * grantWrite reload + activation: close read-only/old handles, run the F1
+ * migration/entry gate, reload every API-domain persisted state, then start
+ * write workers/config watcher/outbox/marker writer. The Supervisor commits
+ * held only after the API replies activateWriter(epoch).
+ */
+async function activateSupervisedWriters(): Promise<void> {
+  await deactivateSupervisedWriters();
+  await runMigrationOrEntryGate();
+
+  reloadTokenForWriter();
+  reloadAuthTokenForWriter();
+  readConfigState();
+  await initializeConfigRecovery();
+  watchedConfigSignature = configStateSignature();
+  await loadTurnDurations();
+  reloadTelemetryForWriter();
+  resetDevicesCacheForWriter();
+  promptStore.reloadBindingsForWriterActivation();
+  await preloadTaskInventory();
+  runManager.reloadQueuesForWriterActivation();
+  activateAppStateWriter();
+
+  await sweepOrphans();
+  enableBootMarker();
+  const previousBoot = inspectPreviousBoot();
+  commitBoot(previousBoot);
+
+  outboxBootGate.markReady();
+  startRuntimeWorkers();
+}
+
+async function drainSupervisedWriters(): Promise<void> {
+  await deactivateSupervisedWriters();
+}
+
+async function handleSupervisorLost(): Promise<void> {
+  if (shuttingDown) return;
+  const retryMs = Math.max(10, Number(process.env.HERMIT_SE_RETRY_MS ?? 200) || 200);
+  const retryAttempts = Math.max(1, Number(process.env.HERMIT_SE_RETRY_ATTEMPTS ?? 3) || 3);
+  const waitMs = Math.max(10, Number(process.env.HERMIT_SE_WAIT_MS ?? 60_000) || 60_000);
+  const lease = getWriterLease();
+  const action = classifySupervisorLost({
+    lease,
+    apiBootId: supervised?.apiBootId ?? '',
+    role: supervised?.isTrial() ? 'trial' : 'active',
+    draining: isWriterGateDraining(),
+  });
+  if (action === 'retry_exit') {
+    // Trial / draining non-holder: finite retries then exit.
+    setTimeout(() => void shutdown('ipc_disconnect', 1), retryMs * retryAttempts);
+    return;
+  }
+  // S-e: holder (held/releasing/granted) and free active APIs stay alive and
+  // do not self-downgrade / self-activate; wait bounded for a new Supervisor.
+  const state = lease?.state ?? null;
   setTimeout(() => {
-    void warmAllCapabilities(loadConfig().projects.map((project) => project.path)).catch(() => {
-      // Startup warm-up is best effort; the picker retries on its own request.
-    });
-    // The skill/command projections are read by both the extension page and
-    // the composer; warming them here means a page visit paints the last list
-    // instead of spawning a runtime. It scans the same project set the
-    // extension page asks for, so the warm snapshot is not for another scope.
-    void warmInventories([...knownProjectPaths()]).catch(() => {
-      // A warm-up failure leaves the previous projection; the first read retries.
-    });
-  }, 600).unref?.();
+    void (async () => {
+      if (state === 'releasing' || state === 'held') await drainSupervisedWriters();
+      await shutdown('ipc_disconnect', 1);
+    })();
+  }, waitMs);
 }
 
 if (supervised) {
@@ -2240,14 +2377,34 @@ if (supervised) {
     else void shutdown('api');
   });
   supervised.setSupervisorLostHandler(() => {
-    void shutdown('ipc_disconnect', 1);
+    void handleSupervisorLost();
   });
   try {
     const bound = await listenWithIpcFallback(server, { kind: 'api', apiBootId: BOOT_ID }, { stateDir: STATE_DIR });
-    listening = true;
-    onListening();
+    onListening({ startWorkers: false });
     supervised.reportEndpoint(bound.recorded);
-    supervised.markReady();
+    if (supervised.isTrial()) {
+      supervised.markTrialReady();
+    } else {
+      let lastLease: { holderBootId: string | null; state: string } | null = null;
+      supervised.setWriteLeaseHandler((lease) => {
+        const me = lease.holder?.apiBootId === supervised.apiBootId;
+        const wasMe = lastLease?.holderBootId === supervised.apiBootId;
+        lastLease = { holderBootId: lease.holder?.apiBootId ?? null, state: lease.state };
+        if (wasMe && !(me && (lease.state === 'held' || lease.state === 'releasing' || lease.state === 'granted'))) {
+          void deactivateSupervisedWriters();
+        }
+      });
+      supervised.setWriteGrantHandler(async () => {
+        await activateSupervisedWriters();
+      });
+      supervised.setWriteDrainHandler(async () => {
+        await drainSupervisedWriters();
+      });
+      supervised.setWriteHeldHandler(() => {
+        supervised.markReady();
+      });
+    }
   } catch (error) {
     console.error('[hermit] API 内部 socket 监听失败', error);
     if (!listening) abortBoot();

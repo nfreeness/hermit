@@ -15,6 +15,18 @@ import { protocolV2Enabled } from '../protocol-flag.js';
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 import { setAuditSink, type AuditSink } from '../state/audit.js';
 import { readSupervisorState } from '../supervisor/state.js';
+import type { WriteLease, WriteLeaseHolder, WriteLeaseState } from '../supervisor/schema.js';
+import {
+  acceptWriteLease,
+  beginGrantAcceptance,
+  canWritePersistentState,
+  clearGrantAcceptance,
+  currentWriteIdentity,
+  getWriterLease,
+  installWriterGate,
+  isWriterGateInstalled,
+  markWriterDraining,
+} from '../supervisor/writer-gate.js';
 import { applyFailClosedAuthOverlay, setOriginRejectedHandler } from '../http/auth.js';
 import {
   applySecurityStateSnapshot,
@@ -27,6 +39,8 @@ import { setSupervisedApiBridge, type ApiCounts, type SupervisedApiBridge } from
 export interface SupervisedApiOptions {
   /** Recorded IPC path override for tests; defaults to supervisor.json. */
   stateDir?: string;
+  /** Test seam: override the trial-mode classification. */
+  trial?: boolean;
 }
 
 const AUDIT_QUEUE_MAX_LINES = 2048;
@@ -39,9 +53,32 @@ interface QueuedAudit {
   bytes: number;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseLeaseMessage(raw: Record<string, unknown>): WriteLease | null {
+  const epoch = raw.epoch;
+  const state = raw.state;
+  if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 0) return null;
+  if (state !== 'free' && state !== 'granted' && state !== 'held' && state !== 'releasing') return null;
+  let holder: WriteLeaseHolder | null = null;
+  if (raw.holder !== null && raw.holder !== undefined) {
+    if (!isRecord(raw.holder)) return null;
+    const { apiBootId, pid, buildKey } = raw.holder;
+    if (typeof apiBootId !== 'string' || !apiBootId) return null;
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return null;
+    if (typeof buildKey !== 'string') return null;
+    holder = { apiBootId, pid, buildKey };
+  }
+  if (state === 'held' && holder === null) return null;
+  return { epoch, state: state as WriteLeaseState, holder };
+}
+
 export class ApiBridge implements SupervisedApiBridge, AuditSink {
   readonly apiBootId = BOOT_ID;
   readonly supervisorPid: number | null;
+  private readonly trial: boolean;
   private countsGetter: (() => ApiCounts) | null = null;
   private shutdownHandler: ((reason: string) => void) | null = null;
   private pendingShutdown: string[] = [];
@@ -49,6 +86,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   private lost = false;
   private closed = false;
   private ready = false;
+  private trialReported = false;
   private statsTimer: NodeJS.Timeout | null = null;
   private seq = 0;
   private recordedSocketPath: string;
@@ -60,13 +98,28 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   private auditClosed = false;
   private auditWaiters: Array<() => void> = [];
 
+  private leaseHandler: ((lease: WriteLease) => void) | null = null;
+  private grantHandler: ((epoch: number) => Promise<void>) | null = null;
+  private drainHandler: ((epoch: number) => Promise<void>) | null = null;
+  private heldHandler: ((epoch: number) => void) | null = null;
+  private pendingGrantEpoch: number | null = null;
+  private pendingDrainEpoch: number | null = null;
+  private grantedEpochRunning: number | null = null;
+  private activatedEpoch: number | null = null;
+  private drainEpochRunning: number | null = null;
+  private drainRun: { epoch: number; promise: Promise<void> } | null = null;
+  private drainedEpoch: number | null = null;
+  private heldNotifiedEpoch: number | null = null;
+
   constructor(
     private readonly client: IpcClient,
     socketPath: string,
     supervisorPid: number | null,
+    options: { trial?: boolean } = {},
   ) {
     this.recordedSocketPath = socketPath;
     this.supervisorPid = supervisorPid;
+    this.trial = options.trial === true || process.env.HERMIT_API_MODE === 'trial';
     // Until the first Supervisor snapshot arrives, only loopback is trusted
     // and public mode stays on.
     applyFailClosedAuthOverlay();
@@ -82,12 +135,39 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
     });
   }
 
-  /**
-   * Fire-and-forget notice to the Supervisor: a clean 403 must not wait for
-   * the probe. The Supervisor owns the 5s debounce, so the API must not drop
-   * rejections locally (a local timer would restart on a notice the
-   * Supervisor discarded and skip a rejection it needs to act on).
-   */
+  isTrial(): boolean {
+    return this.trial;
+  }
+
+  getWriteLease(): WriteLease | null {
+    return getWriterLease();
+  }
+
+  setWriteLeaseHandler(handler: (lease: WriteLease) => void): void {
+    this.leaseHandler = handler;
+    const current = getWriterLease();
+    if (current) handler(current);
+  }
+
+  setWriteGrantHandler(handler: (epoch: number) => Promise<void>): void {
+    this.grantHandler = handler;
+    const pending = this.pendingGrantEpoch;
+    this.pendingGrantEpoch = null;
+    if (pending !== null) void this.runGrant(pending);
+  }
+
+  setWriteDrainHandler(handler: (epoch: number) => Promise<void>): void {
+    this.drainHandler = handler;
+    const pending = this.pendingDrainEpoch;
+    this.pendingDrainEpoch = null;
+    if (pending !== null) void this.runDrain(pending);
+  }
+
+  setWriteHeldHandler(handler: (epoch: number) => void): void {
+    this.heldHandler = handler;
+    if (this.heldNotifiedEpoch !== null) handler(this.heldNotifiedEpoch);
+  }
+
   private handleOriginRejected(): void {
     if (this.closed || this.lost) return;
     try {
@@ -110,13 +190,26 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
     this.resolveAuditWaiters();
   }
 
+  private controlIdentity(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    const identity = currentWriteIdentity();
+    const epoch = identity?.writeEpoch ?? getWriterLease()?.epoch ?? 0;
+    return { ...overrides, apiBootId: this.apiBootId, writeEpoch: epoch };
+  }
+
+  private sendIdentity(extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return this.controlIdentity(extra);
+  }
+
   /**
    * Bounded fire-and-forget audit queue: the Supervisor is the only writer of
    * `audit.log`. A full queue or a failed IPC request drops the line rather
-   * than blocking a request or shutdown.
+   * than blocking a request or shutdown. Trial and revoked APIs drop locally
+   * (they are not allowed to write audit state).
    */
   record(event: string, detail: Record<string, unknown> = {}): void {
     if (this.auditClosed || this.lost || this.closed) return;
+    if (this.trial) return;
+    if (isWriterGateInstalled() && !canWritePersistentState()) return;
     const safeDetail =
       typeof detail === 'object' && detail !== null && !Array.isArray(detail)
         ? detail
@@ -158,7 +251,11 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
     this.auditBytes = Math.max(0, this.auditBytes - item.bytes);
     this.auditInflight = true;
     void this.client
-      .request('audit.record', { event: item.event, detail: item.detail }, AUDIT_REQUEST_TIMEOUT_MS)
+      .request(
+        'audit.record',
+        { ...this.sendIdentity(), event: item.event, detail: item.detail },
+        AUDIT_REQUEST_TIMEOUT_MS,
+      )
       .catch(() => undefined)
       .then(() => {
         this.auditInflight = false;
@@ -172,25 +269,214 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   private applySecurity(snapshot: SecurityStateSnapshot): void {
-    // Messages are ordered on one connection, but a response to an older
-    // refresh can race a newer push; never move backwards.
     if (snapshot.version <= this.appliedSecurityVersion) return;
     this.appliedSecurityVersion = snapshot.version;
     this.latestSecurity = snapshot;
     applySecurityStateSnapshot(snapshot);
   }
 
+  private selfHolder(_epoch: number | null, fallback: WriteLeaseHolder | null): WriteLeaseHolder {
+    return fallback ?? { apiBootId: this.apiBootId, pid: process.pid, buildKey: '' };
+  }
+
+  private applyLease(lease: WriteLease): void {
+    if (this.trial) return;
+    const accepted = acceptWriteLease(lease);
+    this.leaseHandler?.(accepted);
+    const isMe = accepted.holder?.apiBootId === this.apiBootId;
+    if (isMe && accepted.state === 'granted') {
+      this.ensureGrant(accepted.epoch);
+    } else if (isMe && accepted.state === 'releasing') {
+      this.ensureDrain(accepted.epoch);
+    } else if (isMe && accepted.state === 'held') {
+      if (this.heldNotifiedEpoch !== accepted.epoch) {
+        this.heldNotifiedEpoch = accepted.epoch;
+        this.heldHandler?.(accepted.epoch);
+      }
+    }
+  }
+
   private onMessage(raw: unknown): void {
-    if (typeof raw !== 'object' || raw === null) return;
-    const message = raw as Record<string, unknown>;
+    if (!isRecord(raw)) return;
     if (isSecurityStateMessage(raw)) {
       this.applySecurity(raw.snapshot);
       return;
     }
-    if (message.type !== 'api.shutdown') return;
-    const reason = typeof message.reason === 'string' ? message.reason : 'api';
-    if (this.shutdownHandler) this.shutdownHandler(reason);
-    else this.pendingShutdown.push(reason);
+    const type = raw.type;
+    if (type === 'api.writeLease') {
+      const lease = parseLeaseMessage(raw);
+      if (lease) this.applyLease(lease);
+      return;
+    }
+    if (type === 'api.grantWrite') {
+      if (this.trial) return;
+      const epoch = raw.epoch;
+      if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 0) return;
+      const current = getWriterLease();
+      if (current && epoch < current.epoch) return;
+      if (current && epoch === current.epoch) {
+        const mine = current.holder?.apiBootId === this.apiBootId;
+        if (!mine) return;
+        if (current.state === 'held' || current.state === 'releasing') return;
+        if (current.state === 'granted') {
+          this.ensureGrant(epoch);
+          return;
+        }
+      }
+      // `api.grantWrite(G)` is equivalent to the granted push for the holder.
+      const fallback = current?.holder?.apiBootId === this.apiBootId ? current.holder : null;
+      this.applyLease({
+        epoch,
+        state: 'granted',
+        holder: this.selfHolder(epoch, fallback),
+      });
+      return;
+    }
+    if (type === 'api.drainWrite') {
+      if (this.trial) return;
+      const epoch = raw.epoch;
+      if (typeof epoch !== 'number' || !Number.isInteger(epoch) || epoch < 0) return;
+      const current = getWriterLease();
+      if (current && epoch < current.epoch) return;
+      if (current && epoch === current.epoch) {
+        const mine = current.holder?.apiBootId === this.apiBootId;
+        if (!mine) return;
+        if (current.state === 'releasing') {
+          this.ensureDrain(epoch);
+          return;
+        }
+        if (current.state === 'held') {
+          this.applyLease({ epoch, state: 'releasing', holder: current.holder });
+          return;
+        }
+        if (current.state !== 'granted') return;
+      }
+      this.applyLease({
+        epoch,
+        state: 'releasing',
+        holder: this.selfHolder(epoch, current?.holder?.apiBootId === this.apiBootId ? current.holder : null),
+      });
+      return;
+    }
+    if (type === 'api.shutdown') {
+      const reason = typeof raw.reason === 'string' ? raw.reason : 'api';
+      if (this.shutdownHandler) this.shutdownHandler(reason);
+      else this.pendingShutdown.push(reason);
+      return;
+    }
+  }
+
+  private ensureGrant(epoch: number): void {
+    if (this.trial) return;
+    if (this.grantedEpochRunning === epoch) return;
+    if (!this.grantHandler) {
+      this.pendingGrantEpoch = epoch;
+      return;
+    }
+    void this.runGrant(epoch);
+  }
+
+  private async runGrant(epoch: number): Promise<void> {
+    if (this.trial) return;
+    if (this.grantedEpochRunning === epoch) return;
+    const alreadyActivated = this.activatedEpoch === epoch;
+    this.grantedEpochRunning = epoch;
+    try {
+      if (!beginGrantAcceptance(epoch)) return;
+      if (!alreadyActivated) {
+        try {
+          await this.grantHandler?.(epoch);
+        } catch (error) {
+          clearGrantAcceptance();
+          if (!this.closed && !this.lost) {
+            await this.client
+              .request(
+                'api.activateWriter',
+                this.sendIdentity({
+                  epoch,
+                  ok: false,
+                  reason: (error as Error)?.message ? 'activate_failed' : 'activate_failed',
+                }),
+                5_000,
+              )
+              .catch(() => undefined);
+          }
+          return;
+        }
+      }
+      if (this.closed || this.lost) return;
+      try {
+        await this.client.request('api.activateWriter', this.sendIdentity({ epoch }), 20_000);
+        this.activatedEpoch = epoch;
+        if (this.heldNotifiedEpoch !== epoch) {
+          this.heldNotifiedEpoch = epoch;
+          this.heldHandler?.(epoch);
+        }
+      } catch {
+        /* Supervisor lost or rejected: stay in the granted waiting state (S-e). */
+      }
+    } finally {
+      this.grantedEpochRunning = null;
+    }
+  }
+
+  private ensureDrain(epoch: number): void {
+    if (this.trial) return;
+    if (this.drainEpochRunning === epoch) return;
+    if (!this.drainHandler) {
+      this.pendingDrainEpoch = epoch;
+      return;
+    }
+    void this.runDrain(epoch);
+  }
+
+  private async runDrain(epoch: number): Promise<void> {
+    if (this.trial) return;
+    if (this.drainRun?.epoch === epoch) {
+      // Duplicate while the first drain is still flushing: wait for it, then
+      // re-send the idempotent release reply (never release ahead of flush).
+      await this.drainRun.promise;
+      if (!this.closed && !this.lost) await this.sendReleaseWrite(epoch);
+      return;
+    }
+    if (this.drainedEpoch === epoch) {
+      if (!this.closed && !this.lost) await this.sendReleaseWrite(epoch);
+      return;
+    }
+    if (this.drainEpochRunning === epoch) return;
+    this.drainEpochRunning = epoch;
+    markWriterDraining();
+    const promise = (async () => {
+      try {
+        try {
+          await this.drainHandler?.(epoch);
+        } catch {
+          /* still flush best-effort and reply so the Supervisor can recover */
+        }
+        // Wait for the Supervisor's audit ack before releasing write ownership.
+        await this.flush();
+        if (this.closed || this.lost) return;
+        await this.sendReleaseWrite(epoch);
+      } finally {
+        this.drainEpochRunning = null;
+        this.drainedEpoch = epoch;
+      }
+    })();
+    this.drainRun = { epoch, promise };
+    try {
+      await promise;
+    } finally {
+      if (this.drainRun?.promise === promise) this.drainRun = null;
+    }
+  }
+
+  private async sendReleaseWrite(epoch: number): Promise<void> {
+    if (this.closed || this.lost) return;
+    await this.client.request('api.releaseWrite', this.sendIdentity({ epoch }), 10_000).catch(() => undefined);
+  }
+
+  async requestHolderControl(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+    return this.client.request(method, this.sendIdentity(params), 10_000);
   }
 
   securityState(): SecurityStateSnapshot | null {
@@ -198,7 +484,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   async refreshSecurity(force: boolean): Promise<SecurityStateSnapshot> {
-    const result = await this.client.request('security.refresh', { force }, 15_000);
+    const result = await this.client.request('security.refresh', this.sendIdentity({ force }), 15_000);
     if (!isSecurityStateSnapshot(result)) {
       throw Object.assign(new Error('内部安全状态响应无效'), { code: 'ipc_bad_response' });
     }
@@ -207,7 +493,11 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 
   async remoteStatus(owner: string, port: number, force: boolean): Promise<unknown> {
-    const result = await this.client.request('security.remoteStatus', { owner, port, force }, 20_000);
+    const result = await this.client.request(
+      'security.remoteStatus',
+      this.sendIdentity({ owner, port, force }),
+      20_000,
+    );
     if (typeof result !== 'object' || result === null || Array.isArray(result)) {
       throw Object.assign(new Error('内部远程状态响应无效'), { code: 'ipc_bad_response' });
     }
@@ -240,11 +530,23 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
       apiBootId: this.apiBootId,
       pid: process.pid,
       socketPath: recordedSocketPath,
+      apiMode: this.trial ? 'trial' : 'active',
+    });
+  }
+
+  markTrialReady(): void {
+    if (this.closed || this.trialReported) return;
+    this.trialReported = true;
+    this.client.send({
+      type: 'api.trialReady',
+      apiBootId: this.apiBootId,
+      pid: process.pid,
+      socketPath: this.recordedSocketPath,
     });
   }
 
   markReady(): void {
-    if (this.ready || this.closed) return;
+    if (this.ready || this.closed || this.trial) return;
     this.ready = true;
     // Send the first heartbeat before ready so the Supervisor's health cache is
     // already populated (with known zero counts) when the API turns available.
@@ -279,6 +581,7 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
       activeTasks: 0,
       activeTerminals: 0,
     };
+    const lease = getWriterLease();
     this.seq += 1;
     this.client.send({
       type: 'api.stats',
@@ -290,6 +593,13 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
       activeTasks: counts.activeTasks,
       activeTerminals: counts.activeTerminals,
       activeExports: [],
+      writeLease: lease
+        ? {
+            epoch: lease.epoch,
+            state: lease.state,
+            holderApiBootId: lease.holder?.apiBootId ?? null,
+          }
+        : null,
     });
   }
 }
@@ -314,6 +624,8 @@ export async function runSupervisedApi(options: SupervisedApiOptions = {}): Prom
   const epoch = protocolV2 ? PROTOCOL_EPOCH : BASELINE_PROTOCOL_EPOCH;
   const capabilities = [...serverCapabilitiesAtEpoch(epoch)];
   const processStart = processIdentityOf(process.pid)?.startToken;
+  const trial = options.trial === true || process.env.HERMIT_API_MODE === 'trial';
+  installWriterGate(BOOT_ID);
   const client = await IpcClient.connect({
     stateDir,
     supervisorBootId,
@@ -326,8 +638,9 @@ export async function runSupervisedApi(options: SupervisedApiOptions = {}): Prom
     protocolEpoch: epoch,
     capabilities,
     apiSocketPath: apiSocket.recorded,
+    apiMode: trial ? 'trial' : 'active',
   });
-  const bridge = new ApiBridge(client, apiSocket.recorded, state.owner.pid ?? null);
+  const bridge = new ApiBridge(client, apiSocket.recorded, state.owner.pid ?? null, { trial });
   setSupervisedApiBridge(bridge);
   // The Supervisor owns `audit.log`; this API forwards audit events over IPC.
   setAuditSink(bridge);

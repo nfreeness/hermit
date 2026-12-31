@@ -24,6 +24,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { processAlive } from './process/alive.js';
 import { SerialTaskQueue } from './process/serial-queue.js';
+import { assertCanWritePersistentState, canWritePersistentState } from './supervisor/writer-gate.js';
 import { CodedError } from './coded-error.js';
 import {
   AGENT_BACKENDS,
@@ -320,6 +321,7 @@ export function ensureStateDir(): string {
 
 /** Atomic JSON write with restrictive permissions (0600). */
 export function writeJsonAtomic(file: string, value: unknown): void {
+  assertCanWritePersistentState();
   // The target directory is not always STATE_DIR: a dev server writes the
   // shared `~/.hermit-ai/config.json`, and that directory may not exist yet.
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -339,6 +341,7 @@ export function writeJsonAtomic(file: string, value: unknown): void {
 
 /** Async counterpart of `writeJsonAtomic` for request/background write paths. */
 export async function writeJsonAtomicAsync(file: string, value: unknown): Promise<void> {
+  assertCanWritePersistentState();
   await mkdirAsync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -454,6 +457,7 @@ export async function withFileLock<T>(
   fn: () => T | Promise<T>,
   options: { timeoutMs?: number; retryMs?: number } = {},
 ): Promise<T> {
+  assertCanWritePersistentState();
   const lockFile = `${file}.lock`;
   const timeoutMs = options.timeoutMs ?? 1_000;
   const retryMs = options.retryMs ?? 10;
@@ -597,6 +601,7 @@ function rawTextHash(text: string): string {
 }
 
 function writeTextAtomic(file: string, text: string): void {
+  assertCanWritePersistentState();
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -2487,6 +2492,7 @@ let cachedToken: string | null = null;
 
 /** Replace the token file with restrictive permissions. */
 export function writeTokenFile(token: string): void {
+  assertCanWritePersistentState();
   ensureStateDir();
   writeFileSync(TOKEN_FILE, token + '\n', { mode: 0o600 });
   cachedToken = token;
@@ -2497,20 +2503,41 @@ export function writeTokenFile(token: string): void {
   }
 }
 
-export function getToken(): string {
+function loadToken(): string {
   if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
   if (cachedToken) return cachedToken;
-  ensureStateDir();
-  if (existsSync(TOKEN_FILE)) {
-    const existing = readFileSync(TOKEN_FILE, 'utf8').trim();
-    if (existing) {
-      cachedToken = existing;
-      return existing;
+  if (canWritePersistentState()) ensureStateDir();
+  try {
+    if (existsSync(TOKEN_FILE)) {
+      const existing = readFileSync(TOKEN_FILE, 'utf8').trim();
+      if (existing) {
+        cachedToken = existing;
+        return existing;
+      }
     }
+  } catch {
+    /* unreadable/missing token stays empty until the writer grant */
   }
+  if (!canWritePersistentState()) return '';
   const token = randomBytes(24).toString('base64url');
   writeTokenFile(token);
   return token;
+}
+
+export function getToken(): string {
+  return loadToken();
+}
+
+/** Read-only token load for trial/read-only API boot (never creates the file). */
+export function getTokenReadOnly(): string {
+  return loadToken();
+}
+
+/** Writer activation reloads token from disk and persists one if missing. */
+export function reloadTokenForWriter(): string {
+  if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
+  cachedToken = null;
+  return loadToken();
 }
 
 /**

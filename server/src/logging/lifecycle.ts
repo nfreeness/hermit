@@ -70,6 +70,8 @@ export interface BootLifecycleOptions {
 }
 
 export interface BootLifecycle {
+  /** Allow the active API role to begin writing `logs/last-run.json`. */
+  enableMarker(): void;
   inspectPreviousBoot(): PreviousBoot | null;
   commitBoot(previous: PreviousBoot | null): void;
   abortBoot(): void;
@@ -155,7 +157,7 @@ export function createBootLifecycle(options: BootLifecycleOptions): BootLifecycl
   const startedAt = options.startedAt ?? new Date(now()).toISOString();
   const warnings = options.logConfigWarnings ?? [];
   const warningsSource = options.logConfigSource ?? 'env';
-  const markerEnabled = options.writeMarker ?? true;
+  let markerEnabled = options.writeMarker ?? true;
   let warned = false;
 
   let bootCommitted = false;
@@ -224,6 +226,10 @@ export function createBootLifecycle(options: BootLifecycleOptions): BootLifecycl
   }
 
   return {
+    enableMarker() {
+      markerEnabled = true;
+    },
+
     inspectPreviousBoot() {
       const marker = readMarker();
       if (!marker) return null;
@@ -326,6 +332,10 @@ export function configureBootLifecycle(options: BootLifecycleOptions): BootLifec
 function lifecycle(): BootLifecycle {
   if (!active) throw new Error('boot lifecycle is not configured');
   return active;
+}
+
+export function enableBootMarker(): void {
+  lifecycle().enableMarker();
 }
 
 export function inspectPreviousBoot(): PreviousBoot | null {

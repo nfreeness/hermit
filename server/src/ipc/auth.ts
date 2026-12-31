@@ -42,6 +42,7 @@ export interface IpcHello {
   protocolEpoch?: number;
   capabilities?: string[];
   apiSocketPath?: string;
+  apiMode?: 'active' | 'trial';
 }
 
 function keyError(code: string, message: string): NodeJS.ErrnoException {
@@ -174,6 +175,7 @@ export function parseHello(raw: unknown): IpcHello | null {
     return null;
   }
   if (raw.apiSocketPath !== undefined && !isNonEmptyString(raw.apiSocketPath, 256)) return null;
+  if (raw.apiMode !== undefined && raw.apiMode !== 'active' && raw.apiMode !== 'trial') return null;
   return {
     type: 'hello',
     role: raw.role,
@@ -187,6 +189,7 @@ export function parseHello(raw: unknown): IpcHello | null {
     ...(typeof raw.protocolEpoch === 'number' ? { protocolEpoch: raw.protocolEpoch } : {}),
     ...(Array.isArray(raw.capabilities) ? { capabilities: raw.capabilities as string[] } : {}),
     ...(typeof raw.apiSocketPath === 'string' ? { apiSocketPath: raw.apiSocketPath } : {}),
+    ...(raw.apiMode === 'active' || raw.apiMode === 'trial' ? { apiMode: raw.apiMode } : {}),
   };
 }
 

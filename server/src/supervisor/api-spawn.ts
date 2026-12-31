@@ -20,6 +20,8 @@ export interface ApiLaunchOptions {
   ipcSocketPath: string;
   /** Supervisor boot id exposed to the API boot marker (`last-run.json`). */
   supervisorBootId?: string;
+  /** 'trial' starts the API read-only (no write lease, no marker/writers). */
+  mode?: 'active' | 'trial';
   env?: NodeJS.ProcessEnv;
 }
 
@@ -46,6 +48,8 @@ export function buildApiLaunchSpec(options: ApiLaunchOptions): ApiLaunchSpec {
   baseEnv.HERMIT_IPC_SOCKET = options.ipcSocketPath;
   if (options.supervisorBootId) baseEnv.HERMIT_SUPERVISOR_BOOT_ID = options.supervisorBootId;
   else delete baseEnv.HERMIT_SUPERVISOR_BOOT_ID;
+  if (options.mode === 'trial') baseEnv.HERMIT_API_MODE = 'trial';
+  else delete baseEnv.HERMIT_API_MODE;
   const releaseDir = options.releaseDir ?? options.anchorDir;
   return {
     command: process.execPath,

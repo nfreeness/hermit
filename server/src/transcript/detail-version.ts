@@ -366,6 +366,11 @@ export function initDetailVersions(
   return registry;
 }
 
+/** Drop the in-memory version registry before re-opening on a new grant. */
+export function resetDetailVersionsForWriter(): void {
+  registry = null;
+}
+
 export function getDetailVersions(): DetailVersionRegistry {
   if (!registry) {
     // Boot initializes the clock and registry explicitly before serving.

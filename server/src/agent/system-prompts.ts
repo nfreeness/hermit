@@ -21,6 +21,7 @@ import {
   type SystemPromptInfo,
   type SystemPromptsResponse,
 } from '@hermit/protocol';
+import { assertCanWritePersistentState, canWritePersistentState } from '../supervisor/writer-gate.js';
 import {
   CONFIG_FILE,
   DATA_DIR,
@@ -98,6 +99,7 @@ function sha256(text: string): string {
 }
 
 function atomicWrite(file: string, data: string | Buffer): void {
+  assertCanWritePersistentState();
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   writeFileSync(tmp, data, { mode: 0o600 });
@@ -372,14 +374,31 @@ export class PromptStore {
     }
   }
 
+  /** Writer activation reloads binding directory state from disk. */
+  reloadBindingsForWriterActivation(): void {
+    this.bindings.clear();
+    this.bindingFiles.clear();
+    this.bindingAbsent.clear();
+    this.pendingBindings.clear();
+    this.bindingLoadError = null;
+    this.loadBindings();
+  }
+
   /* -------------------------------- bindings -------------------------------- */
 
   private loadBindings(): void {
     let names: string[];
     try {
-      mkdirSync(this.bindingsDir, { recursive: true, mode: 0o700 });
+      if (canWritePersistentState()) mkdirSync(this.bindingsDir, { recursive: true, mode: 0o700 });
       names = readdirSync(this.bindingsDir);
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' && !canWritePersistentState()) {
+        this.bindingLoadError = null;
+        this.bindings.clear();
+        this.bindingFiles.clear();
+        this.bindingAbsent.clear();
+        return;
+      }
       // A directory that does not exist yet simply means no session is bound;
       // mkdirSync already creates it, so an error here is real (permissions,
       // I/O, a file in the way). Remember it instead of treating every

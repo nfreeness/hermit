@@ -24,6 +24,7 @@ export interface IpcClientOptions {
   protocolEpoch?: number;
   capabilities?: string[];
   apiSocketPath?: string;
+  apiMode?: 'active' | 'trial';
   connectTimeoutMs?: number;
   connectRetryMs?: number;
   handshakeTimeoutMs?: number;
@@ -125,6 +126,7 @@ async function performHandshake(connection: IpcConnection, options: IpcClientOpt
           ...(options.protocolEpoch !== undefined ? { protocolEpoch: options.protocolEpoch } : {}),
           ...(options.capabilities ? { capabilities: options.capabilities } : {}),
           ...(options.apiSocketPath ? { apiSocketPath: options.apiSocketPath } : {}),
+          ...(options.apiMode ? { apiMode: options.apiMode } : {}),
         };
         connection.send(hello);
         return;

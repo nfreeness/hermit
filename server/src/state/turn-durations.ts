@@ -1,6 +1,7 @@
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { DATA_DIR, writeJsonAtomicAsync } from '../config.js';
+import { canWritePersistentState } from '../supervisor/writer-gate.js';
 
 /**
  * Final worked time per UI turn, kept outside the runtime transcript.
@@ -299,6 +300,7 @@ export function recordTurnDuration(
 ): void {
   if (!sessionId || !turnId || !isSafeKey(sessionId) || !isSafeKey(turnId)) return;
   if (typeof workedMs !== 'number' || !Number.isFinite(workedMs) || workedMs < 0) return;
+  if (!canWritePersistentState()) return;
   try {
     const now = Date.now();
     const rounded = Math.round(workedMs);

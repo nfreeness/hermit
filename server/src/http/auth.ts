@@ -145,6 +145,12 @@ export function syncActiveTokenFromFile(): void {
  * WebSocket/terminal sessions: those were authenticated at handshake time and
  * would otherwise keep their access.
  */
+/** After write-lease grant, reload the token owner/key from disk. */
+export function reloadAuthTokenForWriter(): void {
+  const disk = refreshTokenFromFile();
+  if (disk) activeToken = disk;
+}
+
 export function rotateToken(): string {
   if (process.env.HERMIT_TOKEN) {
     throw new CodedError('token_env_managed', '令牌由 HERMIT_TOKEN 环境变量管理，请修改环境变量后重启');

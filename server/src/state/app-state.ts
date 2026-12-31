@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AgentBackend, ContentOrder, ContextUsage, PermissionMode } from '@hermit/protocol';
 import { summarizeSessionTitle } from '../agent/session-title.js';
 import { STATE_FILE, isPermissionMode, withFileLock } from '../config.js';
+import { assertCanWritePersistentState, canWritePersistentState } from '../supervisor/writer-gate.js';
 
 export interface SessionState {
   pinnedAt?: string;
@@ -250,6 +251,48 @@ export function initializeAppState(): void {
   ensureWatcher();
 }
 
+/** Read-only load for trial / pre-grant API boot: no watcher, no lock files. */
+export function initializeAppStateReadOnly(): void {
+  if (store) return;
+  const disk = readDisk();
+  store = buildStore(disk.sessions);
+  lastFileHash = disk.hash;
+}
+
+/** Stop the external watcher before dropping write ownership. */
+export function deactivateAppStateWriter(): void {
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  if (watcher) {
+    try {
+      watcher.close();
+    } catch {
+      /* ignore */
+    }
+    watcher = null;
+  }
+}
+
+/**
+ * Writer activation (grantWrite reload): drop the read-only snapshot, close
+ * any old watcher, read the file fresh and resume watching external edits.
+ */
+export function activateAppStateWriter(): void {
+  deactivateAppStateWriter();
+  const disk = readDisk();
+  store = buildStore(disk.sessions);
+  lastFileHash = disk.hash;
+  stateVersion += 1;
+  ensureWatcher();
+}
+
+/** Wait for all queued state mutations/external syncs to settle. */
+export function flushAppState(): Promise<void> {
+  return __flushStateQueueForTests();
+}
+
 /**
  * One disk read for the request-time overlay: committed state rows plus the
  * origin id set, so callers never scan every state entry to find run-originated
@@ -309,6 +352,13 @@ function scheduleDrain(): void {
 }
 
 function enqueueMutation<T>(apply: (sessions: Record<string, SessionState>) => MutationOutcome<T>): Promise<T> {
+  if (!canWritePersistentState()) {
+    try {
+      assertCanWritePersistentState();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
   return new Promise<T>((resolve, reject) => {
     queue.push({
       kind: 'mutation',
@@ -369,6 +419,12 @@ async function drain(): Promise<void> {
  */
 async function processBatch(batch: MutationItem[]): Promise<void> {
   const outcomes: Array<{ ok: boolean; value?: unknown; error?: unknown }> = new Array(batch.length);
+  try {
+    assertCanWritePersistentState();
+  } catch (error) {
+    for (let index = 0; index < batch.length; index += 1) batch[index]!.reject(error);
+    return;
+  }
   let commitError: unknown = null;
   try {
     await withFileLock(STATE_FILE, async () => {
@@ -472,6 +528,7 @@ function ensureWatcher(): void {
  * arrives after a newer write reads the newer file and cannot roll it back.
  */
 async function syncFromDisk(): Promise<void> {
+  assertCanWritePersistentState();
   await withFileLock(STATE_FILE, async () => {
     const disk = await readDiskAsync();
     if (!disk.valid) return;
