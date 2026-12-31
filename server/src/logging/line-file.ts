@@ -47,8 +47,10 @@ export class AsyncLineFile {
   private readonly now: () => number;
   private readonly maxQueueLines: number;
   private readonly maxQueueBytes: number;
+  private readonly options: AsyncLineFileOptions;
 
-  constructor(private readonly options: AsyncLineFileOptions) {
+  constructor(options: AsyncLineFileOptions) {
+    this.options = options;
     this.now = options.now ?? Date.now;
     this.maxQueueLines = options.maxQueueLines ?? DEFAULT_MAX_QUEUE_LINES;
     this.maxQueueBytes = options.maxQueueBytes ?? DEFAULT_MAX_QUEUE_BYTES;
