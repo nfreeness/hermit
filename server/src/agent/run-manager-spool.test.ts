@@ -15,6 +15,7 @@ const { RunManager } = await import('./run-manager.js');
 const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
 const { RunLiveAccumulator } = await import('./run-transition.js');
+const { acceptWriteLease, installWriterGate, resetWriterGateForTests } = await import('../supervisor/writer-gate.js');
 const promptStore = new PromptStore();
 
 const noHarness = (() => {
@@ -92,7 +93,7 @@ function seeded(options: { spool?: Record<string, unknown>; sessionId?: string |
   if (sessionId) (manager as unknown as { runBySession: Map<string, string> }).runBySession.set(sessionId, runId);
   const emit = (message: ServerMsg) =>
     (manager as unknown as { emit: (entry: unknown, message: ServerMsg) => void }).emit(entry, message);
-  return { manager, calls, broadcasts, entry, emit, runId, sessionId };
+  return { manager, calls, broadcasts, entry, emit, runId, sessionId, caseStateDir };
 }
 
 function runEvents(runId: string, count: number, text: string): ServerMsg[] {
@@ -448,6 +449,45 @@ test('a folding runtime materializes its items under the Hermit turn id through 
     const assistant = payload.items.find((item) => item.kind === 'assistant') as { turnId?: string } | undefined;
     assert.equal(assistant?.turnId, 'turn-1');
   } finally {
+    manager.shutdown();
+  }
+});
+
+test('writer activation reload keeps an active spilled run resyncable and removes only orphan spools', async () => {
+  const { manager, emit, runId, caseStateDir } = seeded({ runId: 'run-reload' });
+  try {
+    for (const message of runEvents(runId, 30, 'abcdefghij'.repeat(20))) emit(message);
+    await waitFor(() => manager.runSpoolStats().runs === 1);
+    const dir = path.join(caseStateDir, 'run-spool');
+    const activeFiles = await waitFor(() => {
+      try {
+        const files = fs
+          .readdirSync(dir)
+          .filter((name) => name.endsWith('.spool') && name !== 'orphan-from-previous-boot.spool');
+        return files.length === 1 ? files : null;
+      } catch {
+        return null;
+      }
+    });
+    assert.equal(activeFiles.length, 1);
+    await waitFor(() => manager.runSpoolStats().pendingBytes === 0);
+    const activeFile = path.join(dir, activeFiles[0]!);
+    fs.writeFileSync(path.join(dir, 'orphan-from-previous-boot.spool'), 'stale\n');
+
+    installWriterGate('api-reload');
+    const holder = { apiBootId: 'api-reload', pid: process.pid, buildKey: 'test-build-key' };
+    acceptWriteLease({ epoch: 1, state: 'granted', holder });
+    acceptWriteLease({ epoch: 1, state: 'held', holder });
+    manager.reloadQueuesForWriterActivation();
+
+    assert.equal(fs.existsSync(activeFile), true, 'active run spool survives queue reload during writer activation');
+    assert.equal(fs.existsSync(path.join(dir, 'orphan-from-previous-boot.spool')), false);
+    const { error, done } = collectResync(manager, runId, 'resync-after-reload');
+    assert.equal(error, null);
+    const payload = await done;
+    assert.ok(payload.run);
+  } finally {
+    resetWriterGateForTests();
     manager.shutdown();
   }
 });

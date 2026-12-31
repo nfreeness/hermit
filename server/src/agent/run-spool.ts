@@ -184,8 +184,11 @@ function fileFor(spoolDir: string, runId: string): string {
   return path.join(spoolDir, `${name}.spool`);
 }
 
-/** Remove leftover spools from a previous process (all of them are orphans). */
-export function cleanupOrphanRunSpools(stateDir: string = STATE_DIR): number {
+/**
+ * Remove leftover spools from a previous process. `keep` lists entries that
+ * still belong to a live run (or an in-flight delete) and must be preserved.
+ */
+export function cleanupOrphanRunSpools(stateDir: string = STATE_DIR, keep?: ReadonlySet<string>): number {
   const dir = spoolDirFor(stateDir);
   let removed = 0;
   let entries: string[];
@@ -195,6 +198,7 @@ export function cleanupOrphanRunSpools(stateDir: string = STATE_DIR): number {
     return 0;
   }
   for (const entry of entries) {
+    if (keep?.has(entry)) continue;
     try {
       fs.rmSync(path.join(dir, entry), { recursive: true, force: true });
       removed += 1;
@@ -498,6 +502,37 @@ export class RunSpoolManager {
     if (canWritePersistentState()) cleanupOrphanRunSpools(options.stateDir ?? STATE_DIR);
   }
 
+  /**
+   * Entries owned by live/open-pending runs (including their compaction temp
+   * files) or already being deleted by a serialized main-thread delete.
+   */
+  private protectedSpoolEntries(): Set<string> {
+    const entries = new Set<string>();
+    for (const run of this.runs.values()) {
+      const base = path.basename(run.file);
+      entries.add(base);
+      entries.add(`${base}.tmp`);
+    }
+    for (const file of this.pendingDeletes.keys()) {
+      const base = path.basename(file);
+      entries.add(base);
+      entries.add(`${base}.tmp`);
+    }
+    return entries;
+  }
+
+  /**
+   * Writer activation cleanup: remove only spool files that belong to no run
+   * of this process (or an in-flight serialized delete). Active runs, runs
+   * still waiting for open-ack and their compaction temp files are kept; only
+   * a process holding write ownership may clean.
+   */
+  cleanupOrphanSpools(): number {
+    if (this.closed) return 0;
+    if (!canWritePersistentState()) return 0;
+    return cleanupOrphanRunSpools(path.dirname(this.spoolDir), this.protectedSpoolEntries());
+  }
+
   get memoryLimitBytes(): number {
     return this.limits.memoryLimitBytes;
   }
@@ -639,8 +674,7 @@ export class RunSpoolManager {
     } catch {
       return;
     }
-    const active = new Set<string>();
-    for (const run of this.runs.values()) active.add(path.basename(run.file));
+    const active = this.protectedSpoolEntries();
     for (const entry of entries) {
       if (active.has(entry)) continue;
       void this.deleteSpoolFiles(path.join(this.spoolDir, entry));

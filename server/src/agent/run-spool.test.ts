@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -23,6 +24,12 @@ import {
 } from './run-spool.js';
 import { writeChunked } from './run-spool-worker.js';
 import { RunLiveAccumulator } from './run-transition.js';
+import {
+  acceptWriteLease,
+  canWritePersistentState,
+  installWriterGate,
+  resetWriterGateForTests,
+} from '../supervisor/writer-gate.js';
 
 const dirs: string[] = [];
 function tempState(): string {
@@ -1204,5 +1211,120 @@ test('a worker that exits with code 0 is still treated as a failure', async () =
     await waitFor(() => logs.includes('spool_worker_restart_scheduled'));
   } finally {
     manager.close();
+  }
+});
+
+function holdWriter(apiBootId: string): void {
+  installWriterGate(apiBootId);
+  const holder = { apiBootId, pid: process.pid, buildKey: 'test-build-key' };
+  acceptWriteLease({ epoch: 1, state: 'granted', holder });
+  acceptWriteLease({ epoch: 1, state: 'held', holder });
+}
+
+test('writer activation cleanup preserves active run spools and removes only orphan files', async () => {
+  const stateDir = tempState();
+  const manager = new RunSpoolManager({
+    stateDir,
+    limits: {
+      memoryLimitBytes: 512,
+      runLimitBytes: 4 * 1024 * 1024,
+      globalLimitBytes: 16 * 1024 * 1024,
+      softWatermarkBytes: 2 * 1024 * 1024,
+      writeChunkBytes: 1024,
+    },
+  });
+  try {
+    holdWriter('api-live');
+    assert.equal(canWritePersistentState(), true);
+    const { snapshot, weight } = snapshotFor('live-run', 'still-active');
+    assert.equal(manager.openRun('live-run', snapshot, weight), true);
+    await waitFor(() => manager.stats().pendingBytes === 0 && manager.stats().spoolBytes > 0);
+    const liveFiles = spoolFiles(stateDir);
+    assert.equal(liveFiles.length, 1);
+    const dir = path.join(stateDir, 'run-spool');
+    const liveFile = path.join(dir, liveFiles[0]!);
+    const liveTmp = `${liveFile}.tmp`;
+    fs.writeFileSync(liveTmp, 'in-flight-compaction\n');
+    fs.writeFileSync(path.join(dir, 'orphan-from-previous-boot.spool'), 'stale\n');
+
+    const removed = manager.cleanupOrphanSpools();
+    assert.equal(removed, 1, 'only the orphan spool is removed');
+    assert.equal(fs.existsSync(liveFile), true, 'active run spool must survive writer activation cleanup');
+    assert.equal(fs.existsSync(liveTmp), true, 'active compaction temp file must survive cleanup');
+    assert.equal(fs.existsSync(path.join(dir, 'orphan-from-previous-boot.spool')), false);
+    assert.equal(manager.hasRun('live-run'), true);
+
+    const resync = startResync(manager, 'live-run', 'resync-active-after-cleanup', {
+      boundarySeq: 0,
+    });
+    const collected = await resync.done;
+    assert.ok(collected.commit, 'resync succeeds for the active run after cleanup');
+  } finally {
+    manager.close();
+    resetWriterGateForTests();
+  }
+});
+
+test('writer activation cleanup keeps a pending run whose spool is not open-acked yet', async () => {
+  const stateDir = tempState();
+  const silentModule = path.join(stateDir, 'silent-worker.mjs');
+  fs.writeFileSync(
+    silentModule,
+    [
+      "import { parentPort } from 'node:worker_threads';",
+      "parentPort.postMessage({ type: 'ready' });",
+      "parentPort.on('message', () => {});",
+    ].join('\n'),
+  );
+  const manager = new RunSpoolManager({
+    stateDir,
+    workerModule: pathToFileURL(silentModule),
+    limits: {
+      memoryLimitBytes: 512,
+      runLimitBytes: 1024 * 1024,
+      globalLimitBytes: 4 * 1024 * 1024,
+      softWatermarkBytes: 512 * 1024,
+      writeChunkBytes: 1024,
+    },
+  });
+  try {
+    holdWriter('api-pending');
+    const { snapshot, weight } = snapshotFor('pending-run', 'pending-open');
+    assert.equal(manager.openRun('pending-run', snapshot, weight), true);
+    const dir = path.join(stateDir, 'run-spool');
+    fs.mkdirSync(dir, { recursive: true });
+    const name = `${createHash('sha256').update('pending-run').digest('hex').slice(0, 40)}.spool`;
+    const pendingFile = path.join(dir, name);
+    fs.writeFileSync(pendingFile, 'pending\r\n');
+    fs.writeFileSync(path.join(dir, 'orphan.spool'), 'stale\n');
+
+    assert.equal(manager.cleanupOrphanSpools(), 1);
+    assert.equal(fs.existsSync(pendingFile), true, 'pending (unacked) run spool must survive cleanup');
+    assert.equal(fs.existsSync(path.join(dir, 'orphan.spool')), false);
+  } finally {
+    manager.close();
+    resetWriterGateForTests();
+  }
+});
+
+test('read-only supervised process never removes spool files on construct, cleanup or close', () => {
+  const stateDir = tempState();
+  const dir = path.join(stateDir, 'run-spool');
+  fs.mkdirSync(dir, { recursive: true });
+  const orphan = path.join(dir, 'orphan-from-previous-boot.spool');
+  fs.writeFileSync(orphan, 'keep\n');
+  installWriterGate('api-readonly');
+  const manager = new RunSpoolManager({ stateDir });
+  try {
+    assert.equal(canWritePersistentState(), false);
+    assert.equal(fs.existsSync(orphan), true, 'constructor must not clean spool files without write ownership');
+    fs.writeFileSync(path.join(dir, 'another-orphan.spool'), 'keep\n');
+    assert.equal(manager.cleanupOrphanSpools(), 0);
+    assert.equal(fs.existsSync(orphan), true);
+    assert.equal(fs.existsSync(path.join(dir, 'another-orphan.spool')), true);
+  } finally {
+    manager.close();
+    assert.equal(fs.existsSync(orphan), true, 'close must not clean spool files without write ownership');
+    resetWriterGateForTests();
   }
 });

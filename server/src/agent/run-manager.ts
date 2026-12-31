@@ -714,13 +714,19 @@ export class RunManager {
 
   /**
    * Writer activation reload: the queue file may have been created/moved by
-   * the F1 migration after this process loaded it in read-only mode. Activation
-   * happens before the API serves writes, so replacing the restored queues is
-   * safe; nothing queued before a restart auto-runs.
+   * the F1 migration after this process loaded it in read-only mode. On a
+   * same-process re-grant, queues already held in memory are authoritative and
+   * must survive; only keys missing in memory are restored from disk (paused,
+   * never auto-run).
    */
   reloadQueuesForWriterActivation(): void {
+    this.spool.cleanupOrphanSpools();
+    const kept = new Map(this.queues);
     this.queues.clear();
     this.restoreQueues();
+    for (const [key, entry] of kept) {
+      if (!this.queues.has(key)) this.queues.set(key, entry);
+    }
   }
 
   private restoreQueues(): void {
