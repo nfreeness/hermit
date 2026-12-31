@@ -153,7 +153,7 @@ function replaceSource(file: string, search: string, replacement: string): void 
 function makePreSlice4(layout: RuntimeLayout): void {
   const src = path.join(layout.serverDir, 'src');
   replaceSource(
-    path.join(src, 'index.ts'),
+    path.join(src, 'server-boot.ts'),
     "void shutdown(info.intent === 'switch' ? 'switch' : 'api');",
     "void shutdown('api');",
   );
@@ -188,7 +188,7 @@ function makeLegacyNoStop(layout: RuntimeLayout): void {
 /** Delay actual exit after an explicit stop so another caller sees draining. */
 function makeSlowShutdown(layout: RuntimeLayout, delayMs: number): void {
   replaceSource(
-    path.join(layout.serverDir, 'src', 'index.ts'),
+    path.join(layout.serverDir, 'src', 'server-boot.ts'),
     '    writeStopMarker(signal);\n',
     `    writeStopMarker(signal);\n    await new Promise((resolve) => setTimeout(resolve, ${delayMs}));\n`,
   );

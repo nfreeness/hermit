@@ -1310,7 +1310,7 @@ export function launchCommand(layout: RuntimeLayout, host: LaunchHost): LaunchCo
       throw runtimeError('runtime_node_missing', `node binary missing for layout: ${layout.nodeKey ?? ''}`);
     }
     executable = layout.nodeBinary;
-    args = ['--import', 'tsx', layout.entry];
+    args = ['--import', 'tsx', layout.entry, '--role=supervisor'];
     delete env.ELECTRON_RUN_AS_NODE;
   } else {
     if (host.allowElectron === false || host.owner === 'cli') {
@@ -1320,7 +1320,7 @@ export function launchCommand(layout: RuntimeLayout, host: LaunchHost): LaunchCo
       );
     }
     executable = host.execPath ?? process.execPath;
-    args = ['--import', 'tsx', layout.entry];
+    args = ['--import', 'tsx', layout.entry, '--role=supervisor'];
     env.ELECTRON_RUN_AS_NODE = '1';
   }
   Object.assign(env, {

@@ -280,6 +280,12 @@ export class ServerUpgradeCoordinator {
           if (until > 0) delay = Math.min(delay, Math.max(100, until));
         }
       }
+      // A failed eligibility health check schedules a short retry; wake for it
+      // instead of waiting a full poll interval after the backoff is due.
+      if (pending && pending.status !== 'paused' && this.nextHealthAt > 0) {
+        const untilHealth = this.nextHealthAt - this.now();
+        if (untilHealth > 0) delay = Math.min(delay, Math.max(100, untilHealth));
+      }
     }
     this.timer = setTimeout(() => {
       this.timer = null;
