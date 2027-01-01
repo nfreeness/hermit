@@ -2043,12 +2043,15 @@ export function roleLayoutFromDescriptor(
   }
   if (descriptor.role !== 'web') {
     if (layout.depsKey !== descriptor.depsKey || layout.nodeKey !== descriptor.nodeKey) return null;
+    // API and runner dirs are bound to platform/arch (dir name and marker identity).
     if (layout.platform !== platform || layout.arch !== arch) return null;
+    if (descriptor.platform !== undefined && layout.platform !== undefined && layout.platform !== descriptor.platform) {
+      return null;
+    }
+    if (descriptor.arch !== undefined && layout.arch !== undefined && layout.arch !== descriptor.arch) return null;
   }
-  if (descriptor.platform !== undefined && layout.platform !== undefined && layout.platform !== descriptor.platform) {
-    return null;
-  }
-  if (descriptor.arch !== undefined && layout.arch !== undefined && layout.arch !== descriptor.arch) return null;
+  // Web dirs are content-addressed by webBuildKey only; marker platform/arch is
+  // first-publication provenance and does not restrict reads by other releases.
   if (!roleLayoutIsComplete(layout)) return null;
   if (descriptor.role === 'api') return layout;
   // Shared role dirs are validated by role identity; the returned layout carries
