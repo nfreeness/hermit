@@ -91,7 +91,7 @@ export function peakRuleFor(provider: string | null, model: string): PeakRule | 
 }
 
 /**
- * China's public holidays, from the State Council's 2026 notice. A weekend
+ * China's public holidays, from the State Council's annual notices. A weekend
  * inside a break is a day off already; a weekend worked in exchange stays a
  * weekend for DeepSeek, whose peak is Monday to Friday.
  *
@@ -127,6 +127,37 @@ export const CN_HOLIDAYS: Record<number, readonly string[]> = {
     '09-25',
     '09-26',
     '09-27',
+    '10-01',
+    '10-02',
+    '10-03',
+    '10-04',
+    '10-05',
+    '10-06',
+    '10-07',
+  ],
+  2027: [
+    '01-01',
+    '01-02',
+    '01-03',
+    '02-05',
+    '02-06',
+    '02-07',
+    '02-08',
+    '02-09',
+    '02-10',
+    '02-11',
+    '02-12',
+    '02-13',
+    '04-03',
+    '04-04',
+    '04-05',
+    '05-01',
+    '05-02',
+    '05-03',
+    '05-04',
+    '05-05',
+    '06-09',
+    '09-15',
     '10-01',
     '10-02',
     '10-03',
