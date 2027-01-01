@@ -1,7 +1,7 @@
 import './bootstrap.js';
 import { setProcessLogRole } from './logging/role.js';
 import { planEntry } from './entry-plan.js';
-import { warnInvalidSupervisorFlag } from './supervisor/flag.js';
+import { warnInvalidRoleLayoutFlag, warnInvalidSupervisorFlag } from './supervisor/flag.js';
 
 /**
  * Server anchor entry: resolve the role/switch plan first, choose the per-role
@@ -28,17 +28,29 @@ switch (plan.kind) {
   }
   case 'supervisor': {
     setProcessLogRole('supervisor');
+    if (plan.invalidRoleLayoutValue !== undefined) {
+      const { ensureStateDir } = await import('./config.js');
+      ensureStateDir();
+      const { createLogger } = await import('./logging/index.js');
+      warnInvalidRoleLayoutFlag(createLogger({}, 'server'), plan.invalidRoleLayoutValue);
+    }
     const { runSupervisor } = await import('./supervisor/main.js');
     await runSupervisor({ bootstrapReason: plan.bootstrapReason });
     break;
   }
   case 'legacy': {
     setProcessLogRole('legacy');
-    if (plan.invalidSupervisorValue !== undefined) {
+    if (plan.invalidSupervisorValue !== undefined || plan.invalidRoleLayoutValue !== undefined) {
       const { ensureStateDir } = await import('./config.js');
       ensureStateDir();
       const { createLogger } = await import('./logging/index.js');
-      warnInvalidSupervisorFlag(createLogger({}, 'server'), plan.invalidSupervisorValue);
+      const log = createLogger({}, 'server');
+      if (plan.invalidSupervisorValue !== undefined) {
+        warnInvalidSupervisorFlag(log, plan.invalidSupervisorValue);
+      }
+      if (plan.invalidRoleLayoutValue !== undefined) {
+        warnInvalidRoleLayoutFlag(log, plan.invalidRoleLayoutValue);
+      }
     }
     await import('./server-boot.js');
     break;

@@ -10,9 +10,15 @@
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { parseSupervisorFlag, runnerStorageOn, SUPERVISOR_ENV } from './feature-flags.js';
+import {
+  parseBooleanFlag,
+  parseSupervisorFlag,
+  ROLE_LAYOUT_ENV,
+  resolveSupervisorDecision,
+  SUPERVISOR_ENV,
+} from './feature-flags.js';
 import { isValidSupervisorState, supervisorStatePath } from './supervisor/schema.js';
-import { featureFlagsInvalidMessage, type SupervisorDecision } from './supervisor/flag.js';
+import { featureFlagsInvalidMessage } from './supervisor/flag.js';
 
 /** Mirrors `STATE_MIGRATION_FILE` in runner/migration.ts (kept out of the import graph). */
 const STATE_MIGRATION_FILE = 'state-migration.json';
@@ -88,11 +94,12 @@ export async function readEntryRuntimeState(stateDir: string): Promise<EntryRunt
 }
 
 export type EntryPlan =
-  | { kind: 'legacy'; invalidSupervisorValue?: string }
+  | { kind: 'legacy'; invalidSupervisorValue?: string; invalidRoleLayoutValue?: string }
   | {
       kind: 'supervisor';
       bootstrapReason: 'legacy_entry_bootstrap' | 'role_supervisor';
       roleExplicit: boolean;
+      invalidRoleLayoutValue?: string;
     }
   | { kind: 'handoff-candidate' }
   | { kind: 'api' }
@@ -142,36 +149,26 @@ export async function planEntry(
   if (args.handoffCandidate) return { kind: 'handoff-candidate' };
 
   const parsed = parseSupervisorFlag(env[SUPERVISOR_ENV]);
-  let decision: SupervisorDecision;
-  if (parsed.invalidValue !== undefined) {
-    decision = { kind: 'legacy' };
-  } else if (parsed.mode === 'off') {
-    decision = { kind: 'legacy' };
-  } else if (parsed.mode === 'on') {
-    decision = runnerStorageOn(env)
-      ? { kind: 'supervisor' }
-      : {
-          kind: 'reject',
-          code: 'feature_flags_invalid',
-          reason: 'supervisor_requires_runner_storage',
-          flags: [SUPERVISOR_ENV, 'HERMIT_RUNNER_STORAGE'],
-        };
-  } else {
-    const flags = await readEntryRuntimeState(stateDir);
-    decision = flags.migrationCommitted || flags.supervisorStateValid ? { kind: 'supervisor' } : { kind: 'legacy' };
-  }
-
+  const flags =
+    parsed.invalidValue === undefined && parsed.mode === 'auto'
+      ? await readEntryRuntimeState(stateDir)
+      : { migrationCommitted: false, supervisorStateValid: false };
+  const { decision, invalidValue: invalidSupervisorValue } = resolveSupervisorDecision(env, flags);
   if (decision.kind === 'reject') {
     return rejection('feature_flags_invalid', featureFlagsInvalidMessage(decision));
   }
+  const invalidRoleLayoutValue = parseBooleanFlag(env[ROLE_LAYOUT_ENV]).invalidValue;
   if (decision.kind === 'supervisor') {
     return {
       kind: 'supervisor',
       bootstrapReason: role === 'supervisor' ? 'role_supervisor' : 'legacy_entry_bootstrap',
       roleExplicit: role === 'supervisor',
+      ...(invalidRoleLayoutValue !== undefined ? { invalidRoleLayoutValue } : {}),
     };
   }
-  return parsed.invalidValue !== undefined
-    ? { kind: 'legacy', invalidSupervisorValue: parsed.invalidValue }
-    : { kind: 'legacy' };
+  return {
+    kind: 'legacy',
+    ...(invalidSupervisorValue !== undefined ? { invalidSupervisorValue } : {}),
+    ...(invalidRoleLayoutValue !== undefined ? { invalidRoleLayoutValue } : {}),
+  };
 }

@@ -6,22 +6,24 @@
  * module keeps the process-local once-per-value warning helper and re-exports
  * the decision API for existing server callers.
  */
-import { SUPERVISOR_ENV } from '../feature-flags.js';
+import { ROLE_LAYOUT_ENV, SUPERVISOR_ENV } from '../feature-flags.js';
 
-export { SUPERVISOR_ENV };
+export { ROLE_LAYOUT_ENV, SUPERVISOR_ENV };
 export {
   featureFlagsInvalidMessage,
   parseSupervisorFlag,
   resolveSupervisorDecision,
+  roleLayoutOn,
+  validateRoleLayoutFlags,
   validateSupervisorFlags,
 } from '../feature-flags.js';
-export type { SupervisorDecision } from '../feature-flags.js';
 
 export interface SupervisorFlagLogger {
   warn(message: string, data?: Record<string, unknown>): void;
 }
 
 let warnedValue: string | null = null;
+let warnedRoleLayoutValue: string | null = null;
 
 /** Log `feature_flag_invalid` once per distinct invalid value. */
 export function warnInvalidSupervisorFlag(log: SupervisorFlagLogger, rawValue: string): void {
@@ -34,7 +36,19 @@ export function warnInvalidSupervisorFlag(log: SupervisorFlagLogger, rawValue: s
   }
 }
 
+/** Log `feature_flag_invalid` for `HERMIT_ROLE_LAYOUT` once per distinct invalid value. */
+export function warnInvalidRoleLayoutFlag(log: SupervisorFlagLogger, rawValue: string): void {
+  if (warnedRoleLayoutValue === rawValue) return;
+  warnedRoleLayoutValue = rawValue;
+  try {
+    log.warn('feature_flag_invalid', { flag: ROLE_LAYOUT_ENV, value: rawValue.slice(0, 64) });
+  } catch {
+    /* logging must never fail startup */
+  }
+}
+
 /** Test seam: let a later invalid value log again in the same process. */
 export function resetSupervisorFlagForTests(): void {
   warnedValue = null;
+  warnedRoleLayoutValue = null;
 }

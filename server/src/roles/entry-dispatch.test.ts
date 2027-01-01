@@ -104,6 +104,7 @@ function childEnv(
   delete env.HERMIT_LOG_LEVEL;
   delete env.HERMIT_SUPERVISOR;
   delete env.HERMIT_RUNNER_STORAGE;
+  delete env.HERMIT_ROLE_LAYOUT;
   delete env.HERMIT_PROTOCOL_V2;
   for (const [key, value] of Object.entries(extra)) {
     if (value === undefined) delete env[key];
@@ -319,6 +320,58 @@ test('F2a explicit on with F1 off refuses startup and writes no state files', { 
   assert.equal(fs.existsSync(stateDir), false);
 });
 
+test('F4a explicit on with F2a off/unset refuses startup and writes no state files', { timeout: 30_000 }, async () => {
+  const cases: Array<Record<string, string | undefined>> = [
+    { HERMIT_ROLE_LAYOUT: '1', HERMIT_SUPERVISOR: '0' },
+    { HERMIT_ROLE_LAYOUT: 'true', HERMIT_SUPERVISOR: undefined },
+    { HERMIT_ROLE_LAYOUT: '1', HERMIT_SUPERVISOR: 'false' },
+  ];
+  for (const extra of cases) {
+    const stateDir = tempStateDir('f4a-requires-f2a');
+    const result = await waitExit(spawnServer([], stateDir, await freePort(), extra), 15_000);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /feature_flags_invalid/);
+    assert.match(result.stderr, /HERMIT_ROLE_LAYOUT,HERMIT_SUPERVISOR/);
+    assert.match(result.stderr, /role_layout_requires_supervisor/);
+    assert.equal(fs.existsSync(stateDir), false);
+  }
+});
+
+test('F4a invalid value warns once and runs legacy; F4a off keeps the legacy single process', {
+  timeout: 60_000,
+}, async () => {
+  const invalidDir = tempStateDir('f4a-invalid-legacy');
+  writeLegacy(invalidDir);
+  await withHealthy(
+    invalidDir,
+    { HERMIT_ROLE_LAYOUT: 'yes', HERMIT_SUPERVISOR: '0', HERMIT_RUNNER_STORAGE: '1' },
+    [],
+    async ({ spawned, port, health }) => {
+      assert.equal(health.pid, spawned.child.pid);
+      const serverLog = fs.readFileSync(path.join(invalidDir, 'logs', 'server.jsonl'), 'utf8');
+      const lines = serverLog.split('\n').filter((line) => line.includes('"feature_flag_invalid"'));
+      assert.equal(lines.length, 1, serverLog);
+      assert.match(lines[0] ?? '', /"flag":"HERMIT_ROLE_LAYOUT"/);
+      assert.match(lines[0] ?? '', /"value":"yes"/);
+      await stopHealthy(spawned, port);
+    },
+  );
+
+  const offDir = tempStateDir('f4a-off-legacy');
+  writeLegacy(offDir);
+  await withHealthy(
+    offDir,
+    { HERMIT_ROLE_LAYOUT: '0', HERMIT_SUPERVISOR: '0', HERMIT_RUNNER_STORAGE: '1' },
+    [],
+    async ({ spawned, port, health }) => {
+      assert.equal(health.pid, spawned.child.pid);
+      assert.equal(readJsonFile<{ pid: number }>(path.join(offDir, 'server.json')).pid, spawned.child.pid);
+      assert.equal(fs.existsSync(path.join(offDir, 'runtime', 'supervisor.json')), false);
+      await stopHealthy(spawned, port);
+    },
+  );
+});
+
 test('F2a off/unset without new state runs the legacy single process', { timeout: 60_000 }, async () => {
   for (const flag of [undefined, '0', 'false']) {
     const stateDir = tempStateDir('legacy');
@@ -430,12 +483,26 @@ test('F2a explicit on with F1 on and auto mode with valid supervisor.json start 
     prepare: (dir: string) => void;
     extra: Record<string, string | undefined>;
     expectedNextGeneration: number;
+    expectInvalidRoleLayoutLog?: boolean;
   }> = [
     {
       name: 'explicit',
       prepare: (dir) => writeLegacy(dir),
       extra: { HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: '1' },
       expectedNextGeneration: 1,
+    },
+    {
+      name: 'f4a-on',
+      prepare: (dir) => writeLegacy(dir),
+      extra: { HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: '1', HERMIT_ROLE_LAYOUT: '1' },
+      expectedNextGeneration: 1,
+    },
+    {
+      name: 'f4a-invalid',
+      prepare: (dir) => writeLegacy(dir),
+      extra: { HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: '1', HERMIT_ROLE_LAYOUT: 'bogus' },
+      expectedNextGeneration: 1,
+      expectInvalidRoleLayoutLog: true,
     },
     {
       name: 'auto-state',
@@ -531,6 +598,14 @@ test('F2a explicit on with F1 on and auto mode with valid supervisor.json start 
       const supervisorText = fs.readFileSync(path.join(stateDir, 'logs', supervisorLog), 'utf8');
       assert.match(supervisorText, /"msg":"supervisor_started"/);
       assert.match(supervisorText, /"msg":"api_started"/);
+      if (testCase.expectInvalidRoleLayoutLog) {
+        const invalidLines = supervisorText.split('\n').filter((line) => line.includes('"feature_flag_invalid"'));
+        assert.equal(invalidLines.length, 1, supervisorText);
+        assert.match(invalidLines[0] ?? '', /"flag":"HERMIT_ROLE_LAYOUT"/);
+        assert.match(invalidLines[0] ?? '', /"value":"bogus"/);
+      } else {
+        assert.equal(supervisorText.includes('feature_flag_invalid'), false, supervisorText);
+      }
       const apiText = fs.readFileSync(path.join(stateDir, 'logs', apiLog), 'utf8');
       assert.match(apiText, /"role":"api"/);
       assert.match(apiText, /"pid":\d+/);
