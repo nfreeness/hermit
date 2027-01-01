@@ -415,6 +415,7 @@ import {
   type OlderPrefetchEvent,
   type OlderPrefetchState,
 } from './state/olderPrefetch';
+import { helloNeedsSystemPromptRefresh, type SystemPromptsFetchState } from './state/helloRefresh';
 import { useSocket, type ConnectionStatus } from './ws';
 import {
   ArrowDownIcon,
@@ -1298,6 +1299,8 @@ export default function App() {
   // A library GET and a `system_prompts_update` broadcast can overlap. Only the
   // newest source may write state; a slow GET must not resurrect an old list.
   const systemPromptsSeqRef = useRef(0);
+  const systemPromptsFetchStateRef = useRef<SystemPromptsFetchState>('idle');
+  const helloMessageCountRef = useRef(0);
   // Only the prompt this draft explicitly picked, and only for this window:
   // a draft's runtime is memory-only, so a reload starts from the account
   // default rather than a pick made for a runtime that is no longer active.
@@ -4902,11 +4905,16 @@ export default function App() {
 
   const refreshSystemPrompts = useCallback(async () => {
     const seq = ++systemPromptsSeqRef.current;
+    systemPromptsFetchStateRef.current = 'pending';
     try {
       const next = await api.systemPrompts();
-      if (seq === systemPromptsSeqRef.current) setSystemPrompts(next);
+      if (seq === systemPromptsSeqRef.current) {
+        systemPromptsFetchStateRef.current = 'done';
+        setSystemPrompts(next);
+      }
     } catch (error) {
       if (seq === systemPromptsSeqRef.current) {
+        systemPromptsFetchStateRef.current = 'idle';
         setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' });
       }
     }
@@ -7868,6 +7876,7 @@ export default function App() {
         return;
       }
       if (message.type === 'hello') {
+        const helloCount = ++helloMessageCountRef.current;
         // A new socket starts with no resync in flight on the server; discard
         // assemblies and pending/retrying requests from the previous
         // connection before requesting fresh ones. Clearing the queue must
@@ -7921,8 +7930,11 @@ export default function App() {
         } else {
           void refreshList({ revision: message.revision });
           // Another window may have edited the prompt library while the socket
-          // was down; the picker must show the current list.
-          void refreshSystemPrompts();
+          // was down; the picker must show the current list. The first hello
+          // reuses the mount-time read unless that read failed.
+          if (helloNeedsSystemPromptRefresh(helloCount, systemPromptsFetchStateRef.current)) {
+            void refreshSystemPrompts();
+          }
         }
         // Reconnected: catch up on what was written while the socket was down
         // instead of reloading a transcript that is almost all unchanged. The

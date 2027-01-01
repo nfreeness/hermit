@@ -23,6 +23,7 @@ import { isPhoneLayout } from '../utils/media';
 import { mergePartialProjects } from '../utils/projectPaths';
 import { paintCachedTranscript } from './cachePaint';
 import { runDetailFlight, type DetailFlight } from './detail-flight';
+import { helloNeedsListRefresh } from './helloRefresh';
 import { isPageHidden } from './pageVisibility';
 import {
   applyDynamicObservation,
@@ -1139,6 +1140,25 @@ export function useSessionsData(
       // everything that changed while hidden.
       if (isPageHidden()) return null;
       const fresh = options?.fresh === true;
+      // The first hello can arrive after the mount-time list already finished
+      // at the same or a newer revision. Nothing is missing then, so reuse the
+      // snapshot instead of fetching the whole first screen again.
+      if (
+        !fresh &&
+        !helloNeedsListRefresh({
+          completedRevision: listCompletedRevision.current,
+          helloRevision: options?.revision,
+          hasInFlight: listRef.current !== null,
+          hasPendingDelta: listDeltaRef.current !== null,
+          hasPendingChanges: store.pendingChangeIds.size > 0 || listDirty.current,
+        })
+      ) {
+        return {
+          projects: store.getProjects(),
+          sessions: store.getListSnapshot(),
+          indexBuilding: indexBuildingRef.current,
+        };
+      }
       // Every broadcast, reconnect and settings change asks for the list. On a
       // slow link the answer is the largest body the app fetches, so a second
       // caller waits for the one on the wire instead of paying for it twice.
@@ -1665,6 +1685,7 @@ export function useSessionsData(
         store.pendingChangeIds.clear();
         store.clearDeltaFlush();
         store.etag = null;
+        listCompletedRevision.current = null;
         return;
       }
       store.observedRevision = Math.max(store.observedRevision, revision);
