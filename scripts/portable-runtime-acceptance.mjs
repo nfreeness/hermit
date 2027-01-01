@@ -31,9 +31,18 @@
  *      records, role processes (`--role=supervisor`, `roles/api-main.ts`),
  *      role log files and `last-run.json`; then stop, restart with F2a off and
  *      verify the legacy single-process layout creates no role logs or API.
+ *   8. F4a role layout (offline layout part): with F1+F2a+F4a on install the
+ *      archive into an isolated home, verify the anchor legacy tree plus
+ *      `.hermit-release.json`, `runtime/api/<dir>`, `runtime/web/<key>`,
+ *      `runtime/roles/{deps,node}` markers/links and single-anchor
+ *      `upgrade.json`; repeat install reuses published dirs, then start/stop
+ *      via the existing path and upgrade to an ad-hoc next version sharing the
+ *      web dir. For an archive without roleKeys, verify the F4a-off legacy
+ *      tree and that F4a-on refuses it. Health role identity fields and the API
+ *      command line are asserted by the later Supervisor integration.
  *
  * Usage:
- *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4,5,6,7]
+ *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4,5,6,7,8]
  *     [--archive <tar.gz|zip>] [--platform=darwin-arm64]
  *     [--evidence-dir <dir>] [--json[=<path>]] [--real-service] [--keep-temp]
  *
@@ -67,6 +76,15 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  RELEASE_MARKER_FILE,
+  createReleaseManifest,
+  parseReleaseManifest,
+  parseRoleMarker,
+  parseRuntimeMarker,
+  releaseDirName,
+  releaseManifestsEqual,
+} from '../desktop/scripts/stage-manifest.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
@@ -99,14 +117,14 @@ function parseArgs(argv) {
     return { ok: false, message: `未知参数：${name}` };
   }
   const scenariosRaw = argValue(argv, 'scenarios');
-  let scenarios = ['1', '2', '3', '4', '5', '6', '7'];
+  let scenarios = ['1', '2', '3', '4', '5', '6', '7', '8'];
   if (scenariosRaw !== null) {
     const list = scenariosRaw
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean);
-    if (list.length === 0 || list.some((item) => !['1', '2', '3', '4', '5', '6', '7'].includes(item))) {
-      return { ok: false, message: '--scenarios 仅支持 1–7 的组合' };
+    if (list.length === 0 || list.some((item) => !['1', '2', '3', '4', '5', '6', '7', '8'].includes(item))) {
+      return { ok: false, message: '--scenarios 仅支持 1–8 的组合' };
     }
     scenarios = [...new Set(list)];
   }
@@ -142,7 +160,7 @@ function usage() {
   return `[runtime:verify] 用法：node scripts/portable-runtime-acceptance.mjs [options]
 
 选项：
-  --scenarios=1,2,3,4,5,6,7 要运行的场景（默认全部）
+  --scenarios=1,2,3,4,5,6,7,8 要运行的场景（默认全部）
   --archive <path>          便携运行时归档（默认 desktop/dist/Hermit-runtime-<version>-<platform>-<arch>.*）
   --platform=<platform>-<arch>   目标平台（真实执行需与宿主一致）
   --evidence-dir <dir>      证据目录（默认主工作区 artifacts/portable-runtime/<runId>/）
@@ -373,12 +391,37 @@ function bumpPatch(version, delta) {
 function makeAdHocVersion(root, { version, builtAt, breakIndex }) {
   const manifestPath = path.join(root, '.hermit-stage.json');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const releasePath = path.join(root, RELEASE_MARKER_FILE);
+  const oldRelease =
+    manifest.roleKeys && existsSync(releasePath)
+      ? parseReleaseManifest(JSON.parse(readFileSync(releasePath, 'utf8')))
+      : null;
+  if (manifest.roleKeys && !oldRelease) {
+    throw new Error('role-layout archive has no valid .hermit-release.json');
+  }
   manifest.version = version;
   manifest.buildKey = createHash('sha256')
     .update(`${manifest.buildKey}:${version}:${builtAt}:${process.hrtime.bigint()}`)
     .digest('hex')
     .slice(0, 24);
   manifest.builtAt = builtAt;
+  if (manifest.roleKeys && oldRelease) {
+    manifest.roleKeys = { ...manifest.roleKeys, releaseBuildKey: manifest.buildKey };
+    const release = createReleaseManifest({
+      buildId: `desktop@${version}`,
+      appVersion: version,
+      builtAt,
+      platform: oldRelease.platform,
+      arch: oldRelease.arch,
+      roleKeys: manifest.roleKeys,
+      depsKey: manifest.depsKey,
+      nodeKey: manifest.nodeKey,
+      runnerPresent: existsSync(path.join(root, 'server', 'src', 'roles', 'runner-main.ts')),
+    });
+    if (!release) throw new Error('failed to rebuild .hermit-release.json for ad-hoc version');
+    writeFileSync(releasePath, `${JSON.stringify(release)}\n`, { mode: 0o600 });
+    chmodSync(releasePath, 0o600);
+  }
   writeFileSync(path.join(root, 'VERSION'), `${version}\n`);
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   if (breakIndex) {
@@ -1080,10 +1123,11 @@ function prewarmRuntimeCache(scenario, templateRoot, templateManifest) {
   );
 }
 
-function installFromArchive(scenario, archiveRoot, templateManifest) {
+function installFromArchive(scenario, archiveRoot, templateManifest, options = {}) {
   const wrapper = wrapperPathFor(archiveRoot, scenario.platform);
   const result = scenario.runWrapper(wrapper, ['install', archiveRoot, '--json'], {
     cwd: scenario.dir,
+    ...(options.env ? { env: options.env } : {}),
   });
   return { result, wrapper, manifest: templateManifest };
 }
@@ -2301,7 +2345,7 @@ async function scenario4({ scenario, template, templateManifest, checks, evidenc
       json: sanitizeValue(rollbackUnavailableJson, scenario.secrets, scenario.replacements),
     },
     adHocWarning:
-      'K2/Kbad 为基于真实归档的 ad-hoc 副本，仅篡改 VERSION 与 .hermit-stage.json 的 version/buildKey/builtAt（坏包另改 server/src/index.ts），并同步重算 SHA256SUMS；两者通过安装完整性校验，Kbad 仍因启动失败触发回滚。',
+      'K2/Kbad 为基于真实归档的 ad-hoc 副本，仅篡改 VERSION 与 .hermit-stage.json 的 version/buildKey/builtAt（坏包另改 server/src/index.ts），F4a 角色归档同步更新 .hermit-release.json 的对应字段，并同步重算 SHA256SUMS；两者通过安装完整性校验，Kbad 仍因启动失败触发回滚。',
   };
 }
 
@@ -3681,6 +3725,848 @@ async function scenario7({ scenario, template, templateManifest, checks, evidenc
   };
 }
 
+function runtimeTempEntries(runtimeRoot) {
+  const out = [];
+  const walk = (dir, relative) => {
+    let names;
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const rel = relative ? `${relative}/${name}` : name;
+      if (name.startsWith('.tmp-')) out.push(rel);
+      const full = path.join(dir, name);
+      let stats;
+      try {
+        stats = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (stats.isDirectory() && !stats.isSymbolicLink()) walk(full, rel);
+    }
+  };
+  walk(runtimeRoot, '');
+  return out;
+}
+
+function roleMarkerAt(file, role) {
+  try {
+    return parseRoleMarker(JSON.parse(readFileSync(file, 'utf8')), role);
+  } catch {
+    return null;
+  }
+}
+
+async function scenario8({ scenario, template, templateManifest, checks, evidenceDir }) {
+  const roleArchive = Boolean(templateManifest.roleKeys);
+  const buildId = `desktop@${templateManifest.version}`;
+  const legacyAnchorName = `${buildId}-${scenario.platform}-${scenario.arch}-${templateManifest.buildKey}`;
+  const runtimeRoot = path.join(scenario.home, 'runtime');
+
+  if (!roleArchive) {
+    // F4a off: install the legacy archive and verify the tree stays legacy;
+    // then a F4a-on install must refuse it before creating any layout.
+    prewarmRuntimeCache(scenario, template, templateManifest);
+    const archiveRoot = cloneTemplate(template, scenario);
+    const { result: install, wrapper } = installFromArchive(scenario, archiveRoot, templateManifest);
+    checks.check('F4a-off install exit 0', install.exitCode === 0 && install.json?.ok === true, {
+      exitCode: install.exitCode,
+      code: install.json?.code,
+      stderrTail: install.stderr.trim().slice(-400),
+    });
+    checks.check(
+      'F4a-off install reports a single-segment legacy anchor',
+      install.json?.buildKey === templateManifest.buildKey &&
+        install.json?.runtimeDir === `runtime/${legacyAnchorName}` &&
+        String(install.json?.runtimeDir).split('/').length === 2,
+      { buildKey: install.json?.buildKey, runtimeDir: install.json?.runtimeDir },
+    );
+    for (const roleDir of ['api', 'web', 'runner', 'roles']) {
+      checks.check(`F4a-off install has no runtime/${roleDir}`, !existsSync(path.join(runtimeRoot, roleDir)), {
+        roleDir,
+      });
+    }
+    const anchorAbs = path.join(runtimeRoot, legacyAnchorName);
+    const anchorMarkerPath = path.join(anchorAbs, '.hermit-runtime.json');
+    checks.check(
+      'F4a-off anchor has legacy marker and no release manifest',
+      existsSync(anchorMarkerPath) && !existsSync(path.join(anchorAbs, RELEASE_MARKER_FILE)),
+      {
+        anchorMarker: existsSync(anchorMarkerPath),
+        releaseManifest: existsSync(path.join(anchorAbs, RELEASE_MARKER_FILE)),
+      },
+    );
+    const anchorMarkerRaw = readJson(anchorMarkerPath);
+    checks.check(
+      'F4a-off anchor marker keeps legacy fields only',
+      parseRuntimeMarker(anchorMarkerRaw) !== null &&
+        !('role' in anchorMarkerRaw) &&
+        anchorMarkerRaw.buildKey === templateManifest.buildKey &&
+        anchorMarkerRaw.depsKey === templateManifest.depsKey &&
+        anchorMarkerRaw.buildId === buildId &&
+        anchorMarkerRaw.platform === scenario.platform &&
+        anchorMarkerRaw.arch === scenario.arch &&
+        anchorMarkerRaw.launcher === 'node' &&
+        anchorMarkerRaw.nodeKey === templateManifest.nodeKey &&
+        anchorMarkerRaw.nodeVersion === templateManifest.nodeVersion,
+      { anchorMarker: anchorMarkerRaw },
+    );
+    checks.check(
+      'F4a-off archive carries no release manifest',
+      !existsSync(path.join(archiveRoot, RELEASE_MARKER_FILE)),
+    );
+    checks.check(
+      'F4a-off links keep legacy targets',
+      pathLinkTarget(scenario.home, 'runtime/current') === legacyAnchorName &&
+        pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')) === templateManifest.nodeKey,
+      {
+        current: pathLinkTarget(scenario.home, 'runtime/current'),
+        nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+      },
+    );
+    const state = readJson(path.join(runtimeRoot, 'upgrade.json'));
+    const activeKeys = Object.keys(state.active ?? {}).sort();
+    checks.check(
+      'F4a-off upgrade.json active is the legacy single anchor with known fields only',
+      state.pending === null &&
+        state.active?.runtimeDir === `runtime/${legacyAnchorName}` &&
+        state.active?.buildKey === templateManifest.buildKey &&
+        state.active?.buildId === buildId &&
+        state.active?.appVersion === templateManifest.version &&
+        state.active?.depsKey === templateManifest.depsKey &&
+        state.active?.platform === scenario.platform &&
+        state.active?.arch === scenario.arch &&
+        JSON.stringify(activeKeys) ===
+          JSON.stringify([
+            'appVersion',
+            'arch',
+            'buildId',
+            'buildKey',
+            'builtAt',
+            'depsKey',
+            'observedAt',
+            'platform',
+            'runtimeDir',
+          ]),
+      { activeKeys, runtimeDir: state.active?.runtimeDir },
+    );
+
+    const plainHome = path.join(scenario.dir, '数据 目录', 'home F4a 拒绝');
+    const rejectEnv = cleanEnv({
+      HERMIT_DESKTOP_HOME: plainHome,
+      HERMIT_DESKTOP_PORT: String(scenario.port),
+      CLAUDE_CONFIG_DIR: path.join(scenario.dir, 'claude-f4a-reject'),
+      CODEX_HOME: path.join(scenario.dir, 'codex-f4a-reject'),
+      HERMIT_ROLE_LAYOUT: '1',
+    });
+    mkdirSync(plainHome, { recursive: true });
+    mkdirSync(rejectEnv.CLAUDE_CONFIG_DIR, { recursive: true });
+    mkdirSync(rejectEnv.CODEX_HOME, { recursive: true });
+    const rejected = invokeWrapper(
+      wrapperPathFor(archiveRoot, scenario.platform),
+      ['--home', plainHome, '--port', String(scenario.port), 'install', archiveRoot, '--json'],
+      { cwd: scenario.dir, env: rejectEnv },
+    );
+    const rejectedJson = parseJson(rejected.stdout);
+    checks.check(
+      'F4a-on refuses an archive without roleKeys with role_manifest_missing',
+      rejected.status !== 0 &&
+        rejectedJson?.ok === false &&
+        rejectedJson?.code === 'archive_invalid' &&
+        rejectedJson?.reason === 'role_manifest_missing',
+      { exitCode: rejected.status, code: rejectedJson?.code, reason: rejectedJson?.reason },
+    );
+    const plainRuntime = path.join(plainHome, 'runtime');
+    checks.check(
+      'F4a-on rejection leaves no installed layout',
+      !existsSync(path.join(plainRuntime, legacyAnchorName)) &&
+        !existsSync(path.join(plainRuntime, 'api')) &&
+        !existsSync(path.join(plainRuntime, 'roles')),
+    );
+    checks.check('F4a-off install leaves no temp dirs', runtimeTempEntries(runtimeRoot).length === 0, {
+      temps: runtimeTempEntries(runtimeRoot),
+    });
+    await scenario.snapshotLogs(evidenceDir, 'scenario8-off-logs');
+    return {
+      mode: 'f4a-off',
+      install: scenario.record(install),
+      anchorName: legacyAnchorName,
+      anchorMarker: anchorMarkerRaw,
+      upgradeState: state,
+      links: {
+        current: pathLinkTarget(scenario.home, 'runtime/current'),
+        nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+      },
+      rejectedF4aOn: {
+        exitCode: rejected.status,
+        code: rejectedJson?.code ?? null,
+        reason: rejectedJson?.reason ?? null,
+      },
+      wrapper,
+    };
+  }
+
+  const roleKeys = templateManifest.roleKeys;
+  const f4aEnv = {
+    ...scenario.env,
+    HERMIT_ROLE_LAYOUT: '1',
+    HERMIT_SUPERVISOR: '1',
+    HERMIT_RUNNER_STORAGE: '1',
+  };
+  const runF4a = (args, options = {}) =>
+    scenario.runWrapper(scenario.installWrapper, args, { cwd: scenario.dir, ...options, env: f4aEnv });
+  const expectedRelease = createReleaseManifest({
+    buildId,
+    appVersion: templateManifest.version,
+    builtAt: templateManifest.builtAt,
+    platform: scenario.platform,
+    arch: scenario.arch,
+    roleKeys,
+    depsKey: templateManifest.depsKey,
+    nodeKey: templateManifest.nodeKey,
+    runnerPresent: existsSync(path.join(template, 'server', 'src', 'roles', 'runner-main.ts')),
+  });
+  checks.check(
+    'F4a archive manifest carries consistent role keys',
+    Boolean(expectedRelease) &&
+      roleKeys.releaseBuildKey === templateManifest.buildKey &&
+      expectedRelease.dirs.web === `web/${roleKeys.webBuildKey}`,
+    { roleKeys, releaseBuildKey: roleKeys.releaseBuildKey, buildKey: templateManifest.buildKey },
+  );
+  const expectedAnchorName = releaseDirName(buildId, scenario.platform, scenario.arch, templateManifest.buildKey);
+  const archiveRoot = cloneTemplate(template, scenario);
+  checks.check('F4a archive carries a valid release manifest', existsSync(path.join(archiveRoot, RELEASE_MARKER_FILE)));
+  const archiveRelease = parseReleaseManifest(
+    JSON.parse(readFileSync(path.join(archiveRoot, RELEASE_MARKER_FILE), 'utf8')),
+  );
+  checks.check(
+    'F4a archive release manifest matches manifest/roleKeys',
+    Boolean(archiveRelease) && Boolean(expectedRelease) && releaseManifestsEqual(archiveRelease, expectedRelease),
+  );
+
+  const { result: install } = installFromArchive(scenario, archiveRoot, templateManifest, { env: f4aEnv });
+  checks.check(
+    'F4a install exit 0 and reports the release anchor',
+    install.exitCode === 0 &&
+      install.json?.ok === true &&
+      install.json?.buildId === buildId &&
+      install.json?.buildKey === templateManifest.buildKey &&
+      install.json?.runtimeDir === `runtime/${expectedAnchorName}`,
+    {
+      exitCode: install.exitCode,
+      code: install.json?.code,
+      reason: install.json?.reason,
+      runtimeDir: install.json?.runtimeDir,
+      stderrTail: install.stderr.trim().slice(-400),
+    },
+  );
+  checks.check(
+    'F4a install runtimeDir stays a single-segment anchor',
+    String(install.json?.runtimeDir).split('/').length === 2 && String(install.json?.runtimeDir).startsWith('runtime/'),
+    { runtimeDir: install.json?.runtimeDir },
+  );
+
+  const anchorAbs = path.join(runtimeRoot, expectedAnchorName);
+  const anchorMarkerPath = path.join(anchorAbs, '.hermit-runtime.json');
+  const anchorReleasePath = path.join(anchorAbs, RELEASE_MARKER_FILE);
+  checks.check(
+    'F4a anchor exists with legacy layout and release manifest',
+    existsSync(path.join(anchorAbs, 'server', 'src', 'index.ts')) &&
+      existsSync(path.join(anchorAbs, 'server', 'src', 'roles', 'api-main.ts')) &&
+      existsSync(path.join(anchorAbs, 'web', 'dist', 'index.html')) &&
+      existsSync(anchorMarkerPath) &&
+      existsSync(anchorReleasePath),
+    { anchor: expectedAnchorName },
+  );
+  const anchorMarker = readJson(anchorMarkerPath);
+  checks.check(
+    'F4a anchor marker keeps the legacy shape without role fields',
+    parseRuntimeMarker(anchorMarker) !== null &&
+      !('role' in anchorMarker) &&
+      anchorMarker.format === 1 &&
+      anchorMarker.buildKey === templateManifest.buildKey &&
+      anchorMarker.depsKey === templateManifest.depsKey &&
+      anchorMarker.buildId === buildId &&
+      anchorMarker.platform === scenario.platform &&
+      anchorMarker.arch === scenario.arch &&
+      anchorMarker.builtAt === templateManifest.builtAt &&
+      anchorMarker.launcher === 'node' &&
+      anchorMarker.nodeKey === templateManifest.nodeKey &&
+      anchorMarker.nodeVersion === templateManifest.nodeVersion,
+    { anchorMarker },
+  );
+  const releaseOnDisk = parseReleaseManifest(JSON.parse(readFileSync(anchorReleasePath, 'utf8')), {
+    expectedDirName: expectedAnchorName,
+  });
+  checks.check(
+    'F4a anchor .hermit-release.json is 0600 and matches the role layout',
+    Boolean(releaseOnDisk) &&
+      Boolean(expectedRelease) &&
+      releaseManifestsEqual(releaseOnDisk, expectedRelease) &&
+      (scenario.platform === 'win32' || fileMode(anchorReleasePath) === 0o600),
+    {
+      release: releaseOnDisk,
+      mode: fileMode(anchorReleasePath),
+      dirs: releaseOnDisk?.dirs,
+    },
+  );
+  checks.check(
+    'F4a anchor keeps legacy deps/node references',
+    realpathSync(path.join(anchorAbs, 'server', 'node_modules')) ===
+      realpathSync(path.join(runtimeRoot, 'deps', templateManifest.depsKey, 'node_modules')) &&
+      existsSync(
+        path.join(
+          runtimeRoot,
+          'node',
+          templateManifest.nodeKey,
+          'bin',
+          scenario.platform === 'win32' ? 'node.exe' : 'node',
+        ),
+      ),
+    { depsKey: templateManifest.depsKey, nodeKey: templateManifest.nodeKey },
+  );
+
+  const apiRel = releaseOnDisk?.dirs.api;
+  const webRel = releaseOnDisk?.dirs.web;
+  checks.check(
+    'F4a release dirs use api/<5-segment>, web/<webBuildKey> and current runner absence',
+    typeof apiRel === 'string' &&
+      apiRel.startsWith('api/') &&
+      apiRel.split('/').length === 2 &&
+      apiRel.split('/')[1].split('-').length === 5 &&
+      webRel === `web/${roleKeys.webBuildKey}` &&
+      releaseOnDisk?.dirs.runner === null &&
+      !existsSync(path.join(runtimeRoot, 'runner')),
+    { apiRel, webRel, runner: releaseOnDisk?.dirs.runner },
+  );
+
+  const apiAbs = path.join(runtimeRoot, ...apiRel.split('/'));
+  const webAbs = path.join(runtimeRoot, ...webRel.split('/'));
+  const apiMarkerPath = path.join(apiAbs, '.hermit-runtime.json');
+  const webMarkerPath = path.join(webAbs, '.hermit-runtime.json');
+  const roleDepsDir = path.join(runtimeRoot, 'roles', 'deps', templateManifest.depsKey);
+  const roleNodeDir = path.join(runtimeRoot, 'roles', 'node', templateManifest.nodeKey);
+  const depsMarkerPath = path.join(roleDepsDir, '.hermit-deps.json');
+  const nodeMarkerPath = path.join(roleNodeDir, '.hermit-node.json');
+  const roleNodeBinary = path.join(roleNodeDir, 'bin', scenario.platform === 'win32' ? 'node.exe' : 'node');
+
+  checks.check(
+    'F4a API role has server only, api-main entry, marker and roles/deps link',
+    existsSync(path.join(apiAbs, 'server', 'src', 'roles', 'api-main.ts')) &&
+      !existsSync(path.join(apiAbs, 'web')) &&
+      existsSync(apiMarkerPath) &&
+      (scenario.platform === 'win32' || fileMode(apiMarkerPath) === 0o600) &&
+      realpathSync(path.join(apiAbs, 'server', 'node_modules')) ===
+        realpathSync(path.join(roleDepsDir, 'node_modules')),
+    { apiRel, apiMarkerMode: fileMode(apiMarkerPath) },
+  );
+  const apiMarker = roleMarkerAt(apiMarkerPath, 'api');
+  checks.check(
+    'F4a API role marker matches release identity',
+    apiMarker !== null &&
+      apiMarker.role === 'api' &&
+      apiMarker.apiBuildKey === roleKeys.apiBuildKey &&
+      apiMarker.releaseBuildKey === templateManifest.buildKey &&
+      apiMarker.buildId === buildId &&
+      apiMarker.appVersion === templateManifest.version &&
+      apiMarker.builtAt === templateManifest.builtAt &&
+      apiMarker.platform === scenario.platform &&
+      apiMarker.arch === scenario.arch &&
+      apiMarker.depsKey === templateManifest.depsKey &&
+      apiMarker.nodeKey === templateManifest.nodeKey &&
+      apiMarker.nodeVersion === templateManifest.nodeVersion,
+    { apiMarker },
+  );
+
+  checks.check(
+    'F4a Web role has root index.html and marker',
+    existsSync(path.join(webAbs, 'index.html')) &&
+      !existsSync(path.join(webAbs, 'dist')) &&
+      existsSync(webMarkerPath) &&
+      (scenario.platform === 'win32' || fileMode(webMarkerPath) === 0o600),
+    { webRel, webMarkerMode: fileMode(webMarkerPath) },
+  );
+  const webMarker = roleMarkerAt(webMarkerPath, 'web');
+  checks.check(
+    'F4a Web role marker matches release identity',
+    webMarker !== null &&
+      webMarker.role === 'web' &&
+      webMarker.webBuildKey === roleKeys.webBuildKey &&
+      webMarker.releaseBuildKey === templateManifest.buildKey &&
+      webMarker.buildId === buildId &&
+      webMarker.appVersion === templateManifest.version &&
+      webMarker.builtAt === templateManifest.builtAt &&
+      webMarker.platform === scenario.platform &&
+      webMarker.arch === scenario.arch,
+    { webMarker },
+  );
+
+  checks.check(
+    'F4a roles namespace has independent deps and node dirs with markers',
+    existsSync(path.join(roleDepsDir, 'node_modules')) &&
+      existsSync(depsMarkerPath) &&
+      readJson(depsMarkerPath).format === 1 &&
+      readJson(depsMarkerPath).depsKey === templateManifest.depsKey &&
+      existsSync(roleNodeBinary) &&
+      existsSync(nodeMarkerPath) &&
+      !lstatSync(roleDepsDir).isSymbolicLink() &&
+      !lstatSync(roleNodeDir).isSymbolicLink() &&
+      !existsSync(path.join(runtimeRoot, 'roles', 'deps', 'current')) &&
+      !existsSync(path.join(runtimeRoot, 'roles', 'node', 'current')),
+    { depsKey: templateManifest.depsKey, nodeKey: templateManifest.nodeKey },
+  );
+  const roleNodeMarker = readJson(nodeMarkerPath);
+  checks.check(
+    'F4a roles node marker matches node identity',
+    roleNodeMarker.format === 1 &&
+      roleNodeMarker.nodeKey === templateManifest.nodeKey &&
+      roleNodeMarker.nodeVersion === templateManifest.nodeVersion &&
+      roleNodeMarker.platform === scenario.platform &&
+      roleNodeMarker.arch === scenario.arch,
+    { roleNodeMarker },
+  );
+  const roleNodeVersion = spawnSync(roleNodeBinary, ['--version'], { encoding: 'utf8', timeout: 15_000 });
+  checks.check(
+    'F4a roles node binary reports the expected version',
+    roleNodeVersion.status === 0 && roleNodeVersion.stdout.trim() === `v${templateManifest.nodeVersion}`,
+    { output: roleNodeVersion.stdout.trim() },
+  );
+  const legacyNodeBinary = path.join(
+    runtimeRoot,
+    'node',
+    templateManifest.nodeKey,
+    'bin',
+    scenario.platform === 'win32' ? 'node.exe' : 'node',
+  );
+  checks.check(
+    'F4a legacy runtime node/deps stay separate from roles namespace',
+    realpathSync(path.join(roleDepsDir, 'node_modules')) !==
+      realpathSync(path.join(runtimeRoot, 'deps', templateManifest.depsKey, 'node_modules')) &&
+      realpathSync(path.join(roleNodeDir, 'bin', scenario.platform === 'win32' ? 'node.exe' : 'node')) !==
+        realpathSync(legacyNodeBinary),
+  );
+
+  checks.check(
+    'F4a stable links point at the anchor and legacy node only',
+    pathLinkTarget(scenario.home, 'runtime/current') === expectedAnchorName &&
+      pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')) === templateManifest.nodeKey,
+    {
+      current: pathLinkTarget(scenario.home, 'runtime/current'),
+      nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+    },
+  );
+
+  const readUpgradeState = () => readJson(path.join(runtimeRoot, 'upgrade.json'));
+  const state1 = readUpgradeState();
+  const active1Keys = Object.keys(state1.active ?? {}).sort();
+  checks.check(
+    'F4a upgrade.json active is the single anchor with release buildKey and known fields only',
+    state1.pending === null &&
+      state1.active?.runtimeDir === `runtime/${expectedAnchorName}` &&
+      state1.active?.buildKey === roleKeys.releaseBuildKey &&
+      state1.active?.buildKey === templateManifest.buildKey &&
+      state1.active?.buildId === buildId &&
+      state1.active?.appVersion === templateManifest.version &&
+      state1.active?.builtAt === templateManifest.builtAt &&
+      state1.active?.depsKey === templateManifest.depsKey &&
+      state1.active?.platform === scenario.platform &&
+      state1.active?.arch === scenario.arch &&
+      JSON.stringify(active1Keys) ===
+        JSON.stringify([
+          'appVersion',
+          'arch',
+          'buildId',
+          'buildKey',
+          'builtAt',
+          'depsKey',
+          'observedAt',
+          'platform',
+          'runtimeDir',
+        ]),
+    { activeKeys: active1Keys, active: state1.active },
+  );
+
+  // Repeat install reuses every published directory and rewrites only the legacy anchor marker mtime.
+  const past = new Date('2025-04-04T00:00:00.000Z');
+  const markerPaths = [
+    anchorReleasePath,
+    apiMarkerPath,
+    webMarkerPath,
+    depsMarkerPath,
+    nodeMarkerPath,
+    anchorMarkerPath,
+  ];
+  const preservedBefore = new Map(
+    markerPaths.map((file) => {
+      utimesSync(file, past, past);
+      return [file, { raw: readFileSync(file, 'utf8'), ino: statSync(file).ino }];
+    }),
+  );
+  const repeat = installFromArchive(scenario, archiveRoot, templateManifest, { env: f4aEnv });
+  checks.check(
+    'F4a repeat install succeeds as reused',
+    repeat.result.exitCode === 0 && repeat.result.json?.ok === true && repeat.result.json?.reused === true,
+    { exitCode: repeat.result.exitCode, reused: repeat.result.json?.reused },
+  );
+  for (const file of markerPaths.slice(0, 5)) {
+    const before = preservedBefore.get(file);
+    checks.check(
+      `F4a repeat install does not rewrite ${path.basename(path.dirname(file))}/${path.basename(file)}`,
+      readFileSync(file, 'utf8') === before?.raw &&
+        statSync(file).ino === before?.ino &&
+        statSync(file).mtimeMs === past.getTime(),
+      { ino: statSync(file).ino, mtimeMs: statSync(file).mtimeMs },
+    );
+  }
+  checks.check(
+    'F4a repeat install keeps anchor legacy marker content and refreshes mtime only',
+    readFileSync(anchorMarkerPath, 'utf8') === preservedBefore.get(anchorMarkerPath)?.raw &&
+      statSync(anchorMarkerPath).ino === preservedBefore.get(anchorMarkerPath)?.ino &&
+      statSync(anchorMarkerPath).mtimeMs > past.getTime(),
+    { mtimeMs: statSync(anchorMarkerPath).mtimeMs },
+  );
+  checks.check('F4a install leaves no temp dirs', runtimeTempEntries(runtimeRoot).length === 0, {
+    temps: runtimeTempEntries(runtimeRoot),
+  });
+  rmSync(archiveRoot, { recursive: true, force: true });
+
+  // Existing startup path (P2a path b fallback to the anchor) must start and stop the F4a layout.
+  const start1 = runF4a(['start', '--json'], { timeout: 120_000 });
+  checks.check(
+    'F4a start exit 0 via existing path',
+    start1.exitCode === 0 && start1.json?.ok === true && start1.json?.mode === 'spawned',
+    { exitCode: start1.exitCode, mode: start1.json?.mode, stderrTail: start1.stderr.trim().slice(-400) },
+  );
+  const pid1 = start1.json.pid;
+  checks.check('F4a start pid alive', Number.isInteger(pid1) && isAlive(pid1), { pid: pid1 });
+  scenario.trackedPids.add(pid1);
+  await scenario.waitRunning(pid1);
+  const health1Ready = await waitFor(
+    async () => {
+      const current = await scenario.health();
+      return current.api?.available === true && Number.isInteger(current.api?.pid) ? current : false;
+    },
+    30_000,
+    'F4a API ready',
+  );
+  checks.check(
+    'F4a start health keeps the anchor release identity and starts API',
+    health1Ready.ok === true &&
+      health1Ready.pid === pid1 &&
+      health1Ready.buildId === buildId &&
+      health1Ready.runtimeBuildKey === templateManifest.buildKey &&
+      health1Ready.runtimeLauncher === 'node' &&
+      health1Ready.api?.available === true,
+    {
+      pid: health1Ready.pid,
+      buildId: health1Ready.buildId,
+      runtimeBuildKey: health1Ready.runtimeBuildKey,
+      api: health1Ready.api,
+    },
+  );
+  const stop1 = runF4a(['stop', '--json']);
+  checks.check(
+    'F4a stop exit 0 API',
+    stop1.exitCode === 0 && stop1.json?.stopped === true && stop1.json?.method === 'api',
+    { exitCode: stop1.exitCode, method: stop1.json?.method, code: stop1.json?.code, reason: stop1.json?.reason },
+  );
+  await scenario.waitExit(pid1);
+  if (Number.isInteger(health1Ready.api?.pid)) {
+    await waitFor(() => !isAlive(health1Ready.api.pid), 15_000, 'F4a API exit');
+  }
+
+  // Upgrade to an ad-hoc next version: new anchor/apiDir, shared web dir, untouched old release.
+  for (const file of [
+    anchorMarkerPath,
+    anchorReleasePath,
+    apiMarkerPath,
+    webMarkerPath,
+    depsMarkerPath,
+    nodeMarkerPath,
+  ]) {
+    utimesSync(file, past, past);
+  }
+  const untouchedPaths = [
+    anchorMarkerPath,
+    anchorReleasePath,
+    apiMarkerPath,
+    webMarkerPath,
+    depsMarkerPath,
+    nodeMarkerPath,
+  ];
+  const untouchedBefore = new Map(
+    untouchedPaths.map((file) => [
+      file,
+      { raw: readFileSync(file, 'utf8'), ino: statSync(file).ino, mtimeMs: statSync(file).mtimeMs },
+    ]),
+  );
+  const k2Root = path.join(scenario.dir, '归档 目录', 'K2 F4a 角色');
+  cloneDir(template, k2Root);
+  const v2 = bumpPatch(templateManifest.version, 1);
+  const builtAt2 = new Date(Date.now() + 60_000).toISOString();
+  const manifest2 = makeAdHocVersion(k2Root, { version: v2, builtAt: builtAt2 });
+  const release2 = createReleaseManifest({
+    buildId: `desktop@${v2}`,
+    appVersion: v2,
+    builtAt: builtAt2,
+    platform: scenario.platform,
+    arch: scenario.arch,
+    roleKeys: manifest2.roleKeys,
+    depsKey: manifest2.depsKey,
+    nodeKey: manifest2.nodeKey,
+    runnerPresent: existsSync(path.join(k2Root, 'server', 'src', 'roles', 'runner-main.ts')),
+  });
+  checks.check(
+    'F4a ad-hoc next release shares the web dir and gets a new apiDir',
+    Boolean(release2) &&
+      release2.dirs.web === releaseOnDisk?.dirs.web &&
+      release2.dirs.api !== releaseOnDisk?.dirs.api &&
+      release2.dirs.api !== null,
+    { web: release2?.dirs.web, api: release2?.dirs.api, oldApi: releaseOnDisk?.dirs.api },
+  );
+  const anchor2Name = releaseDirName(`desktop@${v2}`, scenario.platform, scenario.arch, manifest2.buildKey);
+  const upgrade2 = runF4a(['upgrade', k2Root, '--json'], { timeout: 180_000 });
+  checks.check(
+    'F4a offline upgrade exits 0 with outcome upgraded',
+    upgrade2.exitCode === 0 &&
+      upgrade2.json?.ok === true &&
+      upgrade2.json?.outcome === 'upgraded' &&
+      upgrade2.json?.buildId === `desktop@${v2}` &&
+      upgrade2.json?.buildKey === manifest2.buildKey &&
+      upgrade2.json?.runtimeDir === `runtime/${anchor2Name}`,
+    {
+      exitCode: upgrade2.exitCode,
+      outcome: upgrade2.json?.outcome,
+      buildId: upgrade2.json?.buildId,
+      buildKey: upgrade2.json?.buildKey,
+      runtimeDir: upgrade2.json?.runtimeDir,
+      code: upgrade2.json?.code,
+      reason: upgrade2.json?.reason,
+      stderrTail: upgrade2.stderr.trim().slice(-400),
+    },
+  );
+  const pid2 = upgrade2.json.pid;
+  checks.check('F4a upgrade pid alive', Number.isInteger(pid2) && isAlive(pid2), { pid: pid2 });
+  scenario.trackedPids.add(pid2);
+  await scenario.waitRunning(pid2);
+  const health2Ready = await waitFor(
+    async () => {
+      const current = await scenario.health();
+      return current.pid === pid2 && current.api?.available === true && Number.isInteger(current.api?.pid)
+        ? current
+        : false;
+    },
+    30_000,
+    'F4a upgraded API ready',
+  );
+  checks.check(
+    'F4a upgraded health reports the new anchor release identity',
+    health2Ready.ok === true &&
+      health2Ready.pid === pid2 &&
+      health2Ready.buildId === `desktop@${v2}` &&
+      health2Ready.runtimeBuildKey === manifest2.buildKey &&
+      health2Ready.runtimeLauncher === 'node' &&
+      health2Ready.api?.available === true,
+    {
+      pid: health2Ready.pid,
+      buildId: health2Ready.buildId,
+      runtimeBuildKey: health2Ready.runtimeBuildKey,
+    },
+  );
+  const stop2 = runF4a(['stop', '--json']);
+  checks.check(
+    'F4a upgraded stop exit 0 API',
+    stop2.exitCode === 0 && stop2.json?.stopped === true && stop2.json?.method === 'api',
+    { exitCode: stop2.exitCode, method: stop2.json?.method, code: stop2.json?.code, reason: stop2.json?.reason },
+  );
+  await scenario.waitExit(pid2);
+  if (Number.isInteger(health2Ready.api?.pid)) {
+    await waitFor(() => !isAlive(health2Ready.api.pid), 15_000, 'F4a upgraded API exit');
+  }
+
+  const anchor2Abs = path.join(runtimeRoot, anchor2Name);
+  const anchor2MarkerPath = path.join(anchor2Abs, '.hermit-runtime.json');
+  const anchor2ReleasePath = path.join(anchor2Abs, RELEASE_MARKER_FILE);
+  checks.check(
+    'F4a upgrade publishes the next anchor legacy layout and release manifest',
+    existsSync(path.join(anchor2Abs, 'server', 'src', 'index.ts')) &&
+      existsSync(path.join(anchor2Abs, 'web', 'dist', 'index.html')) &&
+      existsSync(anchor2MarkerPath) &&
+      existsSync(anchor2ReleasePath),
+  );
+  const anchor2Marker = readJson(anchor2MarkerPath);
+  checks.check(
+    'F4a upgraded anchor marker matches the new release identity',
+    parseRuntimeMarker(anchor2Marker) !== null &&
+      !('role' in anchor2Marker) &&
+      anchor2Marker.buildKey === manifest2.buildKey &&
+      anchor2Marker.buildId === `desktop@${v2}` &&
+      anchor2Marker.builtAt === builtAt2 &&
+      anchor2Marker.depsKey === manifest2.depsKey,
+    { anchor2Marker },
+  );
+  const release2OnDisk = parseReleaseManifest(JSON.parse(readFileSync(anchor2ReleasePath, 'utf8')), {
+    expectedDirName: anchor2Name,
+  });
+  checks.check(
+    'F4a upgraded release manifest matches the ad-hoc release and is 0600',
+    Boolean(release2OnDisk) &&
+      Boolean(release2) &&
+      releaseManifestsEqual(release2OnDisk, release2) &&
+      (scenario.platform === 'win32' || fileMode(anchor2ReleasePath) === 0o600),
+    { release: release2OnDisk, mode: fileMode(anchor2ReleasePath) },
+  );
+  const api2Abs = path.join(runtimeRoot, ...release2.dirs.api.split('/'));
+  const api2Marker = roleMarkerAt(path.join(api2Abs, '.hermit-runtime.json'), 'api');
+  checks.check(
+    'F4a upgraded API role directory and marker match the new release',
+    existsSync(path.join(api2Abs, 'server', 'src', 'roles', 'api-main.ts')) &&
+      !existsSync(path.join(api2Abs, 'web')) &&
+      api2Marker?.apiBuildKey === manifest2.roleKeys.apiBuildKey &&
+      api2Marker.releaseBuildKey === manifest2.buildKey &&
+      api2Marker.buildId === `desktop@${v2}` &&
+      api2Marker.appVersion === v2 &&
+      api2Marker.builtAt === builtAt2 &&
+      api2Marker.depsKey === manifest2.depsKey &&
+      api2Marker.nodeKey === manifest2.nodeKey,
+    { api: release2.dirs.api, marker: api2Marker },
+  );
+
+  for (const file of untouchedPaths) {
+    const before = untouchedBefore.get(file);
+    checks.check(
+      `F4a upgrade leaves ${path.basename(path.dirname(file))}/${path.basename(file)} untouched`,
+      readFileSync(file, 'utf8') === before?.raw &&
+        statSync(file).ino === before?.ino &&
+        statSync(file).mtimeMs === before?.mtimeMs,
+      { ino: statSync(file).ino, mtimeMs: statSync(file).mtimeMs },
+    );
+  }
+  checks.check(
+    'F4a upgrade keeps the shared web dir marker provenance on the first release',
+    roleMarkerAt(webMarkerPath, 'web')?.buildId === buildId,
+    { webMarker: roleMarkerAt(webMarkerPath, 'web') },
+  );
+
+  const state2 = readUpgradeState();
+  const active2Keys = Object.keys(state2.active ?? {}).sort();
+  checks.check(
+    'F4a upgraded upgrade.json active points at the next single anchor',
+    state2.pending === null &&
+      state2.active?.runtimeDir === `runtime/${anchor2Name}` &&
+      state2.active?.buildKey === manifest2.buildKey &&
+      state2.active?.buildId === `desktop@${v2}` &&
+      state2.active?.appVersion === v2 &&
+      state2.active?.builtAt === builtAt2 &&
+      state2.active?.depsKey === manifest2.depsKey &&
+      state2.active?.platform === scenario.platform &&
+      state2.active?.arch === scenario.arch &&
+      state2.active?.pid === pid2 &&
+      typeof state2.active?.bootId === 'string' &&
+      state2.active.bootId.length > 0 &&
+      JSON.stringify(active2Keys) ===
+        JSON.stringify([
+          'appVersion',
+          'arch',
+          'bootId',
+          'buildId',
+          'buildKey',
+          'builtAt',
+          'depsKey',
+          'observedAt',
+          'pid',
+          'platform',
+          'runtimeDir',
+        ]),
+    { activeKeys: active2Keys, active: state2.active },
+  );
+  checks.check(
+    'F4a upgraded current link follows the next anchor and node link stays',
+    pathLinkTarget(scenario.home, 'runtime/current') === anchor2Name &&
+      pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')) === templateManifest.nodeKey,
+    {
+      current: pathLinkTarget(scenario.home, 'runtime/current'),
+      nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+    },
+  );
+  checks.check(
+    'F4a upgraded roles deps/node stay shared with the first release',
+    existsSync(path.join(roleDepsDir, 'node_modules')) &&
+      existsSync(roleNodeBinary) &&
+      existsSync(depsMarkerPath) &&
+      existsSync(nodeMarkerPath),
+  );
+  const finalStatus = runF4a(['status', '--json']);
+  checks.check(
+    'F4a status validates the installed role layout after upgrade',
+    finalStatus.exitCode === 1 &&
+      finalStatus.json?.running === false &&
+      finalStatus.json?.installed?.buildId === `desktop@${v2}` &&
+      finalStatus.json?.installed?.buildKey === manifest2.buildKey,
+    {
+      exitCode: finalStatus.exitCode,
+      installed: finalStatus.json?.installed,
+      code: finalStatus.json?.code,
+      reason: finalStatus.json?.reason,
+    },
+  );
+  checks.check('F4a upgrade leaves no temp dirs', runtimeTempEntries(runtimeRoot).length === 0, {
+    temps: runtimeTempEntries(runtimeRoot),
+  });
+  rmSync(k2Root, { recursive: true, force: true });
+  await scenario.snapshotLogs(evidenceDir, 'scenario8-logs');
+
+  return {
+    mode: 'f4a-on',
+    install: scenario.record(install),
+    repeatInstall: scenario.record(repeat.result),
+    start: scenario.record(start1),
+    health: sanitizeValue(health1Ready, scenario.secrets, scenario.replacements),
+    stop: scenario.record(stop1),
+    upgrade: scenario.record(upgrade2),
+    upgradedHealth: sanitizeValue(health2Ready, scenario.secrets, scenario.replacements),
+    upgradedStop: scenario.record(stop2),
+    finalStatus: scenario.record(finalStatus),
+    anchor: {
+      name: expectedAnchorName,
+      marker: anchorMarker,
+      release: releaseOnDisk,
+    },
+    upgradedAnchor: {
+      name: anchor2Name,
+      marker: anchor2Marker,
+      release: release2OnDisk,
+    },
+    roleDirs: {
+      api: apiRel,
+      web: webRel,
+      runner: null,
+      apiMarker,
+      webMarker,
+      upgradedApi: release2.dirs.api,
+      upgradedWeb: release2.dirs.web,
+      sharedWebMarkerProvenanceBuildId: roleMarkerAt(webMarkerPath, 'web')?.buildId ?? null,
+    },
+    roleNamespaces: {
+      depsKey: templateManifest.depsKey,
+      nodeKey: templateManifest.nodeKey,
+      depsMarker: readJson(depsMarkerPath),
+      nodeMarker: roleNodeMarker,
+    },
+    links: {
+      current: pathLinkTarget(scenario.home, 'runtime/current'),
+      nodeCurrent: pathLinkTarget(scenario.home, path.join('runtime', 'node', 'current')),
+    },
+    upgradeState: {
+      first: state1,
+      upgraded: state2,
+    },
+    healthRoleFieldsLeftToB3: true,
+  };
+}
+
 async function main() {
   const parsed = parseArgs(process.argv.slice(2));
   if (!parsed.ok) {
@@ -3741,8 +4627,9 @@ async function main() {
       '真实归档场景使用隔离数据目录、隔离 CLAUDE_CONFIG_DIR/CODEX_HOME 与随机端口；未触碰正式 ~/.hermit-ai、LaunchAgents 或已安装应用。',
       '场景 4/6 的系统服务检查默认使用隔离目录里的假 launchctl 与 HERMIT_SERVICE_LAUNCH_AGENTS_DIR，不调用真实 launchd，也不读写 ~/Library/LaunchAgents；真实 macOS LaunchAgent 隔离验收用 `pnpm runtime:verify --real-service`（场景 6 追加）或 `pnpm runtime:verify-service --real-service` 单独执行。',
       '场景 1 做冷安装；场景 2–4 用解压出的真实归档预置共享 node/deps 缓存（clone/reflink/copy）避免重复复制数百 MB，安装命令仍从真实归档准备构建。',
+      '场景 8 在 F4a 开归档上做冷安装并校验角色目录/发布锚点/单段 upgrade.json，再验证重复安装复用、现有启动路径与离线升级；在 F4a 关归档上校验旧布局不变且 F4a 开拒绝无 roleKeys 归档。健康角色身份字段与角色 API 命令行断言留给 B3。',
       '未执行任何真实模型回合；场景 3/4 使用 tests/fixtures/fake-claude-cli.mjs。',
-      'K2/Kbad 两版本归档为基于真实归档的 ad-hoc 副本，仅修改 VERSION 与 .hermit-stage.json（及坏包的 server/src/index.ts）并同步重算 SHA256SUMS；安装端逐项校验通过，Kbad 由于启动失败触发回滚。',
+      'K2/Kbad 两版本归档为基于真实归档的 ad-hoc 副本，仅修改 VERSION 与 .hermit-stage.json（F4a 角色归档同步更新 .hermit-release.json；坏包另改 server/src/index.ts）并同步重算 SHA256SUMS；安装端逐项校验通过，Kbad 由于启动失败触发回滚。',
     ],
     cleanup: { tempRemoved: false, processesStopped: [] },
   };
@@ -3755,6 +4642,7 @@ async function main() {
     5: scenario5,
     6: scenario6,
     7: scenario7,
+    8: scenario8,
   };
   let templateRoot = null;
   let templateManifest = null;
