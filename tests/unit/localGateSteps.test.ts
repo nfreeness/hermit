@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { localGateSteps } from '../../scripts/merge-to-main.mjs';
+import { findFailedJob, localGateSteps } from '../../scripts/merge-to-main.mjs';
 
 /**
  * 本地合并门禁的选择必须与 ci-scope 的标志一一对应：少跑一项是静默漏检，
@@ -63,4 +63,16 @@ test('web/runtime changes add i18n, web build and release check but never perf o
   );
   assert.ok(!commandText(steps).some((command) => command.includes('e2e')));
   assert.ok(!commandText(steps).some((command) => command.includes('perf:gate')));
+});
+
+test('a completed failed job ends the CI wait early; skipped jobs do not', () => {
+  const jobs = [
+    { name: 'scope', status: 'completed', conclusion: 'success' },
+    { name: 'e2e', status: 'in_progress', conclusion: '' },
+    { name: 'verify (ubuntu-latest)', status: 'completed', conclusion: 'failure' },
+    { name: 'pr-title', status: 'completed', conclusion: 'skipped' },
+  ];
+  assert.equal(findFailedJob(jobs)?.name, 'verify (ubuntu-latest)');
+  assert.equal(findFailedJob([{ name: 'scope', status: 'completed', conclusion: 'success' }]), null);
+  assert.equal(findFailedJob([]), null);
 });

@@ -8,7 +8,9 @@
  *      an explicit role (`--radius-pill`), never the fallback.
  *   2. A component may not write a raw radius. It must name a role
  *      (`--radius-control` / `--radius-surface` / `--radius-pill` /
- *      `--radius-circle`) or a component token that aliases one.
+ *      `--radius-circle` and the other shape tokens) or a component token
+ *      that aliases one. The role list is derived from `tokens.css`, so a new
+ *      role only touches the tokens, never this script.
  *   3. A handful of decorative shapes (chart bars, key caps, mock previews)
  *      are local geometry, not controls, and are allowlisted here.
  *
@@ -24,26 +26,22 @@ const files = readdirSync(stylesDir)
   .filter((name) => name.endsWith('.css') && !name.startsWith('tokens.'))
   .map((name) => path.join(stylesDir, name));
 
+const tokensCss = readFileSync(path.join(stylesDir, 'tokens.css'), 'utf8');
+
+/* Shape scale primitives are the ladder roles alias, not roles themselves. */
+const SCALE_TOKENS = new Set(['--radius-sm', '--radius-lg', '--radius-xl', '--radius-full']);
+
+/*
+ * Every other custom property in tokens.css whose name contains `radius`
+ * (the base roles `--radius-*` and component tokens like `--menu-radius`) is
+ * a shape role a component may name. Deriving the list keeps a new role in
+ * the token file instead of forcing a change to this verification script.
+ */
 const ROLE_VALUES = [
-  'var(--radius-control)',
-  'var(--radius-surface)',
-  'var(--radius-pill)',
-  'var(--radius-circle)',
-  'var(--radius-tag)',
-  'var(--radius-stat)',
-  'var(--menu-radius)',
-  'var(--menu-item-radius)',
-  'var(--dialog-radius)',
-  'var(--toast-radius)',
-  'var(--tooltip-radius)',
-  'var(--field-radius)',
-  'var(--sidebar-row-radius)',
-  'var(--composer-radius)',
-  'var(--bubble-radius)',
-  'var(--request-card-radius)',
-  'var(--md-pre-border-radius)',
-  'var(--md-code-radius)',
-];
+  ...new Set([...tokensCss.matchAll(/^\s*(--[a-z0-9-]*radius[a-z0-9-]*)\s*:/gm)].map((match) => match[1])),
+]
+  .filter((name) => !SCALE_TOKENS.has(name))
+  .map((name) => `var(${name})`);
 
 /* Values that are not a shape decision at all. */
 const VALUE_ALLOWLIST = new Set(['inherit', '0', '0px']);

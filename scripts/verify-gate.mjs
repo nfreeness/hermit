@@ -15,7 +15,8 @@
  *   输出：{"action":"none"|"warn"|"block","message":"..."}。
  *   `turn_end` 也可以只给 `transcript_path`，复用 Claude Code 的 transcript 解析。
  *
- * Stop 规则：本轮改过代码，但之后没有成功的 typecheck/test/build，阻止结束。
+ * Stop 规则：本轮改过代码，但之后没有成功的 typecheck/test/build，阻止结束；
+ *   改过代码还必须有成功的 `pnpm check`（Biome 格式与 lint，build/tsc 不覆盖）。
  *   验证基础设施（测试、CI、门禁脚本、package.json）另有一条规则：默认
  *   observe 只提醒，不阻断；HERMIT_INFRA_GATE=off|observe|enforce 切换。
  * PreToolUse(Bash)：git commit 必须符合 `type(scope): 描述`，且不能提交密钥类文件。
@@ -219,6 +220,22 @@ function analyzeChanges({ edits, commands, cwd }) {
     if (lastCssVerify < lastCssEdit && !missing.includes('web')) missing.push('web-css');
   }
 
+  // 格式与 lint 不在 typecheck 或 web build 里（web build 不调用 Biome）；
+  // 改过代码（样式表除外，Biome 不检查 CSS）就要在最后一次改动之后跑过
+  // 一次成功的 `pnpm check`。
+  const lintEdits = codeEdits.filter((edit) => !/\.(css|scss|sass|less)$/i.test(edit.path));
+  let checkMissing = false;
+  if (lintEdits.length) {
+    const lastCodeEdit = Math.max(...lintEdits.map((edit) => edit.index));
+    const lastCheck = Math.max(
+      -1,
+      ...commands
+        .filter((command) => command.ok && isCheckVerification(command.command))
+        .map((command) => command.index),
+    );
+    checkMissing = lastCheck < lastCodeEdit;
+  }
+
   // 性能门禁不放进 pnpm verify（太重），但改了运行时敏感路径时提醒在干净
   // 提交上跑一遍；只提醒，不阻断。
   const perfEdits = codeEdits.filter((edit) => isPerfSensitive(edit.path));
@@ -249,6 +266,11 @@ function analyzeChanges({ edits, commands, cwd }) {
         '或直接跑 `pnpm verify`（格式、类型、单测、server 测试与 web 构建）。',
         'UI 改动还需要重启 dev 并实际操作，不能只看 typecheck。',
       ].join(''),
+    );
+  }
+  if (checkMissing) {
+    reasons.push(
+      '改动代码后没有运行 `pnpm check`（Biome 格式与 lint；`pnpm -C web build` 不含它）。先运行 `pnpm check`，再结束。',
     );
   }
   if (infra?.block) reasons.push(infra.block);
@@ -428,6 +450,16 @@ function covers(command, pkg) {
     return /\bpnpm\s+(run\s+)?(typecheck:tests|test:unit)\b/.test(c);
   }
   return false;
+}
+
+function isCheckVerification(command) {
+  const c = normalize(command);
+  return (
+    /\bpnpm\s+(run\s+)?check(?![\w:-])/.test(c) ||
+    /\bpnpm\s+exec\s+biome\s+check\b/.test(c) ||
+    /\bbiome\s+check\b/.test(c) ||
+    /\bpnpm\s+(run\s+)?verify\b/.test(c)
+  );
 }
 
 function isCssVerification(command) {

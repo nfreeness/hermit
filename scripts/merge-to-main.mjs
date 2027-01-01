@@ -30,6 +30,7 @@ import { classifyChanges, localMergeBlockReason } from './ci-scope.mjs';
 
 const CI_TIMEOUT_MS = 100 * 60 * 1000;
 const POLL_MS = 20 * 1000;
+const FAILED_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled']);
 
 const args = process.argv.slice(2);
 const dryRun = args.includes('--dry-run');
@@ -82,7 +83,10 @@ function main() {
       run(['gh', 'workflow', 'run', 'CI', '--ref', branch]);
       const result = waitForCi(branch, known);
       if (result.conclusion !== 'success') {
-        fail(`CI 未通过（${result.conclusion ?? result.status}）：${result.url ?? ''}`);
+        const detail = result.failedJob
+          ? `${result.conclusion ?? result.status}：${result.failedJob}`
+          : (result.conclusion ?? result.status);
+        fail(`CI 未通过（${detail}）：${result.url ?? ''}`);
       }
       step(`CI 通过：${result.url ?? result.databaseId}`);
     }
@@ -309,6 +313,38 @@ function listRuns(branch) {
   );
 }
 
+/** 任一 job 失败或取消后整条 run 不可能再通过，不必等其余 job 跑完。 */
+export function findFailedJob(jobs) {
+  return (
+    (Array.isArray(jobs) ? jobs : []).find(
+      (job) => job?.status === 'completed' && FAILED_CONCLUSIONS.has(String(job.conclusion)),
+    ) ?? null
+  );
+}
+
+function firstFailedJob(runId) {
+  try {
+    const out = JSON.parse(
+      execFileSync('gh', ['run', 'view', String(runId), '--json', 'jobs'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    );
+    return findFailedJob(out.jobs);
+  } catch {
+    // 查询失败不阻塞轮询，等 run 自己结束。
+    return null;
+  }
+}
+
+function cancelRun(runId) {
+  try {
+    execFileSync('gh', ['run', 'cancel', String(runId)], { encoding: 'utf8', stdio: 'ignore' });
+  } catch {
+    // 取消失败时 run 仍会自己跑完并报失败。
+  }
+}
+
 function waitForCi(branch, known) {
   const head = git(['rev-parse', 'HEAD']);
   const startedAt = Date.now();
@@ -319,6 +355,12 @@ function waitForCi(branch, known) {
     if (latest) {
       seen = latest;
       if (latest.status === 'completed') return latest;
+      const failed = firstFailedJob(latest.databaseId);
+      if (failed) {
+        step(`CI 已有 job 失败：${failed.name}（${failed.conclusion}），取消其余 job，避免空跑`);
+        cancelRun(latest.databaseId);
+        return { ...latest, status: 'completed', conclusion: 'failure', failedJob: failed.name };
+      }
       process.stdout.write(`\r  等待 CI：${latest.status} ${latest.url ?? ''}   `);
     }
     sleep(POLL_MS);

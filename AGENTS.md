@@ -11,6 +11,7 @@
 - 单文件单测与 e2e 见 `docs/DEVELOPMENT.md` §3；i18n 命令见「文案与多语言」。
 - 合并：按 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#合并与验证分档) 选档，用对应的 `pnpm merge:local` / `merge:ci` / `merge:main`。
 - 改了 CSS 必须 `pnpm build`。
+- 改了代码必须跑 `pnpm check`（Biome 格式与 lint；`pnpm -C web build` 不含它）。
 
 ## 优先级
 

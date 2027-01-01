@@ -86,7 +86,8 @@ jobs:
     runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 30
     strategy:
-      fail-fast: false
+      # 任一平台失败会取消同矩阵其余平台；e2e 也要等 verify 通过后再启动。
+      fail-fast: true
       matrix:
         # 主平台是 macOS（Namespace 托管 macOS runner，避开 GitHub 托管 macOS 的高需求排队）；
         # Ubuntu 走 GitHub 托管，覆盖 Linux 与 node-pty 的编译路径。`os` 是必需检查名
@@ -174,8 +175,10 @@ jobs:
   e2e:
     # 单 spec 运行时换一个 job 名，避免用它冒充 PR 必需的 `e2e` 检查。
     name: e2e${{ github.event_name == 'workflow_dispatch' && inputs.spec && ' (single spec)' || '' }}
-    needs: scope
-    if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.perf) }}
+    needs: [scope, verify]
+    # verify 明确失败或取消时直接跳过，避免空跑约 50 分钟；verify 在 schedule /
+    # 单 spec / perf 之间被跳过时 result 是 skipped，单 spec 调试仍需跑 e2e。
+    if: ${{ !cancelled() && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.perf) && needs.verify.result != 'failure' && needs.verify.result != 'cancelled' }}
     runs-on: namespace-profile-macos
     # Full e2e runs ~410 tests serially and now takes ~50 minutes on hosted
     # macOS; 90 keeps headroom without dropping coverage.

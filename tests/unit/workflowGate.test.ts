@@ -115,7 +115,7 @@ test('the merge gate script is verification infrastructure', () => {
     'observe',
   );
   const parsed = JSON.parse(output);
-  assert.match(parsed.systemMessage, /merge-to-main\.mjs/);
+  assert.match(parsed.systemMessage ?? parsed.reason ?? '', /merge-to-main\.mjs/);
 });
 
 test('off mode stays silent for verification-infrastructure edits', () => {
@@ -186,6 +186,72 @@ test('a typecheck does not count as running a changed test', () => {
   const parsed = JSON.parse(output);
   assert.equal(parsed.decision, 'block');
   assert.match(parsed.reason, /olderAnchor\.test\.ts/);
+});
+
+test('tsc or web build alone does not satisfy pnpm check', () => {
+  // 格式与 lint 不在 typecheck/build 里；漏跑 pnpm check 上次把 4 个 Biome error 带进了 CI。
+  const output = runStop(
+    [
+      user('tweak the header'),
+      toolCall('Edit', { file_path: path.join(repo, 'web/src/App.tsx') }, 't1'),
+      toolCall('Bash', { command: 'pnpm -C web exec tsc --noEmit' }, 't2'),
+      toolResult('t2'),
+    ],
+    'off',
+  );
+  const parsed = JSON.parse(output);
+  assert.equal(parsed.decision, 'block');
+  assert.match(parsed.reason, /pnpm check/);
+});
+
+test('a successful pnpm check after the last code edit satisfies the check gate', () => {
+  const output = runStop(
+    [
+      user('tweak the header'),
+      toolCall('Edit', { file_path: path.join(repo, 'web/src/App.tsx') }, 't1'),
+      toolCall('Bash', { command: 'pnpm -C web exec tsc --noEmit' }, 't2'),
+      toolResult('t2'),
+      toolCall('Bash', { command: 'pnpm check' }, 't3'),
+      toolResult('t3'),
+      toolCall('Bash', { command: 'pnpm perf:gate' }, 't4'),
+      toolResult('t4'),
+    ],
+    'off',
+  );
+  assert.equal(output, '');
+});
+
+test('pnpm check:docs does not satisfy pnpm check', () => {
+  const output = runStop(
+    [
+      user('change the resolver'),
+      toolCall('Edit', { file_path: path.join(repo, 'server/src/claude/view.ts') }, 't1'),
+      toolCall('Bash', { command: 'pnpm test:server' }, 't2'),
+      toolResult('t2'),
+      toolCall('Bash', { command: 'pnpm check:docs' }, 't3'),
+      toolResult('t3'),
+    ],
+    'off',
+  );
+  const parsed = JSON.parse(output);
+  assert.equal(parsed.decision, 'block');
+  assert.match(parsed.reason, /pnpm check/);
+});
+
+test('pnpm check before the last edit does not count', () => {
+  const output = runStop(
+    [
+      user('tweak the header twice'),
+      toolCall('Edit', { file_path: path.join(repo, 'web/src/App.tsx') }, 't1'),
+      toolCall('Bash', { command: 'pnpm check' }, 't2'),
+      toolResult('t2'),
+      toolCall('Edit', { file_path: path.join(repo, 'web/src/App.tsx') }, 't3'),
+    ],
+    'off',
+  );
+  const parsed = JSON.parse(output);
+  assert.equal(parsed.decision, 'block');
+  assert.match(parsed.reason, /pnpm check/);
 });
 
 test('a command without a tool result is not verification', () => {

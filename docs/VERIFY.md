@@ -20,7 +20,7 @@
 - 语义 / 运行时改动用真实 Claude 和 Codex 会话分别验证；只跑单测、类型检查或解析器语料不算完成。
 - 验证范围以本次任务的验收为准：核心用户流程和受影响面必须有实际运行证据；边角组合、历史平台、性能预算或 soak 不在本次验收时，在报告「未覆盖」写明原因与后续归属即可，不因此扩大改动。
 - 除耗时 8 小时的 soak 外，范围与验收内的项不因耗时跳过验证；没跑的项在报告「未覆盖」中写明原因。重型性能、桌面壳或 soak 验证不在本次验收范围时，写明留给 nightly/发版前复核。
-- 提交/合并前跑受影响检查；跨包、高风险或无法缩小范围时跑 `pnpm verify`（含 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`）。格式、lint error、新增死代码与未引用 CSS 必须清零。`pnpm check` 的历史 warning 不批量清，但改动或触碰的文件不新增 warning；能安全自动修的用 `pnpm exec biome check --write <files>`，其余手动处理或按行 `biome-ignore` 并写原因。
+- 提交/合并前跑受影响检查；改过代码先跑 `pnpm check`（`pnpm -C web build` 与 `tsc` 都不含 Biome 格式和 lint），跨包、高风险或无法缩小范围时跑 `pnpm verify`（含 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`）。格式、lint error、新增死代码与未引用 CSS 必须清零。`pnpm check` 的历史 warning 不批量清，但改动或触碰的文件不新增 warning；能安全自动修的用 `pnpm exec biome check --write <files>`，其余手动处理或按行 `biome-ignore` 并写原因。
 
 ## 真实模型回合
 

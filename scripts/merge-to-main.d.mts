@@ -15,3 +15,11 @@ export function localGateSteps(scope: {
   run_e2e: boolean;
   scope?: string;
 }): LocalGateStep[];
+
+export interface CiJob {
+  name?: string;
+  status?: string;
+  conclusion?: string | null;
+}
+
+export function findFailedJob(jobs: CiJob[]): CiJob | null;

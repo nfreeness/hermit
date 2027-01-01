@@ -46,3 +46,12 @@ test('desktop-gate 去掉 PR 触发，保留定时与手动', () => {
 test('scope 步骤保留重命名的旧路径，避免移动协议或检查脚本后漏跑', () => {
   assert.match(jobBlock(ci, 'scope'), /git diff --name-only --no-renames/);
 });
+
+test('verify 失败时立即取消同组平台并跳过 e2e，不空跑', () => {
+  const verify = jobBlock(ci, 'verify');
+  const e2e = jobBlock(ci, 'e2e');
+  assert.match(verify, /fail-fast: true/);
+  assert.match(e2e, /needs: \[scope, verify\]/);
+  assert.match(e2e, /needs\.verify\.result != 'failure'/);
+  assert.match(e2e, /needs\.verify\.result != 'cancelled'/);
+});

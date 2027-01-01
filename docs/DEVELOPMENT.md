@@ -17,7 +17,7 @@ pnpm build              # web 生产构建
 pnpm test:unit          # tests/unit 单测
 pnpm test:server        # server 单测
 pnpm -C <pkg> typecheck # 单包类型检查（web 用 pnpm -C web exec tsc --noEmit；packages 可用 pnpm -C packages/runtime typecheck、pnpm -C packages/platform typecheck）
-pnpm check              # Biome 格式与 lint
+pnpm check              # Biome 格式与 lint（改代码后必跑）
 pnpm check:docs         # Markdown 相对链接与标题锚点
 pnpm check:css          # CSS 未引用选择器/变量（严格，失败退出）
 pnpm deadcode           # 未使用的文件、导出与依赖（knip）
@@ -104,7 +104,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 共享层同一时间只保留一个负责会话：协议、会话视图/滚动与尾窗口、读模型与持久化、运行/权限、原生桥等。并行任务先拆层或串行；发现同一问题的多个表现时先合并成一个修复入口，不让多个会话各自出方案。
 
-CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在 Namespace 托管的 macOS job 里跑，与本地同一条命令，只跑功能 e2e。性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）只在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑：每日定时用 nightly 档，`workflow_dispatch` 显式传 `perf=true` 时用 CI 档；PR 与普通合并 dispatch 都不触发。交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定（受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)）；零容忍计数与采集/结构/校验错误不触发配对、直接阻断。每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时或手动触发，在自托管 macOS runner 上运行，PR 不打标签触发。
+CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在 Namespace 托管的 macOS job 里跑，与本地同一条命令，只跑功能 e2e；它等 verify 全部通过后才启动，verify 任一平台失败会取消同矩阵其余平台并跳过 e2e，不空跑约 50 分钟。`merge:ci` / `merge:main` 轮询时一旦发现已完成的失败 job，会立即取消该 run 并报失败退出。性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）只在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑：每日定时用 nightly 档，`workflow_dispatch` 显式传 `perf=true` 时用 CI 档；PR 与普通合并 dispatch 都不触发。交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定（受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)）；零容忍计数与采集/结构/校验错误不触发配对、直接阻断。每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时或手动触发，在自托管 macOS runner 上运行，PR 不打标签触发。
 
 ```bash
 pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）
@@ -189,7 +189,7 @@ pnpm merge:main      # 同上并推送 main；仅在明确要求同步远端/发
 - 命令通过不等于交互正确。UI、桌面壳、原生壳改动按 `docs/VERIFY.md` 在真实运行的应用上走一遍，截图和关键响应放 `artifacts/`。
 - 属性测试用 fast-check（`server/src/claude/view.property.test.ts`、`tests/unit/` 里的 `property:` 用例）。生成式用例限制 `numRuns`，失败时保留 fast-check 打印的 seed。
 - 解析器改动跑 `pnpm -C server view:corpus`：把本机真实会话截成前缀 + 追加，比较增量解析与全量重读的 items、turns、branches 与 summary。改行为前先 `--dump tmp/view-baseline.json`，改完 `--compare tmp/view-baseline.json`；只比较字节内容未变的会话。它读 `~/.claude/projects`，只写临时目录；dump 含会话原文，只放 `tmp/`，不进 CI。
-- 本地提醒在 `scripts/verify-gate.mjs`：Claude Code 通过 `.claude/settings.json` 的 Stop 调用，检查本轮改过代码后是否跑过验证；`docs/` 与 `tmp/` 不在检查范围，不做 shell / Git 命令静态拦截。其他 agent 可用 `--host generic` 按脚本头部的中立事件格式接入。验证基础设施规则默认 observe，只提醒不阻断；`HERMIT_INFRA_GATE=off|observe|enforce` 切换，误报清零后再 enforce。Hermit 会把 CLI 的 `system/informational` 反馈显示为 notice，提醒在终端和 Hermit 里都可见。
+- 本地提醒在 `scripts/verify-gate.mjs`：Claude Code 通过 `.claude/settings.json` 的 Stop 调用，检查本轮改过代码后是否跑过验证（含 `pnpm check` 格式与 lint，`pnpm -C web build` 不能替代）；`docs/` 与 `tmp/` 不在检查范围，不做 shell / Git 命令静态拦截。其他 agent 可用 `--host generic` 按脚本头部的中立事件格式接入。验证基础设施规则默认 observe，只提醒不阻断；`HERMIT_INFRA_GATE=off|observe|enforce` 切换，误报清零后再 enforce。Hermit 会把 CLI 的 `system/informational` 反馈显示为 notice，提醒在终端和 Hermit 里都可见。
 - e2e 的固定等待只用于动画/防抖窗口；新用例优先条件断言。用例不稳定先找根因，不要靠 sleep、重试或 skip 变绿；确实修不了就删除并写明原因。
 - flake 处理：CI 的 e2e 重试一次，首次失败、重试后通过的用例由 `tests/e2e/flaky-reporter.ts` 记入 `test-results/flaky.txt`，并在日志和 GitHub 注解里点名；它仍是 flake，按根因排期修，不算已修复。同一条用例一周内 flake 两次，就加 `@quarantine` 标签（`test('…', { tag: '@quarantine' }, …)`）：阻塞的 e2e 用 `--grep-invert @quarantine` 排除它，每天一次的 `flake-watch` 仍会重复跑。隔离要带原因和负责人，修好或删除后再摘标签。
 

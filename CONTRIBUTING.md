@@ -37,7 +37,7 @@ HERMIT_NO_DESKTOP=1 pnpm dev   # 无窗口环境
 
 ## 验证
 
-提交前至少运行受影响包的检查；PR 的 CI 会跑完整验证：
+提交前至少运行受影响包的检查（先 `pnpm check` 格式与 lint，再按范围跑 typecheck、单测或构建）；PR 的 CI 会跑完整验证：
 
 ```bash
 pnpm verify
