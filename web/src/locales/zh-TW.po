@@ -9144,6 +9144,7 @@ msgid "读取输出…"
 msgstr "讀取輸出…"
 
 #: src/components/layout/AppShell.tsx
+#: src/components/settings/SettingsView.tsx
 msgid "调整主侧栏宽度"
 msgstr "調整主側邊欄寬度"
 
