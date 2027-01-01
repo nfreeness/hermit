@@ -248,15 +248,32 @@ function lockPayload(nonce: string, now: number): string {
   return `${JSON.stringify({ pid: process.pid, startedAt: new Date(now).toISOString(), nonce })}\n`;
 }
 
-function releaseLockHandle(handle: RuntimeLockHandle, host: HostAdapter): void {
+export type RuntimeLockReleaseResult = 'released' | 'missing' | 'not_owner' | 'failed';
+
+/**
+ * Release a lock handle only when the file still carries this handle's nonce.
+ * Another owner's lock (or a corrupt/missing one) is never deleted.
+ */
+export function releaseRuntimeLock(handle: RuntimeLockHandle, host: HostAdapter): RuntimeLockReleaseResult {
+  const file = host.fs.fsPath(handle.file);
+  let raw: string;
   try {
-    const raw = readFileSync(host.fs.fsPath(handle.file), 'utf8');
-    const owner = parseLockOwner(raw);
-    if (!owner || owner.nonce !== handle.nonce) return;
-    unlinkSync(host.fs.fsPath(handle.file));
-  } catch {
-    /* already released or replaced */
+    raw = readFileSync(file, 'utf8');
+  } catch (error) {
+    return errorCodeOf(error) === 'ENOENT' ? 'missing' : 'failed';
   }
+  const owner = parseLockOwner(raw);
+  if (!owner || owner.nonce !== handle.nonce) return 'not_owner';
+  try {
+    unlinkSync(file);
+    return 'released';
+  } catch (error) {
+    return errorCodeOf(error) === 'ENOENT' ? 'missing' : 'failed';
+  }
+}
+
+function releaseLockHandle(handle: RuntimeLockHandle, host: HostAdapter): void {
+  releaseRuntimeLock(handle, host);
 }
 
 /**
@@ -265,7 +282,7 @@ function releaseLockHandle(handle: RuntimeLockHandle, host: HostAdapter): void {
  * a dead pid, a recycled pid whose start time is after the lock, or an
  * unverifiable owner older than 30 minutes.
  */
-async function acquireRuntimeLock(
+export async function acquireRuntimeLock(
   runtimeRoot: string,
   name: string,
   host: HostAdapter,
@@ -316,12 +333,52 @@ async function acquireRuntimeLock(
       }
     }
     if (status === 'stale' && !reclaimed) {
-      reclaimed = true;
+      // Serialize stale reclamation per lock instance with a claim file. Only
+      // the claim winner re-verifies that the path still holds that exact
+      // stale instance before unlinking it, so a concurrent reclaimer can
+      // never delete a freshly created successor lock.
+      const claimKey = owner ? owner.nonce.replace(/[^A-Za-z0-9_-]/g, '_') : `u${Math.floor(mtimeMs ?? 0)}`;
+      const claimFile = path.join(path.dirname(file), `.${name}.reclaim.${claimKey}.lock`);
+      let claimed = false;
       try {
-        unlinkSync(host.fs.fsPath(file));
+        claimed = host.fs.openExclusive(claimFile, lockPayload(newNonce(), now()), { mode: 0o600 });
       } catch {
-        /* raced with another reclaimer or the owner */
+        claimed = false;
       }
+      if (claimed) {
+        try {
+          let same = false;
+          try {
+            const confirmRaw = await readFile(host.fs.fsPath(file), 'utf8');
+            if (owner) {
+              const confirmOwner = parseLockOwner(confirmRaw);
+              same = confirmOwner !== null && confirmOwner.nonce === owner.nonce;
+            } else {
+              const confirmMtime = (await lstat(host.fs.fsPath(file))).mtimeMs;
+              same = confirmRaw === raw && confirmMtime === mtimeMs;
+            }
+          } catch {
+            same = false;
+          }
+          if (same) {
+            reclaimed = true;
+            try {
+              unlinkSync(host.fs.fsPath(file));
+            } catch {
+              /* raced with another reclaimer or the owner */
+            }
+          }
+        } finally {
+          try {
+            unlinkSync(host.fs.fsPath(claimFile));
+          } catch {
+            /* best effort */
+          }
+        }
+        continue;
+      }
+      if (now() >= deadline) return null;
+      await new Promise<void>((resolve) => setTimeout(resolve, LOCK_POLL_MS));
       continue;
     }
     if (now() >= deadline) return null;
