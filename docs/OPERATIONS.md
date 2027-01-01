@@ -699,8 +699,9 @@ required status checks 等第一次 CI 跑出结果后再补。建议的顺序�
    - 禁止直接 push（Restrict pushes）；维护者需要时使用 bypass。
    - Require a pull request before merging。单人维护时 approval 数量可以是 0；
      开启 CODEOWNERS 审核后，外部 PR 需要维护者批准。
-   - Require status checks to pass：`verify (ubuntu-latest)`、`verify (macos-latest)`、
-     `e2e`、`pr-title`，并勾选 Require branches to be up to date。
+   - Require status checks to pass：`required`（单一汇总门禁，已覆盖 `static`、`tests`、
+     `build`、`e2e`、`pr-title` 的结果），并勾选 Require branches to be up to date。
+     旧 ruleset 里的 `verify (ubuntu-latest)` 等名字在 DAG 拆分后不再存在，需改成 `required`。
    - ruleset 对公开仓库免费；私有仓库需要 GitHub Pro/Team。
 4. 另建一个 tag ruleset，目标 `v*`：禁止删除和强推（non-fast-forward）。发布 tag 只增不改；
    确实需要重打时先临时停用该 ruleset。
@@ -709,12 +710,14 @@ required status checks 等第一次 CI 跑出结果后再补。建议的顺序�
    `SECURITY.md` 与 Issue 模板已经指向私密报告入口。
 6. Actions：Fork pull request workflows 保持默认的「Require approval for first-time
    contributors」。workflow 已声明 `permissions: contents: read`，不要给 fork PR 发 secret。
-7. 首次推送后，确认两个 `verify` 矩阵 job、`e2e` 和 `pr-title` 都至少跑过一次，再回到 ruleset
+7. 首次推送后，确认 `required`、`pr-title` 和各 job 都至少跑过一次，再回到 ruleset
    勾选 required checks。
 
-macOS 的托管 job 跑在 Namespace runner（`namespace-profile-macos`），Ubuntu 走 GitHub 托管；
-`verify` 矩阵保留 `os` 作为检查名，换 runner 供应商只改 `runner`，不改门禁名。性能门禁
-（`perf-gate` / `desktop-gate` / `soak`）不在 PR 必需检查里，由每日/月度定时与发版前检查兜底。
+macOS 托管 job 的 runner 走仓库变量 `MACOS_RUNNER`：未设置时默认 Namespace 的
+`namespace-profile-macos`，Ubuntu 走 GitHub 托管。试用结束搬回 GitHub 托管时在
+Settings → Secrets and variables → Actions → Variables 设置 `MACOS_RUNNER=macos-latest`
+即可，job id 与 `required` 检查名不变。性能门禁（`perf-gate` / `desktop-gate` / `soak`）
+不在 PR 必需检查里，由每日/月度定时与发版前检查兜底。
 
 检查名必须与 `.github/workflows/ci.yml` 里的 job `name` 一致。改 job 名等于改门禁名，
 需要同步更新 ruleset 和本节。
