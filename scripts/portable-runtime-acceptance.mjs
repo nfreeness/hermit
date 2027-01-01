@@ -31,15 +31,19 @@
  *      records, role processes (`--role=supervisor`, `roles/api-main.ts`),
  *      role log files and `last-run.json`; then stop, restart with F2a off and
  *      verify the legacy single-process layout creates no role logs or API.
- *   8. F4a role layout (offline layout part): with F1+F2a+F4a on install the
- *      archive into an isolated home, verify the anchor legacy tree plus
+ *   8. F4a role layout (offline layout + runtime): with F1+F2a+F4a on install
+ *      the archive into an isolated home, verify the anchor legacy tree plus
  *      `.hermit-release.json`, `runtime/api/<dir>`, `runtime/web/<key>`,
  *      `runtime/roles/{deps,node}` markers/links and single-anchor
  *      `upgrade.json`; repeat install reuses published dirs, then start/stop
- *      via the existing path and upgrade to an ad-hoc next version sharing the
- *      web dir. For an archive without roleKeys, verify the F4a-off legacy
- *      tree and that F4a-on refuses it. Health role identity fields and the API
- *      command line are asserted by the later Supervisor integration.
+ *      via the existing path and verify health/server.json release identity
+ *      (`runtimeBuildKey=releaseBuildKey`), `supervisor.buildKey`,
+ *      `api.buildKey`, the role API command line, `supervisor_started` keys
+ *      and no `gc.lock`; upgrade to an ad-hoc next version sharing the web dir
+ *      and recheck the upgraded roles/identity. For an archive without
+ *      roleKeys, verify the F4a-off legacy tree, that F4a-on refuses it, and
+ *      run an F4a-off + F2a-on start/stop proving P2a placeholder
+ *      health/server.json/activeRelease, legacy API path and no `gc.lock`.
  *
  * Usage:
  *   node scripts/portable-runtime-acceptance.mjs [--scenarios=1,2,3,4,5,6,7,8]
@@ -3885,6 +3889,160 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
         !existsSync(path.join(plainRuntime, 'api')) &&
         !existsSync(path.join(plainRuntime, 'roles')),
     );
+
+    // F4a off with F2a on: identity/health/server.json stay P2a placeholders,
+    // activeRelease falls back to the legacy anchor and no gc.lock is created.
+    const offEnv = {
+      ...scenario.env,
+      HERMIT_ROLE_LAYOUT: '0',
+      HERMIT_SUPERVISOR: '1',
+      HERMIT_RUNNER_STORAGE: '1',
+    };
+    const runOff = (args, options = {}) =>
+      scenario.runWrapper(scenario.installWrapper, args, { cwd: scenario.dir, ...options, env: offEnv });
+    const offStart = runOff(['start', '--json'], { timeout: 120_000 });
+    checks.check(
+      'F4a-off start exit 0 via Supervisor',
+      offStart.exitCode === 0 && offStart.json?.ok === true && offStart.json?.mode === 'spawned',
+      { exitCode: offStart.exitCode, mode: offStart.json?.mode, stderrTail: offStart.stderr.trim().slice(-400) },
+    );
+    const offPid = offStart.json.pid;
+    checks.check('F4a-off start pid alive', Number.isInteger(offPid) && isAlive(offPid), { pid: offPid });
+    scenario.trackedPids.add(offPid);
+    await scenario.waitRunning(offPid);
+    const offHealthReady = await waitFor(
+      async () => {
+        const current = await scenario.health();
+        return current.api?.available === true && Number.isInteger(current.api?.pid) ? current : false;
+      },
+      30_000,
+      'F4a-off API ready',
+    );
+    checks.check(
+      'F4a-off health keeps the P2a placeholder identity',
+      offHealthReady.ok === true &&
+        offHealthReady.app === 'hermit' &&
+        offHealthReady.pid === offPid &&
+        offHealthReady.version === templateManifest.version &&
+        offHealthReady.buildId === buildId &&
+        offHealthReady.runtimeBuildKey === templateManifest.buildKey &&
+        offHealthReady.runtimeLauncher === 'node' &&
+        offHealthReady.runtimePlatform === scenario.platform &&
+        offHealthReady.runtimeArch === scenario.arch &&
+        offHealthReady.supervisor?.pid === offPid &&
+        offHealthReady.supervisor?.buildKey === templateManifest.buildKey &&
+        offHealthReady.api?.buildKey === templateManifest.buildKey &&
+        offHealthReady.api?.buildKey !== templateManifest.roleKeys?.apiBuildKey &&
+        Array.isArray(offHealthReady.runners) &&
+        offHealthReady.runners.length === 0,
+      {
+        pid: offHealthReady.pid,
+        buildId: offHealthReady.buildId,
+        runtimeBuildKey: offHealthReady.runtimeBuildKey,
+        supervisor: offHealthReady.supervisor,
+        api: offHealthReady.api,
+      },
+    );
+    const offInstance = readJson(path.join(scenario.home, 'server.json'));
+    checks.check(
+      'F4a-off server.json keeps the P2a placeholder identity',
+      offInstance.pid === offPid &&
+        offInstance.bootId === offHealthReady.bootId &&
+        offInstance.version === templateManifest.version &&
+        offInstance.buildId === buildId &&
+        offInstance.runtimeBuildKey === templateManifest.buildKey &&
+        offInstance.runtimeLauncher === 'node' &&
+        offInstance.runtimePlatform === scenario.platform &&
+        offInstance.runtimeArch === scenario.arch &&
+        offInstance.supervisor?.buildKey === templateManifest.buildKey &&
+        offInstance.api?.pid === offHealthReady.api?.pid &&
+        offInstance.api?.buildKey === templateManifest.buildKey,
+      {
+        pid: offInstance.pid,
+        buildId: offInstance.buildId,
+        runtimeBuildKey: offInstance.runtimeBuildKey,
+        supervisor: offInstance.supervisor,
+        api: offInstance.api,
+      },
+    );
+    const offState = readJson(path.join(runtimeRoot, 'supervisor.json'));
+    const offAnchorAbs = path.join(runtimeRoot, legacyAnchorName);
+    checks.check(
+      'F4a-off activeRelease uses the legacy anchor layout and no rollbackTarget',
+      offState.supervisorBuildKey === templateManifest.buildKey &&
+        offState.activeRelease?.releaseAnchor === realpathSync(offAnchorAbs) &&
+        offState.activeRelease?.releaseBuildKey === templateManifest.buildKey &&
+        offState.activeRelease?.apiDir === realpathSync(offAnchorAbs) &&
+        offState.activeRelease?.webDir === path.join(realpathSync(offAnchorAbs), 'web', 'dist') &&
+        offState.api?.buildKey === templateManifest.buildKey &&
+        offState.api?.rollbackTarget === null,
+      {
+        supervisorBuildKey: offState.supervisorBuildKey,
+        activeRelease: offState.activeRelease,
+        api: offState.api,
+      },
+    );
+    const offCommand = processCommand(offPid);
+    const offApiCommand = processCommand(offHealthReady.api.pid);
+    const offCommandNorm = offCommand.replaceAll('\\', '/');
+    const offApiCommandNorm = offApiCommand.replaceAll('\\', '/');
+    const offExpectedNode = `runtime/node/${templateManifest.nodeKey}/bin/${scenario.platform === 'win32' ? 'node.exe' : 'node'} --import tsx`;
+    checks.check(
+      'F4a-off commands keep the legacy anchor entry and API path',
+      offCommandNorm.includes(offExpectedNode) &&
+        offCommandNorm.includes(`/runtime/${legacyAnchorName}/server/src/index.ts`) &&
+        offCommandNorm.includes('--role=supervisor') &&
+        offApiCommandNorm.includes(offExpectedNode) &&
+        offApiCommandNorm.includes(`/runtime/${legacyAnchorName}/server/src/roles/api-main.ts`) &&
+        offApiCommandNorm.includes('--role=api'),
+      {
+        supervisorTail: offCommand.slice(-240),
+        apiTail: offApiCommand.slice(-240),
+      },
+    );
+    checks.check(
+      'F4a-off creates no gc.lock and no role directories',
+      !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')) &&
+        !existsSync(path.join(runtimeRoot, 'api')) &&
+        !existsSync(path.join(runtimeRoot, 'web')) &&
+        !existsSync(path.join(runtimeRoot, 'roles')),
+    );
+    const offLogFile = path.join(scenario.home, 'logs', `supervisor-${offHealthReady.bootId}.jsonl`);
+    await waitFor(
+      () => existsSync(offLogFile) && parseJsonlFile(offLogFile).some((line) => line.msg === 'supervisor_started'),
+      10_000,
+      'F4a-off supervisor_started log',
+    );
+    const offStarted = parseJsonlFile(offLogFile).find((line) => line.msg === 'supervisor_started');
+    checks.check(
+      'F4a-off supervisor log keeps placeholder keys and b_legacy path',
+      offStarted?.data?.activeReleasePath === 'b_legacy' &&
+        offStarted?.data?.supervisorBuildKey === templateManifest.buildKey &&
+        offStarted?.data?.releaseBuildKey === templateManifest.buildKey &&
+        offStarted?.data?.apiBuildKey === templateManifest.buildKey &&
+        parseJsonlFile(offLogFile).every((line) => line.msg !== 'gc_lock_acquired'),
+      { started: offStarted?.data },
+    );
+    const offStop = runOff(['stop', '--json']);
+    checks.check(
+      'F4a-off stop exit 0 API',
+      offStop.exitCode === 0 && offStop.json?.stopped === true && offStop.json?.method === 'api',
+      {
+        exitCode: offStop.exitCode,
+        method: offStop.json?.method,
+        code: offStop.json?.code,
+        reason: offStop.json?.reason,
+      },
+    );
+    await scenario.waitExit(offPid);
+    if (Number.isInteger(offHealthReady.api?.pid)) {
+      await waitFor(() => !isAlive(offHealthReady.api.pid), 15_000, 'F4a-off API exit');
+    }
+    checks.check(
+      'F4a-off stop leaves no gc.lock and removes server.json',
+      !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')) && !existsSync(path.join(scenario.home, 'server.json')),
+    );
+
     checks.check('F4a-off install leaves no temp dirs', runtimeTempEntries(runtimeRoot).length === 0, {
       temps: runtimeTempEntries(runtimeRoot),
     });
@@ -3903,6 +4061,18 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
         exitCode: rejected.status,
         code: rejectedJson?.code ?? null,
         reason: rejectedJson?.reason ?? null,
+      },
+      runtime: {
+        start: scenario.record(offStart),
+        health: sanitizeValue(offHealthReady, scenario.secrets, scenario.replacements),
+        serverJson: sanitizeValue(offInstance, scenario.secrets, scenario.replacements),
+        supervisorState: sanitizeValue(offState, scenario.secrets, scenario.replacements),
+        stop: scenario.record(offStop),
+        commandLines: {
+          supervisor: sanitizeValue(offCommand, scenario.secrets, scenario.replacements),
+          api: sanitizeValue(offApiCommand, scenario.secrets, scenario.replacements),
+        },
+        supervisorStarted: sanitizeValue(offStarted?.data ?? null, scenario.secrets, scenario.replacements),
       },
       wrapper,
     };
@@ -4266,6 +4436,135 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
       api: health1Ready.api,
     },
   );
+  const supervisorKey = roleKeys.supervisorBuildKey;
+  const apiKey = roleKeys.apiBuildKey;
+  const releaseKey = roleKeys.releaseBuildKey;
+  const apiPid1 = health1Ready.api?.pid;
+  const apiBootId1 = health1Ready.api?.bootId;
+  checks.check(
+    'F4a health exposes release identity, supervisorBuildKey and apiBuildKey',
+    health1Ready.ok === true &&
+      health1Ready.pid === pid1 &&
+      health1Ready.version === templateManifest.version &&
+      health1Ready.buildId === buildId &&
+      health1Ready.runtimeBuildKey === releaseKey &&
+      health1Ready.runtimeBuiltAt === templateManifest.builtAt &&
+      health1Ready.runtimePlatform === scenario.platform &&
+      health1Ready.runtimeArch === scenario.arch &&
+      health1Ready.runtimeLauncher === 'node' &&
+      health1Ready.supervisor?.pid === pid1 &&
+      health1Ready.supervisor?.buildKey === supervisorKey &&
+      health1Ready.api?.available === true &&
+      health1Ready.api?.buildKey === apiKey &&
+      Array.isArray(health1Ready.runners) &&
+      health1Ready.runners.length === 0,
+    {
+      health: {
+        version: health1Ready.version,
+        buildId: health1Ready.buildId,
+        runtimeBuildKey: health1Ready.runtimeBuildKey,
+        runtimeBuiltAt: health1Ready.runtimeBuiltAt,
+        runtimePlatform: health1Ready.runtimePlatform,
+        runtimeArch: health1Ready.runtimeArch,
+        runtimeLauncher: health1Ready.runtimeLauncher,
+        supervisor: health1Ready.supervisor,
+        api: health1Ready.api,
+        runners: health1Ready.runners,
+      },
+      roleKeys,
+    },
+  );
+  const f4aInstance = readJson(path.join(scenario.home, 'server.json'));
+  checks.check(
+    'F4a server.json carries the same release/supervisor/api identities',
+    f4aInstance.app === 'hermit' &&
+      f4aInstance.pid === pid1 &&
+      f4aInstance.port === scenario.port &&
+      f4aInstance.version === templateManifest.version &&
+      f4aInstance.buildId === buildId &&
+      f4aInstance.runtimeBuildKey === releaseKey &&
+      f4aInstance.runtimeBuiltAt === templateManifest.builtAt &&
+      f4aInstance.runtimePlatform === scenario.platform &&
+      f4aInstance.runtimeArch === scenario.arch &&
+      f4aInstance.runtimeLauncher === 'node' &&
+      f4aInstance.bootId === health1Ready.bootId &&
+      f4aInstance.supervisor?.pid === pid1 &&
+      f4aInstance.supervisor?.bootId === health1Ready.bootId &&
+      f4aInstance.supervisor?.buildKey === supervisorKey &&
+      f4aInstance.api?.pid === apiPid1 &&
+      f4aInstance.api?.bootId === apiBootId1 &&
+      f4aInstance.api?.buildKey === apiKey,
+    {
+      pid: f4aInstance.pid,
+      runtimeBuildKey: f4aInstance.runtimeBuildKey,
+      supervisor: f4aInstance.supervisor,
+      api: f4aInstance.api,
+    },
+  );
+  const f4aState1 = readJson(path.join(runtimeRoot, 'supervisor.json'));
+  checks.check(
+    'F4a supervisor.json activeRelease adopts the manifest role dirs and null rollbackTarget',
+    f4aState1.supervisorBuildKey === supervisorKey &&
+      f4aState1.activeRelease?.releaseAnchor === realpathSync(anchorAbs) &&
+      f4aState1.activeRelease?.releaseBuildKey === releaseKey &&
+      f4aState1.activeRelease?.buildId === buildId &&
+      f4aState1.activeRelease?.version === templateManifest.version &&
+      f4aState1.activeRelease?.apiDir === realpathSync(apiAbs) &&
+      f4aState1.activeRelease?.webDir === realpathSync(webAbs) &&
+      f4aState1.activeRelease?.runtimeBuildKey === releaseKey &&
+      f4aState1.activeRelease?.runtimeBuiltAt === templateManifest.builtAt &&
+      f4aState1.api?.buildKey === apiKey &&
+      f4aState1.api?.rollbackTarget === null,
+    {
+      supervisorBuildKey: f4aState1.supervisorBuildKey,
+      activeRelease: f4aState1.activeRelease,
+      api: f4aState1.api,
+    },
+  );
+  const f4aSupervisorCommand = processCommand(pid1);
+  const f4aApiCommand = processCommand(apiPid1);
+  const f4aSupervisorCommandNorm = f4aSupervisorCommand.replaceAll('\\', '/');
+  const f4aApiCommandNorm = f4aApiCommand.replaceAll('\\', '/');
+  const f4aExpectedNode = `runtime/node/${templateManifest.nodeKey}/bin/${scenario.platform === 'win32' ? 'node.exe' : 'node'} --import tsx`;
+  checks.check(
+    'F4a Supervisor starts from the anchor and API from runtime/api/<dir> roles/api-main.ts',
+    f4aSupervisorCommandNorm.includes(f4aExpectedNode) &&
+      f4aSupervisorCommandNorm.includes(`/runtime/${expectedAnchorName}/server/src/index.ts`) &&
+      f4aSupervisorCommandNorm.includes('--role=supervisor') &&
+      f4aApiCommandNorm.includes(f4aExpectedNode) &&
+      f4aApiCommandNorm.includes(`/runtime/${apiRel}/server/src/roles/api-main.ts`) &&
+      f4aApiCommandNorm.includes('--role=api') &&
+      !f4aApiCommandNorm.includes(`/runtime/${expectedAnchorName}/server/src/roles/api-main.ts`),
+    {
+      supervisorTail: f4aSupervisorCommand.slice(-260),
+      apiTail: f4aApiCommand.slice(-260),
+    },
+  );
+  checks.check(
+    'F4a without rollbackTarget creates no gc.lock',
+    !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')),
+  );
+  const f4aLog1 = path.join(scenario.home, 'logs', `supervisor-${health1Ready.bootId}.jsonl`);
+  await waitFor(
+    () => existsSync(f4aLog1) && parseJsonlFile(f4aLog1).some((line) => line.msg === 'supervisor_started'),
+    10_000,
+    'F4a supervisor_started log',
+  );
+  const f4aStarted = parseJsonlFile(f4aLog1).find((line) => line.msg === 'supervisor_started');
+  checks.check(
+    'F4a supervisor_started logs b_release and the three role keys without paths',
+    f4aStarted?.data?.activeReleasePath === 'b_release' &&
+      f4aStarted?.data?.buildKey === supervisorKey &&
+      f4aStarted?.data?.supervisorBuildKey === supervisorKey &&
+      f4aStarted?.data?.releaseBuildKey === releaseKey &&
+      f4aStarted?.data?.apiBuildKey === apiKey &&
+      f4aStarted?.data?.runtimeBuildKey === releaseKey &&
+      [f4aStarted?.data?.supervisorBuildKey, f4aStarted?.data?.releaseBuildKey, f4aStarted?.data?.apiBuildKey].every(
+        (value) => typeof value === 'string' && !value.includes('/') && !value.includes(scenario.home),
+      ),
+    { started: f4aStarted?.data },
+  );
+
   const stop1 = runF4a(['stop', '--json']);
   checks.check(
     'F4a stop exit 0 API',
@@ -4276,6 +4575,35 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
   if (Number.isInteger(health1Ready.api?.pid)) {
     await waitFor(() => !isAlive(health1Ready.api.pid), 15_000, 'F4a API exit');
   }
+  await waitFor(
+    () =>
+      existsSync(f4aLog1) &&
+      parseJsonlFile(f4aLog1).some((line) => line.msg === 'supervisor_stopped') &&
+      parseJsonlFile(path.join(scenario.home, 'logs', `api-${apiBootId1}.jsonl`)).some(
+        (line) => line.msg === 'server_stopped',
+      ),
+    10_000,
+    'F4a stop logs',
+  );
+  const f4aStopLines = parseJsonlFile(f4aLog1);
+  const f4aRequestedIndex = f4aStopLines.findIndex((line) => line.msg === 'server_stop_requested');
+  const f4aApiExitedIndex = f4aStopLines.findIndex((line) => line.msg === 'api_exited');
+  const f4aStoppedIndex = f4aStopLines.findIndex((line) => line.msg === 'supervisor_stopped');
+  const f4aStopped = f4aStopLines.find((line) => line.msg === 'supervisor_stopped');
+  checks.check(
+    'F4a stop orders stop_requested -> api_exited -> supervisor_stopped and logs identity keys',
+    f4aRequestedIndex >= 0 &&
+      f4aApiExitedIndex > f4aRequestedIndex &&
+      f4aStoppedIndex > f4aApiExitedIndex &&
+      f4aStopped?.data?.supervisorBuildKey === supervisorKey &&
+      f4aStopped?.data?.releaseBuildKey === releaseKey &&
+      f4aStopped?.data?.apiBuildKey === apiKey,
+    { requestedIndex: f4aRequestedIndex, apiExitedIndex: f4aApiExitedIndex, stoppedIndex: f4aStoppedIndex },
+  );
+  checks.check(
+    'F4a stop removes server.json and leaves no gc.lock',
+    !existsSync(path.join(scenario.home, 'server.json')) && !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')),
+  );
 
   // Upgrade to an ad-hoc next version: new anchor/apiDir, shared web dir, untouched old release.
   for (const file of [
@@ -4375,6 +4703,73 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
       runtimeBuildKey: health2Ready.runtimeBuildKey,
     },
   );
+  const api2Rel = release2.dirs.api;
+  const api2DirAbs = path.join(runtimeRoot, ...api2Rel.split('/'));
+  const anchor2DirAbs = path.join(runtimeRoot, anchor2Name);
+  checks.check(
+    'F4a upgraded health/server.json use the new release role keys',
+    health2Ready.version === v2 &&
+      health2Ready.buildId === `desktop@${v2}` &&
+      health2Ready.runtimeBuildKey === manifest2.roleKeys.releaseBuildKey &&
+      health2Ready.runtimeBuiltAt === builtAt2 &&
+      health2Ready.runtimePlatform === scenario.platform &&
+      health2Ready.runtimeArch === scenario.arch &&
+      health2Ready.runtimeLauncher === 'node' &&
+      health2Ready.supervisor?.pid === pid2 &&
+      health2Ready.supervisor?.buildKey === manifest2.roleKeys.supervisorBuildKey &&
+      health2Ready.api?.buildKey === manifest2.roleKeys.apiBuildKey &&
+      Array.isArray(health2Ready.runners) &&
+      health2Ready.runners.length === 0,
+    {
+      version: health2Ready.version,
+      buildId: health2Ready.buildId,
+      runtimeBuildKey: health2Ready.runtimeBuildKey,
+      supervisor: health2Ready.supervisor,
+      api: health2Ready.api,
+    },
+  );
+  const f4aInstance2 = readJson(path.join(scenario.home, 'server.json'));
+  const f4aState2 = readJson(path.join(runtimeRoot, 'supervisor.json'));
+  checks.check(
+    'F4a upgraded server.json and supervisor state match the upgraded role layout',
+    f4aInstance2.pid === pid2 &&
+      f4aInstance2.buildId === `desktop@${v2}` &&
+      f4aInstance2.runtimeBuildKey === manifest2.roleKeys.releaseBuildKey &&
+      f4aInstance2.runtimeBuiltAt === builtAt2 &&
+      f4aInstance2.supervisor?.buildKey === manifest2.roleKeys.supervisorBuildKey &&
+      f4aInstance2.api?.buildKey === manifest2.roleKeys.apiBuildKey &&
+      f4aState2.supervisorBuildKey === manifest2.roleKeys.supervisorBuildKey &&
+      f4aState2.activeRelease?.releaseAnchor === realpathSync(anchor2DirAbs) &&
+      f4aState2.activeRelease?.apiDir === realpathSync(api2DirAbs) &&
+      f4aState2.activeRelease?.webDir === realpathSync(webAbs) &&
+      f4aState2.activeRelease?.releaseBuildKey === manifest2.roleKeys.releaseBuildKey &&
+      f4aState2.api?.buildKey === manifest2.roleKeys.apiBuildKey &&
+      f4aState2.api?.rollbackTarget === null,
+    {
+      serverJson: {
+        pid: f4aInstance2.pid,
+        buildId: f4aInstance2.buildId,
+        runtimeBuildKey: f4aInstance2.runtimeBuildKey,
+        supervisor: f4aInstance2.supervisor,
+        api: f4aInstance2.api,
+      },
+      supervisorState: f4aState2,
+    },
+  );
+  const f4aApiCommand2 = processCommand(health2Ready.api.pid);
+  const f4aSupervisorCommand2Norm = processCommand(pid2).replaceAll('\\', '/');
+  const f4aApiCommand2Norm = f4aApiCommand2.replaceAll('\\', '/');
+  checks.check(
+    'F4a upgraded API starts from the new runtime/api/<dir> and Supervisor from the new anchor',
+    f4aSupervisorCommand2Norm.includes(`/runtime/${anchor2Name}/server/src/index.ts`) &&
+      f4aApiCommand2Norm.includes(`/runtime/${api2Rel}/server/src/roles/api-main.ts`) &&
+      f4aApiCommand2Norm.includes('--role=api') &&
+      !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')),
+    {
+      supervisorTail: processCommand(pid2).slice(-260),
+      apiTail: f4aApiCommand2.slice(-260),
+    },
+  );
   const stop2 = runF4a(['stop', '--json']);
   checks.check(
     'F4a upgraded stop exit 0 API',
@@ -4385,6 +4780,10 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
   if (Number.isInteger(health2Ready.api?.pid)) {
     await waitFor(() => !isAlive(health2Ready.api.pid), 15_000, 'F4a upgraded API exit');
   }
+  checks.check(
+    'F4a upgraded stop removes server.json and leaves no gc.lock',
+    !existsSync(path.join(scenario.home, 'server.json')) && !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')),
+  );
 
   const anchor2Abs = path.join(runtimeRoot, anchor2Name);
   const anchor2MarkerPath = path.join(anchor2Abs, '.hermit-runtime.json');
@@ -4563,7 +4962,16 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
       first: state1,
       upgraded: state2,
     },
-    healthRoleFieldsLeftToB3: true,
+    runtimeIdentity: {
+      supervisorBuildKey: supervisorKey,
+      apiBuildKey: apiKey,
+      releaseBuildKey: releaseKey,
+      activeReleasePath: f4aStarted?.data?.activeReleasePath ?? null,
+      commandLines: {
+        supervisor: sanitizeValue(f4aSupervisorCommand, scenario.secrets, scenario.replacements),
+        api: sanitizeValue(f4aApiCommand, scenario.secrets, scenario.replacements),
+      },
+    },
   };
 }
 
