@@ -27,7 +27,7 @@ pnpm -C packages/export build:assets  # 重新生成导出包文案/catalog/CSS 
 pnpm -C packages/export check:assets  # 校验导出包生成物存在且与源一致
 pnpm audit:css          # 同 check:css，只报告不失败
 pnpm format             # 自动格式化
-pnpm runtime:verify     # 真实便携归档隔离验收（1-8；可 --scenarios=1,2,5 --archive <tar.gz|zip> --json[=<path>] --real-service；1-4 生命周期/升级，5 GC/cleanup，6 服务隔离 fake manager，7 F2a Supervisor 入口与关闭回归，8 F4a 角色布局离线安装/重复安装/升级与关闭回归，--real-service 追加一次隔离真实 LaunchAgent）
+pnpm runtime:verify     # 真实便携归档隔离验收（1-8；可 --scenarios=1,2,5 --archive <tar.gz|zip> --json[=<path>] --real-service；1-4 生命周期/升级，5 GC/cleanup，6 服务隔离 fake manager，7 F2a Supervisor 入口与关闭回归，8 F4a 角色布局安装/运行期身份/升级与关闭回归，--real-service 追加一次隔离真实 LaunchAgent）
 pnpm runtime:verify-service --real-service  # 真实 macOS LaunchAgent 隔离验收（临时 home+哈希 label+临时 LaunchAgents 目录；默认拒绝）
 pnpm dev                # 检查依赖后启动 server :8788 + vite :5173 + 桌面窗口
 pnpm dev --takeover     # 先停掉本仓库残留的 dev 环境再启动（hmdev 默认带上）
@@ -85,7 +85,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 - F4a 默认关；要走角色布局的 stage/归档/安装/升级，构建与安装环境都要一致地设 `HERMIT_ROLE_LAYOUT=1`（如 `HERMIT_ROLE_LAYOUT=1 pnpm runtime:stage --platform=darwin --arch=arm64 --stage-dir=desktop/stage-f4a`，随后 `HERMIT_ROLE_LAYOUT=1 pnpm runtime:dist --platform=darwin --arch=arm64 --stage-dir=desktop/stage-f4a --output-dir=<输出目录> --skip-stage`；安装/升级用同一开关）。产物包含 `roleKeys` 与 `.hermit-release.json`，安装后写发布锚点、`runtime/api/<dir>`、`runtime/web/<key>`、`runtime/roles/{deps,node}`（存在 `runner-main.ts` 时写 `runtime/runner/<dir>`）。
 - 启动 F4a 开安装产物时同时设 `HERMIT_SUPERVISOR=1 HERMIT_RUNNER_STORAGE=1 HERMIT_ROLE_LAYOUT=1`（F4a 显式开要求 F2a 解析为 Supervisor，F2a 显式开要求 F1 开，否则 `feature_flags_invalid` 拒绝）；关闭回归用未设/`0` 构建与安装，场景 1–7 的目录树/输出应与旧版一致。F4a 开安装会拒绝不含 `roleKeys` 的归档（`archive_invalid`/`role_manifest_missing`）；不要把 F4a 开归档在关闭开关下安装后当作新布局使用。
-- 验证：F4a 开/关各构建一份归档并运行 `pnpm runtime:verify --archive <归档> --scenarios=1,2,3,4,5,6,7,8 --json`；场景 8 在 F4a 开归档核对锚点/`.hermit-release.json`/角色目录/链接/单段 `upgrade.json`/重复安装复用/现有路径启动与离线升级共享 Web 目录，在 F4a 关归档核对旧布局与开启开关时的拒绝行为。当前 Supervisor/API 运行期仍按锚点旧布局启动，角色身份字段与角色 API 入口采用归后续批次。
+- 验证：F4a 开/关各构建一份归档并运行 `pnpm runtime:verify --archive <归档> --scenarios=1,2,3,4,5,6,7,8 --json`；场景 8 在 F4a 开归档核对锚点/`.hermit-release.json`/角色目录/链接/单段 `upgrade.json`/重复安装复用、运行期角色身份与角色 API 入口、停止时序、无 `gc.lock`、离线升级共享 Web 目录与新 release 身份，在 F4a 关归档核对旧布局与开启开关时的拒绝行为、F4a 关运行期占位身份与旧命令行。运行期角色身份/`rollbackTarget`/`gc.lock`/trial 清理的集成覆盖在 `server/src/supervisor/role-release.test.ts`（含 F4a 开/关与 `previous.trial`）与 `gc-lock.test.ts`。
 
 
 
