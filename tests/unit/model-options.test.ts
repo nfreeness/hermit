@@ -46,6 +46,16 @@ test('a choice wins over the observed value, but only on a capable model', () =>
   assert.equal(resolveFastMode(slow, true, true), false);
 });
 
+test('without a choice or observed value the CLI default decides fast mode', () => {
+  const fastByDefault = model({ supportsFastMode: true, defaultFastMode: true });
+  const fast = model({ supportsFastMode: true, defaultFastMode: false });
+  assert.equal(resolveFastMode(fastByDefault, null, undefined), true);
+  assert.equal(resolveFastMode(fastByDefault, false, undefined), false);
+  assert.equal(resolveFastMode(fastByDefault, null, false), false);
+  assert.equal(resolveFastMode(fast, null, undefined), false);
+  assert.equal(resolveFastMode(model({ defaultFastMode: true }), null, undefined), false);
+});
+
 test('ultracode resolves the same way and never shows on an unsupported model', () => {
   const capable = model({ supportsUltracode: true });
   const incapable = model({});

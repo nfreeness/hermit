@@ -18,14 +18,19 @@ export function resolveUltracodeAvailability(model: ModelInfo | null | undefined
   return liveAvailable ?? supportsUltracode(model);
 }
 
-/** Hermit's choice wins; otherwise the runtime's observed value decides. */
+/**
+ * Hermit's choice wins, then the value observed in this session, then the
+ * CLI's own default learned by the warm probe. A bare `false` fallback would
+ * label a null override as standard while the CLI may resolve fast mode from
+ * its settings file.
+ */
 export function resolveFastMode(
   model: ModelInfo | null | undefined,
   preferred: boolean | null | undefined,
   observed?: boolean,
 ): boolean {
   if (!supportsFastMode(model)) return false;
-  return preferred ?? observed ?? false;
+  return preferred ?? observed ?? model?.defaultFastMode ?? false;
 }
 
 /** Hermit's choice wins; otherwise the runtime's observed value decides. */
