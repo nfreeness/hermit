@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -12,6 +13,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import * as ts from 'typescript';
 import * as runtimeManifest from '../../packages/runtime/src/manifest.ts';
 import * as runtimeRuntime from '../../packages/runtime/src/runtime.ts';
 
@@ -220,7 +222,7 @@ test('role key change matrix: each input changes only the roles that consume it'
     },
     {
       name: 'runner',
-      mutate: (root) => writeStageFile(root, 'server/src/runner/startup.ts', 'export const runner = 2;\n'),
+      mutate: (root) => writeStageFile(root, 'server/src/runner/export-legacy.ts', 'export const exportLegacy = 1;\n'),
       changed: ['runnerBuildKey', 'releaseBuildKey'],
       unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey'],
     },
@@ -261,10 +263,10 @@ test('role key change matrix: each input changes only the roles that consume it'
       unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
     },
     {
-      name: 'unknown top-level entry defaults shared',
+      name: 'unimported top-level entry only affects the release key',
       mutate: (root) => writeStageFile(root, 'misc/note.txt', 'hello\n'),
-      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
-      unchanged: ['webBuildKey'],
+      changed: ['releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey', 'runnerBuildKey'],
     },
     {
       name: 'staged web-shell feeds web key',
@@ -740,22 +742,32 @@ test('directory name helpers follow the documented segment layout', () => {
 
 test('role path classification covers every server/src top-level entry and known inputs', () => {
   assert.equal(runtimeManifest.classifyRolePath('server/src/supervisor/main.ts'), 'supervisor');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/ipc/paths.ts'), 'supervisor');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/ipc/paths.ts'), 'shared');
   assert.equal(runtimeManifest.classifyRolePath('server/src/index.ts'), 'supervisor');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/entry-plan.ts'), 'supervisor');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/bootstrap.ts'), 'supervisor');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/entry-plan.ts'), 'shared');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/bootstrap.ts'), 'shared');
   assert.equal(runtimeManifest.classifyRolePath('server/src/roles/api-main.ts'), 'api');
   assert.equal(runtimeManifest.classifyRolePath('server/src/roles/runner-main.ts'), 'runner');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/runner/startup.ts'), 'runner');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/runner/startup.ts'), 'api+runner');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/runner/export-legacy.ts'), 'runner');
   assert.equal(runtimeManifest.classifyRolePath('server/src/http/api.ts'), 'api');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/http/auth.ts'), 'shared');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/state/instance.ts'), 'shared');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/supervisor/writer-gate.ts'), 'shared');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/ipc/client.ts'), 'api');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/ipc/server.ts'), 'supervisor');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/cli/cleanup.ts'), 'unused');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/agent/feature-contract.ts'), 'unused');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/http/api.test.ts'), 'unused');
   assert.equal(runtimeManifest.classifyRolePath('server/src/server-boot.ts'), 'api');
   assert.equal(runtimeManifest.classifyRolePath('server/src/config.ts'), 'shared');
   assert.equal(runtimeManifest.classifyRolePath('server/src/feature-flags.ts'), 'shared');
   assert.equal(runtimeManifest.classifyRolePath('server/src/logging/index.ts'), 'shared');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/unknown-top/thing.ts'), 'shared');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/new-file.ts'), 'shared');
-  assert.equal(runtimeManifest.classifyRolePath('misc/addon/x.ts'), 'shared');
-  assert.equal(runtimeManifest.classifyRolePath('packages/other/x.ts'), 'shared');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/logging/client-log.ts'), 'api');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/unknown-top/thing.ts'), 'unused');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/new-file.ts'), 'unused');
+  assert.equal(runtimeManifest.classifyRolePath('misc/addon/x.ts'), 'unused');
+  assert.equal(runtimeManifest.classifyRolePath('packages/other/x.ts'), 'unused');
   assert.equal(runtimeManifest.classifyRolePath('web/dist/index.html'), 'web');
   assert.equal(runtimeManifest.classifyRolePath('packages/web-shell/src/index.ts'), 'web');
   assert.equal(runtimeManifest.classifyRolePath('server/node_modules/@hermit/web-shell/src/index.ts'), 'web');
@@ -782,5 +794,338 @@ test('role path classification covers every server/src top-level entry and known
         `unclassified server/src file: ${entry.name}`,
       );
     }
+  }
+});
+
+const CLOSURE_FILES: ReadonlyArray<[string, string]> = [
+  ...BASE_FILES,
+  ['server/src/http/auth.ts', 'export const auth = 1;\n'],
+  ['server/src/ipc/client.ts', 'export const client = 1;\n'],
+  ['server/src/ipc/server.ts', 'export const ipcServer = 1;\n'],
+  ['server/src/logging/client-log.ts', 'export const clientLog = 1;\n'],
+  ['server/src/process/registry.ts', 'export const registry = 1;\n'],
+  ['server/src/runner/export-legacy.ts', 'export const exportLegacy = 1;\n'],
+  ['server/src/cli/cleanup.ts', 'export const cleanup = 1;\n'],
+  ['server/src/agent/feature-contract.ts', 'export const contract = 1;\n'],
+  ['server/src/extensions/icons.ts', 'export const icons = 1;\n'],
+  ['server/src/state/instance.ts', 'export const instance = 1;\n'],
+  ['server/src/supervisor/writer-gate.ts', 'export const writerGate = 1;\n'],
+  ['server/src/supervisor/state.ts', 'export const supervisorState = 1;\n'],
+  ['server/src/supervisor/schema.ts', 'export const schema = 1;\n'],
+  ['server/src/supervisor/flag.ts', 'export const flag = 1;\n'],
+  ['server/src/supervisor/active-release.ts', 'export const activeRelease = 1;\n'],
+];
+
+test('role keys follow actual supervisor/api module closures (P1-1 regression)', () => {
+  let base!: runtimeManifest.RoleBuildKeys;
+  withStage(
+    'closure-base',
+    (root) => {
+      base = roleKeysFor(root);
+    },
+    { files: CLOSURE_FILES },
+  );
+
+  const rows: Array<{
+    file: string;
+    changed: ReadonlyArray<keyof runtimeManifest.RoleBuildKeys>;
+    unchanged: ReadonlyArray<keyof runtimeManifest.RoleBuildKeys>;
+  }> = [
+    {
+      file: 'server/src/http/auth.ts',
+      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['webBuildKey'],
+    },
+    {
+      file: 'server/src/state/instance.ts',
+      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['webBuildKey'],
+    },
+    {
+      file: 'server/src/supervisor/writer-gate.ts',
+      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['webBuildKey'],
+    },
+    {
+      file: 'server/src/supervisor/state.ts',
+      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['webBuildKey'],
+    },
+    {
+      file: 'server/src/supervisor/schema.ts',
+      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['webBuildKey'],
+    },
+    {
+      file: 'server/src/supervisor/flag.ts',
+      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['webBuildKey'],
+    },
+    {
+      file: 'server/src/entry-plan.ts',
+      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['webBuildKey'],
+    },
+    {
+      file: 'server/src/extensions/icons.ts',
+      changed: ['supervisorBuildKey', 'apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['webBuildKey'],
+    },
+    {
+      file: 'server/src/ipc/client.ts',
+      changed: ['apiBuildKey', 'releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'webBuildKey', 'runnerBuildKey'],
+    },
+    {
+      file: 'server/src/ipc/server.ts',
+      changed: ['supervisorBuildKey', 'releaseBuildKey'],
+      unchanged: ['apiBuildKey', 'webBuildKey', 'runnerBuildKey'],
+    },
+    {
+      file: 'server/src/logging/client-log.ts',
+      changed: ['apiBuildKey', 'releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'webBuildKey', 'runnerBuildKey'],
+    },
+    {
+      file: 'server/src/process/registry.ts',
+      changed: ['apiBuildKey', 'releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'webBuildKey', 'runnerBuildKey'],
+    },
+    {
+      file: 'server/src/supervisor/active-release.ts',
+      changed: ['supervisorBuildKey', 'releaseBuildKey'],
+      unchanged: ['apiBuildKey', 'webBuildKey', 'runnerBuildKey'],
+    },
+    {
+      file: 'server/src/runner/startup.ts',
+      changed: ['apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'webBuildKey'],
+    },
+    {
+      file: 'server/src/runner/export-legacy.ts',
+      changed: ['runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey'],
+    },
+    {
+      file: 'server/src/cli/cleanup.ts',
+      changed: ['releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey', 'runnerBuildKey'],
+    },
+    {
+      file: 'server/src/agent/feature-contract.ts',
+      changed: ['releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey', 'runnerBuildKey'],
+    },
+  ];
+
+  for (const row of rows) {
+    withStage(
+      `closure-${row.file.replace(/[^a-z0-9]+/gi, '-')}`,
+      (root) => {
+        writeStageFile(root, row.file, 'export const changed = 1;\n');
+        assertKeyDelta(base, roleKeysFor(root), row.changed, row.unchanged, row.file);
+      },
+      { files: CLOSURE_FILES },
+    );
+  }
+});
+
+const ROLE_CLASS_ROLES: Readonly<Record<string, ReadonlyArray<'api' | 'runner' | 'supervisor' | 'web'>>> = {
+  supervisor: ['supervisor'],
+  api: ['api'],
+  runner: ['runner'],
+  web: ['web'],
+  shared: ['api', 'runner', 'supervisor'],
+  'api+runner': ['api', 'runner'],
+  unused: [],
+  exclude: [],
+};
+
+function roleSetForPath(relativePath: string): string[] {
+  const cls = runtimeManifest.classifyRolePath(relativePath);
+  const roles = ROLE_CLASS_ROLES[cls];
+  assert.ok(roles, `unknown role class ${cls} for ${relativePath}`);
+  return [...roles].sort();
+}
+
+test('role path classification matches real server/src import closures', () => {
+  const srcRoot = path.resolve(import.meta.dirname, '../../server/src');
+  const sources = new Map<string, string>();
+  const sourceFiles = new Map<string, string>();
+  const testFiles: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!/\.(?:ts|mjs|js)$/.test(entry.name)) continue;
+      const rel = path.relative(srcRoot, full).split(path.sep).join('/');
+      sourceFiles.set(rel, readFileSync(full, 'utf8'));
+      if (entry.name.endsWith('.test.ts')) testFiles.push(rel);
+      else sources.set(rel, readFileSync(full, 'utf8'));
+    }
+  };
+  walk(srcRoot);
+  assert.ok(sources.size > 100);
+  assert.ok(testFiles.length > 0);
+
+  const resolveRelative = (from: string, spec: string): string | null => {
+    if (!spec.startsWith('.')) return null;
+    const base = path.posix.normalize(path.posix.join(path.posix.dirname(from), spec));
+    const candidates = [
+      base,
+      base.replace(/\.js$/, '.ts'),
+      base.replace(/\.mjs$/, '.ts'),
+      base.replace(/\.js$/, '.mjs'),
+      `${base}.ts`,
+      `${base}.mjs`,
+      `${base}.js`,
+      `${base}/index.ts`,
+      `${base}/index.mjs`,
+    ];
+    return candidates.find((candidate) => sources.has(candidate)) ?? null;
+  };
+
+  const graph = new Map<string, Map<string, 'static' | 'dynamic'>>();
+  for (const [file, text] of sources) {
+    const sf = ts.createSourceFile(
+      file,
+      text,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith('.mjs') ? ts.ScriptKind.JS : ts.ScriptKind.TS,
+    );
+    const edges = new Map<string, 'static' | 'dynamic'>();
+    const add = (spec: string, kind: 'static' | 'dynamic'): void => {
+      const target = resolveRelative(file, spec);
+      if (!target) return;
+      if (!edges.has(target) || kind === 'static') edges.set(target, kind);
+    };
+    const visit = (node: ts.Node): void => {
+      if (ts.isImportDeclaration(node)) {
+        const clause = node.importClause;
+        let typeOnly = Boolean(clause?.isTypeOnly);
+        if (
+          !typeOnly &&
+          clause &&
+          !clause.name &&
+          clause.namedBindings &&
+          ts.isNamedImports(clause.namedBindings) &&
+          clause.namedBindings.elements.length > 0
+        ) {
+          typeOnly = clause.namedBindings.elements.every((element) => element.isTypeOnly);
+        }
+        if (!typeOnly && ts.isStringLiteralLike(node.moduleSpecifier)) add(node.moduleSpecifier.text, 'static');
+      } else if (ts.isExportDeclaration(node)) {
+        let typeOnly = node.isTypeOnly;
+        if (
+          !typeOnly &&
+          node.exportClause &&
+          ts.isNamedExports(node.exportClause) &&
+          node.exportClause.elements.length > 0
+        ) {
+          typeOnly = node.exportClause.elements.every((element) => element.isTypeOnly);
+        }
+        if (!typeOnly && node.moduleSpecifier && ts.isStringLiteralLike(node.moduleSpecifier)) {
+          add(node.moduleSpecifier.text, 'static');
+        }
+      } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const arg = node.arguments[0];
+        if (arg && ts.isStringLiteralLike(arg)) add(arg.text, 'dynamic');
+      } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'URL') {
+        const arg = node.arguments?.[0];
+        const second = node.arguments?.[1];
+        if (arg && ts.isStringLiteralLike(arg) && second && /import\.meta\.url/.test(second.getText(sf))) {
+          const target = resolveRelative(file, arg.text);
+          if (target) edges.set(target, 'dynamic');
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    graph.set(file, edges);
+  }
+
+  const closure = (entries: ReadonlyArray<string>, skipDynamicIn?: ReadonlySet<string>): Set<string> => {
+    const seen = new Set<string>();
+    const stack = [...entries];
+    while (stack.length > 0) {
+      const file = stack.pop() as string;
+      if (seen.has(file)) continue;
+      seen.add(file);
+      for (const [target, kind] of graph.get(file) ?? []) {
+        if (kind === 'dynamic' && skipDynamicIn?.has(file)) continue;
+        stack.push(target);
+      }
+    }
+    return seen;
+  };
+
+  // Supervisor: index.ts dispatches by plan; only its supervisor branch dynamic
+  // imports belong to the Supervisor process closure.
+  const supervisorBranchDynamics: string[] = [];
+  {
+    const sf = ts.createSourceFile('index.ts', sources.get('index.ts') ?? '', ts.ScriptTarget.Latest, true);
+    const collect = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const arg = node.arguments[0];
+        if (arg && ts.isStringLiteralLike(arg)) {
+          const target = resolveRelative('index.ts', arg.text);
+          if (target) supervisorBranchDynamics.push(target);
+        }
+      }
+      ts.forEachChild(node, collect);
+    };
+    const visit = (node: ts.Node): void => {
+      if (ts.isSwitchStatement(node)) {
+        for (const clause of node.caseBlock.clauses) {
+          if (
+            ts.isCaseClause(clause) &&
+            ts.isStringLiteral(clause.expression) &&
+            clause.expression.text === 'supervisor'
+          ) {
+            for (const statement of clause.statements) collect(statement);
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    assert.ok(supervisorBranchDynamics.length > 0, 'expected supervisor branch dynamic imports in index.ts');
+  }
+  const supervisor = closure(['index.ts', ...supervisorBranchDynamics], new Set(['index.ts']));
+  const api = closure(['roles/api-main.ts']);
+  const shared = [...supervisor].filter((file) => api.has(file));
+  const runner = new Set<string>();
+  if (sources.has('roles/runner-main.ts')) {
+    for (const file of closure(['roles/runner-main.ts'])) runner.add(file);
+  } else {
+    // Runner entry is reserved until P2c; runner domain + entry are reserved
+    // by path rule and shared modules feed every role key.
+    for (const file of sources.keys()) if (file.startsWith('runner/')) runner.add(file);
+    runner.add('roles/runner-main.ts');
+  }
+  for (const file of shared) runner.add(file);
+
+  assert.deepEqual(roleSetForPath('server/src/http/auth.ts'), ['api', 'runner', 'supervisor']);
+  assert.deepEqual(roleSetForPath('server/src/state/instance.ts'), ['api', 'runner', 'supervisor']);
+  assert.deepEqual(roleSetForPath('server/src/supervisor/writer-gate.ts'), ['api', 'runner', 'supervisor']);
+  assert.deepEqual(roleSetForPath('server/src/ipc/client.ts'), ['api']);
+  assert.deepEqual(roleSetForPath('server/src/ipc/server.ts'), ['supervisor']);
+  assert.deepEqual(roleSetForPath('server/src/cli/cleanup.ts'), []);
+  assert.deepEqual(roleSetForPath('server/src/runner/startup.ts'), ['api', 'runner']);
+  assert.deepEqual(roleSetForPath('server/src/runner/export-legacy.ts'), ['runner']);
+  assert.deepEqual(roleSetForPath('server/src/new-unimported-module.ts'), []);
+  assert.deepEqual(roleSetForPath('server/src/http/api.test.ts'), []);
+
+  for (const file of [...sources.keys()].sort()) {
+    const expected = [
+      ...(supervisor.has(file) ? ['supervisor'] : []),
+      ...(api.has(file) ? ['api'] : []),
+      ...(runner.has(file) ? ['runner'] : []),
+    ].sort();
+    assert.deepEqual(roleSetForPath(`server/src/${file}`), expected, `role closure mismatch: ${file}`);
   }
 });

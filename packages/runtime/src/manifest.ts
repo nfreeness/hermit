@@ -129,52 +129,112 @@ export function runnerDirName(buildId: string, platform: string, arch: string, r
   return `${safeDirSegment(buildId)}-${platform}-${arch}-${runnerBuildKey}`;
 }
 
-export type RolePathClass = 'supervisor' | 'api' | 'web' | 'runner' | 'shared' | 'exclude';
+export type RolePathClass = 'supervisor' | 'api' | 'web' | 'runner' | 'api+runner' | 'shared' | 'unused' | 'exclude';
 
 /**
- * Top-level directories under `server/src`: which role build key set they
- * feed. Shared modules feed supervisor/api/runner (not web); unknown/new
- * entries fall back to `shared` conservatively and the guard test requires
- * every real top-level entry to be listed explicitly here.
+ * `server/src` role membership is derived from the real runtime import
+ * closures: Supervisor = `index.ts` (supervisor dispatch branch) closure, API =
+ * `roles/api-main.ts` closure, Runner = `roles/runner-main.ts` closure (until
+ * P2c the runner domain + entry are reserved by path rule), and modules loaded
+ * by both Supervisor and API are `shared` (they also feed the reserved runner
+ * key). Modules under `server/src/cli`, tests and modules no role process
+ * imports are `unused` and only affect the release-level key.
+ *
+ * The tables below are the checked-in snapshot of that closure; the guard test
+ * in `tests/unit/runtimeKeys.test.ts` rebuilds the import graph from the real
+ * `server/src` tree and fails on any drift. Unknown/unlisted files are
+ * `unused` rather than conservatively shared: a module no role process imports
+ * must not change any role key.
  */
 export const SERVER_SRC_ROLE_DIRS: Readonly<Record<string, RolePathClass>> = Object.freeze({
-  supervisor: 'supervisor',
-  ipc: 'supervisor',
   agent: 'api',
   claude: 'api',
+  cli: 'unused',
   codex: 'api',
   costs: 'api',
   extensions: 'api',
   http: 'api',
+  ipc: 'shared',
+  logging: 'shared',
+  observability: 'api',
+  process: 'shared',
   'read-model': 'api',
-  remote: 'api',
+  remote: 'shared',
   roles: 'api',
+  runner: 'api+runner',
   search: 'api',
-  security: 'api',
+  security: 'shared',
   state: 'api',
+  supervisor: 'supervisor',
   terminal: 'api',
   transcript: 'api',
   usage: 'api',
   ws: 'api',
-  runner: 'runner',
-  cli: 'shared',
-  logging: 'shared',
-  observability: 'shared',
-  process: 'shared',
 });
 
-/** Non-test top-level files under `server/src` and the role key set they feed. */
+/** Top-level files under `server/src` and the role key set they feed. */
 export const SERVER_SRC_ROLE_FILES: Readonly<Record<string, RolePathClass>> = Object.freeze({
   'index.ts': 'supervisor',
-  'entry-plan.ts': 'supervisor',
-  'bootstrap.ts': 'supervisor',
   'server-boot.ts': 'api',
+  'bootstrap.ts': 'shared',
   'coded-error.ts': 'shared',
   'config.ts': 'shared',
+  'entry-plan.ts': 'shared',
   'feature-flags.ts': 'shared',
   'json-guards.ts': 'shared',
   'protocol-flag.ts': 'shared',
   'time.ts': 'shared',
+});
+
+/** Per-file exceptions to `SERVER_SRC_ROLE_DIRS` (keys relative to `server/src/`). */
+const SERVER_SRC_ROLE_OVERRIDES: Readonly<Record<string, RolePathClass>> = Object.freeze({
+  'agent/control-fork.ts': 'unused',
+  'agent/feature-contract.ts': 'unused',
+  'agent/harness.ts': 'unused',
+  'agent/subagents.ts': 'unused',
+  'agent/task-source.ts': 'unused',
+  'agent/transcript.ts': 'unused',
+  'agent/turn-pulse.ts': 'unused',
+  'costs/bench/budget.ts': 'unused',
+  'costs/bench/bytes.ts': 'unused',
+  'costs/bench/fixture.ts': 'unused',
+  'costs/store/ipc.ts': 'unused',
+  'costs/types.ts': 'unused',
+  'extensions/icons.ts': 'shared',
+  'http/attachment-signature.ts': 'shared',
+  'http/auth.ts': 'shared',
+  'http/errors.ts': 'shared',
+  'http/file-image-url.ts': 'shared',
+  'http/remote.ts': 'shared',
+  'ipc/client.ts': 'api',
+  'ipc/server.ts': 'supervisor',
+  'logging/client-log.ts': 'api',
+  'logging/connection-log.ts': 'api',
+  'logging/diagnostics-export.ts': 'api',
+  'process/claude-spawn.ts': 'api',
+  'process/command-runner.ts': 'api',
+  'process/command.ts': 'unused',
+  'process/executable.ts': 'api',
+  'process/registry.ts': 'api',
+  'read-model/bench/budget.ts': 'unused',
+  'read-model/bench/fixture.ts': 'unused',
+  'runner/export-legacy.ts': 'runner',
+  'state/attachments.ts': 'shared',
+  'state/audit.ts': 'shared',
+  'state/devices.ts': 'shared',
+  'state/instance.ts': 'shared',
+  'state/public-access.ts': 'shared',
+  'state/runtime-marker.ts': 'shared',
+  'state/stop-marker.ts': 'shared',
+  'state/ws-tickets.ts': 'shared',
+  'supervisor/api-lifecycle.ts': 'shared',
+  'supervisor/flag.ts': 'shared',
+  'supervisor/schema.ts': 'shared',
+  'supervisor/state.ts': 'shared',
+  'supervisor/write-lease.ts': 'shared',
+  'supervisor/writer-gate.ts': 'shared',
+  'transcript/export-job.ts': 'unused',
+  'ws/hub-tail-test-harness.ts': 'unused',
 });
 
 /**
@@ -183,7 +243,7 @@ export const SERVER_SRC_ROLE_FILES: Readonly<Record<string, RolePathClass>> = Ob
  */
 export function classifyRolePath(relativePath: string): RolePathClass {
   const rel = relativePath.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (rel === '') return 'shared';
+  if (rel === '') return 'unused';
   const parts = rel.split('/');
   const top = parts[0] ?? '';
   if (
@@ -197,8 +257,8 @@ export function classifyRolePath(relativePath: string): RolePathClass {
   }
   if (top === 'node') return 'exclude';
   if (top === 'web') return 'web';
-  if (top === 'packages') return parts[1] === 'web-shell' ? 'web' : 'shared';
-  if (top !== 'server') return 'shared';
+  if (top === 'packages') return parts[1] === 'web-shell' ? 'web' : 'unused';
+  if (top !== 'server') return 'unused';
   if (rel === 'server/node_modules/@hermit/web-shell' || rel.startsWith('server/node_modules/@hermit/web-shell/')) {
     return 'web';
   }
@@ -206,9 +266,17 @@ export function classifyRolePath(relativePath: string): RolePathClass {
   if (!rel.startsWith('server/src/')) return 'shared';
   const rest = rel.slice('server/src/'.length);
   if (rest === 'roles/runner-main.ts') return 'runner';
-  if (!rest.includes('/')) return SERVER_SRC_ROLE_FILES[rest] ?? 'shared';
+  const baseName = rest.slice(rest.lastIndexOf('/') + 1);
+  if (!/\.[A-Za-z0-9]+$/.test(baseName)) {
+    return SERVER_SRC_ROLE_DIRS[rest.split('/')[0] ?? ''] ?? 'unused';
+  }
+  if (/\.test\.(?:ts|mjs|js)$/.test(rest)) return 'unused';
+  if (!/\.(?:ts|mjs|js)$/.test(rest)) return 'unused';
+  const override = SERVER_SRC_ROLE_OVERRIDES[rest];
+  if (override) return override;
+  if (!rest.includes('/')) return SERVER_SRC_ROLE_FILES[rest] ?? 'unused';
   const dirClass = SERVER_SRC_ROLE_DIRS[rest.split('/')[0] ?? ''];
-  return dirClass ?? 'shared';
+  return dirClass ?? 'unused';
 }
 
 const ROLE_PATH_HASHES: Readonly<Record<RolePathClass, readonly ('supervisor' | 'api' | 'web' | 'runner')[]>> = {
@@ -216,7 +284,9 @@ const ROLE_PATH_HASHES: Readonly<Record<RolePathClass, readonly ('supervisor' | 
   api: ['api'],
   web: ['web'],
   runner: ['runner'],
+  'api+runner': ['api', 'runner'],
   shared: ['supervisor', 'api', 'runner'],
+  unused: [],
   exclude: [],
 };
 
