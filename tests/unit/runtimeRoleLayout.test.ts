@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -18,6 +19,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   DEPS_MARKER_FILE,
   NODE_MARKER_FILE,
@@ -54,7 +56,6 @@ import {
   roleLayoutFromDir,
   roleLayoutIsComplete,
   type ResolvedRoleLayout,
-  type RuntimeLayout,
 } from '../../packages/runtime/src/runtime.ts';
 import {
   parseRuntimeDescriptor,
@@ -981,6 +982,138 @@ test('shared web and runner role dirs are reused across compatible releases with
   });
 });
 
+test('shared web role dir resolves across platform/arch releases; api and runner stay arch-bound', () => {
+  return withTemp('cross-arch-web', (dir) => {
+    const home = path.join(dir, 'home');
+    const archA = 'arm64';
+    const archB = 'x64';
+    const stageA = path.join(dir, 'stage-arm64');
+    const stageB = path.join(dir, 'stage-x64');
+    const manifestA = makeStage(stageA, { platform: PLATFORM, arch: archA, roleLayout: true, runner: true });
+    const manifestB = makeStage(stageB, { platform: PLATFORM, arch: archB, roleLayout: true, runner: true });
+    writeStageSums(stageA);
+    writeStageSums(stageB);
+    assert.ok(manifestA.roleKeys && manifestB.roleKeys);
+    // Web content is platform-independent; api/runner keys fold in nodeKey (arch).
+    assert.equal(manifestB.roleKeys.webBuildKey, manifestA.roleKeys.webBuildKey);
+    assert.notEqual(manifestB.roleKeys.apiBuildKey, manifestA.roleKeys.apiBuildKey);
+    assert.notEqual(manifestB.roleKeys.runnerBuildKey, manifestA.roleKeys.runnerBuildKey);
+
+    const layoutA = ensureRuntime({
+      stageRoot: stageA,
+      home,
+      buildId: 'desktop@0.2.4',
+      platform: PLATFORM,
+      arch: archA,
+      roleLayout: true,
+    });
+    const releaseA = readReleaseAt(layoutA.buildDir);
+    assert.ok(releaseA);
+    const webDir = path.join(home, 'runtime', ...releaseA.dirs.web.split('/'));
+    const webMarkerPath = path.join(webDir, RUNTIME_MARKER_FILE);
+    const webMarkerRaw = readFileSync(webMarkerPath, 'utf8');
+    const webMarkerIno = statSync(webMarkerPath).ino;
+    const past = new Date('2025-04-04T00:00:00.000Z');
+    utimesSync(webMarkerPath, past, past);
+    const webMarker = parseRoleMarker(JSON.parse(webMarkerRaw), 'web');
+    assert.equal(webMarker?.platform, PLATFORM);
+    assert.equal(webMarker?.arch, archA);
+
+    // Second release from another architecture shares the content-addressed web dir.
+    const layoutB = ensureRuntime({
+      stageRoot: stageB,
+      home,
+      buildId: 'desktop@0.2.4',
+      platform: PLATFORM,
+      arch: archB,
+      roleLayout: true,
+    });
+    const releaseB = readReleaseAt(layoutB.buildDir);
+    assert.ok(releaseB);
+    assert.notEqual(layoutB.runtimeDir, layoutA.runtimeDir);
+    assert.equal(releaseB.dirs.web, releaseA.dirs.web);
+    assert.notEqual(releaseB.dirs.api, releaseA.dirs.api);
+    // The marker keeps first-publication provenance and is not rewritten.
+    assert.equal(readFileSync(webMarkerPath, 'utf8'), webMarkerRaw);
+    assert.equal(statSync(webMarkerPath).ino, webMarkerIno);
+    assert.equal(statSync(webMarkerPath).mtimeMs, past.getTime());
+
+    const baseB = {
+      releaseBuildKey: releaseB.releaseBuildKey,
+      buildId: releaseB.buildId,
+      appVersion: releaseB.appVersion,
+      builtAt: releaseB.builtAt,
+      platform: releaseB.platform,
+      arch: releaseB.arch,
+    };
+    const webDescriptorB = {
+      ...baseB,
+      role: 'web' as const,
+      runtimeDir: releaseB.dirs.web,
+      buildKey: releaseB.webBuildKey,
+    };
+    const resolvedWebB = roleLayoutFromDescriptor(home, webDescriptorB, { platform: PLATFORM, arch: archB });
+    assert.ok(resolvedWebB);
+    assert.equal(resolvedWebB.releaseBuildKey, releaseB.releaseBuildKey);
+    assert.equal(resolvedWebB.buildId, releaseB.buildId);
+    assert.equal(resolvedWebB.platform, PLATFORM);
+    assert.equal(resolvedWebB.arch, archB);
+    assert.equal(resolvedWebB.dir, webDir);
+    assert.equal(roleLayoutIsComplete(resolvedWebB), true);
+
+    // CLI start/status read path accepts the installed x64 release bound to the shared web dir.
+    const sourceB = resolveArchiveSource(undefined, stageB, PLATFORM, archB, { roleLayout: true });
+    writeUpgradeState(home, {
+      version: 1,
+      active: {
+        ...sourceB.descriptor,
+        builtAt: sourceB.descriptor.builtAt ?? null,
+        observedAt: '2026-12-20T00:00:05.000Z',
+      },
+      pending: null,
+    });
+    const ctxB = {
+      paths: { home },
+      io: { env: { HERMIT_ROLE_LAYOUT: '1' }, platform: PLATFORM, arch: archB },
+    } as never;
+    assert.equal(loadInstalledLayout(ctxB)?.runtimeDir, layoutB.runtimeDir);
+
+    // api and runner dirs are platform/arch-bound and reject cross-arch resolution.
+    const apiDescriptorB = {
+      ...baseB,
+      role: 'api' as const,
+      runtimeDir: releaseB.dirs.api,
+      buildKey: releaseB.apiBuildKey,
+      depsKey: releaseB.depsKey,
+      nodeKey: releaseB.nodeKey,
+    };
+    assert.ok(roleLayoutFromDescriptor(home, apiDescriptorB, { platform: PLATFORM, arch: archB }));
+    assert.equal(roleLayoutFromDescriptor(home, apiDescriptorB, { platform: PLATFORM, arch: archA }), null);
+    const apiDescriptorCross = {
+      ...apiDescriptorB,
+      platform: PLATFORM,
+      arch: archA,
+    };
+    assert.equal(roleLayoutFromDescriptor(home, apiDescriptorCross, { platform: PLATFORM, arch: archB }), null);
+    assert.ok(releaseB.dirs.runner);
+    const runnerDescriptorB = {
+      ...baseB,
+      role: 'runner' as const,
+      runtimeDir: releaseB.dirs.runner,
+      buildKey: releaseB.runnerBuildKey,
+      depsKey: releaseB.depsKey,
+      nodeKey: releaseB.nodeKey,
+    };
+    assert.ok(roleLayoutFromDescriptor(home, runnerDescriptorB, { platform: PLATFORM, arch: archB }));
+    assert.equal(roleLayoutFromDescriptor(home, runnerDescriptorB, { platform: PLATFORM, arch: archA }), null);
+    assert.equal(
+      roleLayoutFromDescriptor(home, { ...runnerDescriptorB, arch: archA }, { platform: PLATFORM, arch: archB }),
+      null,
+    );
+    assert.deepEqual(noTempDirs(path.join(home, 'runtime')), []);
+  });
+});
+
 test('repeat role install reuses published dirs without rewriting and conflict rejects without overwrite', () => {
   return withTemp('reuse', async (dir) => {
     const stageRoot = path.join(dir, 'stage');
@@ -1248,7 +1381,94 @@ test('release manifest builder and parser reject missing fields and traversal di
   assert.equal(parseReleaseManifest(release, { expectedDirName: 'wrong-anchor-name' }), null);
 });
 
-test('role layout publish races stay consistent across 4 concurrent calls x 3 rounds and 20 repeats', async () => {
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const linguiSetup = path.join(repoRoot, 'tests', 'unit', 'lingui-setup.mjs');
+const publishWorker = path.join(repoRoot, 'tests', 'fixtures', 'roleLayoutPublishWorker.ts');
+
+interface PublishWorkerHandle {
+  ready: Promise<void>;
+  result: Promise<string>;
+}
+
+/** Spawn one real Node child that waits for the shared go file before publishing. */
+function startPublishWorker(args: string[], goFile: string): PublishWorkerHandle {
+  const child = spawn(process.execPath, ['--import', linguiSetup, publishWorker, ...args, goFile], {
+    cwd: repoRoot,
+    env: { ...process.env, NODE_NO_WARNINGS: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  let resolveReady!: () => void;
+  let rejectReady!: (error: Error) => void;
+  const ready = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  ready.catch(() => {});
+  const detail = (): string => `worker ${args.join(' ')}\nstdout:\n${stdout}\nstderr:\n${stderr}`;
+  const result = new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      const error = new Error(`publish race worker timed out: ${detail()}`);
+      rejectReady(error);
+      reject(error);
+    }, 30_000);
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk);
+      if (stdout.includes('__READY__\n')) resolveReady();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      rejectReady(error);
+      reject(error);
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        const error = new Error(`publish race worker exited ${code}: ${detail()}`);
+        rejectReady(error);
+        reject(error);
+        return;
+      }
+      const line = stdout
+        .split('\n')
+        .reverse()
+        .find((entry) => entry.startsWith('__RESULT__'));
+      if (!line) {
+        const error = new Error(`publish race worker produced no result: ${detail()}`);
+        rejectReady(error);
+        reject(error);
+        return;
+      }
+      resolve(line.slice('__RESULT__'.length));
+    });
+  });
+  result.catch(() => {});
+  return { ready, result };
+}
+
+/** Run `workers` real child processes that publish into the same home simultaneously. */
+async function racePublish(stageRoot: string, home: string, dir: string, tag: string, workers = 4): Promise<string[]> {
+  const goFile = path.join(dir, `go-${tag}`);
+  rmSync(goFile, { force: true });
+  const handles = Array.from({ length: workers }, () =>
+    startPublishWorker([stageRoot, home, PLATFORM, ARCH, 'desktop@0.2.4'], goFile),
+  );
+  try {
+    await Promise.all(handles.map((handle) => handle.ready));
+    writeFileSync(goFile, 'go\n');
+    const results = await Promise.all(handles.map((handle) => handle.result));
+    return results.map((raw) => (JSON.parse(raw) as { runtimeDir: string }).runtimeDir);
+  } finally {
+    rmSync(goFile, { force: true });
+  }
+}
+
+test('role layout publish races stay consistent across 4 concurrent processes x 3 rounds and 20 repeats', async () => {
   await withTemp('race', async (dir) => {
     const stageRoot = path.join(dir, 'stage');
     const manifest = makeStage(stageRoot, { roleLayout: true });
@@ -1256,24 +1476,11 @@ test('role layout publish races stay consistent across 4 concurrent calls x 3 ro
 
     for (let round = 0; round < 3; round += 1) {
       const home = path.join(dir, `home-${round}`);
-      const results = await Promise.all(
-        Array.from({ length: 4 }, () =>
-          ensureRuntimeAsync({
-            stageRoot,
-            home,
-            buildId: 'desktop@0.2.4',
-            platform: PLATFORM,
-            arch: ARCH,
-            roleLayout: true,
-          }),
-        ),
-      );
-      const runtimeDirs = new Set(results.map((layout) => layout.runtimeDir));
+      const runtimeDirs = new Set(await racePublish(stageRoot, home, dir, `round-${round}`));
       assert.equal(runtimeDirs.size, 1);
-      const layout = results[0] as RuntimeLayout;
       const anchorName = releaseDirName('desktop@0.2.4', PLATFORM, ARCH, manifest.buildKey);
-      assert.equal(layout.runtimeDir, `runtime/${anchorName}`);
-      assert.ok(readReleaseAt(layout.buildDir));
+      assert.deepEqual([...runtimeDirs], [`runtime/${anchorName}`]);
+      assert.ok(readReleaseAt(path.join(home, 'runtime', anchorName)));
       assert.ok(roleLayoutIsComplete(roleLayoutFromDir(home, release.dirs.api) as ResolvedRoleLayout));
       assert.ok(roleLayoutIsComplete(roleLayoutFromDir(home, release.dirs.web) as ResolvedRoleLayout));
       assert.equal(readdirSync(path.join(home, 'runtime', 'api')).length, 1);
@@ -1287,25 +1494,17 @@ test('role layout publish races stay consistent across 4 concurrent calls x 3 ro
 
     for (let iteration = 0; iteration < 20; iteration += 1) {
       const home = path.join(dir, `repeat-${iteration}`);
-      const first = ensureRuntime({
-        stageRoot,
-        home,
-        buildId: 'desktop@0.2.4',
-        platform: PLATFORM,
-        arch: ARCH,
-        roleLayout: true,
-      });
-      const second = ensureRuntime({
-        stageRoot,
-        home,
-        buildId: 'desktop@0.2.4',
-        platform: PLATFORM,
-        arch: ARCH,
-        roleLayout: true,
-      });
-      assert.equal(second.runtimeDir, first.runtimeDir);
+      const runtimeDirs = new Set(await racePublish(stageRoot, home, dir, `repeat-${iteration}`));
+      assert.equal(runtimeDirs.size, 1);
+      const anchorName = releaseDirName('desktop@0.2.4', PLATFORM, ARCH, manifest.buildKey);
+      assert.deepEqual([...runtimeDirs], [`runtime/${anchorName}`]);
+      assert.ok(readReleaseAt(path.join(home, 'runtime', anchorName)));
+      assert.equal(readdirSync(path.join(home, 'runtime', 'api')).length, 1);
+      assert.equal(readdirSync(path.join(home, 'runtime', 'web')).length, 1);
+      assert.equal(readdirSync(path.join(home, 'runtime', 'roles', 'deps')).length, 1);
+      assert.equal(readdirSync(path.join(home, 'runtime', 'roles', 'node')).length, 1);
       assert.deepEqual(noTempDirs(path.join(home, 'runtime')), []);
-      assert.equal(readdirSync(path.join(home, 'runtime', '.locks')).length, 0);
+      assert.deepEqual(readdirSync(path.join(home, 'runtime', '.locks')), []);
     }
   });
 });
