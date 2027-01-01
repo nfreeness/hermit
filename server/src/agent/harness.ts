@@ -105,6 +105,10 @@ export interface RunOptions {
   model?: string;
   /** Desired session effort; omit to let the CLI resolve it. */
   effort?: string | null;
+  /** Desired fast mode; null/absent lets the runtime's own settings decide. */
+  fastMode?: boolean | null;
+  /** Desired Ultracode; null/absent lets the runtime's own settings decide. */
+  ultracode?: boolean | null;
   /**
    * The cut point for an edit-and-resend: a message id for a harness with a
    * message chain, or a turn id for one that can only truncate by turn.
@@ -257,6 +261,10 @@ export interface RunHandle {
   setEffort?: (effort: string | null) => Promise<string | null | undefined>;
   /** Read the effort the CLI will apply on its next request. */
   getEffort?: () => Promise<string | null | undefined>;
+  /** Change fast mode; null clears Hermit's override. Returns the applied value when known. */
+  setFastMode?: (fastMode: boolean | null) => Promise<boolean | undefined>;
+  /** Change Ultracode; null clears Hermit's override. Returns the applied value when known. */
+  setUltracode?: (ultracode: boolean | null) => Promise<boolean | undefined>;
   getContextUsage: (detail?: 'summary' | 'full') => Promise<ContextUsage | null>;
   /** Re-run the harness's capability handshake, already mapped. */
   reinitialize: () => Promise<CapabilitiesPayload | null>;

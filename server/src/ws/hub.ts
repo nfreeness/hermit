@@ -3252,6 +3252,60 @@ export class Hub {
         }
         return;
       }
+      case 'set_fast_mode': {
+        try {
+          const ok = await this.runManager.setFastMode(message.runId, message.fastMode);
+          if (!ok) {
+            this.fail(ws, '运行已结束，无法切换快速模式', { runId: message.runId, code: 'run_not_active' });
+            this.logRejected(ws, 'set_fast_mode', 'run_not_active', {
+              runId: message.runId,
+              detail: '运行已结束，无法切换快速模式',
+            });
+            return;
+          }
+          this.logAction(ws, 'set_fast_mode', {
+            runId: message.runId,
+            fastMode: message.fastMode,
+          });
+        } catch (error) {
+          this.fail(ws, errorMessage(error), {
+            runId: message.runId,
+            code: 'fast_mode_state_unknown',
+          });
+          this.logRejected(ws, 'set_fast_mode', 'fast_mode_state_unknown', {
+            runId: message.runId,
+            detail: errorMessage(error),
+          });
+        }
+        return;
+      }
+      case 'set_ultracode': {
+        try {
+          const ok = await this.runManager.setUltracode(message.runId, message.ultracode);
+          if (!ok) {
+            this.fail(ws, '运行已结束，无法切换 Ultracode', { runId: message.runId, code: 'run_not_active' });
+            this.logRejected(ws, 'set_ultracode', 'run_not_active', {
+              runId: message.runId,
+              detail: '运行已结束，无法切换 Ultracode',
+            });
+            return;
+          }
+          this.logAction(ws, 'set_ultracode', {
+            runId: message.runId,
+            ultracode: message.ultracode,
+          });
+        } catch (error) {
+          this.fail(ws, errorMessage(error), {
+            runId: message.runId,
+            code: 'ultracode_state_unknown',
+          });
+          this.logRejected(ws, 'set_ultracode', 'ultracode_state_unknown', {
+            runId: message.runId,
+            detail: errorMessage(error),
+          });
+        }
+        return;
+      }
       case 'refresh_capabilities': {
         const cwd = await registeredProjectPathAsync(message.cwd, () => this.transcript.knownProjectPaths());
         if (!cwd) {
@@ -3563,6 +3617,8 @@ export class Hub {
           ...(message.planBaseMode !== undefined ? { planBaseMode: message.planBaseMode } : {}),
           ...(typeof message.model === 'string' && message.model.trim() ? { model: message.model.trim() } : {}),
           ...(message.effort !== undefined ? { effort: message.effort } : {}),
+          ...(message.fastMode !== undefined ? { fastMode: message.fastMode } : {}),
+          ...(message.ultracode !== undefined ? { ultracode: message.ultracode } : {}),
           ...(!sessionId && typeof message.systemPromptId === 'string' && message.systemPromptId
             ? { systemPromptId: message.systemPromptId }
             : {}),
@@ -3895,6 +3951,8 @@ export class Hub {
         ...(typeof message.uuid === 'string' && message.uuid ? { turnUuid: message.uuid } : {}),
         ...(model ? { model } : {}),
         ...(message.effort !== undefined ? { effort: message.effort } : {}),
+        ...(message.fastMode !== undefined ? { fastMode: message.fastMode } : {}),
+        ...(message.ultracode !== undefined ? { ultracode: message.ultracode } : {}),
         ...(typeof message.systemPromptId === 'string' && message.systemPromptId
           ? { systemPromptId: message.systemPromptId }
           : {}),

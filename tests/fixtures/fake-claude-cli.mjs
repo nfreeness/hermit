@@ -193,6 +193,8 @@ function startTurn(userText) {
   if (mode === 'quick') finishTurn('complete');
 }
 
+let selectedModel = null;
+
 function handleControl(message) {
   const subtype = message.request?.subtype;
   const requestId = message.request_id;
@@ -201,14 +203,16 @@ function handleControl(message) {
     case 'initialize':
       sendResponse(requestId, {
         commands: [],
-        models: [
-          {
-            value: 'fake-model',
-            displayName: 'Fake Model',
-            description: 'test fixture model',
-            supportsEffort: false,
-          },
-        ],
+        models: Array.isArray(config.models)
+          ? config.models
+          : [
+              {
+                value: 'fake-model',
+                displayName: 'Fake Model',
+                description: 'test fixture model',
+                supportsEffort: false,
+              },
+            ],
         agents: [],
         account: {},
         output_style: 'default',
@@ -225,9 +229,23 @@ function handleControl(message) {
         finishTurn('interrupt');
       }
       return;
-    case 'set_permission_mode':
     case 'set_model':
-    case 'get_settings':
+      if (typeof message.request?.model === 'string') selectedModel = message.request.model;
+      sendResponse(requestId, {});
+      return;
+    case 'get_settings': {
+      const availability = config.ultracodeAvailable;
+      const available = availability && typeof availability === 'object' ? availability[selectedModel] : availability;
+      sendResponse(requestId, {
+        applied: {
+          ...(selectedModel ? { model: selectedModel } : {}),
+          ...(typeof available === 'boolean' ? { ultracodeAvailable: available } : {}),
+        },
+        effective: {},
+      });
+      return;
+    }
+    case 'set_permission_mode':
     case 'get_context_usage':
     case 'get_usage':
     case 'get_status':

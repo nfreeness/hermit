@@ -61,6 +61,29 @@ test('unknown backends, malformed entries and invalid efforts are dropped', () =
   assert.deepEqual(preferences.pinnedBackends, ['codex']);
 });
 
+test('fast mode and Ultracode selections survive normalization with invalid values dropped', async () => {
+  reset({
+    lastSelection: {
+      'claude-code': { model: 'claude-opus-5-5', fastMode: true, ultracode: false },
+      codex: { fastMode: 'yes', ultracode: null },
+    },
+  } as unknown as Partial<AppConfig>);
+  assert.deepEqual(getPreferences().lastSelection, {
+    'claude-code': { model: 'claude-opus-5-5', fastMode: true, ultracode: false },
+    codex: { ultracode: null },
+  });
+  await updateConfig((config) => {
+    applyPreferencesPatch(config, {
+      lastSelection: { codex: { model: 'gpt-5', fastMode: null, ultracode: true } },
+    });
+  });
+  assert.deepEqual(getPreferences().lastSelection?.codex, {
+    model: 'gpt-5',
+    fastMode: null,
+    ultracode: true,
+  });
+});
+
 test('writing a selection keeps the Claude Code compatibility fields in sync', async () => {
   reset({ lastModel: 'old', lastEffort: 'low' });
   await updateConfig((config) => {

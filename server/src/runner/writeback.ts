@@ -39,6 +39,15 @@ export interface RunnerWriteback {
   setSessionContext(sessionId: string, context: ContextUsage | null): Promise<void>;
   savePromptBinding(sessionId: string, binding: SessionPromptBinding, meta: { runId: string; turn: string }): void;
   persistEffort(sessionId: string, value: { preferredEffort?: string | null; effort?: string | null }): void;
+  persistOptions(
+    sessionId: string,
+    value: {
+      preferredFastMode?: boolean | null;
+      fastMode?: boolean;
+      preferredUltracode?: boolean | null;
+      ultracode?: boolean;
+    },
+  ): void;
   isDispatchPaused(): boolean;
   /** Subscribe to backpressure clearing; returns an unsubscribe function. */
   onDispatchResumed(listener: () => void): () => void;
@@ -63,6 +72,9 @@ export function createLegacyRunnerWriteback(prompts: PromptStore): RunnerWriteba
       prompts.saveBinding(sessionId, binding);
     },
     persistEffort() {
+      /* legacy path writes through the API callbacks directly */
+    },
+    persistOptions() {
       /* legacy path writes through the API callbacks directly */
     },
     isDispatchPaused() {
@@ -270,6 +282,50 @@ export class RunnerDomain implements RunnerWriteback {
         payload: {
           ...(value.preferredEffort !== undefined ? { preferredEffort: value.preferredEffort } : {}),
           ...(value.effort !== undefined ? { effort: value.effort } : {}),
+          ...(version !== undefined ? { version } : {}),
+        },
+      });
+    }
+  }
+
+  persistOptions(
+    sessionId: string,
+    value: {
+      preferredFastMode?: boolean | null;
+      fastMode?: boolean;
+      preferredUltracode?: boolean | null;
+      ultracode?: boolean;
+    },
+  ): void {
+    let version: number | undefined;
+    const applied: { fastMode?: boolean; ultracode?: boolean } = {};
+    if (typeof value.fastMode === 'boolean') applied.fastMode = value.fastMode;
+    if (typeof value.ultracode === 'boolean') applied.ultracode = value.ultracode;
+    if (applied.fastMode !== undefined || applied.ultracode !== undefined) {
+      const current = this.sessionRuntime.read(sessionId) ?? this.sessionRuntime.get(sessionId);
+      const fastChanged = applied.fastMode !== undefined && current.appliedFastMode !== applied.fastMode;
+      const ultracodeChanged = applied.ultracode !== undefined && current.appliedUltracode !== applied.ultracode;
+      if (fastChanged || ultracodeChanged) {
+        const snapshot = this.sessionRuntime.updateAppliedOptions(sessionId, applied);
+        version = snapshot.version;
+        this.emitRuntimeState(sessionId, snapshot);
+      }
+    }
+    if (
+      value.preferredFastMode !== undefined ||
+      typeof value.fastMode === 'boolean' ||
+      value.preferredUltracode !== undefined ||
+      typeof value.ultracode === 'boolean'
+    ) {
+      this.emit({
+        type: 'session.options.changed',
+        sessionId,
+        critical: true,
+        payload: {
+          ...(value.preferredFastMode !== undefined ? { preferredFastMode: value.preferredFastMode } : {}),
+          ...(typeof value.fastMode === 'boolean' ? { fastMode: value.fastMode } : {}),
+          ...(value.preferredUltracode !== undefined ? { preferredUltracode: value.preferredUltracode } : {}),
+          ...(typeof value.ultracode === 'boolean' ? { ultracode: value.ultracode } : {}),
           ...(version !== undefined ? { version } : {}),
         },
       });

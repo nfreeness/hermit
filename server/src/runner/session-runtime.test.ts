@@ -63,6 +63,8 @@ test('session runtime seeds on first touch and persists monotonic versions', () 
     mode: { permissionMode: 'acceptEdits', planBaseMode: null, bypassAvailable: false },
     context: null,
     appliedEffort: 'max',
+    appliedFastMode: null,
+    appliedUltracode: null,
   });
 
   const reloaded = new SessionRuntimeStore({
@@ -158,6 +160,8 @@ test('RunnerDomain writes session-runtime before emitting a full runtimeState sn
     mode: { permissionMode: 'acceptEdits', planBaseMode: null, bypassAvailable: false },
     context,
     appliedEffort: 'high',
+    appliedFastMode: null,
+    appliedUltracode: null,
   });
 
   await domain.setSessionContext('s1', null);
@@ -172,6 +176,8 @@ test('RunnerDomain writes session-runtime before emitting a full runtimeState sn
     mode: { permissionMode: 'acceptEdits', planBaseMode: null, bypassAvailable: false },
     context: null,
     appliedEffort: 'high',
+    appliedFastMode: null,
+    appliedUltracode: null,
   });
 });
 
@@ -360,6 +366,62 @@ test('RunnerDomain persistEffort bumps version only when applied effort changes'
     mode,
     context,
     appliedEffort: 'max',
+    appliedFastMode: null,
+    appliedUltracode: null,
   });
   assert.deepEqual(read.events[2]!.payload, { preferredEffort: 'med', effort: 'max', version: 1 });
+});
+
+test('RunnerDomain persistOptions bumps version only when applied options change', async () => {
+  const dir = tempDir('options');
+  const domain = new RunnerDomain({
+    generation: 1,
+    dir,
+    seed: () => ({ mode, context, appliedEffort: 'high', appliedFastMode: false, appliedUltracode: false }),
+  });
+  domain.persistOptions('s1', { preferredFastMode: true, fastMode: false });
+  await Promise.resolve();
+  let read = readOutbox({
+    outboxFile: domain.outbox.outboxFile,
+    metaFile: domain.outbox.metaFile,
+    generation: 1,
+  });
+  assert.deepEqual(
+    read.events.map((event) => event.type),
+    ['session.options.changed'],
+  );
+  assert.deepEqual(read.events[0]!.payload, { preferredFastMode: true, fastMode: false });
+  assert.equal(domain.sessionRuntime.get('s1').version, 0);
+
+  domain.persistOptions('s1', {
+    preferredFastMode: true,
+    fastMode: true,
+    preferredUltracode: true,
+    ultracode: true,
+  });
+  await Promise.resolve();
+  read = readOutbox({
+    outboxFile: domain.outbox.outboxFile,
+    metaFile: domain.outbox.metaFile,
+    generation: 1,
+  });
+  assert.deepEqual(
+    read.events.map((event) => event.type),
+    ['session.options.changed', 'session.runtimeState.changed', 'session.options.changed'],
+  );
+  assert.deepEqual(read.events[1]!.payload, {
+    version: 1,
+    mode,
+    context,
+    appliedEffort: 'high',
+    appliedFastMode: true,
+    appliedUltracode: true,
+  });
+  assert.deepEqual(read.events[2]!.payload, {
+    preferredFastMode: true,
+    fastMode: true,
+    preferredUltracode: true,
+    ultracode: true,
+    version: 1,
+  });
 });

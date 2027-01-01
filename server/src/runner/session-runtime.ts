@@ -9,7 +9,7 @@ import { sessionRuntimeFilePath } from './paths.js';
 
 /**
  * Runner-owned authoritative runtime state per session: the permission mode,
- * the context snapshot and the applied effort. Every change bumps the
+ * the context snapshot and the applied effort / fast mode / Ultracode. Every change bumps the
  * session's monotonic `version` and is persisted here *before* the
  * `session.runtimeState.changed` outbox event is emitted, so the API applies
  * `state.json` by `(generation, version)` without racing the runner.
@@ -28,6 +28,8 @@ export interface SessionRuntimeSnapshot {
   mode: SessionModeSnapshot | null;
   context: ContextUsage | null;
   appliedEffort: string | null;
+  appliedFastMode: boolean | null;
+  appliedUltracode: boolean | null;
   updatedAt: string;
 }
 
@@ -41,6 +43,8 @@ export interface SessionRuntimeSeed {
   mode: SessionModeSnapshot | null;
   context: ContextUsage | null;
   appliedEffort: string | null;
+  appliedFastMode?: boolean | null;
+  appliedUltracode?: boolean | null;
   /** Same-generation version already persisted in `state.json`, if any. */
   runtimeStateVersion?: { generation: number; version: number } | null;
 }
@@ -72,10 +76,19 @@ function seedFromState(sessionId: string): SessionRuntimeSeed {
       mode,
       context: state.context ?? null,
       appliedEffort: state.effort ?? null,
+      appliedFastMode: typeof state.fastMode === 'boolean' ? state.fastMode : null,
+      appliedUltracode: typeof state.ultracode === 'boolean' ? state.ultracode : null,
       runtimeStateVersion,
     };
   } catch {
-    return { mode: null, context: null, appliedEffort: null, runtimeStateVersion: null };
+    return {
+      mode: null,
+      context: null,
+      appliedEffort: null,
+      appliedFastMode: null,
+      appliedUltracode: null,
+      runtimeStateVersion: null,
+    };
   }
 }
 
@@ -104,6 +117,8 @@ function parseStored(raw: unknown, generation: number): StoredFile | null {
       mode,
       context: entry.context ?? null,
       appliedEffort: typeof entry.appliedEffort === 'string' ? entry.appliedEffort : null,
+      appliedFastMode: typeof entry.appliedFastMode === 'boolean' ? entry.appliedFastMode : null,
+      appliedUltracode: typeof entry.appliedUltracode === 'boolean' ? entry.appliedUltracode : null,
       updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date(0).toISOString(),
     };
   }
@@ -197,6 +212,8 @@ export class SessionRuntimeStore {
       mode: seed.mode,
       context: seed.context,
       appliedEffort: seed.appliedEffort,
+      appliedFastMode: seed.appliedFastMode ?? null,
+      appliedUltracode: seed.appliedUltracode ?? null,
       updatedAt: new Date().toISOString(),
     };
     data.sessions[sessionId] = entry;
@@ -257,6 +274,23 @@ export class SessionRuntimeStore {
     this.save();
     return { ...next };
   }
+
+  updateAppliedOptions(sessionId: string, value: { fastMode?: boolean; ultracode?: boolean }): SessionRuntimeSnapshot {
+    const entry = this.ensure(sessionId);
+    const fastMode = value.fastMode !== undefined ? value.fastMode : entry.appliedFastMode;
+    const ultracode = value.ultracode !== undefined ? value.ultracode : entry.appliedUltracode;
+    if (fastMode === entry.appliedFastMode && ultracode === entry.appliedUltracode) return { ...entry };
+    const next: SessionRuntimeSnapshot = {
+      ...entry,
+      version: entry.version + 1,
+      appliedFastMode: fastMode,
+      appliedUltracode: ultracode,
+      updatedAt: new Date().toISOString(),
+    };
+    this.load().sessions[sessionId] = next;
+    this.save();
+    return { ...next };
+  }
 }
 
 /** Full snapshot payload carried by `session.runtimeState.changed`. */
@@ -265,11 +299,15 @@ export function runtimeStatePayload(snapshot: SessionRuntimeSnapshot): {
   mode: SessionModeSnapshot | null;
   context: ContextUsage | null;
   appliedEffort: string | null;
+  appliedFastMode: boolean | null;
+  appliedUltracode: boolean | null;
 } {
   return {
     version: snapshot.version,
     mode: snapshot.mode ? { ...snapshot.mode } : null,
     context: snapshot.context ? { ...snapshot.context } : null,
     appliedEffort: snapshot.appliedEffort,
+    appliedFastMode: snapshot.appliedFastMode,
+    appliedUltracode: snapshot.appliedUltracode,
   };
 }

@@ -137,6 +137,10 @@ function isOptBool(value: unknown): boolean {
   return value === undefined || isBool(value);
 }
 
+function isOptNullableBool(value: unknown): boolean {
+  return value === undefined || value === null || isBool(value);
+}
+
 function isNum(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
@@ -261,6 +265,8 @@ function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
         isOptImages(ctx, message.images) &&
         isOptStr(ctx, message.model, ID_MAX) &&
         (message.effort === undefined || isEffort(message.effort)) &&
+        isOptNullableBool(message.fastMode) &&
+        isOptNullableBool(message.ultracode) &&
         isOptStr(ctx, message.systemPromptId, ID_MAX) &&
         isOptStr(ctx, message.resumeSessionAt, ID_MAX) &&
         isOptStr(ctx, message.editFrom, ID_MAX) &&
@@ -312,6 +318,10 @@ function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
       return isId(ctx, message.runId) && isStr(ctx, message.model, ID_MAX);
     case 'set_effort':
       return isId(ctx, message.runId) && message.effort !== undefined && isEffort(message.effort);
+    case 'set_fast_mode':
+      return isId(ctx, message.runId) && (message.fastMode === null || isBool(message.fastMode));
+    case 'set_ultracode':
+      return isId(ctx, message.runId) && (message.ultracode === null || isBool(message.ultracode));
     case 'refresh_capabilities':
       return isOptId(ctx, message.runId) && isText(ctx, message.cwd, PATH_MAX);
     case 'abort':
@@ -332,6 +342,8 @@ function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
           isPermissionMode(message.planBaseMode)) &&
         isOptStr(ctx, message.model, ID_MAX) &&
         (message.effort === undefined || isEffort(message.effort)) &&
+        isOptNullableBool(message.fastMode) &&
+        isOptNullableBool(message.ultracode) &&
         isOptStr(ctx, message.systemPromptId, ID_MAX) &&
         (message.mode === 'now' || message.mode === 'queue')
       );

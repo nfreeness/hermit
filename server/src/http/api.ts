@@ -158,7 +158,9 @@ import {
   setArchived,
   setPinned,
   setSessionEffort,
+  setSessionFastMode,
   setSessionModel,
+  setSessionUltracode,
   setSessionProjectPath,
   setUnread,
   sessionStatesSnapshot,
@@ -1726,9 +1728,17 @@ export function apiRouter(deps: ApiDeps): Router {
           if ('effort' in item && item.effort !== null && !isEffortLevel(item.effort)) {
             return sendError(res, 400, 'effort_level_unknown', `lastSelection.${backend}.effort 不是有效的推理等级`);
           }
+          if ('fastMode' in item && item.fastMode !== null && typeof item.fastMode !== 'boolean') {
+            return sendError(res, 400, 'fast_mode_invalid', `lastSelection.${backend}.fastMode 必须是布尔值或 null`);
+          }
+          if ('ultracode' in item && item.ultracode !== null && typeof item.ultracode !== 'boolean') {
+            return sendError(res, 400, 'ultracode_invalid', `lastSelection.${backend}.ultracode 必须是布尔值或 null`);
+          }
           const parsed: BackendSelection = {};
           if ('model' in item) parsed.model = item.model as string | null;
           if ('effort' in item) parsed.effort = item.effort as string | null;
+          if ('fastMode' in item) parsed.fastMode = item.fastMode as boolean | null;
+          if ('ultracode' in item) parsed.ultracode = item.ultracode as boolean | null;
           selection[backend] = parsed;
         }
         patch.lastSelection = normalizeLastSelection(selection);
@@ -4891,6 +4901,38 @@ export function apiRouter(deps: ApiDeps): Router {
         return sendError(res, 400, 'effort_level_unknown', 'effort 不是有效的推理等级');
       }
       await setSessionEffort(id, raw);
+      deps.notifySessionsChanged([id], { reparse: false });
+      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/fast-mode',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const id = req.params.id;
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
+      const raw = req.body?.fastMode;
+      if (raw !== null && typeof raw !== 'boolean') {
+        return sendError(res, 400, 'fast_mode_invalid', 'fastMode 必须是布尔值或 null');
+      }
+      await setSessionFastMode(id, raw);
+      deps.notifySessionsChanged([id], { reparse: false });
+      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/ultracode',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const id = req.params.id;
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
+      const raw = req.body?.ultracode;
+      if (raw !== null && typeof raw !== 'boolean') {
+        return sendError(res, 400, 'ultracode_invalid', 'ultracode 必须是布尔值或 null');
+      }
+      await setSessionUltracode(id, raw);
       deps.notifySessionsChanged([id], { reparse: false });
       res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
     }),

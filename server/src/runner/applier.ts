@@ -102,6 +102,8 @@ export interface CoreApplierDeps {
       mode: { permissionMode: string; planBaseMode: string | null; bypassAvailable: boolean } | null;
       context: unknown;
       appliedEffort: string | null;
+      appliedFastMode?: boolean | null;
+      appliedUltracode?: boolean | null;
     },
   ) => void | Promise<unknown>;
   applySessionEffort: (
@@ -109,6 +111,17 @@ export interface CoreApplierDeps {
     input: {
       preferredEffort?: string | null;
       effort?: string | null;
+      generation?: number;
+      version?: number;
+    },
+  ) => void | Promise<unknown>;
+  applySessionOptions: (
+    sessionId: string,
+    input: {
+      preferredFastMode?: boolean | null;
+      fastMode?: boolean;
+      preferredUltracode?: boolean | null;
+      ultracode?: boolean;
       generation?: number;
       version?: number;
     },
@@ -143,6 +156,8 @@ export function createCoreOutboxHandlers(deps: CoreApplierDeps): Record<string, 
         mode?: { permissionMode: string; planBaseMode: string | null; bypassAvailable: boolean } | null;
         context?: unknown;
         appliedEffort?: string | null;
+        appliedFastMode?: boolean | null;
+        appliedUltracode?: boolean | null;
       };
       if (typeof payload.version !== 'number' || !Number.isFinite(payload.version)) return;
       await deps.applyRuntimeState(event.sessionId, {
@@ -151,6 +166,8 @@ export function createCoreOutboxHandlers(deps: CoreApplierDeps): Record<string, 
         mode: payload.mode ?? null,
         context: payload.context ?? null,
         appliedEffort: typeof payload.appliedEffort === 'string' ? payload.appliedEffort : null,
+        appliedFastMode: typeof payload.appliedFastMode === 'boolean' ? payload.appliedFastMode : null,
+        appliedUltracode: typeof payload.appliedUltracode === 'boolean' ? payload.appliedUltracode : null,
       });
     },
     'session.effort.changed': async (event) => {
@@ -163,6 +180,24 @@ export function createCoreOutboxHandlers(deps: CoreApplierDeps): Record<string, 
       await deps.applySessionEffort(event.sessionId, {
         ...(payload.preferredEffort !== undefined ? { preferredEffort: payload.preferredEffort } : {}),
         ...(payload.effort !== undefined ? { effort: payload.effort } : {}),
+        generation: event.generation,
+        ...(typeof payload.version === 'number' ? { version: payload.version } : {}),
+      });
+    },
+    'session.options.changed': async (event) => {
+      if (!event.sessionId) return;
+      const payload = (event.payload ?? {}) as {
+        preferredFastMode?: boolean | null;
+        fastMode?: boolean;
+        preferredUltracode?: boolean | null;
+        ultracode?: boolean;
+        version?: number;
+      };
+      await deps.applySessionOptions(event.sessionId, {
+        ...(payload.preferredFastMode !== undefined ? { preferredFastMode: payload.preferredFastMode } : {}),
+        ...(typeof payload.fastMode === 'boolean' ? { fastMode: payload.fastMode } : {}),
+        ...(payload.preferredUltracode !== undefined ? { preferredUltracode: payload.preferredUltracode } : {}),
+        ...(typeof payload.ultracode === 'boolean' ? { ultracode: payload.ultracode } : {}),
         generation: event.generation,
         ...(typeof payload.version === 'number' ? { version: payload.version } : {}),
       });

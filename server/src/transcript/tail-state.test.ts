@@ -109,6 +109,10 @@ test('state summary strips cleared state-derived fields and keeps static-coupled
     waitingAcked: 'old-episode',
     effort: 'high',
     preferredEffort: 'high',
+    fastMode: true,
+    preferredFastMode: false,
+    ultracode: true,
+    preferredUltracode: false,
     backgroundOwned: true,
     systemPrompt: undefined,
   });
@@ -129,6 +133,10 @@ test('state summary strips cleared state-derived fields and keeps static-coupled
   assert.equal('waitingAcked' in s, false);
   assert.equal('effort' in s, false);
   assert.equal('preferredEffort' in s, false);
+  assert.equal('fastMode' in s, false);
+  assert.equal('preferredFastMode' in s, false);
+  assert.equal('ultracode' in s, false);
+  assert.equal('preferredUltracode' in s, false);
   assert.equal('backgroundOwned' in s, false);
   assert.equal(s.preferredModel, null);
 });
@@ -146,6 +154,10 @@ test('state summary overlays live state, binding, activity, control and backgrou
       model: 'claude-sonnet-5-6',
       effort: 'medium',
       preferredEffort: 'max',
+      fastMode: true,
+      preferredFastMode: false,
+      ultracode: true,
+      preferredUltracode: false,
       permissionMode: 'acceptEdits',
       planBaseMode: 'default',
       bypassAvailable: false,
@@ -167,6 +179,10 @@ test('state summary overlays live state, binding, activity, control and backgrou
   assert.equal(s.preferredModel, 'claude-sonnet-5-6');
   assert.equal(s.effort, 'medium');
   assert.equal(s.preferredEffort, 'max');
+  assert.equal(s.fastMode, true);
+  assert.equal(s.preferredFastMode, false);
+  assert.equal(s.ultracode, true);
+  assert.equal(s.preferredUltracode, false);
   assert.equal(s.permissionMode, 'acceptEdits');
   assert.equal(s.planBaseMode, 'default');
   assert.equal(s.bypassAvailable, false);

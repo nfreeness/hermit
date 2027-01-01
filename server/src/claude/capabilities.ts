@@ -52,9 +52,16 @@ export function warmCapabilities(cwd: string, timeoutMs = 20_000): Promise<Cache
   if (existing) return existing;
   const task = (async () => {
     let stream: ReturnType<typeof query> | null = null;
+    let releaseInput: (() => void) | undefined;
     try {
+      // Keep the input stream open until the optional probe finishes: in
+      // streaming mode a closed input ends the control channel.
+      const keepOpen = new Promise<void>((resolve) => {
+        releaseInput = resolve;
+      });
       const empty = (async function* () {
-        /* no input: initialization only */
+        await keepOpen;
+        yield* [];
       })() as unknown as Parameters<typeof query>[0]['prompt'];
       stream = query({
         prompt: empty,
@@ -84,6 +91,7 @@ export function warmCapabilities(cwd: string, timeoutMs = 20_000): Promise<Cache
       } | null;
       if (!payload) return null;
       const mapped = mapSdkCapabilities(payload);
+      await probeModelOptions(stream, mapped.models);
       setCapabilities(key, mapped.models, mapped.commands, mapped.agents, 'claude-code');
       return {
         ...mapped,
@@ -92,6 +100,7 @@ export function warmCapabilities(cwd: string, timeoutMs = 20_000): Promise<Cache
     } catch {
       return null;
     } finally {
+      releaseInput?.();
       try {
         (stream as unknown as { close?: () => void } | null)?.close?.();
       } catch {
@@ -103,6 +112,52 @@ export function warmCapabilities(cwd: string, timeoutMs = 20_000): Promise<Cache
   });
   warmInflight.set(key, task);
   return task;
+}
+
+interface OptionProbeStream {
+  setModel?: (model: string) => Promise<void>;
+  getSettings?: () => Promise<{ applied?: { ultracodeAvailable?: unknown } | null } | null>;
+}
+
+/**
+ * The init model list exposes fast mode as a per-model flag but not Ultracode.
+ * The runtime's own `ultracodeAvailable` is the authority for whether the
+ * control should be offered, so ask it once per model on this warm, input-less
+ * query. A failed probe leaves the capability unknown; the picker then keeps
+ * the control hidden rather than guessing.
+ */
+async function probeModelOptions(stream: unknown, models: ModelInfo[]): Promise<void> {
+  const probe = stream as OptionProbeStream;
+  if (typeof probe.setModel !== 'function' || typeof probe.getSettings !== 'function') return;
+  const setModel = probe.setModel.bind(stream);
+  const getSettings = probe.getSettings.bind(stream);
+  const deadline = Date.now() + 4000;
+  const limited = async <T>(task: Promise<T>, ms: number): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        task,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('option_probe_timeout')), ms);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  for (const model of models) {
+    if (deadline - Date.now() <= 0) break;
+    try {
+      await limited(setModel(model.value), Math.max(1, deadline - Date.now()));
+      if (deadline - Date.now() <= 0) break;
+      const settings = await limited(getSettings(), Math.max(1, deadline - Date.now()));
+      const available = settings?.applied?.ultracodeAvailable;
+      if (typeof available === 'boolean') model.supportsUltracode = available;
+    } catch {
+      /* leave this model's capability unknown */
+    }
+  }
 }
 
 /** Map the SDK's initialization payload into protocol types. */
@@ -144,6 +199,11 @@ export function mapSdkCapabilities(payload: { models?: unknown[]; commands?: unk
           ? { supportsAdaptiveThinking: false }
           : {}),
       ...(model.supportsFastMode === true ? { supportsFastMode: true } : {}),
+      ...(model.supportsUltracode === true
+        ? { supportsUltracode: true }
+        : model.supportsUltracode === false
+          ? { supportsUltracode: false }
+          : {}),
       ...(model.supportsAutoMode === true ? { supportsAutoMode: true } : {}),
     });
   }

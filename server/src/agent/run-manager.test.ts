@@ -22,7 +22,9 @@ process.env.HERMIT_STATE_DIR = stateDir;
 process.env.HERMIT_DATA_DIR = stateDir;
 process.env.HERMIT_CONFIG_FILE = path.join(stateDir, 'config.json');
 
-const { resolveReleaseEffort, resolveReleaseMode, RunManager } = await import('./run-manager.js');
+const { resolveReleaseBoolean, resolveReleaseEffort, resolveReleaseMode, RunManager } = await import(
+  './run-manager.js'
+);
 const { Logger } = await import('../logging/logger.js');
 const { readGoalIncremental } = await import('../claude/parser.js');
 const { startTurnClock } = await import('./turn-clock.js');
@@ -114,6 +116,14 @@ test('a restored queue without effort falls back to the session values', () => {
   assert.equal(resolveReleaseEffort('low', undefined, 'medium'), 'low');
   assert.equal(resolveReleaseEffort(undefined, undefined, 'medium'), 'medium');
   assert.equal(resolveReleaseEffort(undefined, undefined, null), null);
+});
+
+test('a queued boolean option keeps an explicit captured value and falls back to session memory', () => {
+  assert.equal(resolveReleaseBoolean(false, true, false), true);
+  assert.equal(resolveReleaseBoolean(true, null, true), null);
+  assert.equal(resolveReleaseBoolean(true, undefined, false), true);
+  assert.equal(resolveReleaseBoolean(undefined, undefined, false), false);
+  assert.equal(resolveReleaseBoolean(undefined, undefined, undefined), null);
 });
 
 /**
@@ -1524,9 +1534,18 @@ test('prototype-named session and turn ids do not interrupt turn_end', () => {
 
 type StartInput = Parameters<InstanceType<typeof RunManager>['start']>[0];
 
-function boundaryManager(backend: 'claude-code' | 'codex', options: { log?: LoggerType } = {}) {
+function boundaryManager(
+  backend: 'claude-code' | 'codex',
+  options: {
+    log?: LoggerType;
+    readSessionFastMode?: (sessionId: string) => boolean | null | undefined;
+    readSessionUltracode?: (sessionId: string) => boolean | null | undefined;
+  } = {},
+) {
   const starts: Record<string, unknown>[] = [];
   const broadcasts: Record<string, unknown>[] = [];
+  const optionCalls: Array<{ name: string; value: unknown }> = [];
+  const callbackCalls: Array<{ sessionId: string; value: Record<string, unknown> }> = [];
   const startRun = ((options: Record<string, unknown>) => {
     starts.push(options);
     return {
@@ -1538,6 +1557,14 @@ function boundaryManager(backend: 'claude-code' | 'codex', options: { log?: Logg
       setPermissionMode: async () => {},
       setModel: async () => {},
       setEffort: async () => true,
+      setFastMode: async (fastMode: boolean | null) => {
+        optionCalls.push({ name: 'fastMode', value: fastMode });
+        return typeof fastMode === 'boolean' ? fastMode : false;
+      },
+      setUltracode: async (ultracode: boolean | null) => {
+        optionCalls.push({ name: 'ultracode', value: ultracode });
+        return typeof ultracode === 'boolean' ? ultracode : false;
+      },
       answerApproval: () => true,
       stopTask: async () => false,
       backgroundTaskCount: () => 0,
@@ -1549,13 +1576,16 @@ function boundaryManager(backend: 'claude-code' | 'codex', options: { log?: Logg
       notifySessionsChanged: () => {},
       onSessionChanged: () => {},
       resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? backend,
+      ...(options.readSessionFastMode ? { readSessionFastMode: options.readSessionFastMode } : {}),
+      ...(options.readSessionUltracode ? { readSessionUltracode: options.readSessionUltracode } : {}),
+      onOptionsChanged: (sessionId: string, value: Record<string, unknown>) => callbackCalls.push({ sessionId, value }),
     } as never,
     startRun,
     promptStore,
     undefined,
     { ...(options.log ? { log: options.log } : {}) },
   );
-  return { manager, starts, broadcasts };
+  return { manager, starts, broadcasts, optionCalls, callbackCalls };
 }
 
 function runInput(overrides: Partial<StartInput> = {}): StartInput {
@@ -1808,7 +1838,16 @@ test('a draft remembers its creation selection when the session id arrives', () 
   const onSession = options.onSession as (sessionId: string) => void;
   onSession('session-new');
   assert.deepEqual(created, [
-    { sessionId: 'session-new', selection: { backend: 'codex', model: 'gpt-5', effort: 'custom-high' } },
+    {
+      sessionId: 'session-new',
+      selection: {
+        backend: 'codex',
+        model: 'gpt-5',
+        effort: 'custom-high',
+        fastMode: null,
+        ultracode: null,
+      },
+    },
   ]);
   // The same id again, or `/clear` moving to another id, is not a creation.
   onSession('session-new');
@@ -4003,4 +4042,115 @@ test('background_tasks and refreshTasks notify state only when display fields ch
   fixture.setRefreshedTasks([running]);
   await fixture.manager.refreshTasks('session-activity');
   assert.deepEqual(fixture.stateChanges, ['session-activity']);
+});
+
+test('start forwards fast mode and Ultracode to the runtime and persists the session choices', () => {
+  const { manager, starts, callbackCalls } = boundaryManager('claude-code');
+  const result = manager.start(runInput({ runId: 'run-options-1', sessionId: null, fastMode: true, ultracode: false }));
+  assert.equal(result.ok, true);
+  assert.equal(starts[0]?.fastMode, true);
+  assert.equal(starts[0]?.ultracode, false);
+  const entry = (manager as unknown as { runs: Map<string, Record<string, unknown>> }).runs.get('run-options-1')!;
+  (manager as unknown as { adoptSession: (entry: Record<string, unknown>, id: string) => void }).adoptSession(
+    entry,
+    'sess-options-1',
+  );
+  const optionCall = callbackCalls.find((call) => call.sessionId === 'sess-options-1')?.value;
+  assert.equal(optionCall?.preferredFastMode, true);
+  assert.equal(optionCall?.preferredUltracode, false);
+});
+
+test('explicit fast mode and Ultracode choices override session memory on start', () => {
+  const { manager, starts } = boundaryManager('claude-code', {
+    readSessionFastMode: () => true,
+    readSessionUltracode: () => true,
+  });
+  const result = manager.start(
+    runInput({
+      runId: 'run-options-2',
+      sessionId: 'sess-options-2',
+      fastMode: false,
+      ultracode: null,
+    }),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(starts[0]?.fastMode, false);
+  assert.equal(starts[0]?.ultracode, null);
+
+  const fallback = boundaryManager('claude-code', {
+    readSessionFastMode: () => true,
+    readSessionUltracode: () => false,
+  });
+  assert.equal(fallback.manager.start(runInput({ runId: 'run-options-2b', sessionId: 'sess-options-2b' })).ok, true);
+  assert.equal(fallback.starts[0]?.fastMode, true);
+  assert.equal(fallback.starts[0]?.ultracode, false);
+});
+
+test('live fast mode and Ultracode changes call the runtime and publish the result', async () => {
+  const { manager, optionCalls, broadcasts, callbackCalls } = boundaryManager('claude-code');
+  const started = manager.start(
+    runInput({ runId: 'run-options-3', sessionId: 'sess-options-3', fastMode: false, ultracode: false }),
+  );
+  assert.equal(started.ok, true);
+  callbackCalls.length = 0;
+  broadcasts.length = 0;
+
+  assert.equal(await manager.setFastMode('run-options-3', true), true);
+  assert.deepEqual(optionCalls.at(-1), { name: 'fastMode', value: true });
+  assert.ok(
+    broadcasts.some(
+      (message) =>
+        message.type === 'effort_update' &&
+        message.runId === 'run-options-3' &&
+        message.fastMode === true &&
+        message.preferredFastMode === true,
+    ),
+  );
+  assert.equal(callbackCalls.at(-1)?.sessionId, 'sess-options-3');
+  assert.equal(callbackCalls.at(-1)?.value.preferredFastMode, true);
+  assert.equal(callbackCalls.at(-1)?.value.fastMode, true);
+
+  broadcasts.length = 0;
+  assert.equal(await manager.setUltracode('run-options-3', true), true);
+  assert.deepEqual(optionCalls.at(-1), { name: 'ultracode', value: true });
+  assert.ok(
+    broadcasts.some(
+      (message) =>
+        message.type === 'effort_update' &&
+        message.runId === 'run-options-3' &&
+        message.ultracode === true &&
+        message.preferredUltracode === true,
+    ),
+  );
+
+  // Without a runtime option hook the request is refused like an ended run.
+  const plain = boundaryManager('codex');
+  plain.manager.start(runInput({ runId: 'run-options-4', backend: 'codex' }));
+  (
+    plain.manager as unknown as {
+      runs: Map<string, { handle: { setFastMode?: unknown } }>;
+    }
+  ).runs.get('run-options-4')!.handle.setFastMode = undefined;
+  assert.equal(await plain.manager.setFastMode('run-options-4', true), false);
+});
+
+test('an interjection carries fast mode and Ultracode choices into the active runtime', async () => {
+  const { manager, optionCalls } = boundaryManager('claude-code');
+  const started = manager.start(runInput({ runId: 'run-options-5', sessionId: 'sess-options-5' }));
+  assert.equal(started.ok, true);
+  const result = await manager.interject({
+    sessionId: 'sess-options-5',
+    cwd: stateDir,
+    text: 'switch now',
+    images: [],
+    permissionMode: 'default',
+    fastMode: true,
+    ultracode: false,
+    mode: 'now',
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(optionCalls, [
+    { name: 'fastMode', value: true },
+    { name: 'ultracode', value: false },
+  ]);
 });

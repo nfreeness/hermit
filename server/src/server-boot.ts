@@ -83,6 +83,7 @@ import {
   activateAppStateWriter,
   applyRuntimeState,
   applySessionEffort,
+  applySessionOptions,
   clearSessionOrigin,
   deactivateAppStateWriter,
   flushAppState,
@@ -91,8 +92,12 @@ import {
   initializeAppStateReadOnly,
   recordSessionOrigin,
   setSessionAppliedEffort,
+  setSessionAppliedFastMode,
+  setSessionAppliedUltracode,
   setSessionBackend,
   setSessionEffort,
+  setSessionFastMode,
+  setSessionUltracode,
   setUnread,
 } from './state/app-state.js';
 import { recordTurn as recordTelemetryTurn, reloadTelemetryForWriter } from './state/telemetry.js';
@@ -547,6 +552,14 @@ const apiCallbacks: RunManagerCallbacks = {
     const state = getSessionState(sessionId);
     return state.preferredEffort !== undefined ? state.preferredEffort : state.effort;
   },
+  readSessionFastMode: (sessionId: string) => {
+    const state = getSessionState(sessionId);
+    return state.preferredFastMode !== undefined ? state.preferredFastMode : state.fastMode;
+  },
+  readSessionUltracode: (sessionId: string) => {
+    const state = getSessionState(sessionId);
+    return state.preferredUltracode !== undefined ? state.preferredUltracode : state.ultracode;
+  },
   onSessionBackend: (sessionId, backend) => {
     if (getSessionState(sessionId).backend === backend) return;
     void setSessionBackend(sessionId, backend).catch((error) => {
@@ -559,7 +572,14 @@ const apiCallbacks: RunManagerCallbacks = {
   onSessionCreated: (_sessionId, selection) => {
     void savePreferences({
       lastBackend: selection.backend,
-      lastSelection: { [selection.backend]: { model: selection.model, effort: selection.effort } },
+      lastSelection: {
+        [selection.backend]: {
+          model: selection.model,
+          effort: selection.effort,
+          fastMode: selection.fastMode,
+          ultracode: selection.ultracode,
+        },
+      },
     })
       .then((preferences) => hub.broadcast({ type: 'preferences_changed', preferences }))
       .catch((error) => {
@@ -627,6 +647,37 @@ const apiCallbacks: RunManagerCallbacks = {
     if (appliedChanged) {
       void setSessionAppliedEffort(sessionId, value.effort ?? null).catch((error) => {
         console.warn('[state] 保存实际推理等级失败', error);
+      });
+    }
+    notifyReadModel([sessionId], { reparse: false });
+  },
+  onOptionsChanged: (sessionId, value) => {
+    const current = getSessionState(sessionId);
+    const preferredFastChanged =
+      value.preferredFastMode !== undefined && current.preferredFastMode !== value.preferredFastMode;
+    const appliedFastChanged = value.fastMode !== undefined && current.fastMode !== value.fastMode;
+    const preferredUltraChanged =
+      value.preferredUltracode !== undefined && current.preferredUltracode !== value.preferredUltracode;
+    const appliedUltraChanged = value.ultracode !== undefined && current.ultracode !== value.ultracode;
+    if (!preferredFastChanged && !appliedFastChanged && !preferredUltraChanged && !appliedUltraChanged) return;
+    if (preferredFastChanged) {
+      void setSessionFastMode(sessionId, value.preferredFastMode ?? null).catch((error) => {
+        console.warn('[state] 保存会话快速模式失败', error);
+      });
+    }
+    if (appliedFastChanged) {
+      void setSessionAppliedFastMode(sessionId, value.fastMode ?? false).catch((error) => {
+        console.warn('[state] 保存实际快速模式失败', error);
+      });
+    }
+    if (preferredUltraChanged) {
+      void setSessionUltracode(sessionId, value.preferredUltracode ?? null).catch((error) => {
+        console.warn('[state] 保存会话 Ultracode 失败', error);
+      });
+    }
+    if (appliedUltraChanged) {
+      void setSessionAppliedUltracode(sessionId, value.ultracode ?? false).catch((error) => {
+        console.warn('[state] 保存实际 Ultracode 失败', error);
       });
     }
     notifyReadModel([sessionId], { reparse: false });
@@ -720,6 +771,9 @@ const outboxCallbacks: RunManagerCallbacks = runnerDomain
       onEffortChanged: (sessionId, value) => {
         runnerDomain.persistEffort(sessionId, value);
       },
+      onOptionsChanged: (sessionId, value) => {
+        runnerDomain.persistOptions(sessionId, value);
+      },
     }
   : apiCallbacks;
 
@@ -743,6 +797,7 @@ function createRunnerOutboxConsumer(domain: RunnerDomain): OutboxConsumer {
     applyRuntimeState: (sessionId, input) =>
       applyRuntimeState(sessionId, { ...input, context: input.context as ContextUsage | null }),
     applySessionEffort: (sessionId, input) => applySessionEffort(sessionId, input),
+    applySessionOptions: (sessionId, input) => applySessionOptions(sessionId, input),
     savePromptBinding: (sessionId, binding) => {
       promptStore.saveBinding(sessionId, binding as SessionPromptBinding);
     },
@@ -750,13 +805,26 @@ function createRunnerOutboxConsumer(domain: RunnerDomain): OutboxConsumer {
   const extraHandlers: Record<string, OutboxHandler> = {
     'session.created': async (event) => {
       const payload = (event.payload ?? {}) as {
-        selection?: { backend: AgentBackend; model: string | null; effort: string | null };
+        selection?: {
+          backend: AgentBackend;
+          model: string | null;
+          effort: string | null;
+          fastMode?: boolean | null;
+          ultracode?: boolean | null;
+        };
       };
       const selection = payload.selection;
       if (!selection) return;
       const preferences = await savePreferences({
         lastBackend: selection.backend,
-        lastSelection: { [selection.backend]: { model: selection.model, effort: selection.effort } },
+        lastSelection: {
+          [selection.backend]: {
+            model: selection.model,
+            effort: selection.effort,
+            fastMode: selection.fastMode ?? null,
+            ultracode: selection.ultracode ?? null,
+          },
+        },
       });
       hub.broadcast({ type: 'preferences_changed', preferences });
     },
@@ -868,6 +936,9 @@ function createRunnerOutboxConsumer(domain: RunnerDomain): OutboxConsumer {
       });
     },
     'session.effort.changed': (event) => {
+      if (event.sessionId) notifyReadModel([event.sessionId], { reparse: false });
+    },
+    'session.options.changed': (event) => {
       if (event.sessionId) notifyReadModel([event.sessionId], { reparse: false });
     },
     'tasks.inventory.changed': (event) => {

@@ -565,6 +565,8 @@ test('metadata overlays stay correct after a projection reload without being sto
   await appState.setUnread('s1', true);
   await appState.setSessionModel('s1', 'claude-opus-5');
   await appState.setSessionEffort('s1', 'high');
+  await appState.setSessionFastMode('s1', true);
+  await appState.setSessionUltracode('s1', false);
   await appState.setArchived('s2', true);
 
   // Simulate a fresh process projection snapshot: only transcript fields are
@@ -590,6 +592,8 @@ test('metadata overlays stay correct after a projection reload without being sto
   assert.ok(s1.unreadAt);
   assert.equal(s1.preferredModel, 'claude-opus-5');
   assert.equal(s1.preferredEffort, 'high');
+  assert.equal(s1.preferredFastMode, true);
+  assert.equal(s1.preferredUltracode, false);
   assert.equal(s1.permissionMode, 'default');
   assert.equal(s1.planBaseMode, null);
   assert.equal(s1.bypassAvailable, false);
@@ -605,6 +609,8 @@ test('metadata overlays stay correct after a projection reload without being sto
   assert.equal(changedS1?.unreadAt, s1.unreadAt);
   assert.equal(changedS1?.preferredModel, 'claude-opus-5');
   assert.equal(changedS1?.preferredEffort, 'high');
+  assert.equal(changedS1?.preferredFastMode, true);
+  assert.equal(changedS1?.preferredUltracode, false);
   assert.equal(changedS1?.permissionMode, 'default');
   assert.equal(changedS2?.archivedAt, s2.archivedAt);
   assert.equal(changedS2?.unreadAt, undefined);

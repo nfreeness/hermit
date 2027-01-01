@@ -54,6 +54,9 @@ let fakeRun: {
   holdOpen: boolean;
   wake: (() => void) | null;
   getSettings?: () => Promise<unknown>;
+  applyFlagSettings?: (settings: Record<string, unknown>) => Promise<void>;
+  setModel?: (model: string) => Promise<void>;
+  queryOptions?: Record<string, unknown>;
   holdMcp?: boolean;
 } = {
   frames: [],
@@ -87,8 +90,12 @@ function fakeStream() {
     interrupt: async () => {},
     stopTask: async () => true,
     setPermissionMode: async () => {},
-    setModel: async () => {},
-    applyFlagSettings: async () => {},
+    setModel: async (model: string) => {
+      await run.setModel?.(model);
+    },
+    applyFlagSettings: async (settings: Record<string, unknown>) => {
+      await run.applyFlagSettings?.(settings);
+    },
     getContextUsage: async () => ({}),
     mcpServerStatus: () => (run.holdMcp ? new Promise(() => {}) : Promise.resolve([])),
     initializationResult: async () => ({ models: [], commands: [], agents: [] }),
@@ -100,7 +107,12 @@ function fakeStream() {
 mock.module('@anthropic-ai/claude-agent-sdk', {
   // Node 22's type definitions only know `namedExports`; newer Node still
   // honours it (with a deprecation warning) while `exports` is not typed yet.
-  namedExports: { query: () => fakeStream() },
+  namedExports: {
+    query: (input: { options?: Record<string, unknown> }) => {
+      fakeRun.queryOptions = input?.options;
+      return fakeStream();
+    },
+  },
 });
 
 const { startClaudeRun } = await import('./claude-runner.js');
@@ -115,13 +127,22 @@ function run(
   frames: Frame[],
   holdOpen = false,
   getSettings?: () => Promise<unknown>,
-  options: { holdMcp?: boolean; startupTimeoutMs?: number } = {},
+  options: {
+    holdMcp?: boolean;
+    startupTimeoutMs?: number;
+    fastMode?: boolean | null;
+    ultracode?: boolean | null;
+    applyFlagSettings?: (settings: Record<string, unknown>) => Promise<void>;
+    setModel?: (model: string) => Promise<void>;
+  } = {},
 ): RunRecord {
   fakeRun = {
     frames,
     holdOpen,
     wake: null,
     ...(getSettings ? { getSettings } : {}),
+    ...(options.applyFlagSettings ? { applyFlagSettings: options.applyFlagSettings } : {}),
+    ...(options.setModel ? { setModel: options.setModel } : {}),
     ...(options.holdMcp ? { holdMcp: true } : {}),
   };
   const emitted: Array<Record<string, any>> = [];
@@ -139,6 +160,8 @@ function run(
     turnUuid: 'turn-1',
     permissionMode: 'default',
     images: [],
+    ...(options.fastMode !== undefined ? { fastMode: options.fastMode } : {}),
+    ...(options.ultracode !== undefined ? { ultracode: options.ultracode } : {}),
     ...(options.startupTimeoutMs !== undefined ? { startupTimeoutMs: options.startupTimeoutMs } : {}),
     emit: (msg: ServerMsg) => {
       emitted.push(msg as unknown as Record<string, any>);
@@ -369,6 +392,83 @@ test('a result reconciles the applied effort before turn_end', async () => {
   assert.ok(effortIndex >= 0 && effortIndex < endIndex, 'effort_update is published before turn_end');
   assert.equal(emitted[effortIndex]?.effort, 'high');
   assert.ok(end);
+});
+
+test('a result also reports observed fast mode and Ultracode before turn_end', async () => {
+  const { emitted, turnEnd } = run([successResult({ num_turns: 1 })], false, async () => ({
+    effective: { fastMode: true },
+    applied: { effort: 'high', ultracode: true, ultracodeAvailable: true },
+  }));
+  const end = await turnEnd;
+
+  const endIndex = emitted.findIndex((msg) => msg.type === 'turn_end');
+  const update = emitted.find((msg) => msg.type === 'effort_update');
+  assert.ok(update);
+  assert.ok(emitted.indexOf(update) < endIndex);
+  assert.equal(update.fastMode, true);
+  assert.equal(update.ultracode, true);
+  assert.equal(update.ultracodeAvailable, true);
+  assert.ok(end);
+});
+
+test('fast mode and Ultracode changes reach applyFlagSettings and publish the applied values', async () => {
+  const appliedCalls: Array<Record<string, unknown>> = [];
+  const state = {
+    effective: { fastMode: false as boolean | undefined },
+    applied: { effort: 'high', ultracode: false, ultracodeAvailable: true } as Record<string, unknown>,
+  };
+  const { emitted, handle } = run([], true, async () => state, {
+    applyFlagSettings: async (settings) => {
+      appliedCalls.push(settings);
+      if (typeof settings.fastMode === 'boolean') state.effective.fastMode = settings.fastMode;
+      if (typeof settings.ultracode === 'boolean') state.applied.ultracode = settings.ultracode;
+    },
+  });
+  await flush();
+
+  assert.equal(await handle.setFastMode?.(true), true);
+  assert.deepEqual(appliedCalls.at(-1), { fastMode: true });
+  let update = emitted.filter((msg) => msg.type === 'effort_update').at(-1);
+  assert.equal(update?.fastMode, true);
+
+  assert.equal(await handle.setUltracode?.(true), true);
+  assert.deepEqual(appliedCalls.at(-1), { ultracode: true });
+  update = emitted.filter((msg) => msg.type === 'effort_update').at(-1);
+  assert.equal(update?.ultracode, true);
+
+  // null clears Hermit's override at the flag layer; the runtime decides.
+  await handle.setFastMode?.(null);
+  assert.deepEqual(appliedCalls.at(-1), { fastMode: null });
+  await handle.setUltracode?.(null);
+  assert.deepEqual(appliedCalls.at(-1), { ultracode: null });
+});
+
+test('start options carry concrete fast mode and Ultracode choices into the query settings', async () => {
+  run([], true, undefined, { fastMode: true, ultracode: false });
+  await flush();
+  const settings = fakeRun.queryOptions?.settings as Record<string, unknown> | undefined;
+  assert.equal(settings?.fastMode, true);
+  assert.equal(settings?.ultracode, false);
+});
+
+test('switching model re-applies remembered fast mode and Ultracode choices', async () => {
+  const appliedCalls: Array<Record<string, unknown>> = [];
+  const models: string[] = [];
+  const { handle } = run([], true, async () => ({ effective: { fastMode: false }, applied: {} }), {
+    fastMode: true,
+    ultracode: true,
+    setModel: async (model) => {
+      models.push(model);
+    },
+    applyFlagSettings: async (settings) => {
+      appliedCalls.push(settings);
+    },
+  });
+  await flush();
+
+  await handle.setModel?.('other-model');
+  assert.deepEqual(models, ['other-model']);
+  assert.deepEqual(appliedCalls, [{ fastMode: true }, { ultracode: true }]);
 });
 
 test('a slow effort read does not hold turn_end and its late answer is ignored', async () => {

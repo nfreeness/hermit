@@ -29,6 +29,10 @@ export const STATE_DERIVED_SUMMARY_KEYS = [
   'waitingAcked',
   'effort',
   'preferredEffort',
+  'fastMode',
+  'preferredFastMode',
+  'ultracode',
+  'preferredUltracode',
   'backgroundOwned',
   'originRunId',
 ] as const;
@@ -74,6 +78,10 @@ export interface SnapshotSessionState {
   model?: string | null;
   effort?: string | null;
   preferredEffort?: string | null;
+  fastMode?: boolean;
+  preferredFastMode?: boolean | null;
+  ultracode?: boolean;
+  preferredUltracode?: boolean | null;
   permissionMode?: PermissionMode | null;
   planBaseMode?: PermissionMode | null;
   bypassAvailable?: boolean;
@@ -243,6 +251,10 @@ export function mergeSummaryFromSnapshot(
     preferredModel: state.model ?? null,
     ...(state.effort !== undefined ? { effort: state.effort } : {}),
     ...(state.preferredEffort !== undefined ? { preferredEffort: state.preferredEffort } : {}),
+    ...(state.fastMode !== undefined ? { fastMode: state.fastMode } : {}),
+    ...(state.preferredFastMode !== undefined ? { preferredFastMode: state.preferredFastMode } : {}),
+    ...(state.ultracode !== undefined ? { ultracode: state.ultracode } : {}),
+    ...(state.preferredUltracode !== undefined ? { preferredUltracode: state.preferredUltracode } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
     ...(liveActivity ? { activity: liveActivity } : {}),
     context,

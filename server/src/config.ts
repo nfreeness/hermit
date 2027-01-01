@@ -1815,6 +1815,16 @@ function normalizeBackendSelection(value: unknown): BackendSelection | null {
     if (effort === null) out.effort = null;
     else if (isEffortLevel(effort)) out.effort = effort;
   }
+  if ('fastMode' in record) {
+    const fastMode = record.fastMode;
+    if (fastMode === null) out.fastMode = null;
+    else if (typeof fastMode === 'boolean') out.fastMode = fastMode;
+  }
+  if ('ultracode' in record) {
+    const ultracode = record.ultracode;
+    if (ultracode === null) out.ultracode = null;
+    else if (typeof ultracode === 'boolean') out.ultracode = ultracode;
+  }
   return Object.keys(out).length > 0 ? out : null;
 }
 

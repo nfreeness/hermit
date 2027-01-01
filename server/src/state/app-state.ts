@@ -65,6 +65,14 @@ export interface SessionState {
   effort?: string | null;
   /** The effort the user picked in Hermit; null means no override. */
   preferredEffort?: string | null;
+  /** Fast mode the CLI was last observed to apply. */
+  fastMode?: boolean;
+  /** Fast mode the user picked in Hermit; null means no override. */
+  preferredFastMode?: boolean | null;
+  /** Ultracode the CLI was last observed to apply. */
+  ultracode?: boolean;
+  /** Ultracode the user picked in Hermit; null means no override. */
+  preferredUltracode?: boolean | null;
   /**
    * The session's permission mode, owned by Hermit. The transcript is a
    * fallback for sessions that predate this record; it cannot represent a
@@ -897,6 +905,27 @@ export async function setSessionEffort(sessionId: string, preferredEffort: strin
   return update(sessionId, { preferredEffort }, undefined, (current) => current.preferredEffort === preferredEffort);
 }
 
+export async function setSessionFastMode(sessionId: string, preferredFastMode: boolean | null): Promise<SessionState> {
+  return update(
+    sessionId,
+    { preferredFastMode },
+    undefined,
+    (current) => current.preferredFastMode === preferredFastMode,
+  );
+}
+
+export async function setSessionUltracode(
+  sessionId: string,
+  preferredUltracode: boolean | null,
+): Promise<SessionState> {
+  return update(
+    sessionId,
+    { preferredUltracode },
+    undefined,
+    (current) => current.preferredUltracode === preferredUltracode,
+  );
+}
+
 /**
  * Fix the session's backend the first time Hermit runs it. A session keeps
  * this answer for life: its transcript format, resume id and permission model
@@ -1019,6 +1048,14 @@ export async function setSessionAppliedEffort(sessionId: string, effort: string 
   return update(sessionId, { effort });
 }
 
+export async function setSessionAppliedFastMode(sessionId: string, fastMode: boolean): Promise<SessionState> {
+  return update(sessionId, { fastMode });
+}
+
+export async function setSessionAppliedUltracode(sessionId: string, ultracode: boolean): Promise<SessionState> {
+  return update(sessionId, { ultracode });
+}
+
 export async function setSessionContext(sessionId: string, context: ContextUsage | null): Promise<SessionState> {
   const now = new Date().toISOString();
   return update(sessionId, {
@@ -1045,6 +1082,8 @@ export async function applyRuntimeState(
     mode: { permissionMode: string; planBaseMode: string | null; bypassAvailable: boolean } | null;
     context: ContextUsage | null;
     appliedEffort: string | null;
+    appliedFastMode?: boolean | null;
+    appliedUltracode?: boolean | null;
   },
 ): Promise<SessionState> {
   return enqueueMutation<SessionState>((sessions) => {
@@ -1076,6 +1115,8 @@ export async function applyRuntimeState(
         }
       : null;
     next.effort = input.appliedEffort;
+    if (typeof input.appliedFastMode === 'boolean') next.fastMode = input.appliedFastMode;
+    if (typeof input.appliedUltracode === 'boolean') next.ultracode = input.appliedUltracode;
     sessions[sessionId] = next;
     return { result: next, changed: true };
   });
@@ -1115,6 +1156,53 @@ export async function applySessionEffort(
     ) {
       if (next.effort !== input.effort) {
         next.effort = input.effort;
+        changed = true;
+      }
+    }
+    if (!changed) return { result: { ...current }, changed: false };
+    next.updatedAt = new Date().toISOString();
+    sessions[sessionId] = next;
+    return { result: next, changed: true };
+  });
+}
+
+export async function applySessionOptions(
+  sessionId: string,
+  input: {
+    preferredFastMode?: boolean | null;
+    fastMode?: boolean;
+    preferredUltracode?: boolean | null;
+    ultracode?: boolean;
+    generation?: number;
+    version?: number;
+  },
+): Promise<SessionState> {
+  return enqueueMutation<SessionState>((sessions) => {
+    const current = sessions[sessionId] ?? {};
+    const next: SessionState = { ...current };
+    let changed = false;
+    if (input.preferredFastMode !== undefined && next.preferredFastMode !== input.preferredFastMode) {
+      next.preferredFastMode = input.preferredFastMode;
+      changed = true;
+    }
+    if (input.preferredUltracode !== undefined && next.preferredUltracode !== input.preferredUltracode) {
+      next.preferredUltracode = input.preferredUltracode;
+      changed = true;
+    }
+    const acceptApplied =
+      input.generation !== undefined &&
+      input.version !== undefined &&
+      (!current.runtimeStateVersion ||
+        current.runtimeStateVersion.generation < input.generation ||
+        (current.runtimeStateVersion.generation === input.generation &&
+          current.runtimeStateVersion.version < input.version));
+    if (acceptApplied) {
+      if (typeof input.fastMode === 'boolean' && next.fastMode !== input.fastMode) {
+        next.fastMode = input.fastMode;
+        changed = true;
+      }
+      if (typeof input.ultracode === 'boolean' && next.ultracode !== input.ultracode) {
+        next.ultracode = input.ultracode;
         changed = true;
       }
     }

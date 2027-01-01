@@ -25,10 +25,14 @@ const {
   sessionStatesSnapshot,
   setArchived,
   setSessionAppliedEffort,
+  setSessionAppliedFastMode,
+  setSessionAppliedUltracode,
   setSessionEffort,
+  setSessionFastMode,
   setSessionModeState,
   setSessionModel,
   setSessionProjectPath,
+  setSessionUltracode,
   setPinned,
   setUnread,
   setWaitingAck,
@@ -424,6 +428,28 @@ test('preferred and applied effort persist independently', async () => {
   await setSessionAppliedEffort('s12', null);
   assert.equal(getSessionState('s12').preferredEffort, null);
   assert.equal(getSessionState('s12').effort, null);
+});
+
+test('preferred and applied fast mode and Ultracode persist independently', async () => {
+  await setSessionFastMode('s12b', true);
+  await setSessionUltracode('s12b', false);
+  assert.equal(getSessionState('s12b').preferredFastMode, true);
+  assert.equal(getSessionState('s12b').preferredUltracode, false);
+  assert.equal('fastMode' in getSessionState('s12b'), false);
+  assert.equal('ultracode' in getSessionState('s12b'), false);
+
+  await setSessionAppliedFastMode('s12b', false);
+  await setSessionAppliedUltracode('s12b', true);
+  assert.equal(getSessionState('s12b').preferredFastMode, true);
+  assert.equal(getSessionState('s12b').fastMode, false);
+  assert.equal(getSessionState('s12b').preferredUltracode, false);
+  assert.equal(getSessionState('s12b').ultracode, true);
+
+  // null means the user cleared the override; the default runtime value applies.
+  await setSessionFastMode('s12b', null);
+  await setSessionUltracode('s12b', null);
+  assert.equal(getSessionState('s12b').preferredFastMode, null);
+  assert.equal(getSessionState('s12b').preferredUltracode, null);
 });
 
 test('the session mode is stored as one atomic record', async () => {

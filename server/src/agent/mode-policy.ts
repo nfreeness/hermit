@@ -214,3 +214,20 @@ export function resolveReleaseEffort(
   if (recorded !== undefined) return recorded;
   return null;
 }
+
+/**
+ * Which tri-state boolean option (fast mode, Ultracode) a released message
+ * should launch under. Same order as effort: the queued snapshot keeps the
+ * model/option pair, then the session's latest choice, then what was recorded;
+ * an explicit `null` means "no override" and is a captured value.
+ */
+export function resolveReleaseBoolean(
+  known: boolean | null | undefined,
+  queued: boolean | null | undefined,
+  recorded: boolean | null | undefined,
+): boolean | null {
+  if (queued !== undefined) return queued;
+  if (known !== undefined) return known;
+  if (recorded !== undefined) return recorded;
+  return null;
+}

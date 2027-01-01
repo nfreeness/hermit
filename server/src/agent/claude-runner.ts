@@ -93,23 +93,27 @@ interface SettingsCapable {
       ultracodeRequested?: unknown;
       ultracodeAvailable?: unknown;
     } | null;
+    effective?: {
+      fastMode?: unknown;
+    } | null;
   } | null>;
 }
 
-interface AppliedEffort {
+interface AppliedOptions {
   effort?: string | null;
+  fastMode?: boolean;
   ultracode?: boolean;
   ultracodeRequested?: boolean;
   ultracodeAvailable?: boolean;
 }
 
-/** A turn-end effort reconciliation must never hold the finished turn open. */
-const EFFORT_READ_TIMEOUT_MS = 500;
+/** A turn-end option reconciliation must never hold the finished turn open. */
+const OPTIONS_READ_TIMEOUT_MS = 500;
 
-async function readEffortState(
+async function readOptionsState(
   stream: ReturnType<typeof query> | null,
   options?: { timeoutMs?: number; onTimeout?: () => void },
-): Promise<AppliedEffort | null> {
+): Promise<AppliedOptions | null> {
   if (!stream) return null;
   const getSettings = (stream as unknown as SettingsCapable).getSettings;
   if (typeof getSettings !== 'function') return null;
@@ -118,8 +122,8 @@ async function readEffortState(
     const result =
       options?.timeoutMs === undefined
         ? await pending
-        : await withTimeout(pending, options.timeoutMs, 'effort_read_timeout').catch((error: unknown) => {
-            if (error instanceof Error && error.message === 'effort_read_timeout') options.onTimeout?.();
+        : await withTimeout(pending, options.timeoutMs, 'options_read_timeout').catch((error: unknown) => {
+            if (error instanceof Error && error.message === 'options_read_timeout') options.onTimeout?.();
             throw error;
           });
     const applied = result?.applied;
@@ -127,8 +131,13 @@ async function readEffortState(
     // The CLI's own report is authoritative for what it applied; a gateway may
     // name a level Hermit has never heard of.
     const effort = applied.effort === null ? null : typeof applied.effort === 'string' ? applied.effort : undefined;
+    // `fastMode` lives in effective settings; its absence means the runtime's
+    // standard speed rather than an unread value.
+    const effective = result?.effective;
+    const fastMode = effective && typeof effective === 'object' ? effective.fastMode === true : undefined;
     return {
       ...(effort !== undefined ? { effort } : {}),
+      ...(fastMode !== undefined ? { fastMode } : {}),
       ...(typeof applied.ultracode === 'boolean' ? { ultracode: applied.ultracode } : {}),
       ...(typeof applied.ultracodeRequested === 'boolean' ? { ultracodeRequested: applied.ultracodeRequested } : {}),
       ...(typeof applied.ultracodeAvailable === 'boolean' ? { ultracodeAvailable: applied.ultracodeAvailable } : {}),
@@ -457,8 +466,14 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   let permissionMode = options.permissionMode;
   /** Hermit's requested effort; undefined means the CLI should resolve it. */
   let preferredEffort = options.effort;
-  /** Last applied effort already broadcast, for change detection. */
+  /** Hermit's fast-mode and Ultracode choices; null/undefined means no override. */
+  let preferredFastMode = options.fastMode;
+  let preferredUltracode = options.ultracode;
+  /** Last applied options already broadcast, for change detection. */
   let lastEffort: string | null | undefined;
+  let lastFastMode: boolean | undefined;
+  let lastUltracode: boolean | undefined;
+  let lastUltracodeAvailable: boolean | undefined;
   /** Diagnostics: last CLI stderr bytes and how its process ended. */
   let readStderr: () => string = () => '';
   let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
@@ -573,19 +588,45 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   };
 
   /**
-   * Report the effort the CLI will use next without treating a read failure as
-   * "no effort". `undefined` means unknown and leaves the last value alone.
+   * Report what the CLI will use next without treating a read failure as an
+   * off state. Absent fields stay unknown and leave the last value alone.
    */
-  const publishEffort = (state: AppliedEffort | null): void => {
-    if (turnClosed || !state || !('effort' in state)) return;
-    if (state.effort === lastEffort) return;
-    lastEffort = state.effort;
+  const publishOptions = (state: AppliedOptions | null): void => {
+    if (turnClosed || !state) return;
+    const patch: {
+      effort?: string | null;
+      fastMode?: boolean;
+      ultracode?: boolean;
+      ultracodeAvailable?: boolean;
+    } = {};
+    if ('effort' in state && state.effort !== lastEffort) {
+      lastEffort = state.effort;
+      patch.effort = state.effort ?? null;
+    }
+    if (state.fastMode !== undefined && state.fastMode !== lastFastMode) {
+      lastFastMode = state.fastMode;
+      patch.fastMode = state.fastMode;
+    }
+    if (state.ultracode !== undefined && state.ultracode !== lastUltracode) {
+      lastUltracode = state.ultracode;
+      patch.ultracode = state.ultracode;
+    }
+    if (state.ultracodeAvailable !== undefined && state.ultracodeAvailable !== lastUltracodeAvailable) {
+      lastUltracodeAvailable = state.ultracodeAvailable;
+      patch.ultracodeAvailable = state.ultracodeAvailable;
+    }
+    if (Object.keys(patch).length === 0) return;
     emit({
       type: 'effort_update',
       runId,
       sessionId,
-      effort: state.effort ?? null,
+      ...patch,
     });
+  };
+
+  const requireStream = (): ReturnType<typeof query> => {
+    if (!stream) throw new Error('运行尚未开始');
+    return stream;
   };
 
   /**
@@ -594,12 +635,12 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    * mistaken for "off".
    */
   const applyEffort = async (effort: string | null): Promise<string | null | undefined> => {
-    if (!stream) throw new Error('运行尚未开始');
+    const active = requireStream();
     // The wire type is open (Codex has its own levels); the SDK's is not.
     if (effort !== null && !isKnownEffortLevel(effort)) throw new Error('未知的推理等级');
-    const before = await readEffortState(stream);
+    const before = await readOptionsState(active);
     if (!before) throw new Error('无法读取当前推理等级');
-    await stream.applyFlagSettings({
+    await active.applyFlagSettings({
       // Claude Code's SDK only knows its five levels; the guard above keeps a
       // Codex-only name from reaching it.
       effortLevel: effort,
@@ -607,9 +648,25 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       // has: omitting the key would turn it off.
       ...(before.ultracode === true || before.ultracodeRequested === true ? { ultracode: true } : {}),
     });
-    const after = await readEffortState(stream);
-    publishEffort(after);
+    const after = await readOptionsState(active);
+    publishOptions(after);
     return after && 'effort' in after ? after.effort : undefined;
+  };
+
+  const applyFastMode = async (fastMode: boolean | null): Promise<boolean | undefined> => {
+    const active = requireStream();
+    await active.applyFlagSettings({ fastMode });
+    const after = await readOptionsState(active);
+    publishOptions(after);
+    return after?.fastMode;
+  };
+
+  const applyUltracode = async (ultracode: boolean | null): Promise<boolean | undefined> => {
+    const active = requireStream();
+    await active.applyFlagSettings({ ultracode });
+    const after = await readOptionsState(active);
+    publishOptions(after);
+    return after?.ultracode;
   };
 
   const pendingPermissions = new Map<string, PendingPermission>();
@@ -1453,8 +1510,15 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       // the user never asked to reset.
       if (preferredEffort != null) {
         await applyEffort(preferredEffort);
-      } else {
-        publishEffort(await readEffortState(stream));
+      }
+      if (preferredFastMode != null) {
+        await applyFastMode(preferredFastMode);
+      }
+      if (preferredUltracode != null) {
+        await applyUltracode(preferredUltracode);
+      }
+      if (preferredEffort == null && preferredFastMode == null && preferredUltracode == null) {
+        publishOptions(await readOptionsState(stream));
       }
     },
     setEffort: async (effort) => {
@@ -1465,8 +1529,18 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       return applied;
     },
     getEffort: async () => {
-      const state = await readEffortState(stream);
+      const state = await readOptionsState(stream);
       return state && 'effort' in state ? state.effort : undefined;
+    },
+    setFastMode: async (fastMode) => {
+      const applied = await applyFastMode(fastMode);
+      preferredFastMode = fastMode;
+      return applied;
+    },
+    setUltracode: async (ultracode) => {
+      const applied = await applyUltracode(ultracode);
+      preferredUltracode = ultracode;
+      return applied;
     },
     getContextUsage: async (detail = 'summary') => {
       if (!stream) return null;
@@ -1758,6 +1832,9 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   void (async () => {
     if (ended || hardAborted) return;
     try {
+      const initialSettings: { fastMode?: boolean; ultracode?: boolean } = {};
+      if (typeof options.fastMode === 'boolean') initialSettings.fastMode = options.fastMode;
+      if (typeof options.ultracode === 'boolean') initialSettings.ultracode = options.ultracode;
       const client = query({
         prompt: input,
         options: {
@@ -1772,6 +1849,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           ...(options.resumeSessionAt ? { resumeSessionAt: options.resumeSessionAt } : {}),
           ...(options.model ? { model: options.model } : {}),
           ...(options.effort && isKnownEffortLevel(options.effort) ? { effort: options.effort } : {}),
+          ...(Object.keys(initialSettings).length > 0 ? { settings: initialSettings } : {}),
           permissionMode,
           // `none` omits the field entirely, exactly like the CLI default.
           ...(options.prompt.kind === 'none' ? {} : { systemPrompt: toSdkSystemPrompt(options.prompt) }),
@@ -2079,7 +2157,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
                   commands: mapped.commands,
                 });
                 void requestSkillTitle(parsed.info, mapped.commands);
-                publishEffort(await readEffortState(stream));
+                publishOptions(await readOptionsState(stream));
               } catch {
                 /* capabilities are best effort */
               }
@@ -2987,10 +3065,10 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // response; reconcile it before the turn closes. A slow control
           // channel gets a short budget so the result still closes promptly;
           // a late answer is ignored once the turn has ended.
-          publishEffort(
-            await readEffortState(stream, {
-              timeoutMs: EFFORT_READ_TIMEOUT_MS,
-              onTimeout: () => log('effort_read_timeout', { timeoutMs: EFFORT_READ_TIMEOUT_MS }),
+          publishOptions(
+            await readOptionsState(stream, {
+              timeoutMs: OPTIONS_READ_TIMEOUT_MS,
+              onTimeout: () => log('effort_read_timeout', { timeoutMs: OPTIONS_READ_TIMEOUT_MS }),
             }),
           );
           emit({

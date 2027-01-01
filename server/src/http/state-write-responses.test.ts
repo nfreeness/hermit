@@ -65,6 +65,10 @@ function baseSummary(id: string): SessionSummary {
     waitingAcked: true,
     effort: 'low',
     preferredEffort: 'low',
+    fastMode: true,
+    preferredFastMode: true,
+    ultracode: true,
+    preferredUltracode: true,
     backgroundOwned: true,
   };
 }
@@ -77,6 +81,10 @@ const STATE_DERIVED_CLEARED = [
   'waitingAcked',
   'effort',
   'preferredEffort',
+  'fastMode',
+  'preferredFastMode',
+  'ultracode',
+  'preferredUltracode',
   'backgroundOwned',
 ] as const;
 
@@ -454,6 +462,66 @@ for (const mode of modes) {
       assertAbsent(
         effortCleared,
         STATE_DERIVED_CLEARED.filter((key) => key !== 'preferredEffort'),
+      );
+
+      // fast mode set -> null; invalid or missing values are rejected before any write.
+      const fastId = seed('fast-mode');
+      const fastSet = await post(fastId, 'fast-mode', { fastMode: true });
+      assert.equal(fastSet.status, 200);
+      assertOneRead(fastSet, 'fast mode set');
+      const fastSession = fastSet.body.session as Record<string, unknown>;
+      assert.equal(fastSession.preferredFastMode, true);
+      assertAbsent(
+        fastSession,
+        STATE_DERIVED_CLEARED.filter((key) => key !== 'preferredFastMode'),
+      );
+      assertParserAndActivityKept(fastSession, fastId);
+      const notifyBeforeFastInvalid = counters.notify;
+      const fastInvalid = await post(fastId, 'fast-mode', { fastMode: 'fast' });
+      assert.equal(fastInvalid.status, 400);
+      assert.equal(fastInvalid.body.code, 'fast_mode_invalid');
+      assertOneRead(fastInvalid, 'fast mode invalid');
+      assert.equal(counters.notify, notifyBeforeFastInvalid);
+      const fastMissing = await post(fastId, 'fast-mode', {});
+      assert.equal(fastMissing.status, 400);
+      const fastClear = await post(fastId, 'fast-mode', { fastMode: null });
+      assert.equal(fastClear.status, 200);
+      assertOneRead(fastClear, 'fast mode clear');
+      const fastCleared = fastClear.body.session as Record<string, unknown>;
+      assert.equal(fastCleared.preferredFastMode, null);
+      assertAbsent(
+        fastCleared,
+        STATE_DERIVED_CLEARED.filter((key) => key !== 'preferredFastMode'),
+      );
+
+      // Ultracode set -> null; invalid or missing values are rejected before any write.
+      const ultraId = seed('ultracode');
+      const ultraSet = await post(ultraId, 'ultracode', { ultracode: false });
+      assert.equal(ultraSet.status, 200);
+      assertOneRead(ultraSet, 'ultracode set');
+      const ultraSession = ultraSet.body.session as Record<string, unknown>;
+      assert.equal(ultraSession.preferredUltracode, false);
+      assertAbsent(
+        ultraSession,
+        STATE_DERIVED_CLEARED.filter((key) => key !== 'preferredUltracode'),
+      );
+      assertParserAndActivityKept(ultraSession, ultraId);
+      const notifyBeforeUltraInvalid = counters.notify;
+      const ultraInvalid = await post(ultraId, 'ultracode', { ultracode: 1 });
+      assert.equal(ultraInvalid.status, 400);
+      assert.equal(ultraInvalid.body.code, 'ultracode_invalid');
+      assertOneRead(ultraInvalid, 'ultracode invalid');
+      assert.equal(counters.notify, notifyBeforeUltraInvalid);
+      const ultraMissing = await post(ultraId, 'ultracode', {});
+      assert.equal(ultraMissing.status, 400);
+      const ultraClear = await post(ultraId, 'ultracode', { ultracode: null });
+      assert.equal(ultraClear.status, 200);
+      assertOneRead(ultraClear, 'ultracode clear');
+      const ultraCleared = ultraClear.body.session as Record<string, unknown>;
+      assert.equal(ultraCleared.preferredUltracode, null);
+      assertAbsent(
+        ultraCleared,
+        STATE_DERIVED_CLEARED.filter((key) => key !== 'preferredUltracode'),
       );
 
       // waiting-ack: invalid episode, stale episode no-op, matching episode acks.

@@ -63,6 +63,7 @@ import {
   buildPlanApprovalOptions,
   normalizeStartMode,
   planResumeMode,
+  resolveReleaseBoolean,
   resolveReleaseEffort,
   resolveReleaseMode,
   resolveSessionMode,
@@ -97,7 +98,7 @@ import {
 
 // Kept on this module because the release policy has always been part of the
 // run manager's public surface; the pure rules live in `mode-policy.ts`.
-export { resolveReleaseEffort, resolveReleaseMode } from './mode-policy.js';
+export { resolveReleaseBoolean, resolveReleaseEffort, resolveReleaseMode } from './mode-policy.js';
 import { PromptStoreError, type PromptStore } from './system-prompts.js';
 import {
   activeMsAt,
@@ -155,6 +156,8 @@ interface StartRunInput {
   images: ImageRef[];
   model?: string;
   effort?: string | null;
+  fastMode?: boolean | null;
+  ultracode?: boolean | null;
   /** Draft only: the prompt picked for this first turn. */
   systemPromptId?: string;
   /** Already-resolved binding from a queue item, interject, or fork/clear. */
@@ -166,6 +169,8 @@ interface StartRunInput {
    * for the next turn and for app-state.
    */
   sessionPreferredEffort?: string | null;
+  sessionPreferredFastMode?: boolean | null;
+  sessionPreferredUltracode?: boolean | null;
   resumeSessionAt?: string;
   /**
    * The user message this run replaces. Only passed together with
@@ -249,6 +254,10 @@ export interface RunManagerCallbacks {
   ) => Promise<{ cwd: string | null; modeInfo: ObservedSessionMode | null } | null>;
   /** The effort the session last ran with, for a restart fallback. */
   readSessionEffort?: (sessionId: string) => string | null | undefined;
+  /** The fast-mode choice the session last ran with. */
+  readSessionFastMode?: (sessionId: string) => boolean | null | undefined;
+  /** The Ultracode choice the session last ran with. */
+  readSessionUltracode?: (sessionId: string) => boolean | null | undefined;
   /**
    * Whether the session's current view now contains the turn a pending edit
    * started. Reads the transcript after the CLI exits; false means the new
@@ -257,6 +266,16 @@ export interface RunManagerCallbacks {
   verifyEditCheckpoint?: (sessionId: string, turnUuid: string) => boolean | Promise<boolean>;
   /** Persist the effort the CLI actually applied and tell the read model. */
   onEffortChanged?: (sessionId: string, value: { preferredEffort?: string | null; effort?: string | null }) => void;
+  /** Persist fast-mode/Ultracode choices and observed values. */
+  onOptionsChanged?: (
+    sessionId: string,
+    value: {
+      preferredFastMode?: boolean | null;
+      fastMode?: boolean;
+      preferredUltracode?: boolean | null;
+      ultracode?: boolean;
+    },
+  ) => void;
   /**
    * Build the additional context for a prompt that names other conversations.
    * The harness calls it per submitted prompt; the run manager only forwards it.
@@ -283,7 +302,13 @@ export interface RunManagerCallbacks {
    */
   onSessionCreated?: (
     sessionId: string,
-    selection: { backend: AgentBackend; model: string | null; effort: string | null },
+    selection: {
+      backend: AgentBackend;
+      model: string | null;
+      effort: string | null;
+      fastMode: boolean | null;
+      ultracode: boolean | null;
+    },
   ) => void;
   /**
    * A new session's first turn is under way. A runtime may use the opening
@@ -353,6 +378,8 @@ interface InterjectInput {
   planBaseMode?: PermissionMode | null;
   model?: string;
   effort?: string | null;
+  fastMode?: boolean | null;
+  ultracode?: boolean | null;
   /** Draft only, when no RunEntry survives to inherit the binding from. */
   systemPromptId?: string;
   mode: 'now' | 'queue';
@@ -472,6 +499,11 @@ interface RunEntry {
   model?: string;
   preferredEffort?: string | null;
   effort?: string | null;
+  preferredFastMode?: boolean | null;
+  fastMode?: boolean;
+  preferredUltracode?: boolean | null;
+  ultracode?: boolean;
+  ultracodeAvailable?: boolean;
   /** The prompt fixed for this run; persisted when the session id is adopted. */
   promptBinding?: SessionPromptBinding;
   /** What the harness was told to send for this run. */
@@ -632,6 +664,9 @@ export class RunManager {
   private goalGenerations = new Map<string, number>();
   /** The effort each conversation last ran under, for queued release. */
   private sessionEfforts = new Map<string, string | null>();
+  /** The fast-mode/Ultracode choices each conversation last ran under. */
+  private sessionFastModes = new Map<string, boolean | null>();
+  private sessionUltracodes = new Map<string, boolean | null>();
   private baseLog: Logger;
   private writeback: RunnerWriteback;
   private unsubscribeDispatchResumed: (() => void) | null = null;
@@ -1012,6 +1047,8 @@ export class RunManager {
           backend: entry.backend,
           model: entry.model ?? null,
           effort: entry.preferredEffort ?? null,
+          fastMode: entry.preferredFastMode ?? null,
+          ultracode: entry.preferredUltracode ?? null,
         });
       }
       // Whoever got this id (a draft, or `/clear` moving to a fresh one) owns
@@ -1086,6 +1123,18 @@ export class RunManager {
         ...(entry.effort !== undefined ? { effort: entry.effort } : {}),
       });
     }
+    if (entry.preferredFastMode !== undefined) {
+      this.sessionFastModes.set(sessionId, entry.preferredFastMode);
+    }
+    if (entry.preferredUltracode !== undefined) {
+      this.sessionUltracodes.set(sessionId, entry.preferredUltracode);
+    }
+    if (entry.preferredFastMode !== undefined || entry.preferredUltracode !== undefined) {
+      this.callbacks.onOptionsChanged?.(sessionId, {
+        ...(entry.preferredFastMode !== undefined ? { preferredFastMode: entry.preferredFastMode } : {}),
+        ...(entry.preferredUltracode !== undefined ? { preferredUltracode: entry.preferredUltracode } : {}),
+      });
+    }
     this.runBySession.set(sessionId, entry.runId);
     markRunStarted(entry.runId, sessionId, entry.cwd);
     this.scheduleSessionRefresh(entry, sessionId);
@@ -1147,7 +1196,11 @@ export class RunManager {
     planBaseMode?: PermissionMode | null;
     model?: string;
     effort?: string | null;
+    fastMode?: boolean | null;
+    ultracode?: boolean | null;
     sessionPreferredEffort?: string | null;
+    sessionPreferredFastMode?: boolean | null;
+    sessionPreferredUltracode?: boolean | null;
     /** Reuse the queue item's id as the turn uuid so the transcript agrees. */
     turnUuid?: string;
     deviceId?: string | null;
@@ -1171,7 +1224,15 @@ export class RunManager {
       ...(input.turnUuid ? { turnUuid: input.turnUuid } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
+      ...(input.ultracode !== undefined ? { ultracode: input.ultracode } : {}),
       ...(input.sessionPreferredEffort !== undefined ? { sessionPreferredEffort: input.sessionPreferredEffort } : {}),
+      ...(input.sessionPreferredFastMode !== undefined
+        ? { sessionPreferredFastMode: input.sessionPreferredFastMode }
+        : {}),
+      ...(input.sessionPreferredUltracode !== undefined
+        ? { sessionPreferredUltracode: input.sessionPreferredUltracode }
+        : {}),
       ...(input.promptBinding ? { promptBinding: input.promptBinding } : {}),
       deviceId: input.deviceId ?? null,
       ...(input.origin ? { origin: input.origin } : {}),
@@ -1257,6 +1318,18 @@ export class RunManager {
             console.warn('[effort] 运行中切换失败', error);
           });
         }
+        if (input.fastMode !== undefined) {
+          active.preferredFastMode = input.fastMode;
+          void active.handle.setFastMode?.(input.fastMode).catch((error) => {
+            console.warn('[options] 运行中切换快速模式失败', error);
+          });
+        }
+        if (input.ultracode !== undefined) {
+          active.preferredUltracode = input.ultracode;
+          void active.handle.setUltracode?.(input.ultracode).catch((error) => {
+            console.warn('[options] 运行中切换 Ultracode 失败', error);
+          });
+        }
         const wasPaused = active.paused;
         // Await delivery before showing the bubble: a refused steer falls
         // through to the queue instead of leaving a message the runtime never
@@ -1328,6 +1401,8 @@ export class RunManager {
           ...(input.planBaseMode !== undefined ? { planBaseMode: input.planBaseMode } : {}),
           ...(input.model ? { model: input.model } : {}),
           ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
+          ...(input.ultracode !== undefined ? { ultracode: input.ultracode } : {}),
           turnUuid: itemId,
           ...(inheritedPrompt ? { promptBinding: inheritedPrompt } : {}),
           deviceId: input.deviceId ?? null,
@@ -1353,6 +1428,8 @@ export class RunManager {
       ...(input.planBaseMode !== undefined ? { planBaseMode: input.planBaseMode } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
+      ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
+      ...(input.ultracode !== undefined ? { ultracode: input.ultracode } : {}),
       ...(inheritedPrompt ? { prompt: inheritedPrompt } : {}),
       ...(input.newRunId ? { newRunId: input.newRunId } : {}),
       createdAt: new Date().toISOString(),
@@ -2157,6 +2234,30 @@ export class RunManager {
     return sessionId ? this.callbacks.readSessionEffort?.(sessionId) : undefined;
   }
 
+  private releaseFastMode(sessionId: string | null, queued: boolean | null | undefined): boolean | null {
+    return resolveReleaseBoolean(
+      sessionId ? this.sessionFastModes.get(sessionId) : undefined,
+      queued,
+      sessionId ? this.callbacks.readSessionFastMode?.(sessionId) : undefined,
+    );
+  }
+
+  private releaseUltracode(sessionId: string | null, queued: boolean | null | undefined): boolean | null {
+    return resolveReleaseBoolean(
+      sessionId ? this.sessionUltracodes.get(sessionId) : undefined,
+      queued,
+      sessionId ? this.callbacks.readSessionUltracode?.(sessionId) : undefined,
+    );
+  }
+
+  private storedFastMode(sessionId: string | null): boolean | null | undefined {
+    return sessionId ? this.callbacks.readSessionFastMode?.(sessionId) : undefined;
+  }
+
+  private storedUltracode(sessionId: string | null): boolean | null | undefined {
+    return sessionId ? this.callbacks.readSessionUltracode?.(sessionId) : undefined;
+  }
+
   private dispatchNext(sessionId: string | null, runId?: string | null): string | null {
     const key = this.queueKey(sessionId, runId);
     if (!key) return null;
@@ -2193,6 +2294,8 @@ export class RunManager {
     this.broadcastQueue(queue);
     const target = item.sessionId ?? sessionId;
     const storedEffort = this.storedEffort(target);
+    const storedFastMode = this.storedFastMode(target);
+    const storedUltracode = this.storedUltracode(target);
     const result = this.startQueued({
       ...(item.newRunId ? { runId: item.newRunId } : {}),
       sessionId: target,
@@ -2204,7 +2307,11 @@ export class RunManager {
       permissionMode: this.releaseMode(target, item.permissionMode),
       ...(!target && item.planBaseMode !== undefined ? { planBaseMode: item.planBaseMode } : {}),
       effort: this.releaseEffort(target, item.effort),
+      fastMode: this.releaseFastMode(target, item.fastMode),
+      ultracode: this.releaseUltracode(target, item.ultracode),
       ...(storedEffort !== undefined ? { sessionPreferredEffort: storedEffort } : {}),
+      ...(storedFastMode !== undefined ? { sessionPreferredFastMode: storedFastMode } : {}),
+      ...(storedUltracode !== undefined ? { sessionPreferredUltracode: storedUltracode } : {}),
       turnUuid: item.id,
       ...(item.model ? { model: item.model } : {}),
       ...(item.prompt ? { promptBinding: item.prompt } : {}),
@@ -2329,6 +2436,16 @@ export class RunManager {
             console.warn('[effort] 运行中切换失败', error);
           });
         }
+        if (item.fastMode !== undefined) {
+          void active.handle.setFastMode?.(item.fastMode).catch((error) => {
+            console.warn('[options] 运行中切换快速模式失败', error);
+          });
+        }
+        if (item.ultracode !== undefined) {
+          void active.handle.setUltracode?.(item.ultracode).catch((error) => {
+            console.warn('[options] 运行中切换 Ultracode 失败', error);
+          });
+        }
         const wasPaused = active.paused;
         const goalDispatch = this.prepareGoalDispatch(active.sessionId, active.backend, item.text);
         // Take the item out first so a second window cannot steer the same
@@ -2397,6 +2514,8 @@ export class RunManager {
       queue.items.splice(removeAt, 1);
       const target = item.sessionId ?? sid;
       const storedEffort = this.storedEffort(target);
+      const storedFastMode = this.storedFastMode(target);
+      const storedUltracode = this.storedUltracode(target);
       const started = this.startQueued({
         ...(item.newRunId ? { runId: item.newRunId } : {}),
         sessionId: target,
@@ -2408,7 +2527,11 @@ export class RunManager {
         permissionMode: this.releaseMode(target, item.permissionMode),
         ...(!target && item.planBaseMode !== undefined ? { planBaseMode: item.planBaseMode } : {}),
         effort: this.releaseEffort(target, item.effort),
+        fastMode: this.releaseFastMode(target, item.fastMode),
+        ultracode: this.releaseUltracode(target, item.ultracode),
         ...(storedEffort !== undefined ? { sessionPreferredEffort: storedEffort } : {}),
+        ...(storedFastMode !== undefined ? { sessionPreferredFastMode: storedFastMode } : {}),
+        ...(storedUltracode !== undefined ? { sessionPreferredUltracode: storedUltracode } : {}),
         turnUuid: item.id,
         ...(item.model ? { model: item.model } : {}),
         ...(item.prompt ? { promptBinding: item.prompt } : {}),
@@ -2878,6 +3001,22 @@ export class RunManager {
             : input.sessionId
               ? this.callbacks.readSessionEffort?.(input.sessionId)
               : undefined,
+      preferredFastMode:
+        input.sessionPreferredFastMode !== undefined
+          ? input.sessionPreferredFastMode
+          : input.fastMode !== undefined
+            ? input.fastMode
+            : input.sessionId
+              ? this.callbacks.readSessionFastMode?.(input.sessionId)
+              : undefined,
+      preferredUltracode:
+        input.sessionPreferredUltracode !== undefined
+          ? input.sessionPreferredUltracode
+          : input.ultracode !== undefined
+            ? input.ultracode
+            : input.sessionId
+              ? this.callbacks.readSessionUltracode?.(input.sessionId)
+              : undefined,
       ...(editFrom ? { editFrom } : {}),
       ...(editFromAt ? { editFromAt } : {}),
       // A draft has no session id yet; the opening prompt is what the runtime
@@ -2952,6 +3091,8 @@ export class RunManager {
       // A released queue item runs with the effort captured at queue time even
       // though the session preference (and therefore app-state) is newer.
       effort: input.effort !== undefined ? input.effort : entry.preferredEffort,
+      fastMode: input.fastMode !== undefined ? input.fastMode : entry.preferredFastMode,
+      ultracode: input.ultracode !== undefined ? input.ultracode : entry.preferredUltracode,
       ...(input.resumeSessionAt ? { resumeSessionAt: input.resumeSessionAt } : {}),
       ...(freshSession ? { freshSession: true } : {}),
       ...(this.callbacks.referenceContext ? { referenceContext: this.callbacks.referenceContext } : {}),
@@ -2972,9 +3113,21 @@ export class RunManager {
         // `commands_changed` only carries commands; keep the models/agents we
         // already learned from the init handshake instead of wiping them.
         const previous = getCapabilities(cwd, backend);
+        const models = data.models
+          ? data.models.map((model) => {
+              if (model.supportsUltracode !== undefined) return model;
+              const prior =
+                previous.models.find(
+                  (entry) => entry.value === model.value && entry.resolvedModel === model.resolvedModel,
+                ) ?? previous.models.find((entry) => entry.value === model.value);
+              return prior?.supportsUltracode !== undefined
+                ? { ...model, supportsUltracode: prior.supportsUltracode }
+                : model;
+            })
+          : previous.models;
         setCapabilities(
           cwd,
-          data.models ?? previous.models,
+          models,
           data.commands ?? previous.commands,
           data.agents ?? previous.agents,
           backend,
@@ -3045,6 +3198,12 @@ export class RunManager {
       }
       if (entry.preferredEffort !== undefined) {
         this.sessionEfforts.set(sessionId, entry.preferredEffort);
+      }
+      if (entry.preferredFastMode !== undefined) {
+        this.sessionFastModes.set(sessionId, entry.preferredFastMode);
+      }
+      if (entry.preferredUltracode !== undefined) {
+        this.sessionUltracodes.set(sessionId, entry.preferredUltracode);
       }
       markRunStarted(input.runId, sessionId, input.cwd);
     }
@@ -3439,17 +3598,47 @@ export class RunManager {
       }
       case 'effort_update':
         if (message.effort !== undefined) entry.effort = message.effort;
+        if (message.fastMode !== undefined) entry.fastMode = message.fastMode;
+        if (message.ultracode !== undefined) entry.ultracode = message.ultracode;
+        if (message.ultracodeAvailable !== undefined) entry.ultracodeAvailable = message.ultracodeAvailable;
         if (entry.preferredEffort !== undefined) {
           message.preferredEffort = entry.preferredEffort;
+        }
+        if (entry.preferredFastMode !== undefined) {
+          message.preferredFastMode = entry.preferredFastMode;
+        }
+        if (entry.preferredUltracode !== undefined) {
+          message.preferredUltracode = entry.preferredUltracode;
         }
         if (entry.sessionId) {
           if (entry.preferredEffort !== undefined) {
             this.sessionEfforts.set(entry.sessionId, entry.preferredEffort);
           }
-          this.callbacks.onEffortChanged?.(entry.sessionId, {
-            ...(entry.preferredEffort !== undefined ? { preferredEffort: entry.preferredEffort } : {}),
-            ...(message.effort !== undefined ? { effort: message.effort } : {}),
-          });
+          if (entry.preferredFastMode !== undefined) {
+            this.sessionFastModes.set(entry.sessionId, entry.preferredFastMode);
+          }
+          if (entry.preferredUltracode !== undefined) {
+            this.sessionUltracodes.set(entry.sessionId, entry.preferredUltracode);
+          }
+          const effortUpdate: { preferredEffort?: string | null; effort?: string | null } = {};
+          if (entry.preferredEffort !== undefined) effortUpdate.preferredEffort = entry.preferredEffort;
+          if (message.effort !== undefined) effortUpdate.effort = message.effort;
+          if (Object.keys(effortUpdate).length > 0) {
+            this.callbacks.onEffortChanged?.(entry.sessionId, effortUpdate);
+          }
+          const optionsUpdate: {
+            preferredFastMode?: boolean | null;
+            fastMode?: boolean;
+            preferredUltracode?: boolean | null;
+            ultracode?: boolean;
+          } = {};
+          if (entry.preferredFastMode !== undefined) optionsUpdate.preferredFastMode = entry.preferredFastMode;
+          if (message.fastMode !== undefined) optionsUpdate.fastMode = message.fastMode;
+          if (entry.preferredUltracode !== undefined) optionsUpdate.preferredUltracode = entry.preferredUltracode;
+          if (message.ultracode !== undefined) optionsUpdate.ultracode = message.ultracode;
+          if (Object.keys(optionsUpdate).length > 0) {
+            this.callbacks.onOptionsChanged?.(entry.sessionId, optionsUpdate);
+          }
         }
         break;
       case 'approval_request':
@@ -4440,6 +4629,60 @@ export class RunManager {
     return true;
   }
 
+  async setFastMode(runId: string, fastMode: boolean | null): Promise<boolean> {
+    const entry = this.runs.get(runId);
+    if (!entry || !entry.handle.setFastMode) return false;
+    const previousFastMode = entry.fastMode;
+    const previousPreferred = entry.preferredFastMode;
+    const applied = await entry.handle.setFastMode(fastMode);
+    entry.preferredFastMode = fastMode;
+    if (applied !== undefined) entry.fastMode = applied;
+    if (entry.sessionId) {
+      this.sessionFastModes.set(entry.sessionId, fastMode);
+      this.callbacks.onOptionsChanged?.(entry.sessionId, {
+        preferredFastMode: fastMode,
+        ...(applied !== undefined ? { fastMode: applied } : {}),
+      });
+    }
+    if (entry.fastMode !== previousFastMode || entry.preferredFastMode !== previousPreferred) {
+      this.callbacks.broadcast({
+        type: 'effort_update',
+        runId,
+        sessionId: entry.sessionId,
+        ...(entry.fastMode !== undefined ? { fastMode: entry.fastMode } : {}),
+        preferredFastMode: fastMode,
+      });
+    }
+    return true;
+  }
+
+  async setUltracode(runId: string, ultracode: boolean | null): Promise<boolean> {
+    const entry = this.runs.get(runId);
+    if (!entry || !entry.handle.setUltracode) return false;
+    const previousUltracode = entry.ultracode;
+    const previousPreferred = entry.preferredUltracode;
+    const applied = await entry.handle.setUltracode(ultracode);
+    entry.preferredUltracode = ultracode;
+    if (applied !== undefined) entry.ultracode = applied;
+    if (entry.sessionId) {
+      this.sessionUltracodes.set(entry.sessionId, ultracode);
+      this.callbacks.onOptionsChanged?.(entry.sessionId, {
+        preferredUltracode: ultracode,
+        ...(applied !== undefined ? { ultracode: applied } : {}),
+      });
+    }
+    if (entry.ultracode !== previousUltracode || entry.preferredUltracode !== previousPreferred) {
+      this.callbacks.broadcast({
+        type: 'effort_update',
+        runId,
+        sessionId: entry.sessionId,
+        ...(entry.ultracode !== undefined ? { ultracode: entry.ultracode } : {}),
+        preferredUltracode: ultracode,
+      });
+    }
+    return true;
+  }
+
   async getContextUsage(runId: string, detail: 'summary' | 'full' = 'summary'): Promise<ContextUsage | null> {
     return this.runs.get(runId)?.handle.getContextUsage(detail) ?? null;
   }
@@ -4607,6 +4850,9 @@ export class RunManager {
       ...(entry.planBaseMode !== undefined ? { planBaseMode: entry.planBaseMode } : {}),
       ...(entry.model ? { model: entry.model } : {}),
       ...(entry.effort !== undefined ? { effort: entry.effort } : {}),
+      ...(entry.fastMode !== undefined ? { fastMode: entry.fastMode } : {}),
+      ...(entry.ultracode !== undefined ? { ultracode: entry.ultracode } : {}),
+      ...(entry.ultracodeAvailable !== undefined ? { ultracodeAvailable: entry.ultracodeAvailable } : {}),
       ...(entry.editFrom ? { editFrom: entry.editFrom } : {}),
       ...(entry.editFromAt ? { editFromAt: entry.editFromAt } : {}),
       tasks,

@@ -38,6 +38,25 @@ test('accepts optional and nullable fields', () => {
   assert.deepEqual(parseClientMessage(JSON.stringify(permissionAnswer)), permissionAnswer);
 });
 
+test('fast mode and Ultracode accept booleans, null clears, and other values are rejected', () => {
+  for (const fastMode of [true, false, null]) {
+    const setFast: ClientMsg = { type: 'set_fast_mode', runId: 'run-1', fastMode };
+    assert.deepEqual(parseClientMessage(JSON.stringify(setFast)), setFast);
+  }
+  for (const ultracode of [true, false, null]) {
+    const setUltra: ClientMsg = { type: 'set_ultracode', runId: 'run-1', ultracode };
+    assert.deepEqual(parseClientMessage(JSON.stringify(setUltra)), setUltra);
+  }
+  for (const bad of ['true', 1, {}, undefined]) {
+    assert.equal(parseClientMessage(JSON.stringify({ type: 'set_fast_mode', runId: 'run-1', fastMode: bad })), null);
+    assert.equal(parseClientMessage(JSON.stringify({ type: 'set_ultracode', runId: 'run-1', ultracode: bad })), null);
+  }
+  for (const bad of ['true', 1, {}]) {
+    assert.equal(parseClientMessage(JSON.stringify({ ...run, fastMode: bad })), null);
+    assert.equal(parseClientMessage(JSON.stringify({ ...run, ultracode: bad })), null);
+  }
+});
+
 test('a model-declared effort name is accepted on every effort field', () => {
   const customRun: ClientMsg = { ...run, effort: 'minimal' };
   assert.deepEqual(parseClientMessage(JSON.stringify(customRun)), customRun);

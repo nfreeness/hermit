@@ -19,8 +19,14 @@ const { recordTurn, getTelemetry, __resetTelemetryForTests } = await import('../
 const { recordTurnDuration, flushTurnDurations, readTurnDurations, loadTurnDurations } = await import(
   '../state/turn-durations.js'
 );
-const { applyRuntimeState, applySessionEffort, getSessionState, initializeAppState, __flushStateQueueForTests } =
-  await import('../state/app-state.js');
+const {
+  applyRuntimeState,
+  applySessionEffort,
+  applySessionOptions,
+  getSessionState,
+  initializeAppState,
+  __flushStateQueueForTests,
+} = await import('../state/app-state.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const { DATA_DIR, STATE_FILE } = await import('../config.js');
 type OutboxHandler = import('./applier.js').OutboxHandler;
@@ -63,6 +69,7 @@ function coreHandlers(promptStore: InstanceType<typeof PromptStore>, saveSpy?: (
     applyRuntimeState: (sessionId, input) =>
       applyRuntimeState(sessionId, { ...input, context: input.context as ContextUsage | null }),
     applySessionEffort: (sessionId, input) => applySessionEffort(sessionId, input),
+    applySessionOptions: (sessionId, input) => applySessionOptions(sessionId, input),
     savePromptBinding: (sessionId, binding) => {
       saveSpy?.();
       promptStore.saveBinding(sessionId, binding as never);
@@ -407,6 +414,50 @@ test('runtimeState keeps an older generation from overwriting a newer snapshot',
   assert.equal(state.permissionMode, 'default');
   assert.equal(state.effort, 'high');
   assert.deepEqual(state.runtimeStateVersion, { generation: 3, version: 5 });
+});
+
+test('session.options.changed applies preferences and version-gated applied values', async () => {
+  initializeAppState();
+  const c = makeCase(1);
+  c.outbox.publish({
+    type: 'session.options.changed',
+    critical: true,
+    sessionId: 's-opts',
+    payload: { preferredFastMode: true, fastMode: true, preferredUltracode: false, ultracode: false, version: 2 },
+  });
+  c.outbox.publish({
+    type: 'session.runtimeState.changed',
+    critical: true,
+    sessionId: 's-opts',
+    payload: {
+      version: 2,
+      mode: null,
+      context: null,
+      appliedEffort: null,
+      appliedFastMode: true,
+      appliedUltracode: false,
+    },
+  });
+  c.outbox.publish({
+    type: 'session.options.changed',
+    critical: true,
+    sessionId: 's-opts',
+    payload: { preferredFastMode: null, fastMode: false, ultracode: true, version: 1 },
+  });
+  const handlers = coreHandlers(new PromptStore());
+  await new OutboxConsumer({
+    generation: 1,
+    outboxFile: c.outboxFile,
+    metaFile: c.metaFile,
+    ackFile: c.ackFile,
+    handlers,
+  }).drain();
+  await __flushStateQueueForTests();
+  const state = getSessionState('s-opts');
+  assert.equal(state.preferredFastMode, null);
+  assert.equal(state.fastMode, true);
+  assert.equal(state.preferredUltracode, false);
+  assert.equal(state.ultracode, false);
 });
 
 test('prompt binding writes through the API store and dedupes on sessionId+runId+turn', async () => {
