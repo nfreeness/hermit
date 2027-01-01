@@ -5,8 +5,8 @@ import test from 'node:test';
 
 /**
  * 自托管 Mac 只跑定时/手动重型门禁；PR 与合并 CI 必须留在托管 runner。
- * workflow 的触发条件是流程约束，改错不会让任何代码测试失败，所以在
- * 这里直接锁住关键形态。
+ * workflow 的触发条件与 job 形态是流程约束，改错不会让任何代码测试失败，
+ * 所以在这里直接锁住关键结构。
  */
 
 const root = process.cwd();
@@ -43,15 +43,86 @@ test('desktop-gate 去掉 PR 触发，保留定时与手动', () => {
   assert.match(desktop, /^ {2}workflow_dispatch:/m);
 });
 
-test('scope 步骤保留重命名的旧路径，避免移动协议或检查脚本后漏跑', () => {
-  assert.match(jobBlock(ci, 'scope'), /git diff --name-only --no-renames/);
+test('changes 步骤保留重命名的旧路径，并输出 e2e 路由与矩阵', () => {
+  const changes = jobBlock(ci, 'changes');
+  assert.match(changes, /git diff --name-only --no-renames/);
+  assert.match(changes, /e2e_mode: \$\{\{ steps\.route\.outputs\.e2e_mode \}\}/);
+  assert.match(changes, /e2e_specs:/);
+  assert.match(changes, /e2e_matrix:/);
+  assert.match(changes, /--e2e/);
 });
 
-test('verify 失败时立即取消同组平台并跳过 e2e，不空跑', () => {
-  const verify = jobBlock(ci, 'verify');
+test('静态检查、构建各只跑一次；平台测试矩阵 fail-fast 且覆盖 node 26', () => {
+  const staticBlock = jobBlock(ci, 'static');
+  assert.match(staticBlock, /runs-on: ubuntu-latest/);
+  assert.doesNotMatch(staticBlock, /strategy:/);
+  assert.match(staticBlock, /pnpm check\b/);
+  assert.match(staticBlock, /pnpm check:docs/);
+  assert.match(staticBlock, /pnpm typecheck/);
+  assert.doesNotMatch(staticBlock, /pnpm test:server/);
+
+  const tests = jobBlock(ci, 'tests');
+  assert.match(tests, /fail-fast: true/);
+  assert.match(tests, /vars\.MACOS_RUNNER \|\| 'namespace-profile-macos'/);
+  assert.match(tests, /node: '26\.15\.0'/);
+  assert.match(
+    tests,
+    /needs\.changes\.outputs\.run_unit == 'true' \|\| needs\.changes\.outputs\.run_server_tests == 'true'/,
+  );
+  assert.match(tests, /if: needs\.changes\.outputs\.run_unit == 'true'\s*\n\s*run: pnpm test:unit/);
+  assert.match(tests, /if: needs\.changes\.outputs\.run_server_tests == 'true'\s*\n\s*run: pnpm test:server/);
+
+  const build = jobBlock(ci, 'build');
+  assert.match(build, /runs-on: ubuntu-latest/);
+  assert.match(build, /lingui extract --clean/);
+  assert.match(build, /pnpm -C web run build/);
+  assert.match(build, /pnpm perf:check-release/);
+});
+
+test('e2e 等前置通过后才启动，全量分片并行，PR 按路由只跑受影响 spec', () => {
   const e2e = jobBlock(ci, 'e2e');
-  assert.match(verify, /fail-fast: true/);
-  assert.match(e2e, /needs: \[scope, verify\]/);
-  assert.match(e2e, /needs\.verify\.result != 'failure'/);
-  assert.match(e2e, /needs\.verify\.result != 'cancelled'/);
+  assert.match(e2e, /needs: \[changes, static, tests, build\]/);
+  assert.match(e2e, /needs\.static\.result != 'failure'/);
+  assert.match(e2e, /needs\.tests\.result != 'cancelled'/);
+  assert.match(e2e, /needs\.build\.result != 'failure'/);
+  assert.match(e2e, /needs\.changes\.outputs\.e2e_mode != 'none'/);
+  assert.match(e2e, /strategy:\s*\n\s*#.*\n\s*fail-fast: false/);
+  assert.match(e2e, /matrix: \$\{\{ fromJSON\(needs\.changes\.outputs\.e2e_matrix\) \}\}/);
+  assert.match(e2e, /--shard "\$E2E_SHARD\/\$E2E_TOTAL"/);
+  assert.match(e2e, /--grep-invert @quarantine/);
+  assert.match(e2e, /E2E_MODE.*affected/);
+  assert.match(e2e, /name: e2e-test-results-\$\{\{ matrix\.shard \}\}/);
+});
+
+test('单 spec 调试是独立 job，不参与 required 汇总', () => {
+  const single = jobBlock(ci, 'e2e-single');
+  assert.match(single, /name: e2e \(single spec\)/);
+  assert.match(single, /inputs\.spec/);
+  assert.match(single, /pnpm test:e2e \$\{\{ inputs\.spec \}\}/);
+  assert.doesNotMatch(jobBlock(ci, 'required'), /e2e-single/);
+});
+
+test('required 是唯一汇总门禁，总是评估且按范围核对每个 job 结果', () => {
+  const required = jobBlock(ci, 'required');
+  assert.match(required, /name: required/);
+  assert.match(required, /always\(\)/);
+  assert.match(required, /needs: \[changes, static, tests, build, e2e, pr-title\]/);
+  assert.match(required, /node scripts\/ci-required\.mjs/);
+  assert.match(required, /NEEDS_JSON: \$\{\{ toJSON\(needs\) \}\}/);
+  assert.match(required, /RUN_UNIT: \$\{\{ needs\.changes\.outputs\.run_unit \}\}/);
+  assert.match(ci, /^ {6}e2e:\n {8}description:.*\n {8}type: choice\n {8}options: \[auto, full, skip\]/m);
+  assert.match(
+    ci,
+    /^ {6}scope:\n {8}description:.*\n {8}type: choice\n {8}options: \[auto, docs, ci, server, web, desktop, full\]/m,
+  );
+});
+
+test('concurrency 不取消定时任务，runner 供应商统一走仓库变量', () => {
+  assert.match(ci, /cancel-in-progress: \$\{\{ github\.event_name != 'schedule' \}\}/);
+  assert.doesNotMatch(ci, /runs-on: namespace-profile-macos/);
+  for (const match of ci.matchAll(/namespace-profile-macos/g)) {
+    const lineStart = ci.lastIndexOf('\n', match.index ?? 0) + 1;
+    const line = ci.slice(lineStart, ci.indexOf('\n', match.index ?? 0));
+    assert.match(line, /vars\.MACOS_RUNNER \|\| 'namespace-profile-macos'/, line);
+  }
 });

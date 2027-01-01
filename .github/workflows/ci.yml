@@ -25,7 +25,12 @@ on:
       scope:
         description: 调试用，强制按某一类改动跑；正常门禁留 auto
         type: choice
-        options: [auto, docs, server, web, desktop, full]
+        options: [auto, docs, ci, server, web, desktop, full]
+        default: auto
+      e2e:
+        description: 调试用；auto 按路由，full 强制全量分片，skip 跳过 e2e（合并门禁固定 full）
+        type: choice
+        options: [auto, full, skip]
         default: auto
   # 每天对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送；
   # 每月 1 号另跑一次 8h soak（由 soak job 的 schedule 条件挑选）。
@@ -37,25 +42,28 @@ permissions:
   contents: read
 
 concurrency:
-  # 定时任务不取消 PR/门禁构建，反之亦然。
+  # 只取消同一 PR/分支的新旧运行；定时任务不取消 PR/门禁构建，反之亦然。
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
-  # 先按改动范围决定后面跑什么。默认全量，只有能明确归类的改动才缩小范围；
-  # 分类规则与测试见 scripts/ci-scope.mjs、tests/unit/ciScope.test.ts。
-  scope:
-    name: scope
+  # 行为契约路由：先按改动范围决定后面跑什么。默认全量，只有能明确归类的
+  # 改动才缩小范围；规则与测试见 scripts/ci-scope.mjs、scripts/e2e-scope.mjs。
+  changes:
+    name: changes
     if: ${{ github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      run_check: ${{ steps.scope.outputs.run_check }}
-      run_typecheck: ${{ steps.scope.outputs.run_typecheck }}
-      run_unit: ${{ steps.scope.outputs.run_unit }}
-      run_server_tests: ${{ steps.scope.outputs.run_server_tests }}
-      run_web_build: ${{ steps.scope.outputs.run_web_build }}
-      run_e2e: ${{ steps.scope.outputs.run_e2e }}
+      run_check: ${{ steps.route.outputs.run_check }}
+      run_typecheck: ${{ steps.route.outputs.run_typecheck }}
+      run_unit: ${{ steps.route.outputs.run_unit }}
+      run_server_tests: ${{ steps.route.outputs.run_server_tests }}
+      run_web_build: ${{ steps.route.outputs.run_web_build }}
+      run_e2e: ${{ steps.route.outputs.run_e2e }}
+      e2e_mode: ${{ steps.route.outputs.e2e_mode }}
+      e2e_specs: ${{ steps.route.outputs.e2e_specs }}
+      e2e_matrix: ${{ steps.route.outputs.e2e_matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,41 +74,78 @@ jobs:
           node-version-file: .node-version
 
       - name: 计算改动范围
-        id: scope
+        id: route
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
           forced="${{ inputs.scope }}"
+          e2e_arg="${{ inputs.e2e }}"
+          if [ -n "$e2e_arg" ] && [ "$e2e_arg" != "auto" ]; then
+            e2e_flag=(--e2e "$e2e_arg")
+          else
+            e2e_flag=()
+          fi
           if [ -n "$forced" ] && [ "$forced" != "auto" ]; then
-            node scripts/ci-scope.mjs --force "$forced" >> "$GITHUB_OUTPUT"
+            node scripts/ci-scope.mjs --force "$forced" "${e2e_flag[@]}" >> "$GITHUB_OUTPUT"
           else
             git fetch --no-tags origin "$BASE_REF"
-            git diff --name-only --no-renames "origin/$BASE_REF"...HEAD | node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"
+            git diff --name-only --no-renames "origin/$BASE_REF"...HEAD | node scripts/ci-scope.mjs "${e2e_flag[@]}" >> "$GITHUB_OUTPUT"
           fi
 
-  verify:
-    name: verify (${{ matrix.os }}${{ matrix.node && format(' · node {0}', matrix.node) || '' }})
-    needs: scope
-    # 单 spec 与单独性能调试不需要重复跑 verify；定时任务只跑 main-full 与 flake-watch。
+  # 静态检查与平台无关，只在 Ubuntu 跑一次；此前在三个矩阵平台各跑一遍是纯重复。
+  static:
+    name: static
+    needs: changes
+    # 单 spec 与单独性能调试不需要重复跑静态检查；定时任务只跑 main-full 等。
     if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && (inputs.spec || inputs.perf)) }}
-    runs-on: ${{ matrix.runner || matrix.os }}
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm check
+
+      - run: pnpm check:docs
+
+      - name: CSS dead selectors
+        if: needs.changes.outputs.run_typecheck == 'true'
+        run: pnpm check:css
+
+      - name: dead code
+        if: needs.changes.outputs.run_typecheck == 'true'
+        run: pnpm deadcode
+
+      - if: needs.changes.outputs.run_typecheck == 'true'
+        run: pnpm typecheck
+
+  # 平台相关测试：macOS 覆盖桌面语义、Ubuntu 覆盖 Linux 与 node-pty 编译路径，
+  # 另在 Ubuntu 上验证当前 Node 26 兼容。macOS runner 走仓库变量 MACOS_RUNNER，
+  # 换供应商只改变量，不改 job id / 名称。
+  tests:
+    name: tests (${{ matrix.os }}${{ matrix.node && format(' · node {0}', matrix.node) || '' }})
+    needs: changes
+    if: ${{ github.event_name != 'schedule' && (needs.changes.outputs.run_unit == 'true' || needs.changes.outputs.run_server_tests == 'true') && !(github.event_name == 'workflow_dispatch' && (inputs.spec || inputs.perf)) }}
+    runs-on: ${{ matrix.os == 'macos-latest' && (vars.MACOS_RUNNER || 'namespace-profile-macos') || matrix.os }}
+    timeout-minutes: 25
     strategy:
-      # 任一平台失败会取消同矩阵其余平台；e2e 也要等 verify 通过后再启动。
+      # 任一平台失败会取消同矩阵其余平台；e2e 也要等测试通过后再启动。
       fail-fast: true
       matrix:
-        # 主平台是 macOS（Namespace 托管 macOS runner，避开 GitHub 托管 macOS 的高需求排队）；
-        # Ubuntu 走 GitHub 托管，覆盖 Linux 与 node-pty 的编译路径。`os` 是必需检查名
-        # 的一部分，换 runner 供应商只改 `runner`，不要改 `os`，避免门禁名跟着变。
-        # 最低运行时跟随 .node-version（与 Electron 内置 Node 对齐），
-        # 额外在 Ubuntu 上验证当前 Node 26 兼容。必须用 include 显式列出：
-        # 若同时有 os 列表，include 会合并进已有组合，导致丢失 base 的
-        # `verify (ubuntu-latest)` 必需检查名。
         include:
           - os: ubuntu-latest
             node: ''
           - os: macos-latest
-            runner: namespace-profile-macos
             node: ''
           - os: ubuntu-latest
             node: '26.15.0'
@@ -125,31 +170,36 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - run: pnpm check
-
-      - run: pnpm check:docs
-
-      - name: CSS dead selectors
-        if: needs.scope.outputs.run_typecheck == 'true'
-        run: pnpm check:css
-
-      - name: dead code
-        if: needs.scope.outputs.run_typecheck == 'true'
-        run: pnpm deadcode
-
-      - if: needs.scope.outputs.run_typecheck == 'true'
-        run: pnpm typecheck
-
-      - if: needs.scope.outputs.run_unit == 'true'
+      - if: needs.changes.outputs.run_unit == 'true'
         run: pnpm test:unit
 
-      - if: needs.scope.outputs.run_server_tests == 'true'
+      - if: needs.changes.outputs.run_server_tests == 'true'
         run: pnpm test:server
+
+  # web 构建只做一次：i18n catalog 同步、构建与发布剥离检查。
+  build:
+    name: build
+    needs: changes
+    if: ${{ github.event_name != 'schedule' && needs.changes.outputs.run_web_build == 'true' && !(github.event_name == 'workflow_dispatch' && (inputs.spec || inputs.perf)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
 
       # 新增文案忘了 extract 时构建仍会通过（缺翻译回退到中文源），
       # 这里要求 catalog 与源码一致。见 docs/COPY.md §12。
       - name: i18n catalogs
-        if: needs.scope.outputs.run_web_build == 'true'
         run: |
           pnpm -C web exec lingui extract --clean
           if [ -n "$(git status --porcelain -- web/src/locales)" ]; then
@@ -159,75 +209,112 @@ jobs:
             exit 1
           fi
 
-      - if: needs.scope.outputs.run_web_build == 'true'
-        run: pnpm -C web run build
+      - run: pnpm -C web run build
 
       # 发布构建必须剥离观察器标记；与 pnpm verify 末尾检查一致，PR 也阻断。
       - name: 发布构建剥离检查
-        if: needs.scope.outputs.run_web_build == 'true'
         run: pnpm perf:check-release
 
-  # The suite generates its own corpus (`tests/e2e/corpus.ts`) and points
-  # CLAUDE_CONFIG_DIR at the sandbox, so it does not read the developer's real
-  # transcripts. It encodes macOS interaction semantics (modifier labels,
-  # app-menu ownership) and asserts rendered geometry, so it runs on the
-  # primary desktop platform rather than Linux.
+  # e2e 在 macOS 上跑：套件自带语料与沙箱，编码 macOS 交互语义并断言渲染几何。
+  # 全量按 4 片并行；PR 只跑受影响 spec（映射见 scripts/e2e-scope.mjs）；
+  # 合并门禁与 nightly 始终全量。任一静态/平台测试/构建失败都跳过 e2e。
   e2e:
-    # 单 spec 运行时换一个 job 名，避免用它冒充 PR 必需的 `e2e` 检查。
-    name: e2e${{ github.event_name == 'workflow_dispatch' && inputs.spec && ' (single spec)' || '' }}
-    needs: [scope, verify]
-    # verify 明确失败或取消时直接跳过，避免空跑约 50 分钟；verify 在 schedule /
-    # 单 spec / perf 之间被跳过时 result 是 skipped，单 spec 调试仍需跑 e2e。
-    if: ${{ !cancelled() && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.perf) && needs.verify.result != 'failure' && needs.verify.result != 'cancelled' }}
-    runs-on: namespace-profile-macos
-    # Full e2e runs ~410 tests serially and now takes ~50 minutes on hosted
-    # macOS; 90 keeps headroom without dropping coverage.
-    timeout-minutes: 90
+    name: e2e (${{ matrix.shard }}/${{ matrix.total }})
+    needs: [changes, static, tests, build]
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event_name != 'schedule' &&
+        !(github.event_name == 'workflow_dispatch' && (inputs.perf || inputs.spec)) &&
+        needs.changes.outputs.run_e2e == 'true' &&
+        needs.changes.outputs.e2e_mode != 'none' &&
+        needs.static.result != 'failure' &&
+        needs.static.result != 'cancelled' &&
+        needs.tests.result != 'failure' &&
+        needs.tests.result != 'cancelled' &&
+        needs.build.result != 'failure' &&
+        needs.build.result != 'cancelled'
+      }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'namespace-profile-macos' }}
+    timeout-minutes: 45
+    strategy:
+      # 分片并行跑完收集全部失败，不因一片失败取消其余分片；早停由 merge:ci 负责。
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.e2e_matrix) }}
     steps:
       - uses: actions/checkout@v7
 
-      # 不需要 e2e 时连 Node/pnpm 一起跳过：安装步骤不跑就没有 pnpm 缓存目录，
-      # setup-node 的 post 保存缓存会因路径不存在而把整个 job 判失败。
       - uses: pnpm/action-setup@v6
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_e2e == 'true' }}
         with:
           run_install: false
 
       - uses: actions/setup-node@v7
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_e2e == 'true' }}
         with:
           node-version-file: .node-version
           cache: pnpm
 
       - name: 安装依赖与浏览器
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_e2e == 'true' }}
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install chromium
 
       # Quarantined tests are excluded from the blocking run (`@quarantine`
       # tag, see docs/DEVELOPMENT.md); the scheduled flake-watch job still
-      # runs them. A single-spec dispatch is a debugging run, so it is left
-      # alone.
-      - name: 全量 e2e
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_e2e == 'true' }}
-        run: pnpm test:e2e --grep-invert @quarantine
-
-      - name: 指定 spec
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.spec }}
-        run: pnpm test:e2e ${{ inputs.spec }}
-
-      # 必需检查的 context 必须始终有结果；跳过时也要让 job 成功。
-      - name: 无需 e2e
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_e2e != 'true' }}
-        run: echo "本次改动不需要 e2e，跳过。"
+      # runs them. `--shard` splits tests across matrix jobs; affected mode
+      # passes the routed spec list and runs on a single shard.
+      - name: e2e
+        env:
+          E2E_MODE: ${{ needs.changes.outputs.e2e_mode }}
+          E2E_SPECS: ${{ needs.changes.outputs.e2e_specs }}
+          E2E_SHARD: ${{ matrix.shard }}
+          E2E_TOTAL: ${{ matrix.total }}
+        run: |
+          if [ "$E2E_MODE" = "affected" ]; then
+            pnpm test:e2e $E2E_SPECS --shard "$E2E_SHARD/$E2E_TOTAL" --grep-invert @quarantine
+          else
+            pnpm test:e2e --shard "$E2E_SHARD/$E2E_TOTAL" --grep-invert @quarantine
+          fi
 
       # Traces and screenshots are the only evidence for a layout failure on a
       # runner we cannot open; flaky.txt names retry-passed tests. Keep both.
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-test-results
+          name: e2e-test-results-${{ matrix.shard }}
+          path: test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # 单 spec 调试：独立 job 名，不参与 required 汇总，也不允许冒充门禁。
+  e2e-single:
+    name: e2e (single spec)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.spec }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'namespace-profile-macos' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: 安装依赖与浏览器
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium
+
+      - name: 指定 spec
+        run: pnpm test:e2e ${{ inputs.spec }}
+
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-single-test-results
           path: test-results
           if-no-files-found: ignore
           retention-days: 7
@@ -238,7 +325,7 @@ jobs:
   # PR、普通 dispatch 与合并 CI 都不触发，避免排队和把不可信代码放到本机。
   perf-gate:
     name: perf-gate
-    needs: scope
+    needs: changes
     if: >-
       ${{
         always() &&
@@ -294,7 +381,7 @@ jobs:
       # 渲染器泄漏门禁只在需要 web/runtime 构建时跑；面向 server 的 PR
       # 仍跑账本、workload/export、mobile 与 multi-window 门禁。
       - name: 渲染器泄漏门禁（CI）
-        if: ${{ github.event_name != 'schedule' && needs.scope.outputs.run_web_build == 'true' }}
+        if: ${{ github.event_name != 'schedule' && needs.changes.outputs.run_web_build == 'true' }}
         run: pnpm perf:renderer --mode ci --enforce --out tmp/perf-renderer-ci.json
 
       - name: 渲染器泄漏门禁（nightly）
@@ -382,7 +469,7 @@ jobs:
   main-full:
     name: main-full
     if: ${{ github.event_name == 'schedule' }}
-    runs-on: namespace-profile-macos
+    runs-on: ${{ vars.MACOS_RUNNER || 'namespace-profile-macos' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -509,7 +596,7 @@ jobs:
   flake-watch:
     name: flake-watch
     if: ${{ github.event_name == 'schedule' || inputs.flake }}
-    runs-on: namespace-profile-macos
+    runs-on: ${{ vars.MACOS_RUNNER || 'namespace-profile-macos' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -564,3 +651,35 @@ jobs:
         run: node scripts/check-pr-title.mjs
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+
+  # 单一稳定必需检查：分支保护只认 `required`。按 changes 的范围标志
+  # 核对每个 job 的 result（应跑的必须 success，跳过的允许 skipped），
+  # 任一 failure/cancelled 直接失败。逻辑与测试见 scripts/ci-required.mjs、
+  # tests/unit/ciRequired.test.ts。
+  required:
+    name: required
+    if: >-
+      ${{
+        always() &&
+        github.event_name != 'schedule' &&
+        !(github.event_name == 'workflow_dispatch' && (inputs.spec || inputs.perf || inputs.flake || inputs.soak))
+      }}
+    needs: [changes, static, tests, build, e2e, pr-title]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+
+      - name: 汇总门禁结果
+        run: node scripts/ci-required.mjs
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_UNIT: ${{ needs.changes.outputs.run_unit }}
+          RUN_SERVER_TESTS: ${{ needs.changes.outputs.run_server_tests }}
+          RUN_WEB_BUILD: ${{ needs.changes.outputs.run_web_build }}
+          RUN_E2E: ${{ needs.changes.outputs.run_e2e }}
