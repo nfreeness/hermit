@@ -65,7 +65,9 @@ function identityOf(pid: number): { startToken: string; command: string } | null
       encoding: 'utf8',
       env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
     }).trim();
-    const match = /^(.*?)\s{2,}(.*)$/.exec(raw) ?? /^(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/.exec(raw);
+    // ps pads single-digit days with two spaces (`Jan  1`); parse lstart as a
+    // whole so the separator spaces stay out of the token.
+    const match = /^(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(raw);
     if (!match) return null;
     return { startToken: match[1].replace(/\s+/g, ' ').trim(), command: match[2].trim() };
   } catch {
