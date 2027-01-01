@@ -58,6 +58,7 @@ function childEnv(stateDir: string, port: number): NodeJS.ProcessEnv {
     HERMIT_TERMINAL_DISABLED: '1',
     HERMIT_SUPERVISOR: '1',
     HERMIT_RUNNER_STORAGE: '1',
+    HERMIT_RUNTIME_BUILD_KEY: 'test-runtime-key',
     CLAUDE_CONFIG_DIR: path.join(stateDir, 'claude'),
     CODEX_HOME: path.join(stateDir, 'codex'),
   };

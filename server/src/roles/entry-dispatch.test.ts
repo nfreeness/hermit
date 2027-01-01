@@ -95,6 +95,7 @@ function childEnv(
     HERMIT_TOKEN: OWNER_TOKEN,
     HERMIT_OWNER: 'cli',
     HERMIT_TERMINAL_DISABLED: '1',
+    HERMIT_RUNTIME_BUILD_KEY: 'test-runtime-key',
     CLAUDE_CONFIG_DIR: path.join(stateDir, 'claude'),
     CODEX_HOME: path.join(stateDir, 'codex'),
     ...(port !== null ? { PORT: String(port) } : {}),

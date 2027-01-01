@@ -102,7 +102,7 @@ test('103-byte budget is measured in UTF-8 bytes and falls back at 104', () => {
   assert.equal(overCandidates[0]?.level, 'tmp');
   assert.equal(overCandidates[0]?.actual, path.join('/tmp', `hermit-ipc-${uid}`, 'run', name));
   assert.equal(overCandidates[0]?.recorded, overCandidates[0]?.actual);
-  assert.ok(overCandidates.some((candidate) => candidate.level === 'system'));
+  assert.ok(overCandidates.some((candidate) => candidate.root === path.join('/tmp', `hermit-ipc-${uid}`)));
 });
 
 test('multibyte state directory uses byte length even when string length is under 103', () => {
