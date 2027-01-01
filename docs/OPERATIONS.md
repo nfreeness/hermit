@@ -271,9 +271,9 @@
 
 ### dev 与正式实例
 
-开发实例与正式实例互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788，项目、偏好、置顶/归档、附件也各用各的，dev 不会读写正式数据目录 `~/.hermit-ai`。需要另指数据目录时显式设置 `HERMIT_DATA_DIR`；token、进程和运行状态始终留在 `~/.hermit-ai-dev`。`pnpm dev` 的编排锁是 `STATE_DIR/supervisor.json`（`app:'hermit-dev'`、编排 supervisor pid 与子进程组），与产品监督状态 `STATE_DIR/runtime/supervisor.json` 是两份文件：dev 脚本只读写自己的编排锁，产品文件只由 server（Supervisor/legacy）写；dev 启动/停止时做 F2a 判定只读 `state-migration.json` 与 `runtime/supervisor.json` 的有效性，两者可并存互不覆盖。
+开发实例与正式实例互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788，项目、偏好、置顶/归档、附件也各用各的，dev 不会读写正式数据目录 `~/.hermit-ai`。需要另指数据目录时显式设置 `HERMIT_DATA_DIR`；token、进程和运行状态始终留在 `~/.hermit-ai-dev`。`pnpm dev` 的编排锁是 `STATE_DIR/supervisor.json`（`app:'hermit-dev'`、编排 supervisor pid 与子进程组），与产品监督状态 `STATE_DIR/runtime/supervisor.json` 是两份文件：dev 脚本只读写自己的编排锁，产品文件只由监督模式 Supervisor 写（F2a 关闭时不存在）；dev 启动/停止时做 F2a 判定只读 `state-migration.json` 与 `runtime/supervisor.json` 的有效性，两者可并存互不覆盖。
 
-dev 脚本 `scripts/dev-server.mjs` 在 dev 状态目录根写 `<STATE_DIR>/supervisor.json` 作为 dev 编排锁（worktree 为 `<worktree>/tmp/dev-state/supervisor.json`），记录 dev supervisor 的 pid 与拉起的进程组，供 `pnpm dev --takeover` 接管上一套 dev 环境；它只由 dev 脚本读写，与 `runtime/` 下的运行时布局、升级状态及锁无关。产品 Supervisor 的状态文件 `runtime/supervisor.json` 同名不同物：路径在 `runtime/` 内，当前产品代码尚未实现、也不读写该文件（由后续多进程拆分阶段引入）；两者生命周期与清理逻辑互不相干，dev 脚本与产品进程都不读取或清理对方文件。
+dev 脚本 `scripts/dev-server.mjs` 在 dev 状态目录根写 `<STATE_DIR>/supervisor.json` 作为 dev 编排锁（worktree 为 `<worktree>/tmp/dev-state/supervisor.json`），记录 dev supervisor 的 pid 与拉起的进程组，供 `pnpm dev --takeover` 接管上一套 dev 环境；它只由 dev 脚本读写，与 `runtime/` 下的运行时布局、升级状态及锁无关。产品 Supervisor 的状态文件 `runtime/supervisor.json` 同名不同物：路径在 `runtime/` 内，由产品 Supervisor 写（F2a 关闭时不创建，见「监督模式」）；dev 脚本不写入、不接管、不清理产品文件，只在校验 F2a 自动模式时只读 `runtime/supervisor.json` 与 `state-migration.json`，产品进程不读写 dev 编排锁，两者生命周期与清理逻辑互不相干。
 
 ### 配置保护与恢复
 
