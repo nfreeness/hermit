@@ -15,9 +15,14 @@ import type { Harness } from './registry.js';
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-capabilities-cache-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 
-const { allModelCaches, getCapabilities, normalizeCacheFile, setCapabilities, warmAllCapabilities } = await import(
-  './capabilities.js'
-);
+const {
+  allModelCaches,
+  getCapabilities,
+  mergeModelCapabilities,
+  normalizeCacheFile,
+  setCapabilities,
+  warmAllCapabilities,
+} = await import('./capabilities.js');
 const { inventory, registerInventorySource } = await import('./inventory.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
@@ -68,6 +73,26 @@ function fakeHarness(
     availability: () => ({ available }),
   } as unknown as Harness;
 }
+
+test('re-reported catalogs keep probe-only capability fields unless the report carries its own', () => {
+  const merged = mergeModelCapabilities(
+    [
+      { value: 'a', displayName: 'A', supportsFastMode: true, defaultFastMode: true, supportsUltracode: true },
+      { value: 'b', displayName: 'B', supportsUltracode: false },
+      { value: 'gone', displayName: 'Gone', supportsUltracode: true },
+    ],
+    [
+      { value: 'a', displayName: 'A', supportsFastMode: true },
+      { value: 'b', displayName: 'B', supportsUltracode: true },
+      { value: 'new', displayName: 'New' },
+    ],
+  );
+  assert.deepEqual(merged, [
+    { value: 'a', displayName: 'A', supportsFastMode: true, defaultFastMode: true, supportsUltracode: true },
+    { value: 'b', displayName: 'B', supportsUltracode: true },
+    { value: 'new', displayName: 'New' },
+  ]);
+});
 
 test('warm-up covers every registered runtime and each directory once', async () => {
   const other = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-capabilities-warm-'));

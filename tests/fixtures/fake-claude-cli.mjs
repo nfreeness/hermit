@@ -241,7 +241,7 @@ function handleControl(message) {
           ...(selectedModel ? { model: selectedModel } : {}),
           ...(typeof available === 'boolean' ? { ultracodeAvailable: available } : {}),
         },
-        effective: {},
+        effective: typeof config.fastMode === 'boolean' ? { fastMode: config.fastMode } : {},
       });
       return;
     }

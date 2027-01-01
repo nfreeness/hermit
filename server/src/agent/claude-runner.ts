@@ -2140,16 +2140,17 @@ export function startClaudeRun(options: RunOptions): RunHandle {
                   agents?: unknown[];
                 };
                 const mapped = mapSdkCapabilities(init);
-                options.onCapabilities(options.cwd, {
-                  models: mapped.models,
-                  commands: mapped.commands,
-                  agents: mapped.agents,
-                  // The init message is the only report of the names this
-                  // runtime actually loaded; the file view stays in the
-                  // extension scan, and both share `SkillRef`.
-                  skills: mapSkillNames(parsed.info.skills),
-                });
-                emit({ type: 'models_update', backend: options.backend, cwd: options.cwd, models: mapped.models });
+                const models =
+                  options.onCapabilities(options.cwd, {
+                    models: mapped.models,
+                    commands: mapped.commands,
+                    agents: mapped.agents,
+                    // The init message is the only report of the names this
+                    // runtime actually loaded; the file view stays in the
+                    // extension scan, and both share `SkillRef`.
+                    skills: mapSkillNames(parsed.info.skills),
+                  }) ?? mapped.models;
+                emit({ type: 'models_update', backend: options.backend, cwd: options.cwd, models });
                 emit({
                   type: 'commands_update',
                   backend: options.backend,

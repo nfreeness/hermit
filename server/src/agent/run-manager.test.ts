@@ -37,6 +37,7 @@ const { createTurnEndRefreshWindow, fileSignature, markTurnEndBaseline } = await
 const { QUEUE_FILE, STATE_FILE, withFileLock } = await import('../config.js');
 const { saveAttachmentBuffer } = await import('../state/attachments.js');
 const { registerHarness } = await import('./registry.js');
+const { getCapabilities, setCapabilities } = await import('./capabilities.js');
 const promptStore = new PromptStore();
 
 /* --------------------- 运行边界按后端能力拒绝 --------------------- */
@@ -4153,4 +4154,34 @@ test('an interjection carries fast mode and Ultracode choices into the active ru
     { name: 'fastMode', value: true },
     { name: 'ultracode', value: false },
   ]);
+});
+
+test('refreshCapabilities keeps probed capability fields in cache and broadcast', async () => {
+  const { manager, broadcasts } = boundaryManager('claude-code');
+  setCapabilities(
+    stateDir,
+    [{ value: 'm1', displayName: 'M1', supportsFastMode: true, defaultFastMode: true, supportsUltracode: true }],
+    [],
+    [],
+    'claude-code',
+  );
+  const started = manager.start(runInput({ runId: 'run-refresh', sessionId: 'sess-refresh' }));
+  assert.equal(started.ok, true);
+  const runs = (manager as unknown as { runs: Map<string, { handle: { reinitialize: unknown } }> }).runs;
+  runs.get('run-refresh')!.handle.reinitialize = async () => ({
+    models: [{ value: 'm1', displayName: 'M1', supportsFastMode: true }],
+    commands: [],
+    agents: [],
+  });
+  broadcasts.length = 0;
+  const refreshed = await manager.refreshCapabilities(stateDir, 'run-refresh');
+  assert.equal(refreshed?.models[0]?.supportsUltracode, true);
+  assert.equal(refreshed?.models[0]?.defaultFastMode, true);
+  const update = broadcasts.find((message) => message.type === 'models_update') as
+    | { models: Array<{ supportsUltracode?: boolean; defaultFastMode?: boolean }> }
+    | undefined;
+  assert.equal(update?.models[0]?.supportsUltracode, true);
+  assert.equal(update?.models[0]?.defaultFastMode, true);
+  assert.equal(getCapabilities(stateDir, 'claude-code').models[0]?.supportsUltracode, true);
+  assert.equal(getCapabilities(stateDir, 'claude-code').models[0]?.defaultFastMode, true);
 });

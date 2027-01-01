@@ -228,6 +228,30 @@ export function getCapabilities(cwd: string, backend: AgentBackend = 'claude-cod
   };
 }
 
+/**
+ * Re-reported catalog from a run's init handshake: keep probe-only capability
+ * fields (Ultracode availability, default fast mode) learned by the warm probe
+ * unless the new report carries its own value. Models the report dropped are
+ * dropped; nothing outside the reported list is resurrected.
+ */
+export function mergeModelCapabilities(previous: readonly ModelInfo[], reported: readonly ModelInfo[]): ModelInfo[] {
+  return reported.map((model) => {
+    if (model.supportsUltracode !== undefined && model.defaultFastMode !== undefined) return model;
+    const prior =
+      previous.find((entry) => entry.value === model.value && entry.resolvedModel === model.resolvedModel) ??
+      previous.find((entry) => entry.value === model.value);
+    if (!prior) return model;
+    const merged = { ...model };
+    if (merged.supportsUltracode === undefined && prior.supportsUltracode !== undefined) {
+      merged.supportsUltracode = prior.supportsUltracode;
+    }
+    if (merged.defaultFastMode === undefined && prior.defaultFastMode !== undefined) {
+      merged.defaultFastMode = prior.defaultFastMode;
+    }
+    return merged;
+  });
+}
+
 export function setCapabilities(
   cwd: string,
   models: ModelInfo[],

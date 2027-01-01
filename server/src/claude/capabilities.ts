@@ -8,7 +8,12 @@ import {
   type SkillRef,
   type SlashCommandInfo,
 } from '@hermit/protocol';
-import { setCapabilities, type CachedCapabilities } from '../agent/capabilities.js';
+import {
+  getCapabilities,
+  mergeModelCapabilities,
+  setCapabilities,
+  type CachedCapabilities,
+} from '../agent/capabilities.js';
 import { createClaudeSpawner } from '../process/claude-spawn.js';
 
 /**
@@ -92,9 +97,11 @@ export function warmCapabilities(cwd: string, timeoutMs = 20_000): Promise<Cache
       if (!payload) return null;
       const mapped = mapSdkCapabilities(payload);
       await probeModelOptions(stream, mapped.models);
-      setCapabilities(key, mapped.models, mapped.commands, mapped.agents, 'claude-code');
+      const models = mergeModelCapabilities(getCapabilities(key, 'claude-code').models, mapped.models);
+      setCapabilities(key, models, mapped.commands, mapped.agents, 'claude-code');
       return {
         ...mapped,
+        models,
         updatedAt: new Date().toISOString(),
       };
     } catch {
@@ -116,7 +123,10 @@ export function warmCapabilities(cwd: string, timeoutMs = 20_000): Promise<Cache
 
 interface OptionProbeStream {
   setModel?: (model: string) => Promise<void>;
-  getSettings?: () => Promise<{ applied?: { ultracodeAvailable?: unknown } | null } | null>;
+  getSettings?: () => Promise<{
+    applied?: { ultracodeAvailable?: unknown } | null;
+    effective?: { fastMode?: unknown } | null;
+  } | null>;
 }
 
 /**
@@ -154,6 +164,10 @@ async function probeModelOptions(stream: unknown, models: ModelInfo[]): Promise<
       const settings = await limited(getSettings(), Math.max(1, deadline - Date.now()));
       const available = settings?.applied?.ultracodeAvailable;
       if (typeof available === 'boolean') model.supportsUltracode = available;
+      // What the CLI resolves on its own when Hermit sends no override; the
+      // picker shows this so a "standard" label always matches what runs.
+      const effective = settings?.effective;
+      if (effective && typeof effective === 'object') model.defaultFastMode = effective.fastMode === true;
     } catch {
       /* leave this model's capability unknown */
     }

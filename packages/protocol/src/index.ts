@@ -114,6 +114,12 @@ export interface ModelInfo {
   supportsAdaptiveThinking?: boolean;
   supportsFastMode?: boolean;
   /**
+   * Fast mode the runtime resolves when Hermit sends no override (for example
+   * a user-level CLI setting). Learned during the warm probe and cached per
+   * model; absent means unknown.
+   */
+  defaultFastMode?: boolean;
+  /**
    * Whether this model accepts Ultracode. The init model list does not carry
    * it; Hermit learns it from the runtime's session settings and caches it per
    * model. Absent means unknown, not unsupported.

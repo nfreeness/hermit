@@ -58,6 +58,7 @@ let fakeRun: {
   setModel?: (model: string) => Promise<void>;
   queryOptions?: Record<string, unknown>;
   holdMcp?: boolean;
+  initModels?: unknown[];
 } = {
   frames: [],
   holdOpen: false,
@@ -98,7 +99,7 @@ function fakeStream() {
     },
     getContextUsage: async () => ({}),
     mcpServerStatus: () => (run.holdMcp ? new Promise(() => {}) : Promise.resolve([])),
-    initializationResult: async () => ({ models: [], commands: [], agents: [] }),
+    initializationResult: async () => ({ models: run.initModels ?? [], commands: [], agents: [] }),
     reinitialize: async () => null,
     ...(run.getSettings ? { getSettings: run.getSettings } : {}),
   };
@@ -134,6 +135,8 @@ function run(
     ultracode?: boolean | null;
     applyFlagSettings?: (settings: Record<string, unknown>) => Promise<void>;
     setModel?: (model: string) => Promise<void>;
+    initModels?: unknown[];
+    onCapabilities?: (cwd: string, data: unknown) => unknown;
   } = {},
 ): RunRecord {
   fakeRun = {
@@ -144,6 +147,7 @@ function run(
     ...(options.applyFlagSettings ? { applyFlagSettings: options.applyFlagSettings } : {}),
     ...(options.setModel ? { setModel: options.setModel } : {}),
     ...(options.holdMcp ? { holdMcp: true } : {}),
+    ...(options.initModels ? { initModels: options.initModels } : {}),
   };
   const emitted: Array<Record<string, any>> = [];
   let settle!: (msg: Record<string, any>) => void;
@@ -168,7 +172,7 @@ function run(
       if (msg.type === 'turn_end') settle(msg as unknown as Record<string, any>);
     },
     onSession: () => {},
-    onCapabilities: () => {},
+    onCapabilities: (cwd: string, data: unknown) => options.onCapabilities?.(cwd, data) as never,
     onContext: () => {},
     onGoal: () => {},
   });
@@ -2152,4 +2156,20 @@ test('a repeated local_command compact result is never stale and still updates p
   } finally {
     t.mock.timers.reset();
   }
+});
+
+test('init models_update broadcasts the merged capabilities returned by the manager', async () => {
+  const record = run([], true, undefined, {
+    initModels: [{ value: 'm1', displayName: 'M1', supportsFastMode: true }],
+    onCapabilities: () => [
+      { value: 'm1', displayName: 'M1', supportsFastMode: true, supportsUltracode: true, defaultFastMode: true },
+    ],
+  });
+  await flush();
+  await flush();
+  const update = record.emitted.find((msg) => msg.type === 'models_update');
+  assert.deepEqual(update?.models, [
+    { value: 'm1', displayName: 'M1', supportsFastMode: true, supportsUltracode: true, defaultFastMode: true },
+  ]);
+  record.handle.abort();
 });

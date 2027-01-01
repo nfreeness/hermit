@@ -122,6 +122,7 @@ test('warm probe keeps the control channel open to read each model Ultracode ava
         { value: 'b', displayName: 'B' },
       ],
       ultracodeAvailable: { a: true, b: false },
+      fastMode: true,
     }),
   );
   const previousBin = process.env.CLAUDE_BIN;
@@ -134,6 +135,8 @@ test('warm probe keeps the control channel open to read each model Ultracode ava
     const byValue = new Map(result.models.map((model) => [model.value, model]));
     assert.equal(byValue.get('a')?.supportsUltracode, true);
     assert.equal(byValue.get('b')?.supportsUltracode, false);
+    assert.equal(byValue.get('a')?.defaultFastMode, true);
+    assert.equal(byValue.get('b')?.defaultFastMode, true);
   } finally {
     if (previousBin === undefined) delete process.env.CLAUDE_BIN;
     else process.env.CLAUDE_BIN = previousBin;

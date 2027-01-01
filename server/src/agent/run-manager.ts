@@ -24,7 +24,7 @@ import type {
   TaskOutput,
 } from '@hermit/protocol';
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
-import { getCapabilities, setCapabilities } from './capabilities.js';
+import { getCapabilities, mergeModelCapabilities, setCapabilities } from './capabilities.js';
 import type { PermissionModeAvailability } from '../claude/settings.js';
 import { isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
 import { CodedError } from '../coded-error.js';
@@ -3113,18 +3113,7 @@ export class RunManager {
         // `commands_changed` only carries commands; keep the models/agents we
         // already learned from the init handshake instead of wiping them.
         const previous = getCapabilities(cwd, backend);
-        const models = data.models
-          ? data.models.map((model) => {
-              if (model.supportsUltracode !== undefined) return model;
-              const prior =
-                previous.models.find(
-                  (entry) => entry.value === model.value && entry.resolvedModel === model.resolvedModel,
-                ) ?? previous.models.find((entry) => entry.value === model.value);
-              return prior?.supportsUltracode !== undefined
-                ? { ...model, supportsUltracode: prior.supportsUltracode }
-                : model;
-            })
-          : previous.models;
+        const models = data.models ? mergeModelCapabilities(previous.models, data.models) : previous.models;
         setCapabilities(
           cwd,
           models,
@@ -3133,6 +3122,7 @@ export class RunManager {
           backend,
           data.skills,
         );
+        return models;
       },
       onContext: (sessionId, usage) => {
         entry.context = usage;
@@ -4709,12 +4699,13 @@ export class RunManager {
     if (!mapped) return null;
     // The list belongs to the run's own runtime; writing it to the default
     // backend's slot would hand a Codex session Claude Code's models.
-    setCapabilities(entry.cwd, mapped.models, mapped.commands, mapped.agents, entry.backend);
+    const models = mergeModelCapabilities(getCapabilities(entry.cwd, entry.backend).models, mapped.models);
+    setCapabilities(entry.cwd, models, mapped.commands, mapped.agents, entry.backend);
     this.callbacks.broadcast({
       type: 'models_update',
       backend: entry.backend,
       cwd: entry.cwd,
-      models: mapped.models,
+      models,
     });
     this.callbacks.broadcast({
       type: 'commands_update',
@@ -4722,7 +4713,7 @@ export class RunManager {
       cwd: entry.cwd,
       commands: mapped.commands,
     });
-    return mapped;
+    return { ...mapped, models };
   }
 
   async waitForIdle(sessionId: string, timeoutMs = 30_000): Promise<boolean> {

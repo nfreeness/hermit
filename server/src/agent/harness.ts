@@ -169,7 +169,7 @@ export interface RunOptions {
    * re-reads that session so the UI picks up the new title.
    */
   onSessionTitle?: (sessionId: string) => void;
-  onCapabilities: (cwd: string, data: Partial<CapabilitiesPayload>) => void;
+  onCapabilities: (cwd: string, data: Partial<CapabilitiesPayload>) => CapabilitiesPayload['models'] | void;
   onContext: (sessionId: string, usage: ContextUsage) => void;
   onGoal: (sessionId: string, goal: GoalState | null) => void;
   /**
