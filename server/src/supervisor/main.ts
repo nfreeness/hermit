@@ -15,13 +15,14 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR, HOST, LOG_FILE, PORT, STATE_DIR, STOP_MARKER_FILE, ensureStateDir, getToken } from '../config.js';
+import { roleLayoutOn } from '../feature-flags.js';
 import { removeIpcKey } from '../ipc/auth.js';
 import { cleanupStaleIpcSocket, resolveRecordedIpcSocketPath } from '../ipc/paths.js';
 import { isIpcRequest, sendIpcError, sendIpcResult, type IpcRequest } from '../ipc/protocol.js';
 import { IpcServer, type IpcClientSession } from '../ipc/server.js';
 import { BOOT_ID, createLogger, flushLogs } from '../logging/index.js';
 import { guardStdio } from '../process/stdio.js';
-import { processIdentityOf } from '../process/tree.js';
+import { host, processIdentityOf } from '../process/tree.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
 import { audit } from '../state/audit.js';
 import {
@@ -34,9 +35,10 @@ import {
 } from '../state/instance.js';
 import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
 import { removeServerStopMarker, writeStopMarkerSafely, type StopMarkerReason } from '../state/stop-marker.js';
-import { resolveActiveRelease } from './active-release.js';
+import { resolveActiveRelease, validateRollbackTarget } from './active-release.js';
 import { WriteLeaseManager, fenceHolderControlRequest, type LeaseCommandResult } from './api-lifecycle.js';
 import { spawnApiWorker, type SpawnedApi } from './api-spawn.js';
+import { SupervisorGcLock } from './gc-lock.js';
 import { ApiStatsTracker, buildHealthPayload, parseApiStats } from './health.js';
 import { attachPublicUpgrade, createPublicRequestHandler } from './public-server.js';
 import { SupervisorSecurity, waitForInitialSecurityRefresh } from './security.js';
@@ -52,14 +54,22 @@ import {
   verifyRoleProcess,
 } from './startup.js';
 import {
-  readSupervisorState,
+  readSupervisorStateResult,
   reconcileServerJson,
   removeSupervisorStateFile,
   serverRuntimeFromState,
+  settlePreviousTrial,
   writeSupervisorState,
   type ServerJsonBase,
 } from './state.js';
-import type { ActiveRelease, SupervisorApiRecord, SupervisorState, WriteLease, WriteLeaseHolder } from './schema.js';
+import type {
+  ActiveRelease,
+  RollbackTarget,
+  SupervisorApiRecord,
+  SupervisorState,
+  WriteLease,
+  WriteLeaseHolder,
+} from './schema.js';
 import {
   initialWriteLease,
   planRecovery,
@@ -132,6 +142,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
   ensureStateDir();
   getToken();
 
+  const roleLayout = roleLayoutOn(process.env);
   const anchorDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
   const runtimeIdentity = resolveServerRuntimeIdentity({
     entryPath: path.join(anchorDir, 'server', 'src', 'index.ts'),
@@ -143,11 +154,37 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli';
   const version = packageVersion();
   const anchorBuildId = runtimeIdentity.buildId ?? (process.env.HERMIT_BUILD_ID || '');
-  const supervisorBuildKey = runtimeIdentity.runtimeBuildKey ?? anchorBuildId;
   const log = createLogger();
   const guardIdentity = { pid: process.pid, bootId: BOOT_ID, startedAt };
 
-  const previous = await readSupervisorState(STATE_DIR);
+  // A recorded rollbackTarget is carried only when F4a is on and the pairing
+  // is still valid in this state directory; otherwise the previous state is
+  // treated as invalid (conservative missing-state init, no gc.lock).
+  const previousRead = await readSupervisorStateResult(STATE_DIR);
+  let previous = previousRead.state;
+  let carriedRollbackTarget: RollbackTarget | null = null;
+  if (previousRead.status === 'invalid') {
+    log.logAlways('warn', 'supervisor_state_invalid', { reason: 'state_invalid', result: 'ignored' });
+  } else if (previous) {
+    const recordedTarget = previous.api?.rollbackTarget ?? null;
+    if (recordedTarget) {
+      if (!roleLayout) {
+        log.logAlways('warn', 'supervisor_state_invalid', {
+          reason: 'rollback_target_requires_role_layout',
+          result: 'ignored',
+        });
+        previous = null;
+      } else {
+        const check = await validateRollbackTarget(STATE_DIR, recordedTarget);
+        if (!check.ok) {
+          log.logAlways('warn', 'supervisor_state_invalid', { reason: check.reason, result: 'ignored' });
+          previous = null;
+        } else {
+          carriedRollbackTarget = recordedTarget;
+        }
+      }
+    }
+  }
   const hadValidPrevious = previous !== null;
   const nextGeneration = previous && previous.nextGeneration >= 1 ? previous.nextGeneration : 1;
   let handoffRecovery = false;
@@ -476,6 +513,36 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     process.exit(1);
   }
 
+  // A recorded previous trial that this boot is not still tracking is settled
+  // to stopped (idempotent once stopped; live verified trials were already
+  // confirmed terminated by the recovery plan).
+  const trialStillLive =
+    recordedTrial !== null &&
+    recordedTrial !== undefined &&
+    recordedTrialPid > 0 &&
+    liveApis.some(
+      (api) =>
+        api.role === 'trial' &&
+        api.pid === recordedTrialPid &&
+        api.alive &&
+        api.identityMatches &&
+        !terminatedApiIds.has(api.apiBootId),
+    );
+  const settledTrialResult = settlePreviousTrial(recordedTrial ?? null, { stillLive: trialStillLive });
+  const settledTrial = settledTrialResult.trial;
+  if (settledTrialResult.changed && recordedTrial) {
+    log.logAlways('info', 'api_trial_failed', {
+      ...(typeof recordedTrial.attemptId === 'string' ? { attemptId: recordedTrial.attemptId } : {}),
+      ...(typeof recordedTrial.targetApiBuildKey === 'string'
+        ? { targetApiBuildKey: recordedTrial.targetApiBuildKey }
+        : {}),
+      ...(recordedTrialPid > 0 ? { apiPid: recordedTrialPid } : {}),
+      ...(typeof recordedTrial.apiBootId === 'string' ? { apiBootId: recordedTrial.apiBootId } : {}),
+      reason: 'trial_takeover',
+      result: 'stopped',
+    });
+  }
+
   // Recovered APIs allowed to complete the IPC handshake with this boot.
   const recoveredApis = new Map<string, { pid: number; processStart?: string; buildKey?: string }>();
   if (recoveryPlan.action !== 'start_new_api') {
@@ -504,8 +571,11 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     previous,
     takeoverLiveApi,
     handoffRecovery,
+    roleLayout,
   });
   const activeRelease: ActiveRelease = resolvedRelease.activeRelease;
+  const supervisorBuildKey = resolvedRelease.supervisorBuildKey;
+  const roleKeys = resolvedRelease.layout === 'role' ? resolvedRelease.roleKeys : null;
 
   removeServerStopMarker(STOP_MARKER_FILE);
 
@@ -599,7 +669,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         pid: targetApi.pid,
         buildKey: targetApi.buildKey ?? rec?.buildKey ?? previous?.writeLease?.holder?.buildKey ?? 'recovered',
         state: 'ready',
-        rollbackTarget: null,
+        rollbackTarget: carriedRollbackTarget,
         startedAt: rec?.startedAt ?? new Date().toISOString(),
         ...(start ? { processStart: start } : {}),
         ...(sock ? { socketPath: sock } : {}),
@@ -622,7 +692,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     nextGeneration,
     writeLease: recoveryLease,
     attempt: previous?.attempt ?? null,
-    trial: previous?.trial ?? null,
+    trial: settledTrial,
     handoff: { state: 'stable' },
     lastRollback: null,
     ipcSocketPath: '',
@@ -631,6 +701,10 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
 
   function currentRuntime(): ServerRuntime {
     return serverRuntimeFromState(state, base);
+  }
+
+  function currentApiBuildKey(): string {
+    return roleKeys?.apiBuildKey ?? state.api?.buildKey ?? supervisorBuildKey;
   }
 
   function queueStateWrite(): Promise<void> {
@@ -1265,6 +1339,8 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     reason: string;
     exitCode: number;
     restorePreviousState: boolean;
+    /** Normal stops and failed-start cleanup release our gc.lock; abnormal exits keep it. */
+    releaseGcLock: boolean;
   }
 
   async function cleanupResources(options: CleanupOptions): Promise<void> {
@@ -1313,6 +1389,10 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         await removeSupervisorStateFile(STATE_DIR).catch(() => undefined);
       }
     }
+    if (gcLock) {
+      if (options.releaseGcLock) await gcLock.release(options.reason);
+      else gcLock.stopRetrying();
+    }
 
     log.logAlways('info', 'supervisor_stopped', {
       reason: options.reason,
@@ -1320,6 +1400,9 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       pid: process.pid,
       bootId: BOOT_ID,
       buildKey: supervisorBuildKey,
+      supervisorBuildKey,
+      releaseBuildKey: activeRelease.releaseBuildKey,
+      apiBuildKey: currentApiBuildKey(),
       result: options.exitCode === 0 ? 'stopped' : 'failed',
       port: PORT,
       ...(api ? { apiPid: api.pid } : {}),
@@ -1374,6 +1457,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       ipcSocketPath: ipcServer.actualPath,
       supervisorBootId: BOOT_ID,
       mode: 'trial',
+      roleKeys: roleKeys ?? undefined,
     });
     trialProcess = spawned;
     trialExpectedPid = spawned.pid;
@@ -1648,6 +1732,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
             reason: 'api_restart_failed',
             exitCode: 1,
             restorePreviousState: false,
+            releaseGcLock: false,
           });
           return;
         }
@@ -1829,7 +1914,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
         pid: target.pid,
         buildKey: session?.hello.buildKey ?? holder.buildKey,
         state: 'ready',
-        rollbackTarget: null,
+        rollbackTarget: carriedRollbackTarget,
         startedAt: new Date().toISOString(),
         ...(session?.hello.processStart ? { processStart: session.hello.processStart } : {}),
         ...(session?.hello.apiSocketPath ? { socketPath: session.hello.apiSocketPath } : {}),
@@ -1990,6 +2075,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       host: HOST,
       ipcSocketPath: ipcServer!.actualPath,
       supervisorBootId: BOOT_ID,
+      roleKeys: roleKeys ?? undefined,
     });
     api = spawned;
     expectedPidRef.pid = spawned.pid;
@@ -2054,13 +2140,13 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       apiSocketRecorded = hello.apiSocketPath ?? null;
       apiSocketActual = apiSocketRecorded ? resolveRecordedIpcSocketPath(STATE_DIR, apiSocketRecorded) : null;
       const apiStartedAt = new Date().toISOString();
-      const apiBuildKey = hello.buildKey ?? supervisorBuildKey;
+      const apiBuildKey = roleKeys?.apiBuildKey ?? hello.buildKey ?? supervisorBuildKey;
       const apiRecord: SupervisorApiRecord = {
         apiBootId: hello.bootId,
         pid: hello.pid,
         buildKey: apiBuildKey,
         state: 'starting',
-        rollbackTarget: null,
+        rollbackTarget: carriedRollbackTarget,
         startedAt: apiStartedAt,
         ...(hello.processStart ? { processStart: hello.processStart } : {}),
         ...(apiSocketRecorded ? { socketPath: apiSocketRecorded } : {}),
@@ -2169,6 +2255,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       reason,
       exitCode: 0,
       restorePreviousState: false,
+      releaseGcLock: true,
     });
   }
 
@@ -2194,6 +2281,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
           reason: 'stdio',
           exitCode: 0,
           restorePreviousState: false,
+          releaseGcLock: true,
         });
       })();
     });
@@ -2216,6 +2304,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
           reason: 'uncaught',
           exitCode: 1,
           restorePreviousState: false,
+          releaseGcLock: false,
         });
       })();
     });
@@ -2230,8 +2319,21 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     });
   }
 
+  // A recorded rollback target keeps the Supervisor holding gc.lock so other
+  // GC/cleanup processes skip. Never created when F4a is off or the target is null.
+  const gcLock =
+    roleLayout && carriedRollbackTarget
+      ? new SupervisorGcLock({
+          runtimeRoot: path.join(STATE_DIR, 'runtime'),
+          host,
+          log,
+          retryMs: envNumber('HERMIT_GC_LOCK_RETRY_MS', 2_000),
+        })
+      : null;
+
   try {
     registerHandlers();
+    if (gcLock) await gcLock.start();
 
     ipcServer = await IpcServer.start({
       stateDir: STATE_DIR,
@@ -2310,11 +2412,14 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       pid: process.pid,
       bootId: BOOT_ID,
       buildKey: supervisorBuildKey,
+      supervisorBuildKey,
+      releaseBuildKey: activeRelease.releaseBuildKey,
+      apiBuildKey: currentApiBuildKey(),
       port: PORT,
       owner,
       buildId: activeRelease.buildId,
       ...(activeRelease.runtimeBuildKey ? { runtimeBuildKey: activeRelease.runtimeBuildKey } : {}),
-      activeReleasePath: resolvedRelease.path,
+      activeReleasePath: resolvedRelease.activeReleasePath,
       result: 'started',
     });
     if (handoffRecovery && previous) {
@@ -2390,6 +2495,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
           reason: 'server_error',
           exitCode: 1,
           restorePreviousState: false,
+          releaseGcLock: false,
         });
       })();
     });
@@ -2414,6 +2520,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
       reason: 'start_failed',
       exitCode: 1,
       restorePreviousState: true,
+      releaseGcLock: true,
     });
   }
 }

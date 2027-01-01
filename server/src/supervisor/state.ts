@@ -9,18 +9,55 @@ import { writeJsonAtomicAsync } from '../config.js';
 import type { ServerRuntime } from '../state/instance.js';
 import { parseSupervisorState, supervisorStatePath, type SupervisorState } from './schema.js';
 
-export async function readSupervisorState(stateDir: string): Promise<SupervisorState | null> {
+export type SupervisorStateRead =
+  | { status: 'missing'; state: null }
+  | { status: 'invalid'; state: null }
+  | { status: 'valid'; state: SupervisorState };
+
+/** Read `runtime/supervisor.json`, distinguishing a missing file from an invalid one. */
+export async function readSupervisorStateResult(stateDir: string): Promise<SupervisorStateRead> {
   let text: string;
   try {
     text = await readFile(supervisorStatePath(stateDir), 'utf8');
-  } catch {
-    return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    return code === 'ENOENT' ? { status: 'missing', state: null } : { status: 'invalid', state: null };
   }
   try {
-    return parseSupervisorState(JSON.parse(text));
+    const state = parseSupervisorState(JSON.parse(text));
+    return state ? { status: 'valid', state } : { status: 'invalid', state: null };
   } catch {
-    return null;
+    return { status: 'invalid', state: null };
   }
+}
+
+export async function readSupervisorState(stateDir: string): Promise<SupervisorState | null> {
+  return (await readSupervisorStateResult(stateDir)).state;
+}
+
+export interface SettlePreviousTrialResult {
+  trial: Record<string, unknown> | null;
+  changed: boolean;
+}
+
+/**
+ * Startup cleanup for a `previous.trial` record (B3-R1-6). A trial that this
+ * boot is still tracking (verified live and not terminated) is left alone; any
+ * other record that is not already `stopped` is written back as stopped with
+ * `reason:'trial_takeover'`. Fields are never removed.
+ */
+export function settlePreviousTrial(
+  previousTrial: Record<string, unknown> | null | undefined,
+  options: { stillLive?: boolean; now?: () => Date } = {},
+): SettlePreviousTrialResult {
+  if (previousTrial === null || previousTrial === undefined) return { trial: null, changed: false };
+  if (options.stillLive === true) return { trial: previousTrial, changed: false };
+  if (previousTrial.state === 'stopped') return { trial: previousTrial, changed: false };
+  const endedAt = (options.now?.() ?? new Date()).toISOString();
+  return {
+    trial: { ...previousTrial, state: 'stopped', endedAt, reason: 'trial_takeover' },
+    changed: true,
+  };
 }
 
 export async function writeSupervisorState(stateDir: string, state: SupervisorState): Promise<void> {

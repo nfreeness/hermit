@@ -5,14 +5,17 @@
  */
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { ApiRuntimeMarker } from '@hermit/runtime/manifest';
 import { BASELINE_PROTOCOL_EPOCH, PROTOCOL_EPOCH, serverCapabilitiesAtEpoch } from '@hermit/protocol';
 import { STATE_DIR, ensureStateDir } from '../config.js';
+import { roleLayoutOn } from '../feature-flags.js';
 import { IpcClient } from '../ipc/client.js';
 import { selectIpcSocketCandidate } from '../ipc/paths.js';
 import { BOOT_ID, createLogger } from '../logging/index.js';
 import { processIdentityOf } from '../process/tree.js';
 import { protocolV2Enabled } from '../protocol-flag.js';
-import { resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
+import { readRoleRuntimeMarker, resolveServerRuntimeIdentity } from '../state/runtime-marker.js';
+import { ROLE_KEY_ENV } from '../supervisor/role-keys.js';
 import { setAuditSink, type AuditSink } from '../state/audit.js';
 import { readSupervisorState } from '../supervisor/state.js';
 import type { WriteLease, WriteLeaseHolder, WriteLeaseState } from '../supervisor/schema.js';
@@ -783,6 +786,39 @@ export class ApiBridge implements SupervisedApiBridge, AuditSink {
   }
 }
 
+export interface SupervisedApiBuildKeyInput {
+  /** API role marker of the release directory, when present. */
+  roleMarker: ApiRuntimeMarker | null;
+  env: NodeJS.ProcessEnv;
+  /** Legacy placeholder: runtime identity key, build id, or supervisor key. */
+  fallbackBuildKey: string;
+}
+
+/**
+ * API build key for the IPC hello. With F4a on and a role marker, the key is
+ * the role identity passed by the Supervisor (`HERMIT_API_BUILD_KEY`); it is
+ * never re-hashed and never falls back to the release/runtime key. Legacy
+ * layout keeps the P2a placeholder.
+ */
+export function resolveSupervisedApiBuildKey(input: SupervisedApiBuildKeyInput): string {
+  const { roleMarker, env, fallbackBuildKey } = input;
+  if (!roleLayoutOn(env)) return fallbackBuildKey;
+  if (!roleMarker) {
+    if (env[ROLE_KEY_ENV.apiBuildKey]) {
+      throw Object.assign(new Error('角色 API 缺少有效的角色 marker'), { code: 'api_role_marker_missing' });
+    }
+    return fallbackBuildKey;
+  }
+  const apiBuildKey = env[ROLE_KEY_ENV.apiBuildKey];
+  if (typeof apiBuildKey !== 'string' || apiBuildKey.length === 0) {
+    throw Object.assign(new Error('角色 API 缺少 HERMIT_API_BUILD_KEY'), { code: 'api_build_key_missing' });
+  }
+  if (apiBuildKey !== roleMarker.apiBuildKey || env[ROLE_KEY_ENV.releaseBuildKey] !== roleMarker.releaseBuildKey) {
+    throw Object.assign(new Error('角色 API 构建键与角色 marker 不一致'), { code: 'api_build_key_mismatch' });
+  }
+  return apiBuildKey;
+}
+
 export async function runSupervisedApi(options: SupervisedApiOptions = {}): Promise<void> {
   const stateDir = options.stateDir ?? STATE_DIR;
   ensureStateDir();
@@ -797,7 +833,19 @@ export async function runSupervisedApi(options: SupervisedApiOptions = {}): Prom
     entryPath: path.join(anchorDir, 'server', 'src', 'index.ts'),
     env: process.env,
   });
-  const buildKey = runtimeIdentity.runtimeBuildKey ?? runtimeIdentity.buildId ?? state.supervisorBuildKey;
+  const roleMarker = readRoleRuntimeMarker(anchorDir, 'api');
+  const buildKey = resolveSupervisedApiBuildKey({
+    roleMarker: roleMarker && roleMarker.role === 'api' ? roleMarker : null,
+    env: process.env,
+    fallbackBuildKey: runtimeIdentity.runtimeBuildKey ?? runtimeIdentity.buildId ?? state.supervisorBuildKey,
+  });
+  if (roleLayoutOn(process.env) && roleMarker && roleMarker.role === 'api') {
+    // Role key and runtime/release key are distinct identities; whoever
+    // resolves the runtime identity must report the release key, not the API key.
+    if (runtimeIdentity.runtimeBuildKey !== roleMarker.releaseBuildKey) {
+      throw Object.assign(new Error('角色 API 的 runtime 身份与发布键不一致'), { code: 'api_build_key_mismatch' });
+    }
+  }
   const apiSocket = selectIpcSocketCandidate({ kind: 'api', apiBootId: BOOT_ID }, { stateDir });
   const protocolV2 = protocolV2Enabled(log);
   const epoch = protocolV2 ? PROTOCOL_EPOCH : BASELINE_PROTOCOL_EPOCH;

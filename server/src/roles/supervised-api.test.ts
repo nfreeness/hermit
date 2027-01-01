@@ -19,7 +19,7 @@ test.after(async () => {
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
-const { ApiBridge } = await import('./supervised-api.js');
+const { ApiBridge, resolveSupervisedApiBuildKey } = await import('./supervised-api.js');
 const { checkHttpAccess, checkPairAccess, clearAuthSecurityOverlay, setOriginRejectedHandler } = await import(
   '../http/auth.js'
 );
@@ -304,4 +304,92 @@ test('pending grant received before loss is not activated when the grant handler
     bridge.close();
     resetWriterGateForTests();
   }
+});
+
+test('resolveSupervisedApiBuildKey uses the Supervisor role key under F4a and never the runtime placeholder', () => {
+  const marker = {
+    format: 1 as const,
+    role: 'api' as const,
+    apiBuildKey: 'apiBuildKey000000000001',
+    depsKey: 'depsKey000000000000001',
+    nodeKey: 'node-v26.13.0-darwin-arm64',
+    buildId: 'desktop@0.2.4',
+    appVersion: '0.2.4',
+    builtAt: '2026-01-02T00:00:00.000Z',
+    releaseBuildKey: 'releaseBuildKey0000001',
+    platform: 'darwin',
+    arch: 'arm64',
+  };
+  const roleEnv = {
+    HERMIT_ROLE_LAYOUT: '1',
+    HERMIT_API_BUILD_KEY: marker.apiBuildKey,
+    HERMIT_RELEASE_BUILD_KEY: marker.releaseBuildKey,
+    HERMIT_SUPERVISOR_BUILD_KEY: 'supervisorKey0000000001',
+    HERMIT_WEB_BUILD_KEY: 'webBuildKey000000000001',
+    HERMIT_RUNNER_BUILD_KEY: 'runnerBuildKey000000001',
+  };
+  const fallback = 'legacy-runtime-placeholder';
+  assert.equal(
+    resolveSupervisedApiBuildKey({ roleMarker: marker, env: roleEnv, fallbackBuildKey: fallback }),
+    marker.apiBuildKey,
+  );
+  assert.notEqual(marker.apiBuildKey, marker.releaseBuildKey, 'role key and runtime/release key are distinct');
+
+  // F4a off keeps the P2a placeholder even when a role marker/env is inherited.
+  assert.equal(
+    resolveSupervisedApiBuildKey({
+      roleMarker: marker,
+      env: { ...roleEnv, HERMIT_ROLE_LAYOUT: '0' },
+      fallbackBuildKey: fallback,
+    }),
+    fallback,
+  );
+
+  // Missing or mismatched role keys fail with stable codes instead of falling back.
+  assert.throws(
+    () =>
+      resolveSupervisedApiBuildKey({
+        roleMarker: marker,
+        env: { ...roleEnv, HERMIT_API_BUILD_KEY: '' },
+        fallbackBuildKey: fallback,
+      }),
+    (error: NodeJS.ErrnoException) => error.code === 'api_build_key_missing',
+  );
+  assert.throws(
+    () =>
+      resolveSupervisedApiBuildKey({
+        roleMarker: marker,
+        env: { ...roleEnv, HERMIT_API_BUILD_KEY: 'otherApiKey0000000001' },
+        fallbackBuildKey: fallback,
+      }),
+    (error: NodeJS.ErrnoException) => error.code === 'api_build_key_mismatch',
+  );
+  assert.throws(
+    () =>
+      resolveSupervisedApiBuildKey({
+        roleMarker: marker,
+        env: { ...roleEnv, HERMIT_RELEASE_BUILD_KEY: 'otherReleaseKey000001' },
+        fallbackBuildKey: fallback,
+      }),
+    (error: NodeJS.ErrnoException) => error.code === 'api_build_key_mismatch',
+  );
+  assert.throws(
+    () =>
+      resolveSupervisedApiBuildKey({
+        roleMarker: null,
+        env: roleEnv,
+        fallbackBuildKey: fallback,
+      }),
+    (error: NodeJS.ErrnoException) => error.code === 'api_role_marker_missing',
+  );
+
+  // F4a on with a legacy anchor (no role marker, no role env) keeps the placeholder.
+  assert.equal(
+    resolveSupervisedApiBuildKey({
+      roleMarker: null,
+      env: { HERMIT_ROLE_LAYOUT: '1' },
+      fallbackBuildKey: fallback,
+    }),
+    fallback,
+  );
 });

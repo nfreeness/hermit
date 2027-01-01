@@ -6,6 +6,8 @@ import test from 'node:test';
 import {
   RUNTIME_MARKER_FILE,
   parseRuntimeMarker,
+  readEntryRuntimeMarker,
+  readRoleRuntimeMarker,
   readRuntimeMarkerForEntry,
   resolveServerRuntimeIdentity,
 } from './runtime-marker.js';
@@ -211,4 +213,91 @@ test('resolveServerRuntimeIdentity adds marker fields and falls back to HERMIT_B
     }),
     { runtimeBuildKey: 'envbuildkey123' },
   );
+});
+
+function roleLayoutMarker(
+  name: string,
+  marker?: unknown,
+): { roleDir: string; roleEntry: string; legacyStyleEntry: string } {
+  const roleDir = path.join(root, name);
+  mkdirSync(path.join(roleDir, 'server', 'src', 'roles'), { recursive: true });
+  if (marker !== undefined) {
+    writeFileSync(
+      path.join(roleDir, RUNTIME_MARKER_FILE),
+      typeof marker === 'string' ? marker : JSON.stringify(marker),
+    );
+  }
+  return {
+    roleDir,
+    roleEntry: path.join(roleDir, 'server', 'src', 'roles', 'api-main.ts'),
+    legacyStyleEntry: path.join(roleDir, 'server', 'src', 'index.ts'),
+  };
+}
+
+const ROLE_MARKER = {
+  format: 1,
+  role: 'api',
+  apiBuildKey: 'apiBuildKey000000000001',
+  depsKey: 'depsKey000000000000001',
+  nodeKey: 'node-v26.13.0-darwin-arm64',
+  buildId: 'desktop@0.2.4',
+  appVersion: '0.2.4',
+  builtAt: '2026-01-02T00:00:00.000Z',
+  releaseBuildKey: 'releaseBuildKey0000001',
+  platform: 'darwin',
+  arch: 'arm64',
+};
+
+test('role entries resolve the role marker three levels up and map runtimeBuildKey to releaseBuildKey', () => {
+  const role = roleLayoutMarker('role-api', ROLE_MARKER);
+  assert.deepEqual(readRoleRuntimeMarker(role.roleDir), ROLE_MARKER);
+  assert.equal(readRoleRuntimeMarker(role.roleDir, 'runner'), null);
+  assert.equal(readEntryRuntimeMarker(role.roleEntry)?.kind, 'role');
+  assert.equal(readRuntimeMarkerForEntry(role.roleEntry), null, 'legacy-only reader ignores role markers');
+
+  const expectedIdentity = {
+    runtimeBuildKey: 'releaseBuildKey0000001',
+    runtimeBuiltAt: '2026-01-02T00:00:00.000Z',
+    buildId: 'desktop@0.2.4',
+    runtimePlatform: 'darwin',
+    runtimeArch: 'arm64',
+    runtimeNodeKey: 'node-v26.13.0-darwin-arm64',
+  };
+  for (const entryPath of [role.roleEntry, role.legacyStyleEntry]) {
+    const identity = resolveServerRuntimeIdentity({
+      entryPath,
+      env: { HERMIT_RUNTIME_BUILD_KEY: 'envbuildkey123', HERMIT_BUILD_ID: 'env-build' },
+    });
+    assert.deepEqual(identity, expectedIdentity);
+    assert.notEqual(identity.runtimeBuildKey, ROLE_MARKER.apiBuildKey, 'apiBuildKey is never the runtime key');
+  }
+});
+
+test('corrupt or mismatched role markers are rejected and legacy markers beside role entries still resolve', () => {
+  const corrupt = roleLayoutMarker('role-corrupt', '{not json');
+  assert.equal(readRoleRuntimeMarker(corrupt.roleDir), null);
+  assert.equal(readEntryRuntimeMarker(corrupt.roleEntry), null);
+  assert.deepEqual(
+    resolveServerRuntimeIdentity({ entryPath: corrupt.roleEntry, env: { HERMIT_RUNTIME_BUILD_KEY: 'envbuildkey123' } }),
+    { runtimeBuildKey: 'envbuildkey123' },
+  );
+
+  const webRole = roleLayoutMarker('role-web-marker', {
+    ...ROLE_MARKER,
+    role: 'web',
+    webBuildKey: 'webBuildKey000000000001',
+  });
+  assert.equal(readRoleRuntimeMarker(webRole.roleDir, 'api'), null);
+
+  const legacyRoleDir = roleLayoutMarker('role-legacy-marker', {
+    format: 1,
+    buildKey: 'legacymarkerkey1',
+    builtAt: '2026-12-20T00:00:00.000Z',
+  });
+  assert.equal(readEntryRuntimeMarker(legacyRoleDir.roleEntry)?.kind, 'legacy');
+  assert.equal(readRuntimeMarkerForEntry(legacyRoleDir.roleEntry)?.buildKey, 'legacymarkerkey1');
+  assert.deepEqual(resolveServerRuntimeIdentity({ entryPath: legacyRoleDir.roleEntry, env: {} }), {
+    runtimeBuildKey: 'legacymarkerkey1',
+    runtimeBuiltAt: '2026-12-20T00:00:00.000Z',
+  });
 });

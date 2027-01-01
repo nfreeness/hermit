@@ -36,6 +36,22 @@ export interface ActiveRelease {
   runtimeLauncher?: 'node' | 'electron';
 }
 
+/**
+ * Previous API+Web release pairing kept while a rollout is in flight (P3
+ * writes/clears it; P2b only validates and carries a recorded value). All path
+ * fields are relative to the state directory: `releaseAnchor` is
+ * `runtime/<anchorDirName>`, `apiDir` is `runtime/api/<apiDirName>` (legacy
+ * anchor layout: `runtime/<anchorDirName>`), `webDir` is `runtime/web/<webBuildKey>`
+ * (legacy anchor layout: `runtime/<anchorDirName>/web/dist`).
+ */
+export interface RollbackTarget {
+  releaseAnchor: string;
+  releaseBuildKey: string;
+  buildId: string;
+  apiDir: string;
+  webDir: string;
+}
+
 export interface SupervisorApiRecord {
   apiBootId: string;
   pid: number;
@@ -44,7 +60,7 @@ export interface SupervisorApiRecord {
   state: 'starting' | 'ready' | 'draining' | 'stopped';
   socketPath?: string;
   startedAt?: string;
-  rollbackTarget: null;
+  rollbackTarget: RollbackTarget | null;
 }
 
 export interface WriteLeaseHolder {
@@ -150,6 +166,109 @@ function parseActiveRelease(raw: unknown): ActiveRelease | null {
   };
 }
 
+const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._@-]+$/;
+const KEY_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/** Same sanitization as `safeDirSegment` in `@hermit/runtime/manifest`. */
+function safeDirSegment(value: string): string {
+  return value.replace(/[^A-Za-z0-9._@-]+/g, '_');
+}
+
+/** Split a relative state-dir path into safe single segments; null on absolute/traversal input. */
+function relativeSegments(value: unknown): string[] | null {
+  if (!isNonEmptyString(value)) return null;
+  if (value.includes('\\') || value.includes('\0') || path.isAbsolute(value) || /^[A-Za-z]:/.test(value)) return null;
+  const segments = value.split('/');
+  for (const segment of segments) {
+    if (segment === '' || segment === '.' || segment === '..' || !SAFE_SEGMENT_PATTERN.test(segment)) return null;
+  }
+  return segments;
+}
+
+/** Parse `<safeBuildId>-<platform>-<arch>-<key>`; returns the platform/arch parts or null. */
+function parseAnchorSegments(
+  anchorSeg: string,
+  buildId: string,
+  releaseBuildKey: string,
+): {
+  prefix: string;
+  platform: string;
+  arch: string;
+} | null {
+  const safeBuildId = safeDirSegment(buildId);
+  const prefix = `${safeBuildId}-`;
+  const suffix = `-${releaseBuildKey}`;
+  if (!anchorSeg.startsWith(prefix) || !anchorSeg.endsWith(suffix)) return null;
+  const middle = anchorSeg.slice(prefix.length, anchorSeg.length - suffix.length);
+  const parts = middle.split('-');
+  if (parts.length !== 2) return null;
+  const [platform, arch] = parts;
+  if (!platform || !arch || !/^[A-Za-z0-9_]+$/.test(platform) || !/^[A-Za-z0-9_]+$/.test(arch)) return null;
+  return { prefix, platform, arch };
+}
+
+export function parseRollbackTarget(raw: unknown): RollbackTarget | null {
+  if (!isRecord(raw)) return null;
+  if (!isNonEmptyString(raw.buildId) || !SAFE_SEGMENT_PATTERN.test(raw.buildId)) return null;
+  if (!isNonEmptyString(raw.releaseBuildKey) || !KEY_SEGMENT_PATTERN.test(raw.releaseBuildKey)) return null;
+  const anchorSegments = relativeSegments(raw.releaseAnchor);
+  if (!anchorSegments) return null;
+  let anchorSeg: string;
+  if (anchorSegments.length === 2 && anchorSegments[0] === 'runtime') {
+    anchorSeg = anchorSegments[1] as string;
+  } else if (anchorSegments.length === 1) {
+    // Canonical form is `runtime/<anchorDirName>`; a bare single segment is accepted and normalized.
+    anchorSeg = anchorSegments[0] as string;
+  } else {
+    return null;
+  }
+  const anchorParts = parseAnchorSegments(anchorSeg, raw.buildId, raw.releaseBuildKey);
+  if (!anchorParts) return null;
+  const releaseAnchor = `runtime/${anchorSeg}`;
+
+  const apiSegments = relativeSegments(raw.apiDir);
+  const webSegments = relativeSegments(raw.webDir);
+  if (!apiSegments || !webSegments) return null;
+  let layout: 'role' | 'legacy';
+  if (apiSegments.length === 3 && apiSegments[0] === 'runtime' && apiSegments[1] === 'api') {
+    const apiSeg = apiSegments[2] as string;
+    const expectedPrefix = `${anchorParts.prefix}${anchorParts.platform}-${anchorParts.arch}-`;
+    const expectedSuffix = `-${raw.releaseBuildKey}`;
+    if (!apiSeg.startsWith(expectedPrefix) || !apiSeg.endsWith(expectedSuffix)) return null;
+    const apiBuildKey = apiSeg.slice(expectedPrefix.length, apiSeg.length - expectedSuffix.length);
+    if (!apiBuildKey || !KEY_SEGMENT_PATTERN.test(apiBuildKey)) return null;
+    layout = 'role';
+  } else if (apiSegments.length === 2 && apiSegments[0] === 'runtime' && apiSegments[1] === anchorSeg) {
+    layout = 'legacy';
+  } else {
+    return null;
+  }
+
+  if (layout === 'role') {
+    if (webSegments.length !== 3 || webSegments[0] !== 'runtime' || webSegments[1] !== 'web') return null;
+    const webSeg = webSegments[2] as string;
+    if (!KEY_SEGMENT_PATTERN.test(webSeg)) return null;
+  } else if (
+    !(
+      webSegments.length === 4 &&
+      webSegments[0] === 'runtime' &&
+      webSegments[1] === anchorSeg &&
+      webSegments[2] === 'web' &&
+      webSegments[3] === 'dist'
+    )
+  ) {
+    return null;
+  }
+
+  return {
+    releaseAnchor,
+    releaseBuildKey: raw.releaseBuildKey,
+    buildId: raw.buildId,
+    apiDir: apiSegments.join('/'),
+    webDir: webSegments.join('/'),
+  };
+}
+
 function parseApiRecord(raw: unknown): SupervisorApiRecord | null {
   if (!isRecord(raw)) return null;
   if (!isNonEmptyString(raw.apiBootId) || !isPositiveInt(raw.pid) || !isString(raw.buildKey)) return null;
@@ -159,13 +278,18 @@ function parseApiRecord(raw: unknown): SupervisorApiRecord | null {
   if (raw.socketPath !== undefined && !isNonEmptyString(raw.socketPath)) return null;
   if (raw.startedAt !== undefined && !isNonEmptyString(raw.startedAt)) return null;
   if (raw.processStart !== undefined && !isNonEmptyString(raw.processStart)) return null;
-  if (raw.rollbackTarget !== null) return null;
+  let rollbackTarget: RollbackTarget | null = null;
+  if (raw.rollbackTarget === undefined) return null;
+  if (raw.rollbackTarget !== null) {
+    rollbackTarget = parseRollbackTarget(raw.rollbackTarget);
+    if (!rollbackTarget) return null;
+  }
   return {
     apiBootId: raw.apiBootId,
     pid: raw.pid,
     buildKey: raw.buildKey,
     state: raw.state,
-    rollbackTarget: null,
+    rollbackTarget,
     ...(typeof raw.processStart === 'string' ? { processStart: raw.processStart } : {}),
     ...(typeof raw.socketPath === 'string' ? { socketPath: raw.socketPath } : {}),
     ...(typeof raw.startedAt === 'string' ? { startedAt: raw.startedAt } : {}),

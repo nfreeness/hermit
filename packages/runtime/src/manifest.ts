@@ -229,6 +229,7 @@ const SERVER_SRC_ROLE_OVERRIDES: Readonly<Record<string, RolePathClass>> = Objec
   'state/ws-tickets.ts': 'shared',
   'supervisor/api-lifecycle.ts': 'shared',
   'supervisor/flag.ts': 'shared',
+  'supervisor/role-keys.ts': 'shared',
   'supervisor/schema.ts': 'shared',
   'supervisor/state.ts': 'shared',
   'supervisor/write-lease.ts': 'shared',

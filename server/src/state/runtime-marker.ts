@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { parseRuntimeMarker as parseManifestRuntimeMarker, type RoleRuntimeMarker } from '@hermit/runtime/manifest';
 
 /**
  * Runtime identity reported by a server started from a copied runtime layout.
@@ -73,20 +74,61 @@ export function parseRuntimeMarker(raw: unknown): ParsedRuntimeMarker | null {
   };
 }
 
-/** Read the marker two levels above `server/src/index.ts`. */
+export type EntryRuntimeMarker =
+  | { kind: 'legacy'; marker: ParsedRuntimeMarker }
+  | { kind: 'role'; marker: RoleRuntimeMarker };
+
+/**
+ * Build root for an entry path: legacy `server/src/index.ts` lives two levels
+ * below its root; role entries `server/src/roles/{api,runner}-main.ts` live
+ * three levels below theirs.
+ */
+function entryBuildDir(entryPath: string): string {
+  const dir = path.dirname(entryPath);
+  const file = path.basename(entryPath);
+  if (path.basename(dir) === 'roles' && (file === 'api-main.ts' || file === 'runner-main.ts')) {
+    return path.resolve(dir, '../../..');
+  }
+  return path.resolve(dir, '../..');
+}
+
+function readRawMarkerAt(root: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path.join(root, RUNTIME_MARKER_FILE), 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Read the marker for an entry path, accepting both legacy and role markers. */
+export function readEntryRuntimeMarker(entryPath: string): EntryRuntimeMarker | null {
+  const raw = readRawMarkerAt(entryBuildDir(entryPath));
+  if (raw === undefined) return null;
+  if (
+    typeof raw === 'object' &&
+    raw !== null &&
+    !Array.isArray(raw) &&
+    (raw as Record<string, unknown>).role !== undefined
+  ) {
+    const marker = parseManifestRuntimeMarker(raw);
+    if (!marker || !('role' in marker)) return null;
+    return { kind: 'role', marker };
+  }
+  const marker = parseRuntimeMarker(raw);
+  return marker ? { kind: 'legacy', marker } : null;
+}
+
+/** Read and validate a role directory's `.hermit-runtime.json` (defaults to the API role). */
+export function readRoleRuntimeMarker(roleDir: string, role: 'api' | 'runner' = 'api'): RoleRuntimeMarker | null {
+  const marker = parseManifestRuntimeMarker(readRawMarkerAt(roleDir));
+  if (!marker || !('role' in marker) || marker.role !== role) return null;
+  return marker;
+}
+
+/** Read the marker two levels above `server/src/index.ts` (legacy markers only). */
 export function readRuntimeMarkerForEntry(entryPath: string): ParsedRuntimeMarker | null {
-  const buildDir = path.resolve(path.dirname(entryPath), '../..');
-  let text: string;
-  try {
-    text = readFileSync(path.join(buildDir, RUNTIME_MARKER_FILE), 'utf8');
-  } catch {
-    return null;
-  }
-  try {
-    return parseRuntimeMarker(JSON.parse(text));
-  } catch {
-    return null;
-  }
+  const entry = readEntryRuntimeMarker(entryPath);
+  return entry?.kind === 'legacy' ? entry.marker : null;
 }
 
 export function resolveServerRuntimeIdentity(options: {
@@ -95,7 +137,24 @@ export function resolveServerRuntimeIdentity(options: {
 }): ServerRuntimeIdentity {
   const env = options.env ?? process.env;
   const envBuildId = nonEmptyString(env.HERMIT_BUILD_ID) ? env.HERMIT_BUILD_ID : undefined;
-  const marker = readRuntimeMarkerForEntry(options.entryPath);
+  const entry = readEntryRuntimeMarker(options.entryPath);
+  if (entry?.kind === 'role') {
+    // Role markers identify the release; `runtimeBuildKey` is the release key,
+    // never the role's own build key (`apiBuildKey`/`runnerBuildKey`).
+    const marker = entry.marker;
+    const nodeKey = 'nodeKey' in marker ? marker.nodeKey : undefined;
+    const nodeVersion = 'nodeVersion' in marker ? marker.nodeVersion : undefined;
+    return {
+      runtimeBuildKey: marker.releaseBuildKey,
+      runtimeBuiltAt: marker.builtAt,
+      buildId: marker.buildId ?? envBuildId,
+      ...(marker.platform ? { runtimePlatform: marker.platform } : {}),
+      ...(marker.arch ? { runtimeArch: marker.arch } : {}),
+      ...(nodeKey ? { runtimeNodeKey: nodeKey } : {}),
+      ...(nodeVersion ? { runtimeNodeVersion: nodeVersion } : {}),
+    };
+  }
+  const marker = entry?.kind === 'legacy' ? entry.marker : null;
   if (marker) {
     // Marker wins wholesale: a stale inherited env value must never replace a
     // marker that simply predates the optional fields. `HERMIT_BUILD_ID` is

@@ -3,7 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { readSupervisorState, reconcileServerJson, serverRuntimeFromState, writeSupervisorState } from './state.js';
+import {
+  readSupervisorState,
+  readSupervisorStateResult,
+  reconcileServerJson,
+  serverRuntimeFromState,
+  settlePreviousTrial,
+  writeSupervisorState,
+} from './state.js';
 import type { ActiveRelease, SupervisorState } from './schema.js';
 
 const release: ActiveRelease = {
@@ -111,4 +118,65 @@ test('reconcileServerJson rewrites a lagging server.json from supervisor.json', 
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test('readSupervisorStateResult distinguishes missing, invalid and valid state files', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-sup-read-'));
+  try {
+    assert.deepEqual(await readSupervisorStateResult(stateDir), { status: 'missing', state: null });
+    const file = path.join(stateDir, 'runtime', 'supervisor.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '{not json');
+    assert.deepEqual(await readSupervisorStateResult(stateDir), { status: 'invalid', state: null });
+    fs.writeFileSync(file, JSON.stringify({ ...makeState(), version: 2 }));
+    assert.deepEqual(await readSupervisorStateResult(stateDir), { status: 'invalid', state: null });
+    const state = makeState();
+    await writeSupervisorState(stateDir, state);
+    assert.deepEqual(await readSupervisorStateResult(stateDir), { status: 'valid', state });
+    assert.deepEqual(await readSupervisorState(stateDir), state);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('settlePreviousTrial marks dead/mismatched trials stopped and is idempotent', () => {
+  const now = () => new Date('2026-03-04T05:06:07.000Z');
+  assert.deepEqual(settlePreviousTrial(null, { now }), { trial: null, changed: false });
+  assert.deepEqual(settlePreviousTrial(undefined, { now }), { trial: null, changed: false });
+
+  const readyTrial = {
+    attemptId: 'attempt-1',
+    targetApiBuildKey: 'api-key',
+    state: 'ready',
+    startedAt: '2026-03-04T05:00:00.000Z',
+    pid: 999999,
+    apiBootId: 'trial-boot',
+    socketPath: 'run/api-trial.sock',
+  };
+  const settled = settlePreviousTrial(readyTrial, { now });
+  assert.equal(settled.changed, true);
+  assert.deepEqual(settled.trial, {
+    ...readyTrial,
+    state: 'stopped',
+    endedAt: '2026-03-04T05:06:07.000Z',
+    reason: 'trial_takeover',
+  });
+  assert.equal(readyTrial.state, 'ready', 'input record is not mutated');
+
+  // Already stopped: no rewrite, no changed flag, endedAt preserved.
+  const stoppedTrial = { ...readyTrial, state: 'stopped', endedAt: '2026-03-04T05:01:00.000Z', reason: 'trial_stop' };
+  const again = settlePreviousTrial(stoppedTrial, { now });
+  assert.equal(again.changed, false);
+  assert.equal(again.trial, stoppedTrial);
+
+  // A verified live trial this boot is still tracking is left untouched.
+  const live = settlePreviousTrial(readyTrial, { now, stillLive: true });
+  assert.equal(live.changed, false);
+  assert.equal(live.trial, readyTrial);
+
+  // A failed record is also settled to stopped with takeover reason.
+  const failed = settlePreviousTrial({ ...readyTrial, state: 'failed', reason: 'exited' }, { now });
+  assert.equal(failed.changed, true);
+  assert.equal(failed.trial?.state, 'stopped');
+  assert.equal(failed.trial?.reason, 'trial_takeover');
 });

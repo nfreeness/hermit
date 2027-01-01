@@ -7,6 +7,8 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+import { ROLE_LAYOUT_ENV } from '../feature-flags.js';
+import { ROLE_KEY_ENV, type ReleaseRoleKeys } from './role-keys.js';
 
 export interface ApiLaunchOptions {
   anchorDir: string;
@@ -22,6 +24,8 @@ export interface ApiLaunchOptions {
   supervisorBootId?: string;
   /** 'trial' starts the API read-only (no write lease, no marker/writers). */
   mode?: 'active' | 'trial';
+  /** F4a role layout: pass role key identities so the child does not re-hash. */
+  roleKeys?: ReleaseRoleKeys;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -50,6 +54,17 @@ export function buildApiLaunchSpec(options: ApiLaunchOptions): ApiLaunchSpec {
   else delete baseEnv.HERMIT_SUPERVISOR_BOOT_ID;
   if (options.mode === 'trial') baseEnv.HERMIT_API_MODE = 'trial';
   else delete baseEnv.HERMIT_API_MODE;
+  if (options.roleKeys) {
+    baseEnv[ROLE_LAYOUT_ENV] = '1';
+    baseEnv[ROLE_KEY_ENV.supervisorBuildKey] = options.roleKeys.supervisorBuildKey;
+    baseEnv[ROLE_KEY_ENV.apiBuildKey] = options.roleKeys.apiBuildKey;
+    baseEnv[ROLE_KEY_ENV.webBuildKey] = options.roleKeys.webBuildKey;
+    baseEnv[ROLE_KEY_ENV.runnerBuildKey] = options.roleKeys.runnerBuildKey;
+    baseEnv[ROLE_KEY_ENV.releaseBuildKey] = options.roleKeys.releaseBuildKey;
+  } else {
+    delete baseEnv[ROLE_LAYOUT_ENV];
+    for (const name of Object.values(ROLE_KEY_ENV)) delete baseEnv[name];
+  }
   const releaseDir = options.releaseDir ?? options.anchorDir;
   return {
     command: process.execPath,

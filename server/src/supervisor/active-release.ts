@@ -5,10 +5,18 @@
  * the recorded activeRelease and its api/web directories are still usable.
  * Path b (anchor): cold start, old-shell `switch`, missing/unusable record or
  * a dead/mismatched recorded API — the startup anchor becomes the release.
+ *
+ * With F4a on and a valid anchor `.hermit-release.json`, lost path b reads the
+ * role dirs (`api/<dir>`, `web/<webBuildKey>`) and release identity from the
+ * manifest (`b_release`); a missing/corrupt manifest or an old anchor falls
+ * back to the legacy whole-tree layout (`b_legacy`). Path a keeps the recorded
+ * release and only borrows role keys from the recorded anchor's manifest.
  */
 import { access, stat } from 'node:fs/promises';
 import path from 'node:path';
-import type { ActiveRelease, SupervisorState } from './schema.js';
+import { RELEASE_MARKER_FILE, readReleaseManifest, type ReleaseManifest } from '@hermit/runtime/manifest';
+import type { ReleaseRoleKeys } from './role-keys.js';
+import type { ActiveRelease, RollbackTarget, SupervisorState } from './schema.js';
 
 export interface RuntimeIdentityLike {
   runtimeBuildKey?: string;
@@ -71,6 +79,21 @@ export async function isUsableActiveRelease(
   return apiOk && webOk;
 }
 
+function roleKeysFromManifest(manifest: ReleaseManifest): ReleaseRoleKeys {
+  return {
+    supervisorBuildKey: manifest.supervisorBuildKey,
+    apiBuildKey: manifest.apiBuildKey,
+    webBuildKey: manifest.webBuildKey,
+    runnerBuildKey: manifest.runnerBuildKey,
+    releaseBuildKey: manifest.releaseBuildKey,
+  };
+}
+
+/** Manifest `dirs` are relative to `runtime/` (the anchor's parent directory). */
+function manifestRoleDir(anchorDir: string, relative: string): string {
+  return path.join(path.dirname(path.resolve(anchorDir)), ...relative.split('/'));
+}
+
 export interface ResolveActiveReleaseInput {
   anchorDir: string;
   version: string;
@@ -81,32 +104,160 @@ export interface ResolveActiveReleaseInput {
   takeoverLiveApi: boolean;
   /** Incomplete handoff record recovered by this start. */
   handoffRecovery: boolean;
+  /** F4a: read anchor `.hermit-release.json` and adopt role directories. */
+  roleLayout?: boolean;
   probe?: UsabilityProbe;
 }
 
 export interface ResolvedActiveRelease {
   activeRelease: ActiveRelease;
   path: 'a' | 'b';
+  /** Log/report granularity: recorded, anchor release manifest, or anchor legacy layout. */
+  activeReleasePath: 'a' | 'b_release' | 'b_legacy';
+  layout: 'role' | 'legacy';
+  roleKeys: ReleaseRoleKeys | null;
+  supervisorBuildKey: string;
+  releaseManifest: ReleaseManifest | null;
   reason: 'recorded' | 'anchor' | 'recorded_unusable';
 }
 
 export async function resolveActiveRelease(input: ResolveActiveReleaseInput): Promise<ResolvedActiveRelease> {
-  const anchor = anchorActiveRelease({
-    anchorDir: input.anchorDir,
-    version: input.version,
-    buildId: input.buildId,
-    runtimeIdentity: input.runtimeIdentity,
-  });
+  const roleLayout = input.roleLayout === true;
+  const legacySupervisorBuildKey = input.runtimeIdentity.runtimeBuildKey ?? input.buildId;
+
+  const resolveAnchor = (reason: 'anchor' | 'recorded_unusable'): ResolvedActiveRelease => {
+    if (roleLayout) {
+      const manifest = readReleaseManifest(input.anchorDir);
+      if (manifest) {
+        const apiDir = manifestRoleDir(input.anchorDir, manifest.dirs.api);
+        const webDir = manifestRoleDir(input.anchorDir, manifest.dirs.web);
+        return {
+          activeRelease: {
+            releaseAnchor: input.anchorDir,
+            releaseBuildKey: manifest.releaseBuildKey,
+            buildId: manifest.buildId,
+            version: manifest.appVersion,
+            apiDir,
+            webDir,
+            runtimeBuildKey: manifest.releaseBuildKey,
+            runtimeBuiltAt: manifest.builtAt,
+            runtimePlatform: manifest.platform,
+            runtimeArch: manifest.arch,
+            ...(input.runtimeIdentity.runtimeLauncher
+              ? { runtimeLauncher: input.runtimeIdentity.runtimeLauncher }
+              : {}),
+          },
+          path: 'b',
+          activeReleasePath: 'b_release',
+          layout: 'role',
+          roleKeys: roleKeysFromManifest(manifest),
+          supervisorBuildKey: manifest.supervisorBuildKey,
+          releaseManifest: manifest,
+          reason,
+        };
+      }
+    }
+    return {
+      activeRelease: anchorActiveRelease({
+        anchorDir: input.anchorDir,
+        version: input.version,
+        buildId: input.buildId,
+        runtimeIdentity: input.runtimeIdentity,
+      }),
+      path: 'b',
+      activeReleasePath: 'b_legacy',
+      layout: 'legacy',
+      roleKeys: null,
+      supervisorBuildKey: legacySupervisorBuildKey,
+      releaseManifest: null,
+      reason,
+    };
+  };
+
   if ((input.takeoverLiveApi || input.handoffRecovery) && input.previous) {
     const recorded = input.previous.activeRelease;
     if (await isUsableActiveRelease(recorded, input.probe)) {
+      if (roleLayout) {
+        const manifest = readReleaseManifest(recorded.releaseAnchor);
+        if (manifest) {
+          const expectedApiDir = path.resolve(manifestRoleDir(recorded.releaseAnchor, manifest.dirs.api));
+          const expectedWebDir = path.resolve(manifestRoleDir(recorded.releaseAnchor, manifest.dirs.web));
+          const matches =
+            manifest.releaseBuildKey === recorded.releaseBuildKey &&
+            manifest.buildId === recorded.buildId &&
+            path.resolve(recorded.apiDir) === expectedApiDir &&
+            path.resolve(recorded.webDir) === expectedWebDir;
+          if (!matches) return resolveAnchor('recorded_unusable');
+          return {
+            activeRelease: { ...recorded },
+            path: 'a',
+            activeReleasePath: 'a',
+            layout: 'role',
+            roleKeys: roleKeysFromManifest(manifest),
+            supervisorBuildKey: manifest.supervisorBuildKey,
+            releaseManifest: manifest,
+            reason: 'recorded',
+          };
+        }
+      }
       return {
         activeRelease: { ...recorded },
         path: 'a',
+        activeReleasePath: 'a',
+        layout: 'legacy',
+        roleKeys: null,
+        supervisorBuildKey: legacySupervisorBuildKey,
+        releaseManifest: null,
         reason: 'recorded',
       };
     }
-    return { activeRelease: anchor, path: 'b', reason: 'recorded_unusable' };
+    return resolveAnchor('recorded_unusable');
   }
-  return { activeRelease: anchor, path: 'b', reason: 'anchor' };
+  return resolveAnchor('anchor');
+}
+
+export type RollbackTargetValidation =
+  | { ok: true; layout: 'role' | 'legacy'; releaseManifest: ReleaseManifest | null }
+  | { ok: false; reason: string };
+
+/**
+ * Validate a carried `api.rollbackTarget` against the state directory: the
+ * anchor directory must exist and the recorded pairing must be usable. Role
+ * pairings require a valid `.hermit-release.json` that matches all five
+ * fields; legacy pairings require the whole-tree layout with no manifest.
+ */
+export async function validateRollbackTarget(
+  stateDir: string,
+  target: RollbackTarget,
+  probe: UsabilityProbe = defaultProbe,
+): Promise<RollbackTargetValidation> {
+  const root = path.resolve(stateDir);
+  const anchorDir = path.join(root, ...target.releaseAnchor.split('/'));
+  const apiDir = path.join(root, ...target.apiDir.split('/'));
+  const webDir = path.join(root, ...target.webDir.split('/'));
+  if (!(await probe(anchorDir, 'directory'))) return { ok: false, reason: 'rollback_anchor_missing' };
+  const manifestPath = path.join(anchorDir, RELEASE_MARKER_FILE);
+  const manifestPresent = await probe(manifestPath, 'file');
+  if (manifestPresent) {
+    const manifest = readReleaseManifest(anchorDir);
+    if (!manifest) return { ok: false, reason: 'rollback_manifest_invalid' };
+    const matches =
+      manifest.releaseBuildKey === target.releaseBuildKey &&
+      manifest.buildId === target.buildId &&
+      target.apiDir === `runtime/${manifest.dirs.api}` &&
+      target.webDir === `runtime/${manifest.dirs.web}`;
+    if (!matches) return { ok: false, reason: 'rollback_target_mismatch' };
+    const [apiOk, webOk] = await Promise.all([probe(apiEntryInDir(apiDir), 'file'), probe(webDir, 'directory')]);
+    if (!apiOk || !webOk) return { ok: false, reason: 'rollback_target_unusable' };
+    return { ok: true, layout: 'role', releaseManifest: manifest };
+  }
+  if (target.apiDir.startsWith('runtime/api/')) {
+    // Role-layout apiDir without a release manifest cannot be verified.
+    return { ok: false, reason: 'rollback_manifest_missing' };
+  }
+  const legacy = target.apiDir === target.releaseAnchor && target.webDir === `${target.releaseAnchor}/web/dist`;
+  if (!legacy) return { ok: false, reason: 'rollback_target_mismatch' };
+  const [apiOk, webOk] = await Promise.all([probe(apiEntryInDir(apiDir), 'file'), probe(webDir, 'directory')]);
+  if (!apiOk || !webOk) return { ok: false, reason: 'rollback_target_unusable' };
+  return { ok: true, layout: 'legacy', releaseManifest: null };
 }
