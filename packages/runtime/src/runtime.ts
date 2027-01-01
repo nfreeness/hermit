@@ -31,12 +31,15 @@ import {
   RUNTIME_FORMAT,
   RUNTIME_MARKER_FILE,
   STAGE_MANIFEST_FILE,
+  isLegacyRuntimeMarker,
   nodeBinaryPath,
   nodeKeyFor,
   readNodeMarker,
+  releaseDirName,
   readRuntimeMarker,
   readStageManifest,
   resolveStageManifest,
+  type LegacyRuntimeMarker,
   type NodeRuntimeMarker,
   type RuntimeLauncher,
   type StageManifest,
@@ -45,18 +48,43 @@ import {
 export {
   DEPS_MARKER_FILE,
   NODE_MARKER_FILE,
+  RELEASE_MARKER_FILE,
   RUNTIME_ARCHIVE_ROOT_FILES,
   RUNTIME_FORMAT,
   RUNTIME_MARKER_FILE,
   STAGE_MANIFEST_FILE,
+  apiDirName,
+  isLegacyRuntimeMarker,
+  isRoleRuntimeMarker,
   nodeBinaryPath,
   nodeKeyFor,
+  parseReleaseManifest,
+  parseRoleMarker,
+  parseRuntimeMarker,
   readNodeMarker,
+  readReleaseManifest,
   readRuntimeMarker,
   readStageManifest,
+  releaseDirName,
   resolveStageManifest,
+  runnerDirName,
+  webDirName,
 } from './manifest.js';
-export type { NodeRuntimeMarker, RuntimeLauncher, RuntimeMarker, StageManifest } from './manifest.js';
+export type {
+  ApiRuntimeMarker,
+  LegacyRuntimeMarker,
+  NodeRuntimeMarker,
+  ReleaseManifest,
+  RoleBuildKeys,
+  RoleDirName,
+  RoleLayout,
+  RoleRuntimeMarker,
+  RunnerRuntimeMarker,
+  RuntimeLauncher,
+  RuntimeMarker,
+  StageManifest,
+  WebRuntimeMarker,
+} from './manifest.js';
 
 /**
  * The server runtime ships inside the app bundle, but the running server must
@@ -252,13 +280,19 @@ function copySymlink(
   }
 }
 
+/** Marker reader for legacy whole-tree layouts (role markers read as null). */
+function readLegacyMarker(buildDir: string): LegacyRuntimeMarker | null {
+  const marker = readRuntimeMarker(buildDir);
+  return marker && isLegacyRuntimeMarker(marker) ? marker : null;
+}
+
 function safeName(value: string): string {
   return value.replace(/[^A-Za-z0-9._@-]+/g, '_');
 }
 
 /** Deterministic runtime directory name for a portable build. */
 export function runtimeDirName(buildId: string, platform: string, arch: string, buildKey: string): string {
-  return `${safeName(buildId)}-${platform}-${arch}-${buildKey}`;
+  return releaseDirName(buildId, platform, arch, buildKey);
 }
 
 function writeMarker(file: string, value: unknown): void {
@@ -754,7 +788,7 @@ function buildReadyFn(prepared: PreparedBuild): () => boolean {
       ? nodeReadyFn(nodeDir, manifest.nodeKey, manifest.nodeVersion, platform, arch)
       : null;
   return (): boolean => {
-    const marker = readRuntimeMarker(buildDir);
+    const marker = readLegacyMarker(buildDir);
     if (!marker || marker.buildKey !== manifest.buildKey || marker.depsKey !== manifest.depsKey) return false;
     if ((marker.launcher ?? 'electron') !== launcher) return false;
     if (marker.platform && marker.platform !== platform) return false;
@@ -818,7 +852,7 @@ function copyBuild(prepared: PreparedBuild, manifest: StageManifest): void {
 
 function layoutFromPrepared(prepared: PreparedBuild): RuntimeLayout {
   const { runtimeRoot, buildDir, manifest, buildId, platform, arch, name, launcher, nodeDir } = prepared;
-  const marker = readRuntimeMarker(buildDir);
+  const marker = readLegacyMarker(buildDir);
   return {
     root: runtimeRoot,
     buildDir,
@@ -986,7 +1020,7 @@ export async function ensureRuntimeAsync(options: EnsureRuntimeOptions): Promise
 /** An explicit stage override (dev/acceptance) runs in place, as before. */
 export function directStageLayout(stageServerDir: string, buildId: string): RuntimeLayout {
   const buildDir = path.dirname(stageServerDir);
-  const marker = readRuntimeMarker(buildDir);
+  const marker = readLegacyMarker(buildDir);
   const stageManifest = readStageManifest(buildDir);
   const platform = process.platform;
   const arch = process.arch;
@@ -1090,7 +1124,7 @@ export function layoutFromRuntimeDir(
   if (!name) return null;
   const runtimeRoot = path.join(home, 'runtime');
   const buildDir = path.join(runtimeRoot, name);
-  const marker = readRuntimeMarker(buildDir);
+  const marker = readLegacyMarker(buildDir);
   if (!marker) return null;
   if (
     !existsSync(path.join(buildDir, 'server', 'src', 'index.ts')) ||
@@ -1144,7 +1178,7 @@ function expectedRuntimeDirectoryName(layout: RuntimeLayout): string | null {
 
 /** Structural completeness check for a runtime layout (marker + entry + deps + web + node). */
 export function layoutIsComplete(layout: RuntimeLayout): boolean {
-  const marker = readRuntimeMarker(layout.buildDir);
+  const marker = readLegacyMarker(layout.buildDir);
   if (!marker) return false;
   if (marker.buildKey !== layout.buildKey || marker.depsKey !== layout.depsKey) return false;
   if (marker.launcher !== undefined && marker.launcher !== layout.launcher) return false;

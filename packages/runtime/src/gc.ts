@@ -19,12 +19,13 @@ import {
   NODE_MARKER_FILE,
   RUNTIME_FORMAT,
   RUNTIME_MARKER_FILE,
+  isLegacyRuntimeMarker,
   nodeBinaryPath,
   nodeKeyFor,
   parseNodeMarker,
   parseRuntimeMarker,
+  type LegacyRuntimeMarker,
   type NodeRuntimeMarker,
-  type RuntimeMarker,
 } from './manifest.js';
 import type { HostPaths } from './paths.js';
 import { parseRuntimeDir } from './runtime.js';
@@ -551,7 +552,7 @@ interface BuildCandidate {
   dir: string;
   verified: boolean;
   detail?: string;
-  marker?: RuntimeMarker;
+  marker?: LegacyRuntimeMarker;
   parts: BuildNameParts;
   dirMtimeMs: number;
   markerMtimeMs: number;
@@ -991,7 +992,8 @@ export async function runRuntimeGc(options: RuntimeGcOptions): Promise<RuntimeGc
         continue;
       }
       const markerRead = await readJsonFileAsync(path.join(absolute, RUNTIME_MARKER_FILE));
-      const marker = markerRead.exists && !markerRead.unreadable ? parseRuntimeMarker(markerRead.value) : null;
+      const parsedMarker = markerRead.exists && !markerRead.unreadable ? parseRuntimeMarker(markerRead.value) : null;
+      const marker = parsedMarker && isLegacyRuntimeMarker(parsedMarker) ? parsedMarker : null;
       let detail: string | undefined;
       if (!markerRead.exists) detail = 'marker_missing';
       else if (markerRead.unreadable) detail = 'marker_unreadable';

@@ -35,6 +35,7 @@ import {
   layoutIsComplete,
   readNodeMarker,
   readRuntimeMarker,
+  isLegacyRuntimeMarker,
   serverDescriptorFromProcess,
   type RuntimeLayout,
 } from '../../packages/runtime/src/runtime.ts';
@@ -179,10 +180,11 @@ test('ensureRuntime copies stage/node once, shares it, and writes node markers',
       arch: 'arm64',
     });
     const marker = readRuntimeMarker(layout.buildDir);
-    assert.equal(marker?.launcher, 'node');
-    assert.equal(marker?.nodeKey, nodeKey);
-    assert.equal(marker?.nodeVersion, NODE_VERSION);
-    assert.equal(marker?.buildId, 'desktop@1.2.3');
+    assert.ok(marker && isLegacyRuntimeMarker(marker));
+    assert.equal(marker.launcher, 'node');
+    assert.equal(marker.nodeKey, nodeKey);
+    assert.equal(marker.nodeVersion, NODE_VERSION);
+    assert.equal(marker.buildId, 'desktop@1.2.3');
 
     // The build copy includes the supervisor/API role entry trees.
     for (const relative of [
@@ -366,7 +368,8 @@ test('rollback stage without node stays Electron and old markers default to elec
     assert.equal(layout.nodeBinary, undefined);
     assert.equal(layout.buildId, 'desktop@0.2.2');
     const marker = readRuntimeMarker(layout.buildDir);
-    assert.equal(marker?.launcher, 'electron');
+    assert.ok(marker && isLegacyRuntimeMarker(marker));
+    assert.equal(marker.launcher, 'electron');
     assert.equal(layoutIsComplete(layout), true);
     assert.equal(layoutCompatible(layout, 'darwin', 'arm64'), true);
   });

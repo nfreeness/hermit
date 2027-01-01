@@ -137,7 +137,7 @@ test('marker written by ensureRuntime is read identically by runtime manifest an
     );
     const runtimeMarker = runtimeManifest.readRuntimeMarker(layout.buildDir);
     const serverMarker = parseRuntimeMarker(markerText);
-    assert.ok(runtimeMarker);
+    assert.ok(runtimeMarker && runtimeManifest.isLegacyRuntimeMarker(runtimeMarker));
     assert.ok(serverMarker);
     assert.equal(runtimeMarker.buildKey, serverMarker.buildKey);
     assert.equal(runtimeMarker.buildId, serverMarker.buildId);
