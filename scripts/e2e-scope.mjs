@@ -68,8 +68,8 @@ const AREAS = [
   },
   {
     name: 'export',
-    // generated/* 由导出样式与文案源生成，改动共享样式，归全量。
-    paths: [/^packages\/export\/(?!src\/generated\/)/, /^web\/src\/export\//],
+    // 只收 web 导出视图；packages/export 是 server 与 web 共用的共享包，走全量。
+    paths: [/^web\/src\/export\//],
     specs: [],
   },
 ];
@@ -81,8 +81,9 @@ const SPEC_FILE = /^tests\/e2e\/[^/]+\.spec\.ts$/;
  * `force`：`auto` 按文件列表；`full` 强制全量（合并门禁用）；`skip` 强制跳过。
  */
 export function classifyE2e(files, { runE2e = true, force = 'auto' } = {}) {
-  if (force === 'skip' || !runE2e) return e2eResult('none');
+  if (force === 'skip') return e2eResult('none');
   if (force === 'full') return e2eResult('full');
+  if (!runE2e) return e2eResult('none');
 
   const list = files.map(normalizePath).filter(Boolean);
   if (list.length === 0) return e2eResult('full');

@@ -54,6 +54,7 @@ test('shared web paths, server, config and e2e helpers fall back to full', () =>
     'packages/protocol/src/index.ts',
     'playwright.config.ts',
     'tests/e2e/corpus.ts',
+    'packages/export/src/meta.ts',
     'packages/export/src/generated/styles.ts',
     'packages/export/src/generated/locales.ts',
     'scripts/e2e-server.mjs',
@@ -96,6 +97,16 @@ test('skip, no e2e, force full and empty diffs behave as documented', () => {
   const full = classifyE2e(['web/src/components/costs/CostsView.tsx'], { force: 'full' });
   assert.equal(full.e2e_mode, 'full');
   assert.match(full.e2e_matrix, /"total":4/);
+  // 合并门禁的 --e2e full 不能被执行范围短路，否则 ci/server/desktop 改动会静默跳过 e2e。
+  for (const files of [['server/src/agent/run.ts'], ['scripts/ci-scope.mjs'], ['docs/DEVELOPMENT.md']]) {
+    const forced = classifyE2e(files, { runE2e: false, force: 'full' });
+    assert.equal(forced.e2e_mode, 'full', files.join(','));
+    assert.match(forced.e2e_matrix, /"total":4/, files.join(','));
+  }
+  assert.equal(
+    classifyE2e(['web/src/components/costs/CostsView.tsx'], { force: 'skip', runE2e: true }).e2e_mode,
+    'none',
+  );
   assert.equal(classifyE2e([]).e2e_mode, 'full');
 });
 

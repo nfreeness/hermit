@@ -66,6 +66,19 @@ test('verification infrastructure stays in full and blocks merge:local even unde
   }
 });
 
+test('CI paths stay blocked even when combined with a single package', () => {
+  for (const files of [
+    ['web/src/App.tsx', '.github/workflows/ci.yml'],
+    ['server/src/x.ts', 'scripts/merge-to-main.mjs'],
+    ['desktop/src/main.ts', '.claude/settings.json'],
+    ['web/src/components/costs/CostsView.tsx', 'scripts/ci-scope.mjs'],
+  ]) {
+    const reason = localMergeBlockReason(files);
+    assert.notEqual(reason, null, files.join(','));
+    assert.match(String(reason), /验证基础设施/, files.join(','));
+  }
+});
+
 test('cross-package changes block merge:local', () => {
   for (const files of [
     ['web/src/App.tsx', 'desktop/src/main.ts'],

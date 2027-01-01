@@ -164,13 +164,7 @@ test('packages/export is an explicit shared runtime package, not unknown', () =>
     server: true,
     build: true,
     e2e: true,
-    mode: 'affected',
-    specs: [
-      'tests/e2e/features.spec.ts',
-      'tests/e2e/lazy-view-skeleton.spec.ts',
-      'tests/e2e/sidebar-nav.spec.ts',
-      'tests/e2e/smoke.spec.ts',
-    ].join(' '),
+    mode: 'full',
   });
   expectScope(classify(['packages/export/src/generated/locales.ts']), {
     scope: 'full',
@@ -303,6 +297,17 @@ test('--e2e full forces full e2e and --e2e skip drops e2e entirely', () => {
   assert.equal(skipped.run_e2e, 'false');
 
   const docsForcedFull = classify(['docs/DEVELOPMENT.md'], ['--e2e', 'full']);
-  assert.equal(docsForcedFull.e2e_mode, 'none');
-  assert.equal(docsForcedFull.run_e2e, 'false');
+  assert.equal(docsForcedFull.e2e_mode, 'full');
+  assert.equal(docsForcedFull.run_e2e, 'true');
+
+  for (const files of [
+    ['server/src/agent/run.ts'],
+    ['desktop/src/main.ts'],
+    ['scripts/ci-scope.mjs'],
+    ['.github/workflows/ci.yml'],
+  ]) {
+    const result = classify(files, ['--e2e', 'full']);
+    assert.equal(result.e2e_mode, 'full', files.join(','));
+    assert.equal(result.run_e2e, 'true', files.join(','));
+  }
 });

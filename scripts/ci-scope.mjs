@@ -175,6 +175,10 @@ export function localMergeBlockReason(files) {
   const production = list.filter((file) => !isLocalMergeIgnored(file));
   if (production.length === 0) return null;
 
+  if (production.some((file) => matches(CI_PATHS, file))) {
+    return '改动触及 CI 配置或验证脚本（验证基础设施）';
+  }
+
   const { scope } = classifyChanges(production);
   if (scope === 'full') {
     return '改动触及协议、验证基础设施、共享包或无法归类的路径';

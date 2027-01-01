@@ -19,7 +19,7 @@
  *   node scripts/merge-to-main.mjs                # 远端 CI 门禁，合并并推 main
  *   node scripts/merge-to-main.mjs feat/foo       # 合并指定分支（远端门禁）
  *   node scripts/merge-to-main.mjs --dry-run      # 只打印会执行的写操作
- *   node scripts/merge-to-main.mjs --skip-ci      # 已在同一 commit 跑过全量 CI，跳过远端
+ *   node scripts/merge-to-main.mjs --skip-ci      # 同一 commit 已跑过 e2e=full 全量门禁，跳过远端
  *
  * 前置条件：分支已提交、工作区干净、当前分支不是 main、gh 已登录（远端模式）。
  * 合并前会确认主工作区在 main 且干净；不做 rebase，落后时提示先 rebase。
@@ -266,9 +266,12 @@ function printScope(branch) {
     const files = git(['diff', '--name-only', '--no-renames', `main...${branch}`])
       .split('\n')
       .filter(Boolean);
-    const scope = classifyChanges(files);
+    const scope = classifyChanges(files, null, { e2eForce: 'full' });
+    const e2eLabel = { full: '全量分片', affected: '受影响 spec', none: '跳过' }[scope.e2e_mode] ?? scope.e2e_mode;
     step(`改动范围：${scope.scope}`);
-    console.log(`  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}  e2e=全量分片（合并门禁）`);
+    console.log(
+      `  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}  e2e=${e2eLabel}（合并门禁传 e2e=full）`,
+    );
   } catch {
     // 分类只用于提示，失败不阻塞合并。
   }
