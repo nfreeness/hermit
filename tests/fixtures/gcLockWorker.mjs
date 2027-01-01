@@ -5,6 +5,12 @@
  *   race <runtimeRoot> <goFile>      wait for go file, try gc.lock once; the
  *                                    winner holds briefly, releases by nonce
  *                                    and reports both results.
+ *   race-gate <runtimeRoot> <goFile> <gateFile>
+ *                                    emit __READY__, wait for go, try gc.lock
+ *                                    once; a winner emits __ACQUIRED__, samples
+ *                                    its lock file while holding, waits for the
+ *                                    gate file, then releases by nonce and
+ *                                    reports lockLost/releaseResult.
  *   hold <runtimeRoot>               acquire gc.lock and hold until stdin line
  *                                    `release` (or SIGTERM); reports acquisition.
  *   dead <runtimeRoot>               acquire gc.lock and exit without releasing
@@ -66,6 +72,46 @@ if (mode === 'race') {
       await sleep(150);
       const result = releaseRuntimeLock(handle, host);
       emit('__RESULT__', { acquired: true, pid: process.pid, nonce: handle.nonce, releaseResult: result });
+    }
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+    process.exitCode = 1;
+  }
+} else if (mode === 'race-gate') {
+  const goFile = extra;
+  const gateFile = process.argv[5];
+  emit('__READY__', { pid: process.pid });
+  try {
+    await waitForGo(goFile);
+    const handle = await acquireRuntimeLock(target, RUNTIME_GC_LOCK_FILE, host, { waitMs: 0 });
+    if (!handle) {
+      emit('__RESULT__', { acquired: false, pid: process.pid });
+    } else {
+      emit('__ACQUIRED__', { pid: process.pid, nonce: handle.nonce, startedAt: readStartedAt() });
+      let lockLost = false;
+      const sample = () => {
+        try {
+          const raw = JSON.parse(readFileSync(`${target}/.locks/${RUNTIME_GC_LOCK_FILE}`, 'utf8'));
+          if (raw.nonce !== handle.nonce) lockLost = true;
+        } catch {
+          lockLost = true;
+        }
+      };
+      const timer = setInterval(sample, 5);
+      const gateDeadline = Date.now() + 20_000;
+      while (typeof gateFile === 'string' && !existsSync(gateFile) && Date.now() < gateDeadline) {
+        await sleep(2);
+      }
+      sample();
+      clearInterval(timer);
+      const result = releaseRuntimeLock(handle, host);
+      emit('__RESULT__', {
+        acquired: true,
+        pid: process.pid,
+        nonce: handle.nonce,
+        releaseResult: result,
+        lockLost,
+      });
     }
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);

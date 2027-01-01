@@ -8,7 +8,7 @@
  * blocks the rest of the round.
  */
 import type { Stats } from 'node:fs';
-import { readFileSync, unlinkSync } from 'node:fs';
+import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { lstat, readdir, readFile, readlink, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { HostAdapter } from '@hermit/platform';
@@ -41,6 +41,7 @@ export const RUNTIME_GC_LOCK_FILE = 'gc.lock';
 export const RUNTIME_OPS_LOCK_FILE = 'ops.lock';
 const LOCK_RECYCLE_SLACK_MS = 10_000;
 const LOCK_POLL_MS = 100;
+const LOCK_QUICK_RETRY_LIMIT = 4;
 
 const KEY_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 const NODE_KEY_PATTERN = /^node-[A-Za-z0-9._-]+$/;
@@ -276,6 +277,259 @@ function releaseLockHandle(handle: RuntimeLockHandle, host: HostAdapter): void {
   releaseRuntimeLock(handle, host);
 }
 
+function lockOwnerStatus(
+  owner: LockOwnerRecord | null,
+  mtimeMs: number | undefined,
+  nowMs: number,
+  maxUnverifiedAgeMs: number,
+  host: HostAdapter,
+  snapshot?: ProcessSnapshot,
+): OwnerStatus {
+  if (!owner) {
+    const age = mtimeMs === undefined ? Infinity : nowMs - mtimeMs;
+    return age > maxUnverifiedAgeMs ? 'stale' : 'unverifiable';
+  }
+  let status: OwnerStatus;
+  if (owner.pid === process.pid) status = 'live';
+  else if (snapshot?.has(owner.pid)) status = snapshotOwnerStatus(owner, snapshot);
+  else status = hostOwnerStatus(owner, host);
+  if (status === 'unverifiable' && mtimeMs !== undefined && nowMs - mtimeMs > maxUnverifiedAgeMs) {
+    status = 'stale';
+  }
+  return status;
+}
+
+interface ReclaimCandidate {
+  file: string;
+  name: string;
+  token: string;
+  slot: number;
+  pid: number;
+  startedAtMs: number;
+  nonce: string;
+}
+
+function candidateFileName(
+  lockName: string,
+  token: string,
+  slot: number,
+  pid: number,
+  startedAtMs: number,
+  nonce: string,
+): string {
+  return `.${lockName}.reclaim.${token}.${slot}.${pid}.${startedAtMs}.${nonce}.lock`;
+}
+
+function staleInstanceToken(owner: LockOwnerRecord | null, mtimeMs: number | undefined): string {
+  if (owner) {
+    const sanitized = owner.nonce.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 48);
+    return `o_${sanitized || 'owner'}`;
+  }
+  return `u${Math.floor(mtimeMs ?? 0)}`;
+}
+
+/**
+ * Parse a reclaim-candidate file name:
+ * `.<lock>.reclaim.<stale-instance-token>.<slot>.<pid>.<startedAtMs>.<nonce>.lock`.
+ * Legacy single-segment reclaim/claim files do not match and are ignored.
+ */
+function parseCandidateName(lockName: string, entry: string): ReclaimCandidate | null {
+  const prefix = `.${lockName}.reclaim.`;
+  const suffix = '.lock';
+  if (!entry.startsWith(prefix) || !entry.endsWith(suffix)) return null;
+  const middle = entry.slice(prefix.length, entry.length - suffix.length);
+  const parts = middle.split('.');
+  if (parts.length !== 5) return null;
+  const [token, slotText, pidText, startedText, nonce] = parts;
+  if (!token || !nonce) return null;
+  if (!/^[0-9]+$/.test(slotText ?? '') || !/^[0-9]+$/.test(pidText ?? '') || !/^[0-9]+$/.test(startedText ?? '')) {
+    return null;
+  }
+  const slot = Number(slotText);
+  const pid = Number(pidText);
+  const startedAtMs = Number(startedText);
+  if (!Number.isSafeInteger(slot) || !Number.isSafeInteger(pid) || pid <= 0 || !Number.isFinite(startedAtMs)) {
+    return null;
+  }
+  return { file: '', name: entry, token, slot, pid, startedAtMs, nonce };
+}
+
+function compareCandidates(a: ReclaimCandidate, b: ReclaimCandidate): number {
+  if (a.slot !== b.slot) return a.slot - b.slot;
+  const nonceOrder = a.nonce.localeCompare(b.nonce);
+  if (nonceOrder !== 0) return nonceOrder;
+  if (a.pid !== b.pid) return a.pid - b.pid;
+  return a.startedAtMs - b.startedAtMs;
+}
+
+function sameCandidate(a: ReclaimCandidate, b: ReclaimCandidate): boolean {
+  return (
+    a.token === b.token &&
+    a.slot === b.slot &&
+    a.pid === b.pid &&
+    a.startedAtMs === b.startedAtMs &&
+    a.nonce === b.nonce
+  );
+}
+
+/**
+ * Create a uniquely named candidacy file for reclaiming one stale lock
+ * instance. Slot numbers are allocated as max(existing)+1 via atomic `wx`
+ * creation, so the slot order matches creation order even when several
+ * reclaimers race; crashed candidates keep their slot (their owner is dead)
+ * and are ignored/cleaned by later reclaimers. A candidate carries its owner
+ * identity in the file name itself, so a crash between create and payload
+ * write still leaves a parseable, ignorable residue. Returns null on any
+ * creation/listing error or bounded slot collisions; the caller then obeys
+ * `waitMs` with polling.
+ */
+async function createReclaimCandidate(
+  lockName: string,
+  locksDir: string,
+  token: string,
+  host: HostAdapter,
+  nowMs: number,
+): Promise<ReclaimCandidate | null> {
+  const startedAtMs = Math.max(0, Math.floor(nowMs));
+  const nonce = newNonce();
+  for (let attempt = 0; attempt < LOCK_QUICK_RETRY_LIMIT * 2; attempt += 1) {
+    let entries: string[];
+    try {
+      entries = await readdir(host.fs.fsPath(locksDir));
+    } catch {
+      return null;
+    }
+    let maxSlot = 0;
+    for (const entry of entries) {
+      const parsed = parseCandidateName(lockName, entry);
+      if (!parsed || parsed.token !== token) continue;
+      if (parsed.slot > maxSlot) maxSlot = parsed.slot;
+    }
+    const slot = maxSlot + 1;
+    const name = candidateFileName(lockName, token, slot, process.pid, startedAtMs, nonce);
+    const file = path.join(locksDir, name);
+    let created = false;
+    try {
+      created = host.fs.openExclusive(file, lockPayload(nonce, startedAtMs), { mode: 0o600 });
+    } catch {
+      return null;
+    }
+    if (created) return { file, name, token, slot, pid: process.pid, startedAtMs, nonce };
+  }
+  return null;
+}
+
+type ReclaimElection = 'leader' | 'wait' | 'missing' | 'blocked';
+
+/**
+ * Elect one reclaimer per stale lock instance. Live candidates for the same
+ * instance compete by slot (creation order); dead/recycled/aged candidates
+ * are stale residue and are cleaned. A candidate only leads when it is still
+ * present and has the lowest candidate key, so at most one live process ever
+ * removes the stale lock.
+ */
+async function electReclaimLeader(
+  candidate: ReclaimCandidate,
+  lockName: string,
+  locksDir: string,
+  host: HostAdapter,
+  nowMs: number,
+  maxUnverifiedAgeMs: number,
+  snapshot?: ProcessSnapshot,
+): Promise<ReclaimElection> {
+  let entries: string[];
+  try {
+    entries = await readdir(host.fs.fsPath(locksDir));
+  } catch {
+    return 'blocked';
+  }
+  let ownPresent = false;
+  let best: ReclaimCandidate | null = null;
+  for (const entry of entries) {
+    const parsed = parseCandidateName(lockName, entry);
+    if (!parsed) continue;
+    const fullPath = path.join(locksDir, entry);
+    let mtimeMs: number | undefined;
+    try {
+      mtimeMs = (await lstat(host.fs.fsPath(fullPath))).mtimeMs;
+    } catch (error) {
+      if (errorCodeOf(error) === 'ENOENT') continue;
+      if (parsed.token === candidate.token) {
+        if (sameCandidate(parsed, candidate)) ownPresent = true;
+        if (!best || compareCandidates(parsed, best) < 0) best = parsed;
+      }
+      continue;
+    }
+    if (sameCandidate(parsed, candidate)) {
+      ownPresent = true;
+      if (!best || compareCandidates(parsed, best) < 0) best = parsed;
+      continue;
+    }
+    const owner: LockOwnerRecord = {
+      pid: parsed.pid,
+      startedAt: new Date(parsed.startedAtMs).toISOString(),
+      nonce: parsed.nonce,
+    };
+    const status = lockOwnerStatus(owner, mtimeMs, nowMs, maxUnverifiedAgeMs, host, snapshot);
+    if (status === 'stale') {
+      try {
+        unlinkSync(host.fs.fsPath(fullPath));
+      } catch {
+        /* best effort; unique candidate names never block the lock path */
+      }
+      continue;
+    }
+    if (parsed.token === candidate.token) {
+      if (!best || compareCandidates(parsed, best) < 0) best = parsed;
+    }
+  }
+  if (!ownPresent) return 'missing';
+  if (!best) return 'blocked';
+  return compareCandidates(best, candidate) === 0 ? 'leader' : 'wait';
+}
+
+type RemoveStaleOutcome = 'reclaimed' | 'gone' | 'changed' | 'blocked';
+
+/**
+ * Remove the stale lock only after synchronously re-verifying that the fixed
+ * path still holds the exact instance judged stale (content + mtime for a
+ * corrupt/ownerless lock). Only the elected reclaimer runs this, so no other
+ * process can remove or replace the path between verification and unlink; a
+ * fresh successor installed after an earlier removal does not match and is
+ * never deleted.
+ */
+function removeStaleLock(
+  file: string,
+  raw: string,
+  owner: LockOwnerRecord | null,
+  mtimeMs: number | undefined,
+  host: HostAdapter,
+): RemoveStaleOutcome {
+  const target = host.fs.fsPath(file);
+  let currentRaw: string;
+  try {
+    currentRaw = readFileSync(target, 'utf8');
+  } catch (error) {
+    return errorCodeOf(error) === 'ENOENT' ? 'gone' : 'blocked';
+  }
+  if (currentRaw !== raw) return 'changed';
+  if (owner === null) {
+    let currentMtime: number;
+    try {
+      currentMtime = lstatSync(target).mtimeMs;
+    } catch (error) {
+      return errorCodeOf(error) === 'ENOENT' ? 'gone' : 'blocked';
+    }
+    if (mtimeMs === undefined || currentMtime !== mtimeMs) return 'changed';
+  }
+  try {
+    unlinkSync(target);
+  } catch (error) {
+    return errorCodeOf(error) === 'ENOENT' ? 'gone' : 'blocked';
+  }
+  return 'reclaimed';
+}
+
 /**
  * Acquire one short-lived runtime lock (`gc.lock`/`ops.lock`). `waitMs` 0 is a
  * non-blocking try-lock. Stale owners are reclaimed by pid/identity evidence:
@@ -297,92 +551,105 @@ export async function acquireRuntimeLock(
   const waitMs = options.waitMs ?? 0;
   const maxUnverifiedAge = options.maxUnverifiedAgeMs ?? RUNTIME_GC_LOCK_MAX_UNVERIFIED_AGE_MS;
   const file = lockFile(runtimeRoot, name);
+  const locksDir = path.dirname(file);
   const deadline = now() + waitMs;
   let reclaimed = false;
-  for (;;) {
-    const nonce = newNonce();
-    let acquired = false;
+  let quickRetries = 0;
+  const quickRetry = (): boolean => {
+    if (quickRetries >= LOCK_QUICK_RETRY_LIMIT) return false;
+    quickRetries += 1;
+    return true;
+  };
+  let candidate: ReclaimCandidate | null = null;
+  const clearCandidate = (): void => {
+    if (!candidate) return;
+    const current = candidate;
+    candidate = null;
     try {
-      acquired = host.fs.openExclusive(file, lockPayload(nonce, now()), { mode: 0o600 });
+      unlinkSync(host.fs.fsPath(current.file));
     } catch {
-      return null;
+      /* best effort; a unique candidate name never blocks the fixed lock path */
     }
-    if (acquired) {
-      const handle: RuntimeLockHandle = { file, nonce, release: () => {} };
-      handle.release = () => releaseLockHandle(handle, host);
-      return handle;
-    }
-    let raw: string | null = null;
-    let mtimeMs: number | undefined;
-    try {
-      raw = await readFile(host.fs.fsPath(file), 'utf8');
-      mtimeMs = (await lstat(host.fs.fsPath(file))).mtimeMs;
-    } catch (error) {
-      if (errorCodeOf(error) === 'ENOENT') continue;
-      raw = null;
-    }
-    const owner = raw === null ? null : parseLockOwner(raw);
-    let status: OwnerStatus;
-    if (!owner) {
-      const age = mtimeMs === undefined ? Infinity : now() - mtimeMs;
-      status = age > maxUnverifiedAge ? 'stale' : 'unverifiable';
-    } else {
-      status = options.snapshot ? snapshotOwnerStatus(owner, options.snapshot) : hostOwnerStatus(owner, host);
-      if (status === 'unverifiable' && mtimeMs !== undefined && now() - mtimeMs > maxUnverifiedAge) {
-        status = 'stale';
-      }
-    }
-    if (status === 'stale' && !reclaimed) {
-      // Serialize stale reclamation per lock instance with a claim file. Only
-      // the claim winner re-verifies that the path still holds that exact
-      // stale instance before unlinking it, so a concurrent reclaimer can
-      // never delete a freshly created successor lock.
-      const claimKey = owner ? owner.nonce.replace(/[^A-Za-z0-9_-]/g, '_') : `u${Math.floor(mtimeMs ?? 0)}`;
-      const claimFile = path.join(path.dirname(file), `.${name}.reclaim.${claimKey}.lock`);
-      let claimed = false;
+  };
+  try {
+    for (;;) {
+      const nonce = newNonce();
+      let acquired = false;
+      let createFailed = false;
       try {
-        claimed = host.fs.openExclusive(claimFile, lockPayload(newNonce(), now()), { mode: 0o600 });
+        acquired = host.fs.openExclusive(file, lockPayload(nonce, now()), { mode: 0o600 });
       } catch {
-        claimed = false;
+        createFailed = true;
       }
-      if (claimed) {
+      if (acquired) {
+        clearCandidate();
+        const handle: RuntimeLockHandle = { file, nonce, release: () => {} };
+        handle.release = () => releaseLockHandle(handle, host);
+        return handle;
+      }
+      if (!createFailed) {
+        let raw: string | null = null;
+        let mtimeMs: number | undefined;
+        let vanished = false;
         try {
-          let same = false;
-          try {
-            const confirmRaw = await readFile(host.fs.fsPath(file), 'utf8');
-            if (owner) {
-              const confirmOwner = parseLockOwner(confirmRaw);
-              same = confirmOwner !== null && confirmOwner.nonce === owner.nonce;
-            } else {
-              const confirmMtime = (await lstat(host.fs.fsPath(file))).mtimeMs;
-              same = confirmRaw === raw && confirmMtime === mtimeMs;
+          raw = await readFile(host.fs.fsPath(file), 'utf8');
+          mtimeMs = (await lstat(host.fs.fsPath(file))).mtimeMs;
+        } catch (error) {
+          vanished = errorCodeOf(error) === 'ENOENT';
+          raw = null;
+          mtimeMs = undefined;
+        }
+        if (vanished) {
+          clearCandidate();
+          if (quickRetry()) continue;
+        } else if (raw !== null) {
+          const owner = parseLockOwner(raw);
+          const status = lockOwnerStatus(owner, mtimeMs, now(), maxUnverifiedAge, host, options.snapshot);
+          if (status === 'stale' && !reclaimed) {
+            const token = staleInstanceToken(owner, mtimeMs);
+            if (candidate && candidate.token !== token) clearCandidate();
+            if (!candidate) {
+              candidate = await createReclaimCandidate(name, locksDir, token, host, now());
             }
-          } catch {
-            same = false;
-          }
-          if (same) {
-            reclaimed = true;
-            try {
-              unlinkSync(host.fs.fsPath(file));
-            } catch {
-              /* raced with another reclaimer or the owner */
+            if (candidate && candidate.token === token) {
+              const election = await electReclaimLeader(
+                candidate,
+                name,
+                locksDir,
+                host,
+                now(),
+                maxUnverifiedAge,
+                options.snapshot,
+              );
+              if (election === 'leader') {
+                const outcome = removeStaleLock(file, raw, owner, mtimeMs, host);
+                if (outcome === 'reclaimed') {
+                  reclaimed = true;
+                  clearCandidate();
+                  continue;
+                }
+                if (outcome === 'gone' || outcome === 'changed') {
+                  clearCandidate();
+                  if (quickRetry()) continue;
+                }
+              } else if (election === 'missing') {
+                clearCandidate();
+                if (quickRetry()) continue;
+              }
             }
-          }
-        } finally {
-          try {
-            unlinkSync(host.fs.fsPath(claimFile));
-          } catch {
-            /* best effort */
+          } else if (candidate) {
+            clearCandidate();
           }
         }
-        continue;
       }
-      if (now() >= deadline) return null;
+      if (now() >= deadline) {
+        clearCandidate();
+        return null;
+      }
       await new Promise<void>((resolve) => setTimeout(resolve, LOCK_POLL_MS));
-      continue;
     }
-    if (now() >= deadline) return null;
-    await new Promise<void>((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+  } finally {
+    clearCandidate();
   }
 }
 
@@ -420,13 +687,7 @@ async function checkExistingLockStatus(
     if (errorCodeOf(error) === 'ENOENT') return null;
     return 'unverifiable';
   }
-  const owner = parseLockOwner(raw);
-  if (!owner) {
-    return now - mtimeMs > RUNTIME_GC_LOCK_MAX_UNVERIFIED_AGE_MS ? 'stale' : 'unverifiable';
-  }
-  let status = snapshotOwnerStatus(owner, snapshot);
-  if (status === 'unverifiable' && now - mtimeMs > RUNTIME_GC_LOCK_MAX_UNVERIFIED_AGE_MS) status = 'stale';
-  return status;
+  return lockOwnerStatus(parseLockOwner(raw), mtimeMs, now, RUNTIME_GC_LOCK_MAX_UNVERIFIED_AGE_MS, host, snapshot);
 }
 
 async function readUpgradeLockBusy(home: string, host: HostAdapter, snapshot: ProcessSnapshot): Promise<boolean> {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -69,6 +70,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000): Promise<voi
 
 interface WorkerResult {
   code: number | null;
+  signal: NodeJS.Signals | null;
   out: string;
   err: string;
 }
@@ -96,9 +98,9 @@ function startWorker(args: string[]): { child: ChildProcess; result: Promise<Wor
       clearTimeout(timer);
       reject(error);
     });
-    child.once('close', (code) => {
+    child.once('close', (code, signal) => {
       clearTimeout(timer);
-      resolve({ code, out, err });
+      resolve({ code, signal, out, err });
     });
   });
   return { child, result, out: () => out };
@@ -113,15 +115,54 @@ async function runWorker(args: string[]): Promise<WorkerResult> {
   return startWorker(args).result;
 }
 
-async function raceWorkers(runtimeRoot: string): Promise<WorkerResult[]> {
+/**
+ * Start `count` real worker processes, release them together on a go file,
+ * and only open the release gate after every worker either acquired the lock
+ * or reported that it did not. The gate also exposes lock-file loss while a
+ * winner holds the lock.
+ */
+async function raceWorkers(runtimeRoot: string, count = 2): Promise<WorkerResult[]> {
   const base = path.dirname(runtimeRoot);
   const goFile = path.join(base, 'go');
-  const handles = [startWorker(['race', runtimeRoot, goFile]), startWorker(['race', runtimeRoot, goFile])];
-  // Wait until both workers are up (tsx import warm) or a short grace passes.
-  const deadline = Date.now() + 250;
-  while (Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  const gateFile = path.join(base, 'gate');
+  const handles = Array.from({ length: count }, () => startWorker(['race-gate', runtimeRoot, goFile, gateFile]));
+  await waitFor(() => handles.every((handle) => handle.out().includes('__READY__')), 15_000);
   writeFileSync(goFile, 'go');
+  await waitFor(
+    () =>
+      handles.every(
+        (handle) =>
+          handle.out().includes('__ACQUIRED__') ||
+          handle.out().includes('__RESULT__') ||
+          handle.child.exitCode !== null,
+      ),
+    15_000,
+  );
+  writeFileSync(gateFile, 'go');
   return Promise.all(handles.map((handle) => handle.result));
+}
+
+function lockPayloadFor(pid: number, nonce: string): string {
+  return `${JSON.stringify({ pid, startedAt: new Date().toISOString(), nonce })}\n`;
+}
+
+function candidateNameFor(token: string, slot: number, pid: number, startedAtMs: number, nonce: string): string {
+  return `.${RUNTIME_GC_LOCK_FILE}.reclaim.${token}.${slot}.${pid}.${startedAtMs}.${nonce}.lock`;
+}
+
+function assertSingleCleanWinner(results: WorkerResult[], locksDir: string): void {
+  const winners = results.filter((result) => parseLine<{ acquired: boolean }>(result.out, '__ACQUIRED__'));
+  assert.equal(winners.length, 1, `expected exactly one winner:\n${results.map((result) => result.out).join(' | ')}`);
+  for (const result of results) assert.equal(result.code, 0, result.err);
+  const winner = winners[0];
+  assert.ok(winner);
+  const winnerResult = parseLine<{ acquired: boolean; lockLost?: boolean; releaseResult?: string }>(
+    winner.out,
+    '__RESULT__',
+  );
+  assert.equal(winnerResult?.releaseResult, 'released', 'winner must release its own lock by nonce');
+  assert.equal(winnerResult?.lockLost, false, 'winner lock file must never be removed or replaced while held');
+  assert.deepEqual(readdirSync(locksDir), [], 'no lock or reclaim candidate may be left behind');
 }
 
 test('SupervisorGcLock acquires gc.lock (wx, 0600, pid/startedAt/nonce) and releases by nonce', async () => {
@@ -255,38 +296,382 @@ test('two real processes racing to acquire: exactly one owns the lock', async ()
   const runtimeRoot = makeRuntimeRoot();
   try {
     const results = await raceWorkers(runtimeRoot);
-    const winners = results.filter((result) => parseLine<{ acquired: boolean }>(result.out, '__ACQUIRED__'));
-    const losers = results.filter((result) => {
-      const parsed = parseLine<{ acquired: boolean }>(result.out, '__RESULT__');
-      return parsed?.acquired === false;
-    });
-    assert.equal(winners.length, 1, `results: ${results.map((result) => result.out).join(' | ')}`);
-    assert.equal(losers.length, 1);
-    for (const result of results) assert.equal(result.code, 0, result.err);
-    const winnerResult = parseLine<{ releaseResult: string }>(winners[0]!.out, '__RESULT__');
-    assert.equal(winnerResult?.releaseResult, 'released');
-    assert.equal(existsSync(lockFile(runtimeRoot)), false);
-    assert.deepEqual(readdirSync(path.join(runtimeRoot, '.locks')), []);
+    assertSingleCleanWinner(results, path.join(runtimeRoot, '.locks'));
   } finally {
     rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
   }
 });
 
-test('two real processes racing to reclaim a dead-pid lock: exactly one wins and no claim leaks', async () => {
+test('two real processes racing to reclaim a dead-pid lock: exactly one wins and no reclaim residue is left', async () => {
   const runtimeRoot = makeRuntimeRoot();
   const file = lockFile(runtimeRoot);
   try {
-    writeFileSync(
-      file,
-      `${JSON.stringify({ pid: deadPid(), startedAt: new Date().toISOString(), nonce: 'stale-race-nonce' })}\n`,
-      { mode: 0o600 },
+    writeFileSync(file, lockPayloadFor(deadPid(), 'stale-race-nonce'), { mode: 0o600 });
+    const results = await raceWorkers(runtimeRoot);
+    assertSingleCleanWinner(results, path.join(runtimeRoot, '.locks'));
+  } finally {
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+test('three real processes racing to reclaim a dead-pid lock: one winner, held lock never lost, no residue', async () => {
+  for (let round = 0; round < 6; round += 1) {
+    const runtimeRoot = makeRuntimeRoot();
+    const file = lockFile(runtimeRoot);
+    try {
+      writeFileSync(file, lockPayloadFor(deadPid(), `stale-race-3-${round}`), { mode: 0o600 });
+      const results = await raceWorkers(runtimeRoot, 3);
+      assertSingleCleanWinner(results, path.join(runtimeRoot, '.locks'));
+    } finally {
+      rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+    }
+  }
+});
+
+test('six real processes racing to reclaim a dead-pid lock: one winner, held lock never lost, no residue', async () => {
+  for (let round = 0; round < 2; round += 1) {
+    const runtimeRoot = makeRuntimeRoot();
+    const file = lockFile(runtimeRoot);
+    try {
+      writeFileSync(file, lockPayloadFor(deadPid(), `stale-race-6-${round}`), { mode: 0o600 });
+      const results = await raceWorkers(runtimeRoot, 6);
+      assertSingleCleanWinner(results, path.join(runtimeRoot, '.locks'));
+    } finally {
+      rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+    }
+  }
+});
+
+test('a live owner missing from a stale process snapshot is not reclaimed', async () => {
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const foreign = lockPayloadFor(process.ppid, 'live-not-in-snapshot');
+  try {
+    writeFileSync(file, foreign, { mode: 0o600 });
+    const handle = await acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, {
+      waitMs: 0,
+      snapshot: new Map(),
+    });
+    assert.equal(handle, null, 'a live lock owner must not be treated stale just because the snapshot missed it');
+    assert.equal(readFileSync(file, 'utf8'), foreign, 'live lock must be untouched');
+    assert.deepEqual(readdirSync(path.join(runtimeRoot, '.locks')), [RUNTIME_GC_LOCK_FILE]);
+  } finally {
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+function isRootUser(): boolean {
+  return typeof process.getuid === 'function' && process.getuid() === 0;
+}
+
+function makeInjectedCreateFailureHost(
+  lockPath: string,
+  code = 'EROFS',
+): { failingHost: typeof host; creates: () => number } {
+  let creates = 0;
+  const failingHost = {
+    ...host,
+    fs: {
+      ...host.fs,
+      openExclusive(file: string, _data?: string | Uint8Array, _options?: { mode?: number }): boolean {
+        creates += 1;
+        if (host.fs.fsPath(file) === host.fs.fsPath(lockPath) && existsSync(lockPath)) return false;
+        const error = Object.assign(new Error(`injected ${code}`), { code });
+        throw error;
+      },
+    },
+  };
+  return { failingHost, creates: () => creates };
+}
+
+async function settleWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<T | '__timeout__'> {
+  return Promise.race([
+    promise,
+    new Promise<'__timeout__'>((resolve) => setTimeout(() => resolve('__timeout__'), timeoutMs)),
+  ]);
+}
+
+test('non-EEXIST create failure obeys waitMs without spinning and leaves no reclaim residue', async () => {
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const locksDir = path.join(runtimeRoot, '.locks');
+  try {
+    const deadRaw = lockPayloadFor(deadPid(), 'stalekey123456');
+    writeFileSync(file, deadRaw, { mode: 0o600 });
+    const { failingHost, creates } = makeInjectedCreateFailureHost(file);
+    const started = Date.now();
+    const outcome = await settleWithin(
+      acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, failingHost, { waitMs: 0 }),
+      1_000,
     );
+    const elapsed = Date.now() - started;
+    assert.notEqual(outcome, '__timeout__', 'waitMs=0 must not spin on non-EEXIST create failures');
+    assert.equal(outcome, null);
+    assert.ok(elapsed < 800, `waitMs=0 must return promptly (took ${elapsed}ms)`);
+    assert.ok(creates() <= 4, `create attempts must stay bounded (got ${creates()})`);
+
+    const waitedStarted = Date.now();
+    const waited = await settleWithin(
+      acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, failingHost, { waitMs: 150 }),
+      2_000,
+    );
+    const waitedElapsed = Date.now() - waitedStarted;
+    assert.equal(waited, null);
+    assert.ok(
+      waitedElapsed >= 50 && waitedElapsed < 1_500,
+      `waitMs>0 must poll until its deadline (got ${waitedElapsed}ms)`,
+    );
+    assert.deepEqual(readdirSync(locksDir), [RUNTIME_GC_LOCK_FILE], 'no claim or temporary file may be left behind');
+    assert.equal(readFileSync(file, 'utf8'), deadRaw, 'stale lock must not be deleted or rewritten on create failure');
+  } finally {
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+test('unwritable .locks with a stale lock returns within waitMs for waitMs 0 and >0', async (t) => {
+  if (process.platform === 'win32' || isRootUser()) {
+    t.skip('requires non-root POSIX directory permissions');
+    return;
+  }
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const locksDir = path.join(runtimeRoot, '.locks');
+  const deadRaw = lockPayloadFor(deadPid(), 'stalekey123456');
+  try {
+    writeFileSync(file, deadRaw, { mode: 0o600 });
+    chmodSync(locksDir, 0o555);
+    const first = await settleWithin(
+      acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 0 }).then((handle) => {
+        handle?.release();
+        return handle;
+      }),
+      1_500,
+    );
+    assert.notEqual(first, '__timeout__', 'waitMs=0 must not spin on an unwritable lock directory');
+    assert.equal(first, null);
+    const secondStarted = Date.now();
+    const second = await settleWithin(
+      acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 150 }),
+      2_000,
+    );
+    const secondElapsed = Date.now() - secondStarted;
+    assert.notEqual(second, '__timeout__', 'waitMs>0 must return by its deadline');
+    assert.equal(second, null);
+    assert.ok(secondElapsed >= 50 && secondElapsed < 1_500, `deadline poll expected (~150ms), took ${secondElapsed}ms`);
+    chmodSync(locksDir, 0o755);
+    assert.deepEqual(readdirSync(locksDir), [RUNTIME_GC_LOCK_FILE]);
+    assert.equal(readFileSync(file, 'utf8'), deadRaw, 'stale lock must not be deleted when reclamation cannot write');
+  } finally {
+    chmodSync(locksDir, 0o755);
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+test('unreadable stale lock error obeys waitMs and never deletes the unreadable lock', async (t) => {
+  if (process.platform === 'win32' || isRootUser()) {
+    t.skip('requires non-root POSIX file permissions');
+    return;
+  }
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const deadRaw = lockPayloadFor(deadPid(), 'unreadable-stale-owner');
+  try {
+    writeFileSync(file, deadRaw, { mode: 0o600 });
+    chmodSync(file, 0o000);
+    const firstStarted = Date.now();
+    const first = await settleWithin(acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 0 }), 1_000);
+    const firstElapsed = Date.now() - firstStarted;
+    assert.notEqual(first, '__timeout__', 'waitMs=0 must not spin on a read error');
+    assert.equal(first, null);
+    assert.ok(firstElapsed < 800, `waitMs=0 must return promptly (took ${firstElapsed}ms)`);
+    assert.equal(existsSync(file), true, 'unreadable lock must not be treated as vanished or stale');
+
+    const secondStarted = Date.now();
+    const second = await settleWithin(
+      acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 150 }),
+      2_000,
+    );
+    const secondElapsed = Date.now() - secondStarted;
+    assert.equal(second, null);
+    assert.ok(secondElapsed >= 50 && secondElapsed < 1_500, `deadline poll expected (~150ms), took ${secondElapsed}ms`);
+    chmodSync(file, 0o600);
+    assert.equal(readFileSync(file, 'utf8'), deadRaw, 'unreadable lock must remain untouched');
+    assert.deepEqual(readdirSync(path.join(runtimeRoot, '.locks')), [RUNTIME_GC_LOCK_FILE]);
+  } finally {
+    chmodSync(file, 0o600);
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+test('leftover legacy claim files and orphan reclaim temps are ignored and never block stale reclaim', async () => {
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const locksDir = path.join(runtimeRoot, '.locks');
+  const legacyClaim = path.join(locksDir, `.${RUNTIME_GC_LOCK_FILE}.reclaim.stalekey123456.lock`);
+  const orphanTake = path.join(locksDir, `.${RUNTIME_GC_LOCK_FILE}.reclaim.crashed-reclaimer.lock`);
+  try {
+    writeFileSync(file, lockPayloadFor(deadPid(), 'stalekey123456'), { mode: 0o600 });
+    writeFileSync(legacyClaim, lockPayloadFor(deadPid(), 'dead-claim-nonce'), { mode: 0o600 });
+    writeFileSync(orphanTake, lockPayloadFor(process.ppid, 'displaced-live-nonce'), { mode: 0o600 });
+    const handle = await acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 0 });
+    assert.ok(handle, 'leftover reclaim files must not block stale reclamation');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, process.pid);
+    assert.equal(releaseRuntimeLock(handle, host), 'released');
+    assert.deepEqual(
+      readdirSync(locksDir).sort(),
+      [path.basename(legacyClaim), path.basename(orphanTake)].sort(),
+      'reclamation must ignore leftovers without creating fixed-name claims or temps',
+    );
+  } finally {
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+test('aged corrupt lock with leftover u<mtime> reclaim file is reclaimed without blocking', async () => {
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const locksDir = path.join(runtimeRoot, '.locks');
+  try {
+    writeFileSync(file, '{not json', { mode: 0o600 });
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    utimesSync(file, old, old);
+    const mtimeMs = statSync(file).mtimeMs;
+    const legacyClaim = path.join(locksDir, `.${RUNTIME_GC_LOCK_FILE}.reclaim.u${Math.floor(mtimeMs)}.lock`);
+    writeFileSync(legacyClaim, lockPayloadFor(deadPid(), 'dead-claim-u'), { mode: 0o600 });
+    const handle = await acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 0 });
+    assert.ok(handle, 'aged corrupt lock must be reclaimed even with a leftover reclaim file');
+    assert.equal(releaseRuntimeLock(handle, host), 'released');
+    assert.deepEqual(readdirSync(locksDir), [path.basename(legacyClaim)]);
+  } finally {
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+test('dead reclaim candidates are ignored and cleaned; a live lower-slot candidate blocks reclaim', async () => {
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const locksDir = path.join(runtimeRoot, '.locks');
+  try {
+    // Dead candidate for the same stale instance: ignored and cleaned up.
+    writeFileSync(file, lockPayloadFor(deadPid(), 'dead-cand-owner'), { mode: 0o600 });
+    const deadCandidate = path.join(
+      locksDir,
+      candidateNameFor('o_dead-cand-owner', 1, deadPid(), Date.now() - 60_000, 'deadcandidate'),
+    );
+    writeFileSync(deadCandidate, lockPayloadFor(deadPid(), 'deadcandidate'), { mode: 0o600 });
+    const handle = await acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 0 });
+    assert.ok(handle, 'a dead reclaim candidate must never block stale reclaim');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).pid, process.pid);
+    assert.equal(releaseRuntimeLock(handle, host), 'released');
+    assert.deepEqual(readdirSync(locksDir), [], 'dead candidate must be cleaned during reclaim');
+
+    // A live candidate in a lower slot wins the election; we must not touch the lock.
+    const liveRaw = lockPayloadFor(deadPid(), 'live-cand-owner');
+    writeFileSync(file, liveRaw, { mode: 0o600 });
+    const liveCandidate = path.join(
+      locksDir,
+      candidateNameFor('o_live-cand-owner', 1, process.ppid, Date.now(), 'livecandidate'),
+    );
+    writeFileSync(liveCandidate, lockPayloadFor(process.ppid, 'livecandidate'), { mode: 0o600 });
+    const blocked = await acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 0 });
+    assert.equal(blocked, null, 'another process holds the lowest live reclaim slot');
+    assert.equal(readFileSync(file, 'utf8'), liveRaw, 'stale lock must stay until the elected reclaimer acts');
+    assert.deepEqual(readdirSync(locksDir).sort(), [path.basename(liveCandidate), RUNTIME_GC_LOCK_FILE].sort());
+
+    rmSync(liveCandidate);
+    const after = await acquireRuntimeLock(runtimeRoot, RUNTIME_GC_LOCK_FILE, host, { waitMs: 0 });
+    assert.ok(after, 'reclaim must proceed once the live candidate is gone');
+    assert.equal(releaseRuntimeLock(after, host), 'released');
+    assert.deepEqual(readdirSync(locksDir), []);
+  } finally {
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+test('real worker and GC round recover a dead lock with aged legacy claim residue', async () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'hermit-gc-lock-legacy-'));
+  const runtimeRoot = path.join(home, 'runtime');
+  const locksDir = path.join(runtimeRoot, '.locks');
+  mkdirSync(locksDir, { recursive: true });
+  const file = lockFile(runtimeRoot);
+  const legacyClaim = path.join(locksDir, `.${RUNTIME_GC_LOCK_FILE}.reclaim.stale-dead-claim.lock`);
+  const seed = (): void => {
+    writeFileSync(file, lockPayloadFor(deadPid(), 'stale-dead-claim'), { mode: 0o600 });
+    writeFileSync(legacyClaim, lockPayloadFor(deadPid(), 'dead-claim-for-worker'), { mode: 0o600 });
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    utimesSync(legacyClaim, old, old);
+  };
+  try {
+    seed();
+    const gc = await runWorker(['gc', home]);
+    assert.equal(gc.code, 0, gc.err);
+    assert.equal(parseLine<{ skipped: string | null }>(gc.out, '__RESULT__')?.skipped, null);
+    assert.deepEqual(readdirSync(locksDir), [], 'GC round must reclaim the lock and clean aged stale residue');
+    assert.equal(existsSync(file), false);
+
+    seed();
+    const tried = await runWorker(['try', runtimeRoot]);
+    assert.equal(tried.code, 0, tried.err);
+    const result = parseLine<{ acquired: boolean; releaseResult?: string }>(tried.out, '__RESULT__');
+    assert.equal(result?.acquired, true);
+    assert.equal(result?.releaseResult, 'released');
+    assert.deepEqual(
+      readdirSync(locksDir),
+      [path.basename(legacyClaim)],
+      'worker must ignore stale legacy residue without leaving new residue',
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a real reclaiming holder killed by SIGKILL is reclaimed by the next process with no residue', async () => {
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const locksDir = path.join(runtimeRoot, '.locks');
+  try {
+    writeFileSync(file, lockPayloadFor(deadPid(), 'stalekey123456'), { mode: 0o600 });
+    const holder = startWorker(['hold', runtimeRoot]);
+    await waitFor(() => holder.out().includes('__ACQUIRED__'));
+    assert.equal(
+      JSON.parse(readFileSync(file, 'utf8')).pid,
+      holder.child.pid,
+      'holder must have reclaimed the dead lock',
+    );
+    holder.child.kill('SIGKILL');
+    const killed = await holder.result;
+    assert.equal(killed.signal, 'SIGKILL');
+    assert.equal(existsSync(file), true, 'SIGKILL leaves the dead holder lock for stale reclaim');
+
+    const tried = await runWorker(['try', runtimeRoot]);
+    assert.equal(tried.code, 0, tried.err);
+    const result = parseLine<{ acquired: boolean; releaseResult?: string }>(tried.out, '__RESULT__');
+    assert.equal(result?.acquired, true, 'next process must reclaim the SIGKILLed holder lock');
+    assert.equal(result?.releaseResult, 'released');
+    assert.deepEqual(readdirSync(locksDir), [], 'no residue after recovering from SIGKILL');
+  } finally {
+    rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
+  }
+});
+
+test('two real processes racing to reclaim a dead lock with legacy claim residue: one wins and residue is ignored', async () => {
+  const runtimeRoot = makeRuntimeRoot();
+  const file = lockFile(runtimeRoot);
+  const locksDir = path.join(runtimeRoot, '.locks');
+  const legacyClaim = path.join(locksDir, `.${RUNTIME_GC_LOCK_FILE}.reclaim.stale-race-claim.lock`);
+  try {
+    writeFileSync(file, lockPayloadFor(deadPid(), 'stale-race-claim'), { mode: 0o600 });
+    writeFileSync(legacyClaim, lockPayloadFor(deadPid(), 'dead-claim-race'), { mode: 0o600 });
     const results = await raceWorkers(runtimeRoot);
     const winners = results.filter((result) => parseLine<{ acquired: boolean }>(result.out, '__ACQUIRED__'));
     assert.equal(winners.length, 1, `results: ${results.map((result) => result.out).join(' | ')}`);
     for (const result of results) assert.equal(result.code, 0, result.err);
     assert.equal(existsSync(file), false);
-    assert.deepEqual(readdirSync(path.join(runtimeRoot, '.locks')), [], 'no stale lock or claim left behind');
+    assert.deepEqual(
+      readdirSync(locksDir),
+      [path.basename(legacyClaim)],
+      'only the untouched legacy residue may remain; no new claim or temp is created',
+    );
   } finally {
     rmSync(path.dirname(runtimeRoot), { recursive: true, force: true });
   }
@@ -315,7 +700,7 @@ test('held Supervisor gc.lock makes real GC rounds skip lock_busy; ops.lock comp
     assert.equal(existsSync(lockFile(runtimeRoot)), false);
 
     opsWorker = startWorker(['hold-ops', home]);
-    await waitFor(() => opsWorker!.out().includes('__ACQUIRED__'));
+    await waitFor(() => opsWorker?.out().includes('__ACQUIRED__') === true);
     const blocked = await runWorker(['gc', home]);
     assert.equal(blocked.code, 0, blocked.err);
     assert.equal(parseLine<{ skipped: string | null }>(blocked.out, '__RESULT__')?.skipped, 'ops_busy');
