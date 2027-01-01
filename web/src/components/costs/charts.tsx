@@ -6,7 +6,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { CostDayPoint, CostSummary, CostToolUsage } from '@hermit/protocol';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
-import { BinaryIcon, ChartColumnIcon, ChartLineIcon, DollarIcon, MessageSquareTextIcon, SideChatIcon } from '../Icons';
+import { ChartColumnIcon, ChartLineIcon } from '../Icons';
+import { CostsEmpty } from './CostsEmpty';
 import { Tip } from '../ui/Tooltip';
 import { formatDayShort, formatDurationMinutes, formatHourMinute } from '../../utils/time';
 import { getLocale, i18n } from '../../i18n/core';
@@ -28,35 +29,22 @@ export function SummaryCards({ summary }: { summary: CostSummary }) {
   const hitRate = prompt > 0 ? (summary.cacheReadTokens / prompt) * 100 : null;
   return (
     <div className="costs-cards">
-      <div className="costs-stat tone-1">
-        <div className="costs-stat-top">
-          <span>{t`总费用`}</span>
-          <DollarIcon size={26} className="costs-stat-icon" />
-        </div>
+      <div className="costs-stat">
+        <span className="costs-stat-label">{t`总费用`}</span>
         <strong>{money(summary.totalCostUsd)}</strong>
-        <small>{t`${summary.totalSessions} 个会话`}</small>
       </div>
-      <div className="costs-stat tone-2">
-        <div className="costs-stat-top">
-          <span>{t`Token 总量`}</span>
-          <BinaryIcon size={26} className="costs-stat-icon" />
-        </div>
+      <div className="costs-stat">
+        <span className="costs-stat-label">{t`Token 总量`}</span>
         <strong>{compact(total)}</strong>
         <small>{hitRate === null ? t`暂无缓存数据` : t`缓存命中 ${hitRate.toFixed(1)}%`}</small>
       </div>
-      <div className="costs-stat tone-3">
-        <div className="costs-stat-top">
-          <span>{t`会话数`}</span>
-          <SideChatIcon size={26} className="costs-stat-icon" />
-        </div>
+      <div className="costs-stat">
+        <span className="costs-stat-label">{t`会话数`}</span>
         <strong>{exact(summary.totalSessions)}</strong>
         <small>{t`平均 ${money(summary.averageCostPerSession)} / 会话`}</small>
       </div>
-      <div className="costs-stat tone-4">
-        <div className="costs-stat-top">
-          <span>{t`消息数`}</span>
-          <MessageSquareTextIcon size={26} className="costs-stat-icon" />
-        </div>
+      <div className="costs-stat">
+        <span className="costs-stat-label">{t`消息数`}</span>
         <strong>{exact(summary.userMessages + summary.assistantMessages)}</strong>
         <small>{t`你 ${exact(summary.userMessages)} · 助手 ${exact(summary.assistantMessages)}`}</small>
       </div>
@@ -155,7 +143,7 @@ function readTrendPrefs(): TrendPrefs | null {
 export function useTrendView(singleDay: boolean) {
   const [initial] = useState(readTrendPrefs);
   const [metric, setMetricState] = useState<CostMetric>(initial?.metric ?? 'cost');
-  const [shape, setShapeState] = useState<TrendShape>(initial?.shape ?? (singleDay ? 'bar' : 'line'));
+  const [shape, setShapeState] = useState<TrendShape>(initial?.shape ?? 'bar');
   const picked = useRef(initial !== null);
   useEffect(() => {
     if (!picked.current) setShapeState(singleDay ? 'bar' : 'line');
@@ -237,6 +225,43 @@ interface TrendSlot {
 }
 
 /**
+ * A monotone cubic curve through the points: smooth bends between samples
+ * without overshooting past local peaks or dipping below zero between two
+ * zero days. Tangents are harmonic means of the adjacent slopes so every
+ * segment stays monotone, and a sign change or flat neighbour flattens the
+ * tangent into a rounded knee.
+ */
+function smoothLine(points: { x: number; y: number }[]): string {
+  if (points.length === 0) return '';
+  const fmt = (value: number) => value.toFixed(2);
+  let d = `M${fmt(points[0].x)},${fmt(points[0].y)}`;
+  if (points.length === 1) return d;
+  const slopes = points.slice(1).map((point, index) => {
+    const dx = point.x - points[index].x;
+    return dx === 0 ? 0 : (point.y - points[index].y) / dx;
+  });
+  const tangents = points.map((_, index) => {
+    if (index === 0) return slopes[0];
+    if (index === points.length - 1) return slopes[slopes.length - 1];
+    const prev = slopes[index - 1];
+    const next = slopes[index];
+    if (prev === 0 || next === 0 || prev < 0 !== next < 0) return 0;
+    return (2 * prev * next) / (prev + next);
+  });
+  for (let index = 1; index < points.length; index++) {
+    const from = points[index - 1];
+    const to = points[index];
+    const dx = to.x - from.x;
+    const c1x = from.x + dx / 3;
+    const c1y = from.y + (tangents[index - 1] * dx) / 3;
+    const c2x = to.x - dx / 3;
+    const c2y = to.y - (tangents[index] * dx) / 3;
+    d += ` C${fmt(c1x)},${fmt(c1y)} ${fmt(c2x)},${fmt(c2y)} ${fmt(to.x)},${fmt(to.y)}`;
+  }
+  return d;
+}
+
+/**
  * One full-width trend. A single day is drawn by hour, a range by day; both
  * answer "when did this happen", so they share the same axis, tooltip and
  * scale. The shape is a view choice, not a different chart.
@@ -283,7 +308,7 @@ export function TrendChart({
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [phone, hasHover]);
 
-  if (days.length === 0) return <div className="costs-empty">{t`暂无每日数据`}</div>;
+  if (days.length === 0) return <CostsEmpty>{t`暂无每日数据`}</CostsEmpty>;
 
   const withYear = spansYears(days);
   const slots: TrendSlot[] = singleDay
@@ -309,7 +334,7 @@ export function TrendChart({
           costUsd: day.costUsd,
           tokens,
           value: metric === 'cost' ? day.costUsd : tokens,
-          title: phone ? dayMonth(day.day, withYear) : day.day,
+          title: dayMonth(day.day, withYear),
           meta: t`${exact(day.messageCount)} 条消息 · ${exact(day.sessionCount)} 个会话`,
         };
       });
@@ -320,27 +345,35 @@ export function TrendChart({
   const innerW = chartW - PAD.left - PAD.right;
   const innerH = chartH - PAD.top - PAD.bottom;
   const barMode = shape === 'bar';
-  const barStep = innerW / Math.max(1, slots.length);
-  const barWidth = Math.min(singleDay ? 40 : 72, barStep * (singleDay ? 0.55 : 0.5));
-  const lineStep = slots.length > 1 ? innerW / (slots.length - 1) : 0;
+  // Slots keep the same centres in both shapes, so toggling bars and line
+  // never moves the axis labels or the hover target.
+  const step = innerW / Math.max(1, slots.length);
+  const barWidth = Math.min(singleDay ? 40 : 72, step * (singleDay ? 0.55 : 0.5));
   const points = slots.map((slot, index) => ({
-    x: barMode ? PAD.left + barStep * (index + 0.5) : PAD.left + (slots.length > 1 ? index * lineStep : innerW / 2),
+    x: PAD.left + step * (index + 0.5),
     y: PAD.top + innerH - (slot.value / max) * innerH,
     slot,
   }));
-  const line = points.map((point, index) => `${index === 0 ? 'M' : 'L'}${point.x},${point.y}`).join(' ');
-  const area = `${line} L${points[points.length - 1].x},${PAD.top + innerH} L${points[0].x},${PAD.top + innerH} Z`;
+  // The line and its band run edge to edge: a flat half-slot lead-in/out on
+  // each side anchors them to the gridlines while the samples and their axis
+  // ticks stay on slot centres, so toggling shapes never shifts the labels.
+  const curvePoints =
+    points.length > 0
+      ? [{ x: PAD.left, y: points[0].y }, ...points, { x: PAD.left + innerW, y: points[points.length - 1].y }]
+      : [];
+  const line = smoothLine(curvePoints);
+  const baseline = PAD.top + innerH;
+  const area =
+    curvePoints.length > 0
+      ? `${line} L${curvePoints[curvePoints.length - 1].x},${baseline} L${curvePoints[0].x},${baseline} Z`
+      : '';
   // Hours need a denser axis than days: 24 slots read as a day, 7 as a week.
   const tick = singleDay ? (phone ? 6 : 4) : Math.max(1, Math.ceil(slots.length / 7));
   /** Nearest slot to the pointer's x: the plot is the target, not the dot. */
   const selectAt = (clientX: number, rect: DOMRect) => {
     if (rect.width === 0) return;
     const ratio = (clientX - rect.left) / rect.width;
-    const index = barMode
-      ? Math.floor(ratio * slots.length)
-      : slots.length > 1
-        ? Math.round(ratio * (slots.length - 1))
-        : 0;
+    const index = Math.floor(ratio * slots.length);
     const point = points[Math.max(0, Math.min(points.length - 1, index))];
     if (hover?.slot.key !== point.slot.key) {
       setHover({ x: point.x, y: point.y, slot: point.slot });
@@ -369,7 +402,7 @@ export function TrendChart({
       }
     >
       <svg viewBox={`0 0 ${chartW} ${chartH}`} role="img" aria-label={aria}>
-        {[0, 0.25, 0.5, 0.75, 1].map((ratio) => {
+        {[0, 0.5, 1].map((ratio) => {
           const y = PAD.top + innerH - ratio * innerH;
           return (
             <g key={ratio}>
@@ -403,9 +436,9 @@ export function TrendChart({
         )}
         {points.map((point, index) => (
           <g key={point.slot.key}>
-            {/* A dot per point reads as a marker on a week and as noise on a
-                month; a long line keeps only the hovered dot. */}
-            {!barMode && (slots.length <= 31 || hover?.slot.key === point.slot.key) && (
+            {/* Only the hovered sample carries a dot: the filled curve already
+                marks the shape, and a dot on every sample breaks the sweep. */}
+            {!barMode && hover?.slot.key === point.slot.key && (
               <circle
                 className="costs-dot"
                 cx={point.x}
@@ -494,7 +527,7 @@ export function RankBars({
   more?: number;
   empty: string;
 }) {
-  if (rows.length === 0) return <div className="costs-empty">{empty}</div>;
+  if (rows.length === 0) return <CostsEmpty>{empty}</CostsEmpty>;
   const max = Math.max(...rows.map((row) => row.tokens), 1);
   return (
     <div className="costs-bars">
@@ -521,17 +554,15 @@ export function RankBars({
   );
 }
 
-/** The running window's range, cost and (optionally) reset live in the card header. */
-export function windowHeadText(summary: CostSummary, showReset = true): string {
+/** The active window's reset lives in the card header; per-window cost and range stay on the bars. */
+export function windowHeadText(summary: CostSummary): string {
   const active = summary.windows.find((window) => window.isActive);
   if (!active) return t`暂无进行中的窗口`;
-  return t`${formatHourMinute(active.start)}–${formatHourMinute(active.end)} · ${money(
-    active.costUsd,
-  )}${showReset ? t` · ${formatDurationMinutes(active.remainingMinutes)}后重置` : ''}`;
+  return t`进行中 · ${formatDurationMinutes(active.remainingMinutes)}后重置`;
 }
 
 export function WindowBars({ summary }: { summary: CostSummary }) {
-  if (summary.windows.length === 0) return <div className="costs-empty">{t`暂无 5 小时窗口`}</div>;
+  if (summary.windows.length === 0) return <CostsEmpty>{t`暂无 5 小时窗口`}</CostsEmpty>;
   const max = Math.max(...summary.windows.map((window) => window.costUsd), 0.01);
   return (
     <div className="costs-windows">
@@ -611,7 +642,7 @@ export function CalendarHeatmap({ days, metric }: { days: CostDayPoint[]; metric
     const node = scrollRef.current;
     if (node && node.scrollWidth > node.clientWidth) node.scrollLeft = node.scrollWidth;
   }, [days]);
-  if (days.length === 0) return <div className="costs-empty">{t`暂无每日数据`}</div>;
+  if (days.length === 0) return <CostsEmpty>{t`暂无每日数据`}</CostsEmpty>;
   const weeks = Math.ceil(days.length / 7);
   const withYear = spansYears(days);
   const metricOf = (day: CostDayPoint) => (metric === 'cost' ? day.costUsd : totalTokens(day));
@@ -677,29 +708,29 @@ export function CalendarHeatmap({ days, metric }: { days: CostDayPoint[]; metric
 }
 
 export function ToolBars({ tools }: { tools: CostToolUsage[] }) {
-  if (tools.length === 0) return <div className="costs-empty">{t`暂无工具调用`}</div>;
+  if (tools.length === 0) return <CostsEmpty>{t`暂无工具调用`}</CostsEmpty>;
   const max = Math.max(...tools.map((tool) => tool.calls), 1);
   return (
     <div className="costs-tools">
-      {tools.slice(0, 8).map((tool, index) => {
-        const color = `var(--chart-${(index % 6) + 1})`;
-        return (
-          <div className="costs-tool-row" key={tool.name}>
-            <span className="costs-tool-dot" style={{ background: color }} />
-            <span className="costs-tool-name">{tool.name}</span>
-            <span className="costs-tool-track">
-              <span
-                className="costs-tool-fill"
-                style={{ width: `${Math.max(2, (tool.calls / max) * 100)}%`, background: color }}
-              />
-            </span>
-            <span className="costs-tool-value">
-              {exact(tool.calls)}
-              <small>{tool.percentage.toFixed(0)}%</small>
-            </span>
-          </div>
-        );
-      })}
+      {tools.slice(0, 8).map((tool) => (
+        <div className="costs-tool-row" key={tool.name}>
+          <span className="costs-tool-name">{tool.name}</span>
+          <span className="costs-tool-track">
+            <span className="costs-tool-fill" style={{ width: `${Math.max(2, (tool.calls / max) * 100)}%` }} />
+          </span>
+          <span className="costs-tool-value">
+            {exact(tool.calls)}
+            <small>{percentText(tool.percentage)}</small>
+          </span>
+        </div>
+      ))}
     </div>
   );
+}
+
+function percentText(value: number): string {
+  if (value <= 0) return '0%';
+  if (value < 1) return '<1%';
+  if (value < 10) return `${value.toFixed(1)}%`;
+  return `${Math.round(value)}%`;
 }

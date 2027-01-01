@@ -37,7 +37,7 @@ export function buildProjectRows(
               aria-label={t`将${project.projectName}合并到项目`}
               onClick={() => onMerge(project)}
             >
-              <LayersIcon size={13} />
+              <LayersIcon size={14} />
             </Button>
           </span>
         </Tip>

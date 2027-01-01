@@ -3766,6 +3766,10 @@ msgstr "回复：{text}"
 msgid "回复语言"
 msgstr "回复语言"
 
+#: src/components/QuestionWizard.tsx
+msgid "回答"
+msgstr "回答"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "团队共享的市场来源"
 msgstr "团队共享的市场来源"
@@ -9270,10 +9274,6 @@ msgstr "辅助侧栏终端"
 msgid "输入"
 msgstr "输入"
 
-#: src/components/QuestionWizard.tsx
-msgid "输入你的回答…"
-msgstr "输入你的回答…"
-
 #: src/components/Composer.tsx
 msgid "输入内容以搜索文件或会话"
 msgstr "输入内容以搜索文件或会话"
@@ -10136,8 +10136,8 @@ msgid "问一个不打断当前会话的问题"
 msgstr "问一个不打断当前会话的问题"
 
 #: src/components/RightSidebar/SideChatTab.tsx
-msgid "问一个侧边问题…"
-msgstr "问一个侧边问题…"
+msgid "问侧边问题"
+msgstr "问侧边问题"
 
 #: src/i18n/server-errors.ts
 msgid "问题不能为空"

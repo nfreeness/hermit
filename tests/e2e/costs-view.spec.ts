@@ -719,7 +719,7 @@ test('cold-skeleton and stale copy follow English and Traditional Chinese', asyn
     await expect(page.locator('.costs-updated')).toHaveText(item.updating);
 
     await expect(page.locator('.costs-stat strong').first()).toBeVisible({ timeout: 5000 });
-    await expect(page.locator('.costs-stat-top span').first()).toHaveText(item.total);
+    await expect(page.locator('.costs-stat-label').first()).toHaveText(item.total);
 
     mode = 'stale';
     await page.locator('.costs-meta-actions button').click();
@@ -757,7 +757,7 @@ test('desktop layout verifies every theme and locale', async ({ page }) => {
     await expect(page.locator('html')).toHaveAttribute('data-theme', item.theme);
     await expect(page.locator('.costs-title')).toHaveText(item.title);
     await expect(page.locator('.costs-stat strong').first()).toHaveText(money(baseline.totalCostUsd));
-    await expect(page.locator('.costs-stat-top span').first()).toHaveText(item.total);
+    await expect(page.locator('.costs-stat-label').first()).toHaveText(item.total);
     await page.screenshot({ path: path.join(artifacts, `costs-desktop-${item.locale}-${item.theme}.png`) });
   }
   expect(unexpected(errors)).toEqual([]);

@@ -42,11 +42,8 @@ export function CostsSkeleton() {
       <div className="costs-cards">
         {[0, 1, 2, 3].map((key) => (
           <div className="costs-stat" key={key}>
-            <div className="costs-stat-top">
-              <Skeleton width="36%" height={12} />
-              <Skeleton width={24} height={24} radius={6} />
-            </div>
-            <Skeleton width="54%" height={26} radius={6} />
+            <Skeleton width="36%" height={12} />
+            <Skeleton width="54%" height={28} radius={6} />
             <Skeleton width="64%" height={11} />
           </div>
         ))}

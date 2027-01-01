@@ -4,10 +4,11 @@
 
 import { getLocale } from '../../i18n/core';
 import { compactNumber } from '../../utils/compact-number';
+import { serverNowMs } from '../../state/serverClock';
 
 export function money(value: number): string {
   if (!Number.isFinite(value)) return '$0';
-  if (value > 0 && value < 0.01) return `$${value.toFixed(4)}`;
+  if (value > 0 && value < 0.01) return '<$0.01';
   return `$${value.toFixed(2)}`;
 }
 
@@ -31,7 +32,7 @@ export function dayMonth(day: string, withYear = false): string {
 }
 
 export function dayRange(start: string, end: string): string {
-  const currentYear = String(new Date().getFullYear());
+  const currentYear = String(new Date(serverNowMs()).getFullYear());
   const withYear = start.slice(0, 4) !== end.slice(0, 4) || end.slice(0, 4) !== currentYear;
   return start === end ? dayMonth(start, withYear) : `${dayMonth(start, withYear)} – ${dayMonth(end, withYear)}`;
 }

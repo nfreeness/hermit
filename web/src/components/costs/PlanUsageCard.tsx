@@ -62,7 +62,7 @@ function resetText(row: PlanUsageRow): string {
   if (row.id === 'five_hour') {
     const start = resetAt - 5 * 3_600_000;
     const range = `${formatHourMinute(start)}–${formatHourMinute(resetAt)}`;
-    return past ? t`${range} · 已重置` : t`${range} · ${formatDurationMinutes((resetAt - now) / 60_000)}后重置`;
+    return past ? t`${range} · 已重置` : range;
   }
 
   const when = formatMessageTime(row.resetsAt) ?? formatDateTime(row.resetsAt);
@@ -134,6 +134,14 @@ function extraText(extra: PlanUsageExtra): string {
 /** Rows that fit one glance; the rest fold behind a single toggle. */
 const QUOTA_ROWS = 4;
 
+function percentLabel(percent: number | null): string {
+  if (percent == null) return '—';
+  if (percent <= 0) return '0%';
+  if (percent < 1) return '<1%';
+  if (percent >= 100) return '100%';
+  return `${Math.floor(percent)}%`;
+}
+
 function QuotaRow({ row }: { row: PlanUsageRow }) {
   const percent = row.percent == null ? null : Math.min(100, Math.max(0, row.percent));
   const resetAt = row.resetsAt ? Date.parse(row.resetsAt) : Number.NaN;
@@ -147,7 +155,7 @@ function QuotaRow({ row }: { row: PlanUsageRow }) {
           {rowLabel(row)}
           {countdown && <span className="costs-quota-countdown"> · {countdown}</span>}
         </span>
-        <strong>{percent == null ? '—' : `${Math.round(percent)}%`}</strong>
+        <strong>{percentLabel(percent)}</strong>
       </div>
       <div className="costs-quota-bar" aria-hidden="true">
         <span className={`costs-quota-fill severity-${row.severity}`} style={{ width: `${percent ?? 0}%` }} />

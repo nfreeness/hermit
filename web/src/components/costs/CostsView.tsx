@@ -14,7 +14,7 @@ import { useClientStores } from '../../state/clientStoreContext';
 import { useLocale } from '../../i18n/LocaleProvider';
 import { i18n } from '../../i18n/core';
 import { listJoin } from '../../utils/list-join';
-import { formatDateTime } from '../../utils/time';
+import { formatSessionListTime } from '../../utils/time';
 import { InfoIcon, RefreshIcon } from '../Icons';
 import { Tip } from '../ui/Tooltip';
 import { t } from '@lingui/core/macro';
@@ -148,7 +148,7 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
   // A failed update stops polling; keep the last timestamp instead of an
   // "updating…" line that will never finish.
   const coverageText = rawCoverageText && (error || stale) && rawCoverageText.busy ? null : rawCoverageText;
-  const updatedText = summary ? t`更新于 ${formatDateTime(summary.generatedAt, { seconds: true })}` : '';
+  const updatedText = summary ? t`更新于 ${formatSessionListTime(summary.generatedAt)}` : '';
   // Until the first quota answer arrives, use the API-safe layout. It is valid
   // for every account and keeps an API user from ever seeing a meaningless
   // 5-hour window; the subscription-only local windows appear once confirmed.
@@ -236,7 +236,7 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
           wide
           text={t`每个 5 小时窗口从这台电脑的第一条消息起算。这里只算这台电脑的记录，不等于账号订阅窗口的用量`}
         >
-          <span>{windowHeadText(summary, false)}</span>
+          <span>{windowHeadText(summary)}</span>
         </Tip>
       </div>
       <WindowBars summary={summary} />
@@ -247,7 +247,6 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
     <section className="costs-card">
       <div className="costs-card-head">
         <h2>{t`会话`}</h2>
-        <span>{t`${summary.totalSessions} 个会话`}</span>
       </div>
       <SessionTable
         sessions={summary.sessions}
@@ -291,7 +290,7 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
                           }
                         >
                           <span className="costs-sub-info" tabIndex={0} aria-label={t`未定价模型说明`}>
-                            <InfoIcon size={13} />
+                            <InfoIcon size={14} />
                           </span>
                         </Tip>
                       </>

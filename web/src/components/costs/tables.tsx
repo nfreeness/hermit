@@ -13,6 +13,7 @@ import { compact, exact, money, totalTokens } from './format';
 import { sourceLabel } from './options';
 import { HarnessLogo } from '../HarnessLogo';
 import { ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon } from '../Icons';
+import { CostsEmpty } from './CostsEmpty';
 
 /**
  * A column header that toggles the table's order. The arrow shows the active
@@ -69,7 +70,7 @@ export function SessionTable({
   order: CostSortOrder;
   onSort: (field: CostSessionSort) => void;
 }) {
-  if (sessions.length === 0) return <div className="costs-empty">{t`暂无会话数据`}</div>;
+  if (sessions.length === 0) return <CostsEmpty>{t`暂无会话数据`}</CostsEmpty>;
   if (phone) {
     return (
       <div className="costs-list">
@@ -103,7 +104,7 @@ export function SessionTable({
     );
   }
   return (
-    <div className="costs-table-wrap tall hm-scroll-reserve">
+    <div className="costs-table-wrap tall hm-scroll-reserve hm-scroll-sm">
       <table className="costs-table">
         <thead>
           <tr>
@@ -128,7 +129,9 @@ export function SessionTable({
                   <span>{session.title || t`未命名会话`}</span>
                 </div>
               </td>
-              <td className="muted project">{session.projectName}</td>
+              <td className="muted project">
+                <span className="costs-project-name">{session.projectName}</span>
+              </td>
               <td className="num">
                 {money(session.costUsd)}
                 {session.hasUnknownCost && <span className="costs-tag">{t`未定价`}</span>}

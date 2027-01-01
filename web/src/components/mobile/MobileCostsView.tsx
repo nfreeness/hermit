@@ -22,7 +22,7 @@ import {
 } from '../costs/charts';
 import { SessionTable } from '../costs/tables';
 import { HarnessLogo } from '../HarnessLogo';
-import { compact, exact, money, totalTokens } from '../costs/format';
+import { compact, dayRange, exact, money, totalTokens } from '../costs/format';
 import { buildModelRows, buildProjectRows, rankByTokens } from '../costs/rank';
 import {
   buildMetrics,
@@ -180,6 +180,11 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
       />
       <ScrollArea className="mobile-costs-scroll" data-mobile-scroll="">
         <div className="mobile-costs-body">
+          {summary && (
+            <p className="mobile-costs-sub">
+              {dayRange(summary.period.startDay, summary.period.endDay)} {t`· 时区`} {summary.timeZone}
+            </p>
+          )}
           {/*
             One filter row. The periods live inside the date panel: a strip of
             five presets does not fit a phone in English and a scrollable strip
@@ -351,7 +356,7 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
                       wide
                       text={t`每个 5 小时窗口从这台电脑的第一条消息起算。这里只算这台电脑的记录，不等于账号订阅窗口的用量`}
                     >
-                      <span>{windowHeadText(summary, false)}</span>
+                      <span>{windowHeadText(summary)}</span>
                     </Tip>
                   </div>
                   <WindowBars summary={summary} />
@@ -414,7 +419,6 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
               <section className="mobile-costs-section">
                 <div className="mobile-costs-section-head">
                   <h2>{t`会话`}</h2>
-                  <span>{t`${summary.totalSessions} 个会话`}</span>
                 </div>
 
                 <div className="mobile-costs-sort">
@@ -430,7 +434,7 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
                     aria-label={data.sessionOrder === 'desc' ? t`改为升序` : t`改为降序`}
                     onClick={() => data.setSessionOrder(data.sessionOrder === 'desc' ? 'asc' : 'desc')}
                   >
-                    {data.sessionOrder === 'asc' ? <ArrowUpIcon size={15} /> : <ArrowDownIcon size={15} />}
+                    {data.sessionOrder === 'asc' ? <ArrowUpIcon size={16} /> : <ArrowDownIcon size={16} />}
                   </button>
                 </div>
 
@@ -443,7 +447,7 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
                   onSort={data.toggleSessionSort}
                 />
                 <div className="mobile-costs-footer">
-                  <span>{t`${summary.sessions.length} 个会话 · 共 ${summary.totalSessions} 个`}</span>
+                  <span>{t`${summary.sessions.length} 个会话 · 共 ${summary.totalSessions} 个 · ${summary.indexedFiles} 个文件`}</span>
                 </div>
               </section>
 
