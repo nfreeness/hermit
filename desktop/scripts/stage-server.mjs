@@ -31,6 +31,7 @@ import {
   readSync,
   openSync,
   closeSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -49,12 +50,15 @@ import {
 import { fetchNodeRuntime } from './fetch-node.mjs';
 import {
   NODE_MARKER_FILE,
+  RELEASE_MARKER_FILE,
   STAGE_MANIFEST_FILE,
+  createReleaseManifest,
   nodeBinaryPath,
   nodeKeyFor,
   readNodeMarker,
   stageManifest,
 } from './stage-manifest.mjs';
+import { roleLayoutOn } from '../../server/src/feature-flags.ts';
 import {
   classifyPlatformPackage,
   claudeBinaryName,
@@ -698,14 +702,43 @@ if (problems.length > 0) {
  * covers the actual staged node_modules (including stage transforms), plus the
  * Node key, and carries the stage version used as the single build identity.
  */
+const roleLayout = roleLayoutOn(process.env);
+const builtAt = new Date().toISOString();
 const manifest = stageManifest({
   stageRoot: stage,
   targetPlatform,
   targetArch,
-  builtAt: new Date().toISOString(),
+  builtAt,
   version: stageVersion,
+  roleLayout,
 });
 writeFileSync(path.join(stage, STAGE_MANIFEST_FILE), `${JSON.stringify(manifest)}\n`, { mode: 0o644 });
+if (roleLayout) {
+  if (!manifest.roleKeys) {
+    console.error(`[stage:${targetArch}] F4a 已开启但 manifest 缺少 roleKeys`);
+    process.exit(1);
+  }
+  const release = createReleaseManifest({
+    buildId: `desktop@${stageVersion}`,
+    appVersion: stageVersion,
+    builtAt,
+    platform: targetPlatform,
+    arch: targetArch,
+    roleKeys: manifest.roleKeys,
+    depsKey: manifest.depsKey,
+    nodeKey: manifest.nodeKey,
+    runnerPresent: existsSync(path.join(stage, 'server', 'src', 'roles', 'runner-main.ts')),
+  });
+  if (!release) {
+    console.error(`[stage:${targetArch}] 无法生成 ${RELEASE_MARKER_FILE}`);
+    process.exit(1);
+  }
+  const releasePath = path.join(stage, RELEASE_MARKER_FILE);
+  const tempRelease = `${releasePath}.${process.pid}.tmp`;
+  writeFileSync(tempRelease, `${JSON.stringify(release)}\n`, { mode: 0o600 });
+  chmodSync(tempRelease, 0o600);
+  renameSync(tempRelease, releasePath);
+}
 
 console.log(`\n[stage:${targetArch}] 完成：`);
 console.log(`  stage   ${stage}`);

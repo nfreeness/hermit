@@ -44,6 +44,18 @@ export interface RuntimeMarker {
   nodeVersion?: string;
 }
 
+export interface CreateReleaseManifestInput {
+  buildId: string;
+  appVersion: string;
+  builtAt: string;
+  platform: string;
+  arch: string;
+  roleKeys: RoleBuildKeys;
+  depsKey: string;
+  nodeKey: string;
+  runnerPresent: boolean;
+}
+
 export interface ReleaseManifest {
   version: 1;
   releaseBuildKey: string;
@@ -92,6 +104,8 @@ export function parseRoleMarker(
   value: unknown,
   expectedRole: 'api' | 'web' | 'runner',
 ): import('../../packages/runtime/src/manifest.ts').RoleRuntimeMarker | null;
+export function createReleaseManifest(input: CreateReleaseManifestInput): ReleaseManifest | null;
+export function releaseManifestsEqual(a: ReleaseManifest, b: ReleaseManifest): boolean;
 export function parseReleaseManifest(value: unknown, options?: { expectedDirName?: string }): ReleaseManifest | null;
 export function readReleaseManifest(releaseDir: string): ReleaseManifest | null;
 

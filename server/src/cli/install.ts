@@ -4,6 +4,7 @@ import { ensureRuntime } from '@hermit/runtime/runtime';
 import { compareRuntime, type UpgradeActiveRecord } from '@hermit/runtime/upgradePolicy';
 import { readUpgradeState, writeUpgradeState } from '@hermit/runtime/upgradeState';
 import { installedWrapperScripts } from '@hermit/runtime/wrapper';
+import { roleLayoutOn } from '../feature-flags.js';
 import { CLI_EXIT, CliError, errorCodeOf } from './errors.js';
 import type { CliContext, CliOutcome } from './context.js';
 import { probeHealth, resolveArchiveSource, type ArchiveSource } from './runtimeState.js';
@@ -28,9 +29,12 @@ export function writeInstalledWrappers(home: string, platform: string): { hermit
 }
 
 export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
+  const roleLayout = roleLayoutOn(ctx.io.env);
   let source: ArchiveSource;
   try {
-    source = resolveArchiveSource(ctx.args.positionals[0], ctx.io.defaultArchiveRoot(), ctx.io.platform, ctx.io.arch);
+    source = resolveArchiveSource(ctx.args.positionals[0], ctx.io.defaultArchiveRoot(), ctx.io.platform, ctx.io.arch, {
+      roleLayout,
+    });
   } catch (error) {
     const cliError =
       error instanceof CliError
@@ -126,6 +130,7 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
       buildId: source.buildId,
       platform: ctx.io.platform,
       arch: ctx.io.arch,
+      roleLayout,
       log: (msg, data) => ctx.log(msg, data),
     });
   } catch (error) {
@@ -135,6 +140,8 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
       'runtime_node_incompatible',
       'runtime_incomplete',
       'runtime_copy_failed',
+      'runtime_role_manifest_invalid',
+      'runtime_dir_conflict',
     ]);
     const reason = code && known.has(code) ? code : 'runtime_copy_failed';
     ctx.log('cli_install', { ok: false, reason, buildKey: candidate.buildKey });
@@ -143,7 +150,11 @@ export async function runInstall(ctx: CliContext): Promise<CliOutcome> {
         ? '归档缺少 Node 可执行文件或 nodeKey/nodeVersion'
         : reason === 'runtime_node_incompatible'
           ? 'Node 运行时与当前平台/架构不兼容或文件损坏'
-          : '复制运行时失败，请检查磁盘空间与目录权限';
+          : reason === 'runtime_role_manifest_invalid'
+            ? '归档清单缺少角色布局所需字段或 roleKeys'
+            : reason === 'runtime_dir_conflict'
+              ? '目标运行时目录已存在且与归档内容不一致（不会覆盖已发布目录）'
+              : '复制运行时失败，请检查磁盘空间与目录权限';
     throw new CliError(reason, message, CLI_EXIT.FAILED, { reason });
   }
   const wrappers = writeInstalledWrappers(ctx.paths.home, ctx.io.platform);

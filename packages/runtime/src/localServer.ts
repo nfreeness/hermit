@@ -305,6 +305,8 @@ export interface LocalServerOptions {
   ensureOwnRuntime?: () => Promise<RuntimeLayout>;
   /** Test/embedding hook overriding the §4.4 layout selection. */
   resolveSpawnLayout?: (own: RuntimeLayout) => Promise<RuntimeLayout | null> | RuntimeLayout | null;
+  /** F4a: publish role directories when preparing the own runtime. */
+  roleLayout?: boolean;
   /** How long a spawn waits for another shell's switch lock to clear. */
   lockGuardTimeoutMs?: number;
   /** Structured log sink; defaults to the module-level desktop log writer. */
@@ -1408,6 +1410,7 @@ export class LocalServer {
         stageRoot: this.paths.stageRoot,
         home: this.paths.home,
         buildId: this.options.buildId,
+        ...(this.options.roleLayout ? { roleLayout: true } : {}),
       });
     })();
     this.ownLayoutPromise = promise;

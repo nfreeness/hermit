@@ -22,6 +22,7 @@ import {
   writeUpgradeState,
   type UpgradeLockV1,
 } from '@hermit/runtime/upgradeState';
+import { roleLayoutOn } from '../feature-flags.js';
 import { CLI_EXIT, CliError, errorCodeOf } from './errors.js';
 import { CLI_STOP_WAIT_MS, createCliLocalServer, type CliContext, type CliOutcome } from './context.js';
 import {
@@ -89,6 +90,8 @@ function mapInstallFailure(error: unknown): CliError {
     'runtime_node_incompatible',
     'runtime_incomplete',
     'runtime_copy_failed',
+    'runtime_role_manifest_invalid',
+    'runtime_dir_conflict',
   ]);
   const reason = code && known.has(code) ? code : 'runtime_copy_failed';
   const message =
@@ -98,7 +101,11 @@ function mapInstallFailure(error: unknown): CliError {
         ? 'Node 运行时与当前平台/架构不兼容或文件损坏'
         : reason === 'runtime_incomplete'
           ? '运行时构建不完整'
-          : '复制新运行时失败，请检查磁盘空间与目录权限';
+          : reason === 'runtime_role_manifest_invalid'
+            ? '归档清单缺少角色布局所需字段或 roleKeys'
+            : reason === 'runtime_dir_conflict'
+              ? '目标运行时目录已存在且与归档内容不一致（不会覆盖已发布目录）'
+              : '复制新运行时失败，请检查磁盘空间与目录权限';
   return new CliError(reason, message, CLI_EXIT.FAILED, { reason });
 }
 
@@ -160,6 +167,7 @@ async function prepareTarget(ctx: CliContext, source: ArchiveSource): Promise<Ru
       buildId: source.buildId,
       platform: ctx.io.platform,
       arch: ctx.io.arch,
+      roleLayout: roleLayoutOn(ctx.io.env),
       alignLinks: false,
       log: (msg, data) => ctx.log(msg, data),
     });
@@ -629,7 +637,9 @@ async function upgradeStopped(u: UpgradeContext): Promise<CliOutcome> {
 export async function runUpgrade(ctx: CliContext): Promise<CliOutcome> {
   let source: ArchiveSource;
   try {
-    source = resolveArchiveSource(ctx.args.positionals[0], ctx.io.defaultArchiveRoot(), ctx.io.platform, ctx.io.arch);
+    source = resolveArchiveSource(ctx.args.positionals[0], ctx.io.defaultArchiveRoot(), ctx.io.platform, ctx.io.arch, {
+      roleLayout: roleLayoutOn(ctx.io.env),
+    });
   } catch (error) {
     const cliError =
       error instanceof CliError

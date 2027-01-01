@@ -26,23 +26,40 @@ import { binaryMatchesFormat } from './binaryFormat.js';
 import type { RuntimeDescriptor } from './upgradePolicy.js';
 import {
   DEPS_MARKER_FILE,
+  KEY_PATTERN,
   NODE_MARKER_FILE,
+  RELEASE_MARKER_FILE,
   RUNTIME_ARCHIVE_ROOT_FILES,
   RUNTIME_FORMAT,
   RUNTIME_MARKER_FILE,
   STAGE_MANIFEST_FILE,
+  apiDirName,
+  createReleaseManifest,
   isLegacyRuntimeMarker,
   nodeBinaryPath,
   nodeKeyFor,
+  parseRoleMarker,
   readNodeMarker,
-  releaseDirName,
+  readReleaseManifest,
   readRuntimeMarker,
   readStageManifest,
+  releaseDirName,
+  releaseManifestsEqual,
   resolveStageManifest,
+  runnerDirName,
+  webDirName,
+  type ApiRuntimeMarker,
   type LegacyRuntimeMarker,
   type NodeRuntimeMarker,
+  type ReleaseManifest,
+  type RoleBuildKeys,
+  type RoleDirName,
+  type RoleLayout,
+  type RoleRuntimeMarker,
+  type RunnerRuntimeMarker,
   type RuntimeLauncher,
   type StageManifest,
+  type WebRuntimeMarker,
 } from './manifest.js';
 
 export {
@@ -54,6 +71,7 @@ export {
   RUNTIME_MARKER_FILE,
   STAGE_MANIFEST_FILE,
   apiDirName,
+  createReleaseManifest,
   isLegacyRuntimeMarker,
   isRoleRuntimeMarker,
   nodeBinaryPath,
@@ -66,6 +84,7 @@ export {
   readRuntimeMarker,
   readStageManifest,
   releaseDirName,
+  releaseManifestsEqual,
   resolveStageManifest,
   runnerDirName,
   webDirName,
@@ -760,6 +779,8 @@ export interface EnsureRuntimeOptions {
   log?: (msg: string, data?: Record<string, string | number | boolean | null | undefined>) => void;
   /** Set false to prepare a build without switching stable links (CLI upgrade). */
   alignLinks?: boolean;
+  /** F4a: also publish role directories, roles namespace and `.hermit-release.json`. */
+  roleLayout?: boolean;
 }
 
 interface PreparedBuild {
@@ -774,6 +795,444 @@ interface PreparedBuild {
   buildId: string;
   launcher: RuntimeLauncher;
   nodeDir?: string;
+  roleSetup?: RoleSetup;
+}
+
+interface RoleSetup {
+  home: string;
+  runtimeRoot: string;
+  stageRoot: string;
+  release: ReleaseManifest;
+  keys: RoleBuildKeys;
+  buildId: string;
+  appVersion: string;
+  builtAt: string;
+  platform: string;
+  arch: string;
+  depsKey: string;
+  nodeKey: string;
+  nodeVersion: string;
+  runnerPresent: boolean;
+  roles: RoleDirName[];
+  roleDepsDir: string;
+  roleNodeDir: string;
+}
+
+function prepareRoleSetup(
+  options: EnsureRuntimeOptions,
+  platform: string,
+  arch: string,
+  manifest: StageManifest,
+): RoleSetup | null {
+  if (options.roleLayout !== true) return null;
+  if (
+    !manifest.roleKeys ||
+    !manifest.version ||
+    !manifest.builtAt ||
+    manifest.launcher !== 'node' ||
+    !manifest.nodeKey ||
+    !manifest.nodeVersion
+  ) {
+    throw runtimeError(
+      'runtime_role_manifest_invalid',
+      'role layout requires a node stage manifest with roleKeys, version and builtAt',
+    );
+  }
+  if (!existsSync(path.join(options.stageRoot, 'server', 'src', 'roles', 'api-main.ts'))) {
+    throw runtimeError('runtime_incomplete', 'role layout stage missing server/src/roles/api-main.ts');
+  }
+  if (!existsSync(path.join(options.stageRoot, 'web', 'dist', 'index.html'))) {
+    throw runtimeError('runtime_incomplete', 'role layout stage missing web/dist/index.html');
+  }
+  const buildId = effectiveBuildId(options.buildId, manifest);
+  const runnerPresent = existsSync(path.join(options.stageRoot, 'server', 'src', 'roles', 'runner-main.ts'));
+  const release = createReleaseManifest({
+    buildId,
+    appVersion: manifest.version,
+    builtAt: manifest.builtAt,
+    platform,
+    arch,
+    roleKeys: manifest.roleKeys,
+    depsKey: manifest.depsKey,
+    nodeKey: manifest.nodeKey,
+    runnerPresent,
+  });
+  if (!release) {
+    throw runtimeError('runtime_role_manifest_invalid', 'role layout release manifest failed validation');
+  }
+  const runtimeRoot = path.join(options.home, 'runtime');
+  return {
+    home: options.home,
+    runtimeRoot,
+    stageRoot: options.stageRoot,
+    release,
+    keys: manifest.roleKeys,
+    buildId,
+    appVersion: manifest.version,
+    builtAt: manifest.builtAt,
+    platform,
+    arch,
+    depsKey: manifest.depsKey,
+    nodeKey: manifest.nodeKey,
+    nodeVersion: manifest.nodeVersion,
+    runnerPresent,
+    roles: runnerPresent ? ['api', 'web', 'runner'] : ['api', 'web'],
+    roleDepsDir: path.join(runtimeRoot, 'roles', 'deps', manifest.depsKey),
+    roleNodeDir: path.join(runtimeRoot, 'roles', 'node', manifest.nodeKey),
+  };
+}
+
+function roleLayoutForSetup(setup: RoleSetup, role: RoleDirName): RoleLayout {
+  const keys = setup.keys;
+  if (role === 'api') {
+    return {
+      role,
+      runtimeDir: `api/${apiDirName(setup.buildId, setup.platform, setup.arch, keys.apiBuildKey, keys.releaseBuildKey)}`,
+      buildKey: keys.apiBuildKey,
+      releaseBuildKey: keys.releaseBuildKey,
+      buildId: setup.buildId,
+      appVersion: setup.appVersion,
+      builtAt: setup.builtAt,
+      depsKey: setup.depsKey,
+      nodeKey: setup.nodeKey,
+      platform: setup.platform,
+      arch: setup.arch,
+    };
+  }
+  if (role === 'web') {
+    return {
+      role,
+      runtimeDir: `web/${webDirName(keys.webBuildKey)}`,
+      buildKey: keys.webBuildKey,
+      releaseBuildKey: keys.releaseBuildKey,
+      buildId: setup.buildId,
+      appVersion: setup.appVersion,
+      builtAt: setup.builtAt,
+      platform: setup.platform,
+      arch: setup.arch,
+    };
+  }
+  return {
+    role,
+    runtimeDir: `runner/${runnerDirName(setup.buildId, setup.platform, setup.arch, keys.runnerBuildKey)}`,
+    buildKey: keys.runnerBuildKey,
+    releaseBuildKey: keys.releaseBuildKey,
+    buildId: setup.buildId,
+    appVersion: setup.appVersion,
+    builtAt: setup.builtAt,
+    depsKey: setup.depsKey,
+    nodeKey: setup.nodeKey,
+    platform: setup.platform,
+    arch: setup.arch,
+  };
+}
+
+/**
+ * Compare two role layouts by the fields that define the role directory's
+ * identity. API dirs are release-specific; Web dirs are content-addressed by
+ * webBuildKey and Runner dirs are shared by buildId/platform/arch/runnerBuildKey,
+ * so later releases binding them may carry different release provenance.
+ */
+function sameRoleDescriptor(a: RoleLayout, b: RoleLayout): boolean {
+  if (a.role !== b.role || a.runtimeDir !== b.runtimeDir || a.buildKey !== b.buildKey) return false;
+  if (a.role === 'web') return true;
+  if (a.depsKey !== b.depsKey || a.nodeKey !== b.nodeKey) return false;
+  if (a.role === 'api') {
+    return (
+      a.releaseBuildKey === b.releaseBuildKey &&
+      a.buildId === b.buildId &&
+      a.appVersion === b.appVersion &&
+      a.builtAt === b.builtAt &&
+      a.platform === b.platform &&
+      a.arch === b.arch
+    );
+  }
+  return a.buildId === b.buildId && a.platform === b.platform && a.arch === b.arch;
+}
+
+function roleReadyFn(setup: RoleSetup, role: RoleDirName): () => boolean {
+  const expected = roleDescriptorFromLayout(roleLayoutForSetup(setup, role));
+  return (): boolean => {
+    const layout = roleLayoutFromDir(setup.home, expected.runtimeDir, {
+      platform: setup.platform,
+      arch: setup.arch,
+    });
+    if (!layout) return false;
+    if (!sameRoleDescriptor(roleDescriptorFromLayout(layout), expected)) return false;
+    return roleLayoutIsComplete(layout);
+  };
+}
+
+function roleMarkerFor(setup: RoleSetup, role: RoleDirName): RoleRuntimeMarker {
+  const common = {
+    format: RUNTIME_FORMAT as 1,
+    buildId: setup.buildId,
+    appVersion: setup.appVersion,
+    builtAt: setup.builtAt,
+    releaseBuildKey: setup.keys.releaseBuildKey,
+    platform: setup.platform,
+    arch: setup.arch,
+  };
+  if (role === 'api') {
+    return {
+      ...common,
+      role: 'api',
+      apiBuildKey: setup.keys.apiBuildKey,
+      depsKey: setup.depsKey,
+      nodeKey: setup.nodeKey,
+      nodeVersion: setup.nodeVersion,
+    } satisfies ApiRuntimeMarker;
+  }
+  if (role === 'web') {
+    return {
+      ...common,
+      role: 'web',
+      webBuildKey: setup.keys.webBuildKey,
+    } satisfies WebRuntimeMarker;
+  }
+  return {
+    ...common,
+    role: 'runner',
+    runnerBuildKey: setup.keys.runnerBuildKey,
+    depsKey: setup.depsKey,
+    nodeKey: setup.nodeKey,
+    nodeVersion: setup.nodeVersion,
+  } satisfies RunnerRuntimeMarker;
+}
+
+function publishImmutableDirectory(tempDir: string, targetDir: string, ready: () => boolean): void {
+  if (existsSync(targetDir)) {
+    if (ready()) {
+      rmSync(tempDir, { recursive: true, force: true });
+      return;
+    }
+    throw runtimeError(
+      'runtime_dir_conflict',
+      `runtime directory exists with different content: ${path.basename(targetDir)}`,
+    );
+  }
+  mkdirSync(path.dirname(targetDir), { recursive: true });
+  try {
+    renameSync(tempDir, targetDir);
+  } catch (error) {
+    if (existsSync(targetDir)) {
+      if (ready()) {
+        rmSync(tempDir, { recursive: true, force: true });
+        return;
+      }
+      throw runtimeError(
+        'runtime_dir_conflict',
+        `runtime directory exists with different content: ${path.basename(targetDir)}`,
+      );
+    }
+    throw error;
+  }
+}
+
+function copyRoleDeps(stageRoot: string, depsDir: string, depsKey: string, platform: string): void {
+  const ready = depsReadyFn(depsDir, depsKey);
+  const tempDir = tempSibling(depsDir);
+  try {
+    rmSync(tempDir, { recursive: true, force: true });
+    mkdirSync(tempDir, { recursive: true });
+    copyTree(path.join(stageRoot, 'server', 'node_modules'), path.join(tempDir, 'node_modules'), {
+      platform,
+      finalRoot: path.join(depsDir, 'node_modules'),
+    });
+    writeMarker(path.join(tempDir, DEPS_MARKER_FILE), { format: RUNTIME_FORMAT, depsKey });
+    publishImmutableDirectory(tempDir, depsDir, ready);
+  } catch (error) {
+    rmSync(tempDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function ensureRoleDeps(runtimeRoot: string, stageRoot: string, depsKey: string, platform: string): string {
+  const depsDir = path.join(runtimeRoot, 'roles', 'deps', depsKey);
+  const ready = depsReadyFn(depsDir, depsKey);
+  if (ready()) return depsDir;
+  const lock = acquireDirectoryLockSync(runtimeRoot, `role-deps-${depsKey}`, { ready });
+  if (!lock) return depsDir;
+  try {
+    if (!ready()) copyRoleDeps(stageRoot, depsDir, depsKey, platform);
+  } finally {
+    releaseDirectoryLock(lock);
+  }
+  return depsDir;
+}
+
+async function ensureRoleDepsAsync(
+  runtimeRoot: string,
+  stageRoot: string,
+  depsKey: string,
+  platform: string,
+): Promise<string> {
+  const depsDir = path.join(runtimeRoot, 'roles', 'deps', depsKey);
+  const ready = depsReadyFn(depsDir, depsKey);
+  if (ready()) return depsDir;
+  await withDirectoryLockAsync(runtimeRoot, `role-deps-${depsKey}`, ready, () => {
+    copyRoleDeps(stageRoot, depsDir, depsKey, platform);
+  });
+  return depsDir;
+}
+
+function copyRoleNode(
+  stageDir: string,
+  nodeDir: string,
+  nodeKey: string,
+  nodeVersion: string,
+  platform: string,
+  arch: string,
+): void {
+  const ready = nodeReadyFn(nodeDir, nodeKey, nodeVersion, platform, arch);
+  const tempDir = tempSibling(nodeDir);
+  try {
+    rmSync(tempDir, { recursive: true, force: true });
+    mkdirSync(tempDir, { recursive: true });
+    copyTree(stageDir, tempDir, { platform, finalRoot: nodeDir });
+    if (!readyAfterRename(tempDir, platform, arch, nodeKey, nodeVersion)) {
+      throw runtimeError('runtime_node_incompatible', `copied role node runtime invalid: ${nodeKey}`);
+    }
+    publishImmutableDirectory(tempDir, nodeDir, ready);
+  } catch (error) {
+    rmSync(tempDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function assertRoleNodeConflict(nodeDir: string, ready: () => boolean, nodeKey: string): void {
+  if (existsSync(nodeDir) && !ready()) {
+    throw runtimeError('runtime_dir_conflict', `existing role node runtime conflicts: ${nodeKey}`);
+  }
+}
+
+function ensureRoleNode(
+  runtimeRoot: string,
+  stageRoot: string,
+  expected: { nodeKey: string; nodeVersion: string; platform: string; arch: string },
+): string {
+  const nodeDir = path.join(runtimeRoot, 'roles', 'node', expected.nodeKey);
+  const ready = nodeReadyFn(nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch);
+  assertRoleNodeConflict(nodeDir, ready, expected.nodeKey);
+  if (ready()) return nodeDir;
+  const lock = acquireDirectoryLockSync(runtimeRoot, `role-node-${expected.nodeKey}`, { ready });
+  if (!lock) return nodeDir;
+  try {
+    if (!ready()) {
+      assertRoleNodeConflict(nodeDir, ready, expected.nodeKey);
+      const stageNode = readStageNode(stageRoot, expected.platform, expected.arch);
+      if (
+        !stageNode ||
+        stageNode.marker.nodeKey !== expected.nodeKey ||
+        stageNode.marker.nodeVersion !== expected.nodeVersion
+      ) {
+        throw runtimeError('runtime_node_missing', `stage node missing: ${expected.nodeKey}`);
+      }
+      copyRoleNode(stageNode.dir, nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch);
+    }
+  } finally {
+    releaseDirectoryLock(lock);
+  }
+  return nodeDir;
+}
+
+async function ensureRoleNodeAsync(
+  runtimeRoot: string,
+  stageRoot: string,
+  expected: { nodeKey: string; nodeVersion: string; platform: string; arch: string },
+): Promise<string> {
+  const nodeDir = path.join(runtimeRoot, 'roles', 'node', expected.nodeKey);
+  const ready = nodeReadyFn(nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch);
+  assertRoleNodeConflict(nodeDir, ready, expected.nodeKey);
+  if (ready()) return nodeDir;
+  await withDirectoryLockAsync(runtimeRoot, `role-node-${expected.nodeKey}`, ready, () => {
+    assertRoleNodeConflict(nodeDir, ready, expected.nodeKey);
+    const stageNode = readStageNode(stageRoot, expected.platform, expected.arch);
+    if (
+      !stageNode ||
+      stageNode.marker.nodeKey !== expected.nodeKey ||
+      stageNode.marker.nodeVersion !== expected.nodeVersion
+    ) {
+      throw runtimeError('runtime_node_missing', `stage node missing: ${expected.nodeKey}`);
+    }
+    copyRoleNode(stageNode.dir, nodeDir, expected.nodeKey, expected.nodeVersion, expected.platform, expected.arch);
+  });
+  return nodeDir;
+}
+
+function writeRoleDirectory(setup: RoleSetup, role: RoleDirName, ready: () => boolean): void {
+  const expected = roleLayoutForSetup(setup, role);
+  const dir = path.join(setup.runtimeRoot, expected.role, path.basename(expected.runtimeDir));
+  const tempDir = tempSibling(dir);
+  try {
+    rmSync(tempDir, { recursive: true, force: true });
+    mkdirSync(tempDir, { recursive: true });
+    if (role === 'web') {
+      copyTree(path.join(setup.stageRoot, 'web', 'dist'), tempDir, {
+        platform: setup.platform,
+        finalRoot: dir,
+      });
+    } else {
+      copyTree(path.join(setup.stageRoot, 'server'), path.join(tempDir, 'server'), {
+        exclude: new Set(['node_modules']),
+        platform: setup.platform,
+        finalRoot: path.join(dir, 'server'),
+      });
+      linkNodeModules(tempDir, dir, setup.roleDepsDir, { platform: setup.platform });
+    }
+    writeMarker(path.join(tempDir, RUNTIME_MARKER_FILE), roleMarkerFor(setup, role));
+    publishImmutableDirectory(tempDir, dir, ready);
+  } catch (error) {
+    rmSync(tempDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function roleLockKey(setup: RoleSetup, role: RoleDirName): string {
+  const expected = roleLayoutForSetup(setup, role);
+  return `role-${role}-${expected.buildKey}-${setup.keys.releaseBuildKey}`;
+}
+
+function ensureRoleDirectory(setup: RoleSetup, role: RoleDirName): void {
+  const ready = roleReadyFn(setup, role);
+  if (ready()) return;
+  const lock = acquireDirectoryLockSync(setup.runtimeRoot, roleLockKey(setup, role), { ready });
+  if (!lock) return;
+  try {
+    if (!ready()) writeRoleDirectory(setup, role, ready);
+  } finally {
+    releaseDirectoryLock(lock);
+  }
+}
+
+async function ensureRoleDirectoryAsync(setup: RoleSetup, role: RoleDirName): Promise<void> {
+  const ready = roleReadyFn(setup, role);
+  if (ready()) return;
+  await withDirectoryLockAsync(setup.runtimeRoot, roleLockKey(setup, role), ready, () => {
+    writeRoleDirectory(setup, role, ready);
+  });
+}
+
+function ensureRoleLayoutSync(setup: RoleSetup, stageRoot: string): void {
+  ensureRoleDeps(setup.runtimeRoot, stageRoot, setup.depsKey, setup.platform);
+  ensureRoleNode(setup.runtimeRoot, stageRoot, {
+    nodeKey: setup.nodeKey,
+    nodeVersion: setup.nodeVersion,
+    platform: setup.platform,
+    arch: setup.arch,
+  });
+  for (const role of setup.roles) ensureRoleDirectory(setup, role);
+}
+
+async function ensureRoleLayoutAsync(setup: RoleSetup, stageRoot: string): Promise<void> {
+  await ensureRoleDepsAsync(setup.runtimeRoot, stageRoot, setup.depsKey, setup.platform);
+  await ensureRoleNodeAsync(setup.runtimeRoot, stageRoot, {
+    nodeKey: setup.nodeKey,
+    nodeVersion: setup.nodeVersion,
+    platform: setup.platform,
+    arch: setup.arch,
+  });
+  for (const role of setup.roles) await ensureRoleDirectoryAsync(setup, role);
 }
 
 function effectiveBuildId(optionsBuildId: string, manifest: StageManifest): string {
@@ -782,7 +1241,7 @@ function effectiveBuildId(optionsBuildId: string, manifest: StageManifest): stri
 }
 
 function buildReadyFn(prepared: PreparedBuild): () => boolean {
-  const { buildDir, manifest, launcher, nodeDir, platform, arch } = prepared;
+  const { buildDir, manifest, launcher, nodeDir, platform, arch, roleSetup } = prepared;
   const nodeReady =
     launcher === 'node' && nodeDir && manifest.nodeKey && manifest.nodeVersion
       ? nodeReadyFn(nodeDir, manifest.nodeKey, manifest.nodeVersion, platform, arch)
@@ -799,6 +1258,10 @@ function buildReadyFn(prepared: PreparedBuild): () => boolean {
       if (!nodeReady || !nodeReady()) return false;
       if (!nodeDir) return false;
     }
+    if (roleSetup) {
+      const release = readReleaseManifest(buildDir);
+      if (!release || !releaseManifestsEqual(release, roleSetup.release)) return false;
+    }
     return (
       existsSync(path.join(buildDir, 'server', 'src', 'index.ts')) &&
       existsSync(path.join(buildDir, 'server', 'node_modules')) &&
@@ -808,7 +1271,7 @@ function buildReadyFn(prepared: PreparedBuild): () => boolean {
 }
 
 function copyBuild(prepared: PreparedBuild, manifest: StageManifest): void {
-  const { stageRoot, depsDir, buildDir, buildId, platform, arch, launcher } = prepared;
+  const { stageRoot, depsDir, buildDir, buildId, platform, arch, launcher, roleSetup } = prepared;
   const ready = buildReadyFn(prepared);
   const tempDir = tempSibling(buildDir);
   try {
@@ -819,6 +1282,7 @@ function copyBuild(prepared: PreparedBuild, manifest: StageManifest): void {
       'server/node_modules',
       STAGE_MANIFEST_FILE,
       RUNTIME_MARKER_FILE,
+      RELEASE_MARKER_FILE,
       'node',
       ...RUNTIME_ARCHIVE_ROOT_FILES,
     ]);
@@ -843,7 +1307,14 @@ function copyBuild(prepared: PreparedBuild, manifest: StageManifest): void {
         ? { nodeKey: manifest.nodeKey, nodeVersion: manifest.nodeVersion }
         : {}),
     });
-    publishDirectory(tempDir, buildDir, ready);
+    if (roleSetup) {
+      writeMarker(path.join(tempDir, RELEASE_MARKER_FILE), roleSetup.release);
+    }
+    if (roleSetup) {
+      publishImmutableDirectory(tempDir, buildDir, ready);
+    } else {
+      publishDirectory(tempDir, buildDir, ready);
+    }
   } catch (error) {
     rmSync(tempDir, { recursive: true, force: true });
     throw error;
@@ -883,6 +1354,7 @@ function prepareContext(
   arch: string,
   manifest: StageManifest,
   depsDir: string | null,
+  roleSetup: RoleSetup | null = null,
 ): PreparedBuild {
   const runtimeRoot = path.join(options.home, 'runtime');
   const buildId = effectiveBuildId(options.buildId, manifest);
@@ -902,6 +1374,7 @@ function prepareContext(
     buildId,
     launcher,
     ...(nodeDir ? { nodeDir } : {}),
+    ...(roleSetup ? { roleSetup } : {}),
   };
 }
 
@@ -955,10 +1428,12 @@ export function ensureRuntime(options: EnsureRuntimeOptions): RuntimeLayout {
   const arch = options.arch ?? process.arch;
   validateStage(options);
   const manifest = resolveStageManifest(options.stageRoot, platform, arch);
+  const roleSetup = prepareRoleSetup(options, platform, arch, manifest);
   const runtimeRoot = path.join(options.home, 'runtime');
   ensureNodeForManifest(runtimeRoot, options.stageRoot, manifest, platform, arch);
   const depsDir = ensureDeps(runtimeRoot, options.stageRoot, manifest.depsKey, platform);
-  const prepared = prepareContext(options, platform, arch, manifest, depsDir);
+  if (roleSetup) ensureRoleLayoutSync(roleSetup, options.stageRoot);
+  const prepared = prepareContext(options, platform, arch, manifest, depsDir, roleSetup);
   const ready = buildReadyFn(prepared);
   while (!ready()) {
     const lock = acquireDirectoryLockSync(runtimeRoot, `build-${prepared.name}`, { ready });
@@ -1000,10 +1475,12 @@ export async function ensureRuntimeAsync(options: EnsureRuntimeOptions): Promise
   const arch = options.arch ?? process.arch;
   validateStage(options);
   const manifest = resolveStageManifest(options.stageRoot, platform, arch);
+  const roleSetup = prepareRoleSetup(options, platform, arch, manifest);
   const runtimeRoot = path.join(options.home, 'runtime');
   await ensureNodeForManifestAsync(runtimeRoot, options.stageRoot, manifest, platform, arch);
   const depsDir = await ensureDepsAsync(runtimeRoot, options.stageRoot, manifest.depsKey, platform);
-  const prepared = prepareContext(options, platform, arch, manifest, depsDir);
+  if (roleSetup) await ensureRoleLayoutAsync(roleSetup, options.stageRoot);
+  const prepared = prepareContext(options, platform, arch, manifest, depsDir, roleSetup);
   const ready = buildReadyFn(prepared);
   while (!ready()) {
     const acquired = await withDirectoryLockAsync(runtimeRoot, `build-${prepared.name}`, ready, () => {
@@ -1281,6 +1758,310 @@ export function layoutFromDescriptor(
   if (descriptor.buildId && layout.buildId && layout.buildId !== descriptor.buildId) return null;
   if (!layoutCompatible(layout, platform, arch)) return null;
   return layout;
+}
+
+const ROLE_RUNTIME_DIR_PATTERN = /^(api|web|runner)\/([A-Za-z0-9._@-]+)$/;
+
+export interface RoleRuntimeDirPath {
+  role: RoleDirName;
+  name: string;
+  /** `api/<dir>`, `web/<key>` or `runner/<dir>` relative to `runtime/`. */
+  runtimeDir: string;
+}
+
+/** Parse a role directory relative to `runtime/`; rejects traversal and nested paths. */
+export function parseRoleRuntimeDir(value: unknown): RoleRuntimeDirPath | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  if (value.includes('\\') || value.includes('\0')) return null;
+  const match = ROLE_RUNTIME_DIR_PATTERN.exec(value);
+  if (!match?.[1] || !match[2] || match[2] === '.' || match[2] === '..') return null;
+  return { role: match[1] as RoleDirName, name: match[2], runtimeDir: value };
+}
+
+/** Resolved role layout with absolute paths for structure, node and deps checks. */
+export interface ResolvedRoleLayout extends RoleLayout {
+  /** Absolute `<home>/runtime`. */
+  root: string;
+  /** Absolute role directory `<home>/runtime/<role>/<name>`. */
+  dir: string;
+  /** `runtime/roles/deps/<depsKey>` (api/runner only). */
+  depsDir?: string;
+  /** `runtime/roles/node/<nodeKey>` (api/runner only). */
+  nodeDir?: string;
+  /** Node binary inside the roles namespace (api/runner only). */
+  nodeBinary?: string;
+}
+
+function roleMarkerBuildKey(marker: RoleRuntimeMarker): string {
+  if (marker.role === 'api') return marker.apiBuildKey;
+  if (marker.role === 'web') return marker.webBuildKey;
+  return marker.runnerBuildKey;
+}
+
+function readRoleMarker(dir: string, role: RoleDirName): RoleRuntimeMarker | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path.join(dir, RUNTIME_MARKER_FILE), 'utf8'));
+  } catch {
+    return null;
+  }
+  return parseRoleMarker(value, role);
+}
+
+function roleEntryRelative(role: RoleDirName): string {
+  return role === 'api' ? 'server/src/roles/api-main.ts' : 'server/src/roles/runner-main.ts';
+}
+
+function validateRoleNodeAt(
+  nodeDir: string,
+  expected: { nodeKey: string; nodeVersion?: string; platform: string; arch: string },
+): boolean {
+  const marker = readNodeMarker(nodeDir);
+  if (!marker) return false;
+  if (marker.nodeKey !== expected.nodeKey) return false;
+  if (expected.nodeVersion !== undefined && marker.nodeVersion !== expected.nodeVersion) return false;
+  if (marker.platform !== expected.platform || marker.arch !== expected.arch) return false;
+  return (
+    validateNodeDirectory(nodeDir, {
+      nodeKey: marker.nodeKey,
+      nodeVersion: marker.nodeVersion,
+      platform: expected.platform,
+      arch: expected.arch,
+    }) !== null
+  );
+}
+
+function roleDepsLinkValid(roleDir: string, depsDir: string): boolean {
+  const linkPath = path.join(roleDir, 'server', 'node_modules');
+  let stats;
+  try {
+    stats = lstatSync(linkPath);
+  } catch {
+    return false;
+  }
+  if (!stats.isSymbolicLink()) return stats.isDirectory();
+  try {
+    return realpathSync(linkPath) === realpathSync(path.join(depsDir, 'node_modules'));
+  } catch {
+    return false;
+  }
+}
+
+function expectedRoleDirNameFromMarker(marker: RoleRuntimeMarker): string | null {
+  if (marker.role === 'web') return webDirName(marker.webBuildKey);
+  if (!marker.platform || !marker.arch) return null;
+  if (marker.role === 'api') {
+    return apiDirName(marker.buildId, marker.platform, marker.arch, marker.apiBuildKey, marker.releaseBuildKey);
+  }
+  return runnerDirName(marker.buildId, marker.platform, marker.arch, marker.runnerBuildKey);
+}
+
+/**
+ * Restore a role layout from `runtime/<role>/<dir>` and its role marker.
+ * Structural checks cover the role marker and entry/node_modules/index.html;
+ * deps markers and link targets are checked by `roleLayoutIsComplete`.
+ */
+export function roleLayoutFromDir(
+  home: string,
+  runtimeDir: string,
+  _options: { platform?: string; arch?: string } = {},
+): ResolvedRoleLayout | null {
+  const parsed = parseRoleRuntimeDir(runtimeDir);
+  if (!parsed) return null;
+  const runtimeRoot = path.join(home, 'runtime');
+  const dir = path.join(runtimeRoot, parsed.role, parsed.name);
+  const marker = readRoleMarker(dir, parsed.role);
+  if (!marker) return null;
+  const expectedName = expectedRoleDirNameFromMarker(marker);
+  if (!expectedName || parsed.name !== expectedName) return null;
+  const platform = marker.platform;
+  const arch = marker.arch;
+  if (marker.role === 'web') {
+    if (!existsSync(path.join(dir, 'index.html'))) return null;
+    return {
+      role: 'web',
+      runtimeDir: parsed.runtimeDir,
+      buildKey: marker.webBuildKey,
+      releaseBuildKey: marker.releaseBuildKey,
+      buildId: marker.buildId,
+      appVersion: marker.appVersion,
+      builtAt: marker.builtAt,
+      root: runtimeRoot,
+      dir,
+      ...(platform ? { platform } : {}),
+      ...(arch ? { arch } : {}),
+    };
+  }
+  if (!platform || !arch) return null;
+  if (!existsSync(path.join(dir, roleEntryRelative(marker.role)))) return null;
+  if (!existsSync(path.join(dir, 'server', 'node_modules'))) return null;
+  const depsDir = path.join(runtimeRoot, 'roles', 'deps', marker.depsKey);
+  const nodeDir = path.join(runtimeRoot, 'roles', 'node', marker.nodeKey);
+  if (!validateRoleNodeAt(nodeDir, marker)) return null;
+  return {
+    role: marker.role,
+    runtimeDir: parsed.runtimeDir,
+    buildKey: roleMarkerBuildKey(marker),
+    releaseBuildKey: marker.releaseBuildKey,
+    buildId: marker.buildId,
+    appVersion: marker.appVersion,
+    builtAt: marker.builtAt,
+    depsKey: marker.depsKey,
+    nodeKey: marker.nodeKey,
+    platform,
+    arch,
+    root: runtimeRoot,
+    dir,
+    depsDir,
+    nodeDir,
+    nodeBinary: path.join(nodeDir, nodeBinaryPath(platform)),
+  };
+}
+
+/** Full marker + directory + deps/node-namespace completeness check for a role layout. */
+export function roleLayoutIsComplete(layout: ResolvedRoleLayout): boolean {
+  const parsed = parseRoleRuntimeDir(layout.runtimeDir);
+  if (!parsed || parsed.role !== layout.role) return false;
+  if (!layout.root || !layout.dir) return false;
+  if (path.resolve(layout.dir) !== path.resolve(path.join(layout.root, parsed.role, parsed.name))) return false;
+  if (path.basename(layout.dir) !== parsed.name) return false;
+  const marker = readRoleMarker(layout.dir, layout.role);
+  if (!marker) return false;
+  if (roleMarkerBuildKey(marker) !== layout.buildKey) return false;
+  if (marker.role === 'api') {
+    if (marker.releaseBuildKey !== layout.releaseBuildKey) return false;
+    if (marker.buildId !== layout.buildId) return false;
+    if (marker.appVersion !== layout.appVersion) return false;
+    if (marker.builtAt !== layout.builtAt) return false;
+    if (marker.platform !== layout.platform || marker.arch !== layout.arch) return false;
+  } else if (marker.role === 'runner') {
+    // Runner dirs are shared by build identity (buildId/platform/arch/runnerBuildKey);
+    // releaseBuildKey/appVersion/builtAt in the marker are publication provenance.
+    if (marker.buildId !== layout.buildId) return false;
+    if (marker.platform !== layout.platform || marker.arch !== layout.arch) return false;
+  }
+  const expectedName = expectedRoleDirNameFromMarker(marker);
+  if (!expectedName || parsed.name !== expectedName) return false;
+  if (marker.role === 'web') {
+    if (layout.depsKey !== undefined || layout.nodeKey !== undefined) return false;
+    return existsSync(path.join(layout.dir, 'index.html'));
+  }
+  if (layout.depsKey !== marker.depsKey || layout.nodeKey !== marker.nodeKey) return false;
+  if (!existsSync(path.join(layout.dir, roleEntryRelative(marker.role)))) return false;
+  if (!existsSync(path.join(layout.dir, 'server', 'node_modules'))) return false;
+  const depsDir = path.join(layout.root, 'roles', 'deps', marker.depsKey);
+  if (!depsReadyFn(depsDir, marker.depsKey)()) return false;
+  if (!roleDepsLinkValid(layout.dir, depsDir)) return false;
+  const nodeDir = path.join(layout.root, 'roles', 'node', marker.nodeKey);
+  if (!validateRoleNodeAt(nodeDir, marker)) return false;
+  if (layout.depsDir && path.resolve(layout.depsDir) !== path.resolve(depsDir)) return false;
+  if (layout.nodeDir && path.resolve(layout.nodeDir) !== path.resolve(nodeDir)) return false;
+  if (!layout.nodeBinary) return false;
+  if (path.resolve(layout.nodeBinary) !== path.resolve(path.join(nodeDir, nodeBinaryPath(marker.platform)))) {
+    return false;
+  }
+  return true;
+}
+
+/** Pure descriptor of a role layout (drops absolute paths). */
+export function roleDescriptorFromLayout(layout: RoleLayout): RoleLayout {
+  const descriptor: RoleLayout = {
+    role: layout.role,
+    runtimeDir: layout.runtimeDir,
+    buildKey: layout.buildKey,
+    releaseBuildKey: layout.releaseBuildKey,
+    buildId: layout.buildId,
+    appVersion: layout.appVersion,
+    builtAt: layout.builtAt,
+  };
+  if (layout.role !== 'web') {
+    if (layout.depsKey !== undefined) descriptor.depsKey = layout.depsKey;
+    if (layout.nodeKey !== undefined) descriptor.nodeKey = layout.nodeKey;
+  }
+  if (layout.platform !== undefined) descriptor.platform = layout.platform;
+  if (layout.arch !== undefined) descriptor.arch = layout.arch;
+  return descriptor;
+}
+
+function isRoleLayoutDescriptor(value: unknown): value is RoleLayout {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (record.role !== 'api' && record.role !== 'web' && record.role !== 'runner') return false;
+  for (const field of ['runtimeDir', 'buildKey', 'releaseBuildKey', 'buildId', 'appVersion', 'builtAt']) {
+    if (typeof record[field] !== 'string' || (record[field] as string).length === 0) return false;
+  }
+  if (!KEY_PATTERN.test(record.buildKey as string) || !KEY_PATTERN.test(record.releaseBuildKey as string)) return false;
+  if (Number.isNaN(Date.parse(record.builtAt as string))) return false;
+  if (record.role === 'web') {
+    if (record.depsKey !== undefined || record.nodeKey !== undefined) return false;
+  } else {
+    if (typeof record.depsKey !== 'string' || !KEY_PATTERN.test(record.depsKey)) return false;
+    if (typeof record.nodeKey !== 'string' || !record.nodeKey.startsWith('node-')) return false;
+  }
+  for (const field of ['platform', 'arch']) {
+    const item = record[field];
+    if (item !== undefined && (typeof item !== 'string' || !/^[A-Za-z0-9]+$/.test(item))) return false;
+  }
+  return true;
+}
+
+/** Resolve a role descriptor's runtimeDir to a complete, compatible role layout, or null. */
+export function roleLayoutFromDescriptor(
+  home: string,
+  descriptor: RoleLayout,
+  options: { platform?: string; arch?: string } = {},
+): ResolvedRoleLayout | null {
+  if (!isRoleLayoutDescriptor(descriptor)) return null;
+  const parsed = parseRoleRuntimeDir(descriptor.runtimeDir);
+  if (!parsed || parsed.role !== descriptor.role) return null;
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  if (descriptor.platform !== undefined && descriptor.platform !== platform) return null;
+  if (descriptor.arch !== undefined && descriptor.arch !== arch) return null;
+  let expectedName: string;
+  if (descriptor.role === 'web') {
+    expectedName = webDirName(descriptor.buildKey);
+  } else {
+    const rolePlatform = descriptor.platform ?? platform;
+    const roleArch = descriptor.arch ?? arch;
+    expectedName =
+      descriptor.role === 'api'
+        ? apiDirName(descriptor.buildId, rolePlatform, roleArch, descriptor.buildKey, descriptor.releaseBuildKey)
+        : runnerDirName(descriptor.buildId, rolePlatform, roleArch, descriptor.buildKey);
+  }
+  if (descriptor.runtimeDir !== `${descriptor.role}/${expectedName}`) return null;
+  const layout = roleLayoutFromDir(home, descriptor.runtimeDir, { platform, arch });
+  if (!layout) return null;
+  if (layout.buildKey !== descriptor.buildKey) return null;
+  if (descriptor.role === 'api') {
+    if (layout.releaseBuildKey !== descriptor.releaseBuildKey) return null;
+    if (layout.buildId !== descriptor.buildId) return null;
+    if (layout.appVersion !== descriptor.appVersion) return null;
+    if (layout.builtAt !== descriptor.builtAt) return null;
+  } else if (descriptor.role === 'runner') {
+    if (layout.buildId !== descriptor.buildId) return null;
+  }
+  if (descriptor.role !== 'web') {
+    if (layout.depsKey !== descriptor.depsKey || layout.nodeKey !== descriptor.nodeKey) return null;
+    if (layout.platform !== platform || layout.arch !== arch) return null;
+  }
+  if (descriptor.platform !== undefined && layout.platform !== undefined && layout.platform !== descriptor.platform) {
+    return null;
+  }
+  if (descriptor.arch !== undefined && layout.arch !== undefined && layout.arch !== descriptor.arch) return null;
+  if (!roleLayoutIsComplete(layout)) return null;
+  if (descriptor.role === 'api') return layout;
+  // Shared role dirs are validated by role identity; the returned layout carries
+  // the requesting release's identity (the marker keeps first-publication provenance).
+  return {
+    ...layout,
+    releaseBuildKey: descriptor.releaseBuildKey,
+    buildId: descriptor.buildId,
+    appVersion: descriptor.appVersion,
+    builtAt: descriptor.builtAt,
+    ...(descriptor.platform !== undefined ? { platform: descriptor.platform } : {}),
+    ...(descriptor.arch !== undefined ? { arch: descriptor.arch } : {}),
+  };
 }
 
 export interface LaunchHost {

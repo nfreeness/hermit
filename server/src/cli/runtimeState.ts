@@ -2,21 +2,28 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import {
+  RELEASE_MARKER_FILE,
+  createReleaseManifest,
   nodeBinaryPath,
   nodeKeyFor,
+  parseReleaseManifest,
   readNodeMarker,
   readStageManifest,
+  releaseManifestsEqual,
+  type ReleaseManifest,
   type StageManifest,
 } from '@hermit/runtime/manifest';
 import {
   layoutFromDescriptor,
   layoutFromRuntimeDir,
+  roleLayoutFromDescriptor,
   runtimeDirForBuildDir,
   runtimeDirName,
   type RuntimeLayout,
 } from '@hermit/runtime/runtime';
 import type { RuntimeDescriptor } from '@hermit/runtime/upgradePolicy';
 import { readUpgradeState, type UpgradeStateV1 } from '@hermit/runtime/upgradeState';
+import { roleLayoutOn } from '../feature-flags.js';
 import { CLI_EXIT, CliError } from './errors.js';
 import type { CliContext } from './context.js';
 
@@ -147,6 +154,91 @@ export function readCliUpgradeState(home: string): UpgradeStateV1 | null {
  * active first, then the `runtime/current` link. Missing means not installed;
  * a present-but-incomplete entry is an error instead of silently falling back.
  */
+function readAnchorReleaseManifest(buildDir: string): ReleaseManifest | null {
+  try {
+    const value: unknown = JSON.parse(readFileSync(path.join(buildDir, RELEASE_MARKER_FILE), 'utf8'));
+    return parseReleaseManifest(value, { expectedDirName: path.basename(path.resolve(buildDir)) });
+  } catch {
+    return null;
+  }
+}
+
+function validateInstalledRoleLayout(ctx: Pick<CliContext, 'paths' | 'io'>, layout: RuntimeLayout): RuntimeLayout {
+  const roleLayoutEnabled = roleLayoutOn(ctx.io.env);
+  if (!roleLayoutEnabled) return layout;
+  const releasePath = path.join(layout.buildDir, RELEASE_MARKER_FILE);
+  if (!existsSync(releasePath)) {
+    // Legacy anchors installed before F4a carry no release manifest.
+    return layout;
+  }
+  const release = readAnchorReleaseManifest(layout.buildDir);
+  const incomplete = (): never => {
+    throw new CliError('runtime_incomplete', '已安装的运行时角色目录不完整或与发布清单不一致', CLI_EXIT.FAILED, {
+      reason: 'runtime_incomplete',
+    });
+  };
+  if (!release) return incomplete();
+  if (
+    release.releaseBuildKey !== layout.buildKey ||
+    release.buildId !== layout.buildId ||
+    release.builtAt !== (layout.builtAt ?? '') ||
+    release.platform !== layout.platform ||
+    release.arch !== layout.arch ||
+    release.depsKey !== layout.depsKey ||
+    release.nodeKey !== layout.nodeKey
+  ) {
+    return incomplete();
+  }
+  const base = {
+    releaseBuildKey: release.releaseBuildKey,
+    buildId: release.buildId,
+    appVersion: release.appVersion,
+    builtAt: release.builtAt,
+    platform: release.platform,
+    arch: release.arch,
+  };
+  const api = roleLayoutFromDescriptor(
+    ctx.paths.home,
+    {
+      ...base,
+      role: 'api',
+      runtimeDir: release.dirs.api,
+      buildKey: release.apiBuildKey,
+      depsKey: release.depsKey,
+      nodeKey: release.nodeKey,
+    },
+    { platform: ctx.io.platform, arch: ctx.io.arch },
+  );
+  if (!api) return incomplete();
+  const web = roleLayoutFromDescriptor(
+    ctx.paths.home,
+    {
+      ...base,
+      role: 'web',
+      runtimeDir: release.dirs.web,
+      buildKey: release.webBuildKey,
+    },
+    { platform: ctx.io.platform, arch: ctx.io.arch },
+  );
+  if (!web) return incomplete();
+  if (release.dirs.runner !== null) {
+    const runner = roleLayoutFromDescriptor(
+      ctx.paths.home,
+      {
+        ...base,
+        role: 'runner',
+        runtimeDir: release.dirs.runner,
+        buildKey: release.runnerBuildKey,
+        depsKey: release.depsKey,
+        nodeKey: release.nodeKey,
+      },
+      { platform: ctx.io.platform, arch: ctx.io.arch },
+    );
+    if (!runner) return incomplete();
+  }
+  return layout;
+}
+
 export function loadInstalledLayout(ctx: Pick<CliContext, 'paths' | 'io'>): RuntimeLayout | null {
   const state = readCliUpgradeState(ctx.paths.home);
   if (state?.active) {
@@ -154,13 +246,13 @@ export function loadInstalledLayout(ctx: Pick<CliContext, 'paths' | 'io'>): Runt
       platform: ctx.io.platform,
       arch: ctx.io.arch,
     });
-    if (layout) return layout;
+    if (layout) return validateInstalledRoleLayout(ctx, layout);
     throw new CliError('runtime_incomplete', '已安装的运行时损坏、缺少依赖或与当前平台不兼容', CLI_EXIT.FAILED, {
       reason: 'runtime_incomplete',
     });
   }
   const current = currentLinkLayout(ctx);
-  if (current) return current;
+  if (current) return validateInstalledRoleLayout(ctx, current);
   let currentExists = false;
   try {
     currentExists = existsSync(path.join(ctx.paths.home, 'runtime', 'current'));
@@ -340,6 +432,7 @@ export function resolveArchiveSource(
   defaultRoot: string,
   platform: string,
   arch: string,
+  options: { roleLayout?: boolean } = {},
 ): ArchiveSource {
   const rawTarget = input ?? defaultRoot;
   if (!rawTarget) {
@@ -426,6 +519,53 @@ export function resolveArchiveSource(
     });
   }
   const buildId = `desktop@${version}`;
+  if (options.roleLayout) {
+    if (!manifest.roleKeys) {
+      throw new CliError('archive_invalid', '归档缺少角色构建键（roleKeys），无法按角色布局安装', CLI_EXIT.FAILED, {
+        reason: 'role_manifest_missing',
+      });
+    }
+    if (!manifest.builtAt) {
+      throw new CliError('archive_invalid', '归档 manifest 缺少 builtAt，无法校验发布清单', CLI_EXIT.FAILED, {
+        reason: 'release_manifest_invalid',
+      });
+    }
+    const releasePath = path.join(root, RELEASE_MARKER_FILE);
+    let release: ReleaseManifest | null = null;
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(releasePath, 'utf8'));
+      release = parseReleaseManifest(parsed);
+    } catch {
+      release = null;
+    }
+    if (!release) {
+      throw new CliError('archive_invalid', `归档缺少有效 ${RELEASE_MARKER_FILE}`, CLI_EXIT.FAILED, {
+        reason: 'release_manifest_invalid',
+      });
+    }
+    const runnerPresent = existsSync(path.join(root, 'server', 'src', 'roles', 'runner-main.ts'));
+    const expected = createReleaseManifest({
+      buildId,
+      appVersion: version,
+      builtAt: manifest.builtAt,
+      platform,
+      arch,
+      roleKeys: manifest.roleKeys,
+      depsKey: manifest.depsKey,
+      nodeKey: manifest.nodeKey,
+      runnerPresent,
+    });
+    if (!expected || !releaseManifestsEqual(release, expected)) {
+      throw new CliError(
+        'archive_invalid',
+        `归档 ${RELEASE_MARKER_FILE} 与 manifest/roleKeys 不一致`,
+        CLI_EXIT.FAILED,
+        {
+          reason: 'release_manifest_mismatch',
+        },
+      );
+    }
+  }
   const descriptor: RuntimeDescriptor = {
     buildKey: manifest.buildKey,
     depsKey: manifest.depsKey,

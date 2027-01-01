@@ -18,9 +18,20 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { argValue, binaryMatchesFormat, resolveTargetArch, resolveTargetPlatform } from './arch.mjs';
-import { NODE_MARKER_FILE, nodeBinaryPath, nodeKeyFor, readNodeMarker, readStageManifest } from './stage-manifest.mjs';
+import {
+  NODE_MARKER_FILE,
+  RELEASE_MARKER_FILE,
+  createReleaseManifest,
+  nodeBinaryPath,
+  nodeKeyFor,
+  parseReleaseManifest,
+  readNodeMarker,
+  readStageManifest,
+  releaseManifestsEqual,
+} from './stage-manifest.mjs';
 import { writeRuntimeArchive } from './runtime-archive.mjs';
 import { signWindowsStage } from './win-sign.mjs';
+import { roleLayoutOn } from '../../server/src/feature-flags.ts';
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const desktopDir = path.join(repoRoot, 'desktop');
@@ -66,6 +77,36 @@ if (!manifest) {
 }
 if (manifest.version !== version) {
   fail(`stage 版本 ${manifest.version ?? '(缺失)'} 与 desktop/package.json ${version} 不一致`);
+}
+if (roleLayoutOn(process.env) && !manifest.roleKeys) {
+  fail('HERMIT_ROLE_LAYOUT 已开启，但 stage manifest 缺少 roleKeys');
+}
+if (manifest.roleKeys) {
+  if (!manifest.builtAt) fail('stage manifest 缺少 builtAt，无法校验发布清单');
+  const releasePath = path.join(stageDir, RELEASE_MARKER_FILE);
+  if (!existsSync(releasePath)) fail(`stage 缺少 ${RELEASE_MARKER_FILE}：${releasePath}`);
+  let release = null;
+  try {
+    release = parseReleaseManifest(JSON.parse(readFileSync(releasePath, 'utf8')));
+  } catch {
+    release = null;
+  }
+  if (!release) fail(`${RELEASE_MARKER_FILE} 无效：${releasePath}`);
+  const runnerPresent = existsSync(path.join(stageDir, 'server', 'src', 'roles', 'runner-main.ts'));
+  const expected = createReleaseManifest({
+    buildId: `desktop@${version}`,
+    appVersion: version,
+    builtAt: manifest.builtAt,
+    platform: targetPlatform,
+    arch: targetArch,
+    roleKeys: manifest.roleKeys,
+    depsKey: manifest.depsKey,
+    nodeKey: manifest.nodeKey,
+    runnerPresent,
+  });
+  if (!expected || !releaseManifestsEqual(release, expected)) {
+    fail(`${RELEASE_MARKER_FILE} 与 stage manifest/roleKeys 不一致`);
+  }
 }
 const nodeMarker = readNodeMarker(path.join(stageDir, 'node'));
 if (!nodeMarker) fail(`stage 缺少有效 node/${NODE_MARKER_FILE}`);

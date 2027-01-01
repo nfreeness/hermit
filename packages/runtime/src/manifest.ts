@@ -636,7 +636,7 @@ export function stageManifest(options: {
     : `${targetPlatform}-${targetArch}\0${depsKey}\0`;
   const buildHash = createHash('sha256');
   buildHash.update(buildMeta);
-  const exclude = new Set(['server/node_modules', STAGE_MANIFEST_FILE, RUNTIME_MARKER_FILE]);
+  const exclude = new Set(['server/node_modules', STAGE_MANIFEST_FILE, RUNTIME_MARKER_FILE, RELEASE_MARKER_FILE]);
   if (nodeKey) {
     // The Node runtime is content-addressed by nodeKey (version/platform/arch):
     // hashing the binary itself would be slow and platform-dependent.
@@ -945,6 +945,84 @@ export function readRuntimeMarker(buildDir: string): RuntimeMarker | null {
     return null;
   }
   return parseRuntimeMarker(value);
+}
+
+export interface CreateReleaseManifestInput {
+  buildId: string;
+  appVersion: string;
+  builtAt: string;
+  platform: string;
+  arch: string;
+  roleKeys: RoleBuildKeys;
+  depsKey: string;
+  nodeKey: string;
+  /** Whether the stage carries a runner role entry (`server/src/roles/runner-main.ts`). */
+  runnerPresent: boolean;
+}
+
+/**
+ * Derive the release anchor manifest from role build keys and stage identity.
+ * Returns null when any required field is missing or invalid; the caller turns
+ * that into a stable manifest error.
+ */
+export function createReleaseManifest(input: CreateReleaseManifestInput): ReleaseManifest | null {
+  if (!nonEmptyString(input.buildId) || !nonEmptyString(input.appVersion)) return null;
+  const builtAt = validTimestamp(input.builtAt);
+  if (!builtAt) return null;
+  if (!validPlatformSegment(input.platform) || !validPlatformSegment(input.arch)) return null;
+  const keys = input.roleKeys;
+  if (!isRecord(keys)) return null;
+  for (const field of ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey', 'runnerBuildKey', 'releaseBuildKey']) {
+    if (!validKey(keys[field])) return null;
+  }
+  if (!validKey(input.depsKey)) return null;
+  if (typeof input.nodeKey !== 'string' || !NODE_KEY_PATTERN.test(input.nodeKey)) return null;
+  const platform = input.platform;
+  const arch = input.arch;
+  return {
+    version: RELEASE_MANIFEST_VERSION,
+    releaseBuildKey: keys.releaseBuildKey,
+    buildId: input.buildId,
+    appVersion: input.appVersion,
+    builtAt,
+    platform,
+    arch,
+    supervisorBuildKey: keys.supervisorBuildKey,
+    apiBuildKey: keys.apiBuildKey,
+    webBuildKey: keys.webBuildKey,
+    runnerBuildKey: keys.runnerBuildKey,
+    dirs: {
+      api: `api/${apiDirName(input.buildId, platform, arch, keys.apiBuildKey, keys.releaseBuildKey)}`,
+      web: `web/${webDirName(keys.webBuildKey)}`,
+      runner: input.runnerPresent
+        ? `runner/${runnerDirName(input.buildId, platform, arch, keys.runnerBuildKey)}`
+        : null,
+    },
+    depsKey: input.depsKey,
+    nodeKey: input.nodeKey,
+  };
+}
+
+/** Field-for-field equality of two already-normalized release manifests. */
+export function releaseManifestsEqual(a: ReleaseManifest, b: ReleaseManifest): boolean {
+  return (
+    a.version === b.version &&
+    a.releaseBuildKey === b.releaseBuildKey &&
+    a.buildId === b.buildId &&
+    a.appVersion === b.appVersion &&
+    a.builtAt === b.builtAt &&
+    a.platform === b.platform &&
+    a.arch === b.arch &&
+    a.supervisorBuildKey === b.supervisorBuildKey &&
+    a.apiBuildKey === b.apiBuildKey &&
+    a.webBuildKey === b.webBuildKey &&
+    a.runnerBuildKey === b.runnerBuildKey &&
+    a.dirs.api === b.dirs.api &&
+    a.dirs.web === b.dirs.web &&
+    a.dirs.runner === b.dirs.runner &&
+    a.depsKey === b.depsKey &&
+    a.nodeKey === b.nodeKey
+  );
 }
 
 /**
