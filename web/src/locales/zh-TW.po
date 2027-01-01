@@ -1191,9 +1191,17 @@ msgstr "Token，共"
 msgid "transient（临时）"
 msgstr "transient（暫時）"
 
+#: src/components/ModelSelector.tsx
+msgid "Ultracode"
+msgstr "Ultracode"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "ultracode 常开"
 msgstr "ultracode 常開"
+
+#: src/i18n/server-errors.ts
+msgid "Ultracode 必须是布尔值或 null"
+msgstr "Ultracode 必須是布林值或 null"
 
 #. placeholder {0}: state.version ?? ''
 #: src/i18n/desktop-update.ts
@@ -5095,6 +5103,11 @@ msgstr "快速鍵"
 msgid "快捷键速查"
 msgstr "快速鍵一覽"
 
+#: src/components/ModelSelector.tsx
+msgid "快速"
+msgstr "快速"
+
+#: src/components/ModelSelector.tsx
 #: src/components/settings/claude-code/schema.ts
 msgid "快速模式"
 msgstr "快速模式"
@@ -5102,6 +5115,10 @@ msgstr "快速模式"
 #: src/components/settings/claude-code/schema.ts
 msgid "快速模式不跨会话保留"
 msgstr "快速模式不跨工作階段保留"
+
+#: src/i18n/server-errors.ts
+msgid "快速模式必须是布尔值或 null"
+msgstr "快速模式必須是布林值或 null"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "快速滚动时提升滚轮速度，仅 fullscreen 模式生效"
@@ -6483,6 +6500,14 @@ msgid "暂时无法获取模型列表，请检查 {0} 是否可用"
 msgstr "暫時無法取得模型清單，請檢查 {0} 是否可用"
 
 #: src/i18n/server-errors.ts
+msgid "暂时读不到 Ultracode 状态，请稍后重试"
+msgstr "暫時讀不到 Ultracode 狀態，請稍後重試"
+
+#: src/i18n/server-errors.ts
+msgid "暂时读不到快速模式状态，请稍后重试"
+msgstr "暫時讀不到快速模式狀態，請稍後重試"
+
+#: src/i18n/server-errors.ts
 msgid "暂时读不到推理等级状态，请稍后重试"
 msgstr "暫時讀不到推理等級狀態，請稍後重試"
 
@@ -7012,6 +7037,7 @@ msgstr "查看日誌、臨時開啟詳細日誌，或匯出診斷包。"
 msgid "柱状图"
 msgstr "長條圖"
 
+#: src/components/ModelSelector.tsx
 #: src/components/settings/GeneralSection.tsx
 msgid "标准"
 msgstr "標準"
@@ -9856,6 +9882,10 @@ msgstr "通知"
 #: src/notify.ts
 msgid "通知已开启。任务完成或需要你处理时，会这样提醒。"
 msgstr "通知已開啟。任務完成或需要你處理時，會這樣提醒。"
+
+#: src/components/ModelSelector.tsx
+msgid "速度"
+msgstr "速度"
 
 #: src/components/SearchPalette.tsx
 msgid "部分会话索引失败，结果可能不完整"

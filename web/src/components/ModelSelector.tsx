@@ -6,7 +6,17 @@ import type {
   SessionPromptSummary,
   SystemPromptInfo,
 } from '@hermit/protocol';
-import { CheckIcon, ChevronDown, ChevronRight, EllipsisIcon, InfoIcon, PinIcon, PinOffIcon } from './Icons';
+import {
+  CheckIcon,
+  ChevronDown,
+  ChevronRight,
+  EllipsisIcon,
+  InfoIcon,
+  PinIcon,
+  PinOffIcon,
+  WorkflowIcon,
+  ZapIcon,
+} from './Icons';
 import { EngineMark } from './EngineMark';
 import { useOverlayBack } from '../utils/overlayBack';
 import {
@@ -17,6 +27,12 @@ import {
   modelDefaultEffort,
 } from '../utils/effort';
 import { modelSubtitle } from '../utils/model-description';
+import {
+  resolveFastMode,
+  resolveUltracode,
+  resolveUltracodeAvailability,
+  supportsFastMode,
+} from '../utils/model-options';
 import { findModel } from '../utils/model-match';
 import { builtinPromptChoices } from '../utils/prompts';
 import { backendName, backendOf } from '../utils/backend';
@@ -28,6 +44,7 @@ import { Tip } from './ui/Tooltip';
 import { SegmentedTabs } from './ui/SegmentedTabs';
 import { Select } from './ui/Select';
 import { RangeSlider } from './ui/RangeSlider';
+import { Switch } from './ui/Switch';
 import type { ToastNotify } from './ui/Toast';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 
@@ -111,6 +128,18 @@ interface Props {
   onToast: ToastNotify;
   onChange: (value: string | null) => void;
   onEffortChange: (value: string | null) => void;
+  /** Hermit's fast-mode choice; null means no override. */
+  fastMode: boolean | null;
+  /** The runtime's last observed fast mode, shown when no choice is set. */
+  observedFastMode?: boolean;
+  onFastModeChange: (value: boolean | null) => void;
+  /** Hermit's Ultracode choice; null means no override. */
+  ultracode: boolean | null;
+  /** The runtime's last observed Ultracode, shown when no choice is set. */
+  observedUltracode?: boolean;
+  /** Live availability for the model the current run is on, when reported. */
+  observedUltracodeAvailable?: boolean;
+  onUltracodeChange: (value: boolean | null) => void;
   onRefresh: () => void;
 }
 
@@ -138,6 +167,13 @@ export function ModelSelector({
   onToast,
   onChange,
   onEffortChange,
+  fastMode,
+  observedFastMode,
+  onFastModeChange,
+  ultracode,
+  observedUltracode,
+  observedUltracodeAvailable,
+  onUltracodeChange,
   onRefresh,
 }: Props) {
   const [open, setOpen] = useState(false);
@@ -224,6 +260,24 @@ export function ModelSelector({
     effortUi.kind === 'segments' ||
     effortUi.kind === 'slider' ||
     effortUi.kind === 'select';
+  const fastModeAvailable = supportsFastMode(capabilityModel);
+  // A live report belongs to the model the run is on; ignore it when the
+  // picker is showing a different model.
+  const liveUltracodeAvailable =
+    observedUltracodeAvailable !== undefined &&
+    capabilityModel &&
+    effectiveModel &&
+    capabilityModel.value === effectiveModel.value
+      ? observedUltracodeAvailable
+      : undefined;
+  const ultracodeAvailable = resolveUltracodeAvailability(capabilityModel, liveUltracodeAvailable);
+  const fastModeOn = resolveFastMode(capabilityModel, fastMode, observedFastMode);
+  const ultracodeOn = resolveUltracode(capabilityModel, ultracode, observedUltracode, ultracodeAvailable);
+  const speedText = fastModeOn ? t`快速` : t`标准`;
+  const fastModeLabel = t`快速模式`;
+  const ultracodeLabel = t`Ultracode`;
+  const showEffort = effortUi.kind !== 'unsupported' || effort !== null;
+  const showOptions = showEffort || fastModeAvailable || ultracodeAvailable;
   // The footer must show the level the next run will send, even when this model
   // does not declare it: an existing conversation can carry a stale preferred
   // level, and hiding it behind 「默认」 would make display and send disagree.
@@ -313,7 +367,7 @@ export function ModelSelector({
     onChange(next);
     // The panel stays open; the footer must switch now. A level the new model
     // does not declare snaps to its own default, then to no override.
-    const info = next === DEFAULT_MODEL_VALUE ? defaultEntry : findModel(models, next);
+    const info = next === DEFAULT_MODEL_VALUE ? (effectiveModel ?? defaultEntry) : findModel(models, next);
     const control = effortControl(info ?? null);
     const reported =
       control.kind === 'single' ||
@@ -323,6 +377,12 @@ export function ModelSelector({
     if (effort !== null && !(reported && control.levels.includes(effort))) {
       onEffortChange(reported ? modelDefaultEffort(info, control.levels) : null);
     }
+    const liveUltra =
+      observedUltracodeAvailable !== undefined && info && effectiveModel && info.value === effectiveModel.value
+        ? observedUltracodeAvailable
+        : undefined;
+    if (fastMode !== null && !supportsFastMode(info ?? null)) onFastModeChange(null);
+    if (ultracode !== null && !resolveUltracodeAvailability(info ?? null, liveUltra)) onUltracodeChange(null);
   };
 
   // The control offers the declared levels plus the current one when it is no
@@ -355,6 +415,29 @@ export function ModelSelector({
               ·
             </span>
             <span className="model-effort">{effortText}</span>
+          </>
+        )}
+        {(fastModeOn || ultracodeOn) && (
+          <>
+            <span className="model-trait-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="model-traits">
+              {fastModeOn && (
+                <Tip text={fastModeLabel} side="top">
+                  <span className="model-trait" role="img" aria-label={fastModeLabel}>
+                    <ZapIcon size={12} />
+                  </span>
+                </Tip>
+              )}
+              {ultracodeOn && (
+                <Tip text={ultracodeLabel} side="top">
+                  <span className="model-trait" role="img" aria-label={ultracodeLabel}>
+                    <WorkflowIcon size={12} />
+                  </span>
+                </Tip>
+              )}
+            </span>
           </>
         )}
         <ChevronDown size={13} />
@@ -522,62 +605,100 @@ export function ModelSelector({
                 )}
               </div>
 
-              {(effortUi.kind !== 'unsupported' || effort !== null) && (
-                <div className="model-picker-effort">
-                  <div className="model-picker-effort-head">
-                    <span className="model-picker-effort-label">{t`推理等级`}</span>
-                    <span className="model-picker-effort-value">
-                      <span className="model-picker-effort-value-text">{effortText}</span>
-                      {chosenEffort === null && (
-                        <Tip text={t`跟随模型默认等级`} side="top" touch>
-                          <span className="model-picker-effort-info" tabIndex={0} aria-label={t`默认推理等级说明`}>
-                            <InfoIcon size={12} />
-                          </span>
-                        </Tip>
+              {showOptions && (
+                <div className="model-picker-options">
+                  {showEffort && (
+                    <div className="model-picker-option model-picker-effort">
+                      <div className="model-picker-effort-head">
+                        <span className="model-picker-effort-label">{t`推理等级`}</span>
+                        <span className="model-picker-effort-value">
+                          <span className="model-picker-effort-value-text">{effortText}</span>
+                          {chosenEffort === null && (
+                            <Tip text={t`跟随模型默认等级`} side="top" touch>
+                              <span className="model-picker-effort-info" tabIndex={0} aria-label={t`默认推理等级说明`}>
+                                <InfoIcon size={12} />
+                              </span>
+                            </Tip>
+                          )}
+                        </span>
+                      </div>
+                      {(effortUi.kind === 'single' || effortUi.kind === 'segments') && (
+                        <SegmentedTabs
+                          small
+                          label={t`推理等级`}
+                          items={effortChoices.map((choice) => ({
+                            id: choice,
+                            label: choice === DEFAULT_EFFORT_VALUE ? t`默认` : effortName(choice),
+                          }))}
+                          value={chosenEffort ?? DEFAULT_EFFORT_VALUE}
+                          onChange={(next) => onEffortChange(next === DEFAULT_EFFORT_VALUE ? null : next)}
+                        />
                       )}
-                    </span>
-                  </div>
-                  {(effortUi.kind === 'single' || effortUi.kind === 'segments') && (
-                    <SegmentedTabs
-                      small
-                      label={t`推理等级`}
-                      items={effortChoices.map((choice) => ({
-                        id: choice,
-                        label: choice === DEFAULT_EFFORT_VALUE ? t`默认` : effortName(choice),
-                      }))}
-                      value={chosenEffort ?? DEFAULT_EFFORT_VALUE}
-                      onChange={(next) => onEffortChange(next === DEFAULT_EFFORT_VALUE ? null : next)}
-                    />
-                  )}
-                  {effortUi.kind === 'slider' && (
-                    <div className="model-picker-slider">
-                      <RangeSlider
-                        label={t`推理等级`}
-                        min={0}
-                        max={effortChoices.length - 1}
-                        value={effortIndex}
-                        onChange={chooseEffortIndex}
-                      />
-                      <span className="model-picker-slider-dots" aria-hidden="true">
-                        {effortChoices.map((choice, index) => (
-                          <span
-                            key={choice}
-                            className={index === effortIndex ? 'current' : index < effortIndex ? 'on' : ''}
+                      {effortUi.kind === 'slider' && (
+                        <div className="model-picker-slider">
+                          <RangeSlider
+                            label={t`推理等级`}
+                            min={0}
+                            max={effortChoices.length - 1}
+                            value={effortIndex}
+                            onChange={chooseEffortIndex}
                           />
-                        ))}
-                      </span>
+                          <span className="model-picker-slider-dots" aria-hidden="true">
+                            {effortChoices.map((choice, index) => (
+                              <span
+                                key={choice}
+                                className={index === effortIndex ? 'current' : index < effortIndex ? 'on' : ''}
+                              />
+                            ))}
+                          </span>
+                        </div>
+                      )}
+                      {effortUi.kind === 'select' && (
+                        <Select
+                          label={t`推理等级`}
+                          value={chosenEffort ?? DEFAULT_EFFORT_VALUE}
+                          options={effortChoices.map((choice) => ({
+                            value: choice,
+                            label: choice === DEFAULT_EFFORT_VALUE ? t`默认` : effortName(choice),
+                          }))}
+                          onChange={(next) => onEffortChange(next === DEFAULT_EFFORT_VALUE ? null : next)}
+                        />
+                      )}
                     </div>
                   )}
-                  {effortUi.kind === 'select' && (
-                    <Select
-                      label={t`推理等级`}
-                      value={chosenEffort ?? DEFAULT_EFFORT_VALUE}
-                      options={effortChoices.map((choice) => ({
-                        value: choice,
-                        label: choice === DEFAULT_EFFORT_VALUE ? t`默认` : effortName(choice),
-                      }))}
-                      onChange={(next) => onEffortChange(next === DEFAULT_EFFORT_VALUE ? null : next)}
-                    />
+                  {fastModeAvailable && (
+                    <div className="model-picker-option">
+                      <div className="model-picker-effort-head">
+                        <span className="model-picker-effort-label">{t`速度`}</span>
+                        <span className="model-picker-effort-value">
+                          <span className="model-picker-effort-value-text">{speedText}</span>
+                        </span>
+                      </div>
+                      <SegmentedTabs
+                        small
+                        label={t`速度`}
+                        items={[
+                          { id: 'standard', label: t`标准` },
+                          {
+                            id: 'fast',
+                            label: (
+                              <span className="model-speed-option">
+                                <ZapIcon size={12} />
+                                {t`快速`}
+                              </span>
+                            ),
+                          },
+                        ]}
+                        value={fastModeOn ? 'fast' : 'standard'}
+                        onChange={(next) => onFastModeChange(next === 'fast')}
+                      />
+                    </div>
+                  )}
+                  {ultracodeAvailable && (
+                    <div className="model-picker-option model-picker-switch-row">
+                      <span className="model-picker-effort-label">{ultracodeLabel}</span>
+                      <Switch checked={ultracodeOn} label={ultracodeLabel} onChange={onUltracodeChange} />
+                    </div>
                   )}
                 </div>
               )}

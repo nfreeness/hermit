@@ -1251,6 +1251,8 @@ export default function App() {
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('auto');
   const [draftModel, setDraftModel] = useState<string | null | undefined>(undefined);
   const [draftEffort, setDraftEffort] = useState<string | null | undefined>(undefined);
+  const [draftFastMode, setDraftFastMode] = useState<boolean | null | undefined>(undefined);
+  const [draftUltracode, setDraftUltracode] = useState<boolean | null | undefined>(undefined);
   /** The runtime a new conversation starts on; fixed once the session exists. */
   const [draftBackend, setDraftBackend] = useState<AgentBackend>('claude-code');
   // An explicit pick in this window wins over the account's remembered runtime,
@@ -1308,6 +1310,12 @@ export default function App() {
   const [sessionModelOverrides, setSessionModelOverrides] = useState<Record<string, string | null>>({});
   const [sessionEffortOverrides, setSessionEffortOverrides] = useState<
     Record<string, { value: string | null; pending: boolean }>
+  >({});
+  const [sessionFastModeOverrides, setSessionFastModeOverrides] = useState<
+    Record<string, { value: boolean | null; pending: boolean }>
+  >({});
+  const [sessionUltracodeOverrides, setSessionUltracodeOverrides] = useState<
+    Record<string, { value: boolean | null; pending: boolean }>
   >({});
   // ---------------------------------------------------------------------------
   // Responsive panel visibility.
@@ -4879,6 +4887,8 @@ export default function App() {
   const remembered = resolveDraftSelection(preferences, capabilitiesBackend, models);
   const rememberedModel = remembered.model;
   const rememberedEffort = remembered.effort;
+  const rememberedFastMode = remembered.fastMode ?? null;
+  const rememberedUltracode = remembered.ultracode ?? null;
   const selectedModel = activeSessionId
     ? Object.hasOwn(sessionModelOverrides, activeSessionId)
       ? sessionModelOverrides[activeSessionId]
@@ -4902,6 +4912,30 @@ export default function App() {
     : draftEffort !== undefined
       ? draftEffort
       : rememberedEffort;
+  const selectedFastMode = activeSessionId
+    ? Object.hasOwn(sessionFastModeOverrides, activeSessionId)
+      ? sessionFastModeOverrides[activeSessionId].value
+      : sessionSummary
+        ? (sessionSummary.preferredFastMode ?? null)
+        : draftFastMode !== undefined
+          ? draftFastMode
+          : rememberedFastMode
+    : draftFastMode !== undefined
+      ? draftFastMode
+      : rememberedFastMode;
+  const selectedUltracode = activeSessionId
+    ? Object.hasOwn(sessionUltracodeOverrides, activeSessionId)
+      ? sessionUltracodeOverrides[activeSessionId].value
+      : sessionSummary
+        ? (sessionSummary.preferredUltracode ?? null)
+        : draftUltracode !== undefined
+          ? draftUltracode
+          : rememberedUltracode
+    : draftUltracode !== undefined
+      ? draftUltracode
+      : rememberedUltracode;
+  const observedFastMode = viewRun?.fastMode ?? sessionSummary?.fastMode;
+  const observedUltracode = viewRun?.ultracode ?? sessionSummary?.ultracode;
 
   const refreshSystemPrompts = useCallback(async () => {
     const seq = ++systemPromptsSeqRef.current;
@@ -5030,6 +5064,32 @@ export default function App() {
       return next;
     });
   }, [activeSessionId, sessionEffortOverrides, sessionSummary?.preferredEffort]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const override = sessionFastModeOverrides[activeSessionId];
+    if (!override || override.pending) return;
+    if ((sessionSummary?.preferredFastMode ?? null) !== override.value) return;
+    setSessionFastModeOverrides((current) => {
+      if (current[activeSessionId]?.value !== override.value) return current;
+      const next = { ...current };
+      delete next[activeSessionId];
+      return next;
+    });
+  }, [activeSessionId, sessionFastModeOverrides, sessionSummary?.preferredFastMode]);
+
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const override = sessionUltracodeOverrides[activeSessionId];
+    if (!override || override.pending) return;
+    if ((sessionSummary?.preferredUltracode ?? null) !== override.value) return;
+    setSessionUltracodeOverrides((current) => {
+      if (current[activeSessionId]?.value !== override.value) return current;
+      const next = { ...current };
+      delete next[activeSessionId];
+      return next;
+    });
+  }, [activeSessionId, sessionUltracodeOverrides, sessionSummary?.preferredUltracode]);
 
   // Descriptor-level merge: a native goal condition has no transcript row, but
   // it is still the prompt that opened the run's turn: the merge leads that
@@ -6855,6 +6915,8 @@ export default function App() {
     setDraftBackend(fallback.backend);
     setDraftModel(undefined);
     setDraftEffort(undefined);
+    setDraftFastMode(undefined);
+    setDraftUltracode(undefined);
     setDraftSystemPromptPick(undefined);
   }, [backends, draftBackend]);
 
@@ -6871,6 +6933,8 @@ export default function App() {
     setDraftBackend(next);
     setDraftModel(undefined);
     setDraftEffort(undefined);
+    setDraftFastMode(undefined);
+    setDraftUltracode(undefined);
     setDraftSystemPromptPick(undefined);
   }, [backends, draftBackend, preferences]);
 
@@ -7317,6 +7381,8 @@ export default function App() {
         ...(attachments.length > 0 ? { images: attachments.map((image) => image.id) } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
+        fastMode: selectedFastMode,
+        ultracode: selectedUltracode,
         ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
       });
       if (!sent) {
@@ -7347,6 +7413,8 @@ export default function App() {
         ...(planTurn ? { planBaseMode: permissionMode } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
+        fastMode: selectedFastMode,
+        ultracode: selectedUltracode,
         ...(trackDelivery ? { delivery: 'sending' as const } : {}),
       });
       if (!sessionId) {
@@ -7377,6 +7445,8 @@ export default function App() {
       permissionMode,
       selectedModel,
       selectedEffort,
+      selectedFastMode,
+      selectedUltracode,
       draftBackend,
       // Only an explicit pick that belongs to this runtime rides with the
       // send; without one the server resolves the current new-conversation
@@ -7504,10 +7574,22 @@ export default function App() {
       ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
       ...(selectedModel ? { model: selectedModel } : {}),
       effort: selectedEffort,
+      fastMode: selectedFastMode,
+      ultracode: selectedUltracode,
       mode: 'now',
     });
     if (!sent) setToast(connectionRetryToast(connectionStatusRef.current));
-  }, [draftRun, runsState, queueCommand, chatMode, permissionMode, selectedModel, selectedEffort]);
+  }, [
+    draftRun,
+    runsState,
+    queueCommand,
+    chatMode,
+    permissionMode,
+    selectedModel,
+    selectedEffort,
+    selectedFastMode,
+    selectedUltracode,
+  ]);
 
   // Stream deltas are folded into one dispatch per window. 32ms is below what
   // the eye resolves, and a timer (unlike an animation frame) still fires while
@@ -9600,6 +9682,8 @@ export default function App() {
       setDraftBackend(nextBackend);
       setDraftModel(undefined);
       setDraftEffort(undefined);
+      setDraftFastMode(undefined);
+      setDraftUltracode(undefined);
     }
     activeSessionRef.current = null;
     activeProjectRef.current = path;
@@ -10271,6 +10355,8 @@ export default function App() {
         ...(images.length > 0 ? { images: images.map((image) => image.id) } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
+        fastMode: selectedFastMode,
+        ultracode: selectedUltracode,
       });
       if (!sent) {
         setToast(connectionEditKeepToast(connectionStatusRef.current));
@@ -10300,12 +10386,23 @@ export default function App() {
         ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
+        fastMode: selectedFastMode,
+        ultracode: selectedUltracode,
         delivery: 'sending',
       });
       followBottomIntent();
       setToast(t`已从这条消息重新生成`);
     },
-    [chatMode, permissionMode, selectedModel, selectedEffort, followBottomIntent, invalidateOutline],
+    [
+      chatMode,
+      permissionMode,
+      selectedModel,
+      selectedEffort,
+      selectedFastMode,
+      selectedUltracode,
+      followBottomIntent,
+      invalidateOutline,
+    ],
   );
 
   const askSide = useCallback((text: string) => {
@@ -10672,6 +10769,8 @@ export default function App() {
             ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
             ...(model ? { model } : {}),
             effort: selectedEffort,
+            fastMode: selectedFastMode,
+            ultracode: selectedUltracode,
             mode: current && !current.ended && current.paused ? 'now' : 'queue',
           })
         : false;
@@ -10720,6 +10819,8 @@ export default function App() {
         ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
+        fastMode: selectedFastMode,
+        ultracode: selectedUltracode,
         mode: 'queue',
       });
       if (!sent) {
@@ -10922,6 +11023,8 @@ export default function App() {
     setDraftBackend(backend);
     setDraftModel(undefined);
     setDraftEffort(undefined);
+    setDraftFastMode(undefined);
+    setDraftUltracode(undefined);
     if (!promptPickSurvivesBackendChange(draftSystemPromptPick, backends, systemPrompts?.prompts)) {
       setDraftSystemPromptPick(undefined);
     }
@@ -11005,6 +11108,78 @@ export default function App() {
       kind: 'effort',
       patch: { preferredEffort: effort },
       request: () => api.setSessionEffort(targetSession, effort),
+      onSuccess: clearOverride,
+      onFailure: clearOverride,
+    });
+  };
+
+  const changeFastMode = async (fastMode: boolean | null) => {
+    const targetSession = activeSessionRef.current;
+    if (!targetSession) {
+      setDraftFastMode(fastMode);
+      return;
+    }
+    if (!onlineRef.current) {
+      notifyConnectionRequired();
+      return;
+    }
+    if (viewRun && !viewRun.ended && !sendRef.current({ type: 'set_fast_mode', runId: viewRun.runId, fastMode })) {
+      notifyConnectionRequired();
+      return;
+    }
+    setDraftFastMode(undefined);
+    setSessionFastModeOverrides((current) => ({
+      ...current,
+      [targetSession]: { value: fastMode, pending: true },
+    }));
+    const clearOverride = () =>
+      setSessionFastModeOverrides((current) => {
+        if (!current[targetSession]) return current;
+        const next = { ...current };
+        delete next[targetSession];
+        return next;
+      });
+    await enqueueSessionMutation({
+      sessionId: targetSession,
+      kind: 'fastMode',
+      patch: { preferredFastMode: fastMode },
+      request: () => api.setSessionFastMode(targetSession, fastMode),
+      onSuccess: clearOverride,
+      onFailure: clearOverride,
+    });
+  };
+
+  const changeUltracode = async (ultracode: boolean | null) => {
+    const targetSession = activeSessionRef.current;
+    if (!targetSession) {
+      setDraftUltracode(ultracode);
+      return;
+    }
+    if (!onlineRef.current) {
+      notifyConnectionRequired();
+      return;
+    }
+    if (viewRun && !viewRun.ended && !sendRef.current({ type: 'set_ultracode', runId: viewRun.runId, ultracode })) {
+      notifyConnectionRequired();
+      return;
+    }
+    setDraftUltracode(undefined);
+    setSessionUltracodeOverrides((current) => ({
+      ...current,
+      [targetSession]: { value: ultracode, pending: true },
+    }));
+    const clearOverride = () =>
+      setSessionUltracodeOverrides((current) => {
+        if (!current[targetSession]) return current;
+        const next = { ...current };
+        delete next[targetSession];
+        return next;
+      });
+    await enqueueSessionMutation({
+      sessionId: targetSession,
+      kind: 'ultracode',
+      patch: { preferredUltracode: ultracode },
+      request: () => api.setSessionUltracode(targetSession, ultracode),
       onSuccess: clearOverride,
       onFailure: clearOverride,
     });
@@ -11160,6 +11335,8 @@ export default function App() {
         ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
+        fastMode: selectedFastMode,
+        ultracode: selectedUltracode,
         mode: 'queue',
         ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
       });
@@ -11185,6 +11362,8 @@ export default function App() {
       ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
       ...(model ? { model } : {}),
       effort: selectedEffort,
+      fastMode: selectedFastMode,
+      ultracode: selectedUltracode,
       mode,
       ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
     });
@@ -13031,6 +13210,13 @@ export default function App() {
                   onManagePrompts={openPromptsSettings}
                   selectedEffort={selectedEffort}
                   onEffortChange={(effort) => void changeEffort(effort)}
+                  selectedFastMode={selectedFastMode}
+                  observedFastMode={observedFastMode}
+                  onFastModeChange={(fastMode) => void changeFastMode(fastMode)}
+                  selectedUltracode={selectedUltracode}
+                  observedUltracode={observedUltracode}
+                  observedUltracodeAvailable={viewRun?.ultracodeAvailable}
+                  onUltracodeChange={(ultracode) => void changeUltracode(ultracode)}
                   onRefreshModels={refreshModels}
                   refreshingModels={refreshingModels}
                   commands={commands}

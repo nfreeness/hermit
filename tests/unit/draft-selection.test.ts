@@ -150,3 +150,35 @@ test('a remembered bare model id keeps the offered window variant', () => {
     effort: 'high',
   });
 });
+
+test('fast mode and Ultracode choices survive only on models that declare them', () => {
+  const capable: ModelInfo[] = [
+    { value: 'both', displayName: 'Both', supportsFastMode: true, supportsUltracode: true },
+    { value: 'fast', displayName: 'Fast', supportsFastMode: true },
+    { value: 'plain', displayName: 'Plain' },
+  ];
+  const preferences: Preferences = {
+    lastSelection: { 'claude-code': { model: 'both', effort: null, fastMode: true, ultracode: false } },
+  };
+  assert.deepEqual(resolveDraftSelection(preferences, 'claude-code', capable), {
+    model: 'both',
+    effort: null,
+    fastMode: true,
+    ultracode: false,
+  });
+  const fastOnly: Preferences = {
+    lastSelection: { 'claude-code': { model: 'fast', effort: null, fastMode: true, ultracode: true } },
+  };
+  assert.deepEqual(resolveDraftSelection(fastOnly, 'claude-code', capable), {
+    model: 'fast',
+    effort: null,
+    fastMode: true,
+  });
+  const plain: Preferences = {
+    lastSelection: { 'claude-code': { model: 'plain', effort: null, fastMode: true, ultracode: true } },
+  };
+  assert.deepEqual(resolveDraftSelection(plain, 'claude-code', capable), {
+    model: 'plain',
+    effort: null,
+  });
+});

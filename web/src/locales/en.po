@@ -1191,9 +1191,17 @@ msgstr "Token of"
 msgid "transient（临时）"
 msgstr "transient (temporary)"
 
+#: src/components/ModelSelector.tsx
+msgid "Ultracode"
+msgstr "Ultracode"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "ultracode 常开"
 msgstr "ultracode always on"
+
+#: src/i18n/server-errors.ts
+msgid "Ultracode 必须是布尔值或 null"
+msgstr "Ultracode must be a boolean or null"
 
 #. placeholder {0}: state.version ?? ''
 #: src/i18n/desktop-update.ts
@@ -5095,6 +5103,11 @@ msgstr "Shortcuts"
 msgid "快捷键速查"
 msgstr "Shortcut reference"
 
+#: src/components/ModelSelector.tsx
+msgid "快速"
+msgstr "Fast"
+
+#: src/components/ModelSelector.tsx
 #: src/components/settings/claude-code/schema.ts
 msgid "快速模式"
 msgstr "Fast mode"
@@ -5102,6 +5115,10 @@ msgstr "Fast mode"
 #: src/components/settings/claude-code/schema.ts
 msgid "快速模式不跨会话保留"
 msgstr "Fast mode doesn't persist across sessions"
+
+#: src/i18n/server-errors.ts
+msgid "快速模式必须是布尔值或 null"
+msgstr "Fast mode must be a boolean or null"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "快速滚动时提升滚轮速度，仅 fullscreen 模式生效"
@@ -6483,6 +6500,14 @@ msgid "暂时无法获取模型列表，请检查 {0} 是否可用"
 msgstr "Can't get the model list right now. Check that {0} is available."
 
 #: src/i18n/server-errors.ts
+msgid "暂时读不到 Ultracode 状态，请稍后重试"
+msgstr "Could not read the Ultracode state; try again shortly"
+
+#: src/i18n/server-errors.ts
+msgid "暂时读不到快速模式状态，请稍后重试"
+msgstr "Could not read the fast-mode state; try again shortly"
+
+#: src/i18n/server-errors.ts
 msgid "暂时读不到推理等级状态，请稍后重试"
 msgstr "Could not read the effort state; try again shortly"
 
@@ -7012,6 +7037,7 @@ msgstr "View logs, temporarily turn on verbose logging, or export diagnostics."
 msgid "柱状图"
 msgstr "Bar chart"
 
+#: src/components/ModelSelector.tsx
 #: src/components/settings/GeneralSection.tsx
 msgid "标准"
 msgstr "Standard"
@@ -9856,6 +9882,10 @@ msgstr "Notifications"
 #: src/notify.ts
 msgid "通知已开启。任务完成或需要你处理时，会这样提醒。"
 msgstr "Notifications are on. When a task finishes or needs your input, the alert looks like this."
+
+#: src/components/ModelSelector.tsx
+msgid "速度"
+msgstr "Speed"
 
 #: src/components/SearchPalette.tsx
 msgid "部分会话索引失败，结果可能不完整"

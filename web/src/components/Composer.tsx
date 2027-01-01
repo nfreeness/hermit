@@ -211,6 +211,13 @@ interface Props {
   onManagePrompts: () => void;
   selectedEffort: string | null;
   onEffortChange: (effort: string | null) => void;
+  selectedFastMode: boolean | null;
+  observedFastMode?: boolean;
+  onFastModeChange: (fastMode: boolean | null) => void;
+  selectedUltracode: boolean | null;
+  observedUltracode?: boolean;
+  observedUltracodeAvailable?: boolean;
+  onUltracodeChange: (ultracode: boolean | null) => void;
   onRefreshModels: () => void;
   refreshingModels?: boolean;
   commands: SlashCommandInfo[];
@@ -283,6 +290,13 @@ export function Composer({
   onManagePrompts,
   selectedEffort,
   onEffortChange,
+  selectedFastMode,
+  observedFastMode,
+  onFastModeChange,
+  selectedUltracode,
+  observedUltracode,
+  observedUltracodeAvailable,
+  onUltracodeChange,
   onRefreshModels,
   refreshingModels,
   commands,
@@ -1400,6 +1414,13 @@ export function Composer({
             onToast={onToast}
             onChange={onModelChange}
             onEffortChange={onEffortChange}
+            fastMode={selectedFastMode}
+            observedFastMode={observedFastMode}
+            onFastModeChange={onFastModeChange}
+            ultracode={selectedUltracode}
+            observedUltracode={observedUltracode}
+            observedUltracodeAvailable={observedUltracodeAvailable}
+            onUltracodeChange={onUltracodeChange}
             onRefresh={onRefreshModels}
           />
           {stopPhase !== 'hidden' && (

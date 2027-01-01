@@ -22,6 +22,10 @@ const OVERLAY_STATE_SUMMARY_KEYS = [
   'preferredModel',
   'preferredEffort',
   'effort',
+  'fastMode',
+  'preferredFastMode',
+  'ultracode',
+  'preferredUltracode',
   'systemPrompt',
 ] as const;
 

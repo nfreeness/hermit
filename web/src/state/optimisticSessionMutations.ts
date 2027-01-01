@@ -10,6 +10,8 @@ export type SessionMutationKind =
   | 'relocate'
   | 'model'
   | 'effort'
+  | 'fastMode'
+  | 'ultracode'
   | 'waiting-ack';
 
 /** Normalized response of every optimistic session write. */

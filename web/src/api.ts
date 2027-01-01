@@ -860,6 +860,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ effort }),
     }),
+  setSessionFastMode: (id: string, fastMode: boolean | null) =>
+    request<{ ok: true; session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}/fast-mode`, {
+      method: 'POST',
+      body: JSON.stringify({ fastMode }),
+    }),
+  setSessionUltracode: (id: string, ultracode: boolean | null) =>
+    request<{ ok: true; session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}/ultracode`, {
+      method: 'POST',
+      body: JSON.stringify({ ultracode }),
+    }),
   addProject: (projectPath: string) =>
     request<{ id: string; path: string; name: string }>('/api/projects', {
       method: 'POST',

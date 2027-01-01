@@ -1,6 +1,7 @@
 import type { AgentBackend, ModelInfo, Preferences } from '@hermit/protocol';
 import { effortControl, isDefaultModelEntry, modelDefaultEffort } from './effort.js';
 import { findModel } from './model-match.js';
+import { supportsFastMode, supportsUltracode } from './model-options.js';
 
 interface BackendAvailability {
   backend: AgentBackend;
@@ -38,11 +39,16 @@ export function resolveDraftSelection(
   preferences: Preferences | null | undefined,
   backend: AgentBackend,
   models: readonly ModelInfo[],
-): { model: string | null; effort: string | null } {
+): { model: string | null; effort: string | null; fastMode?: boolean; ultracode?: boolean } {
   const stored = preferences?.lastSelection?.[backend];
   // Older servers persisted one selection for Claude Code only; read it when
   // the per-runtime map is absent, never as another runtime's memory.
-  const legacy =
+  const legacy: {
+    model: string | null;
+    effort: string | null;
+    fastMode?: boolean | null;
+    ultracode?: boolean | null;
+  } | null =
     backend === 'claude-code' && !stored && preferences
       ? { model: preferences.lastModel ?? null, effort: preferences.lastEffort ?? null }
       : null;
@@ -63,5 +69,14 @@ export function resolveDraftSelection(
       ? preferred
       : modelDefaultEffort(modelInfo, levels)
     : null;
-  return { model, effort };
+  const rememberedFastMode =
+    supportsFastMode(modelInfo) && typeof selection?.fastMode === 'boolean' ? selection.fastMode : undefined;
+  const rememberedUltracode =
+    supportsUltracode(modelInfo) && typeof selection?.ultracode === 'boolean' ? selection.ultracode : undefined;
+  return {
+    model,
+    effort,
+    ...(rememberedFastMode !== undefined ? { fastMode: rememberedFastMode } : {}),
+    ...(rememberedUltracode !== undefined ? { ultracode: rememberedUltracode } : {}),
+  };
 }

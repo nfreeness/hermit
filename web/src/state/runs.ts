@@ -93,6 +93,9 @@ export interface RunView {
   planBaseMode?: PermissionMode | null;
   model?: string;
   effort?: string | null;
+  fastMode?: boolean;
+  ultracode?: boolean;
+  ultracodeAvailable?: boolean;
   /**
    * This run replaced a prompt in the transcript. While it is live (and for a
    * short time after), the client trims the old branch at this row.
@@ -231,6 +234,9 @@ function baseRun(input: {
   planBaseMode?: PermissionMode | null;
   model?: string;
   effort?: string | null;
+  fastMode?: boolean;
+  ultracode?: boolean;
+  ultracodeAvailable?: boolean;
   editFrom?: string;
   editFromAt?: string;
   local?: boolean;
@@ -256,6 +262,9 @@ function baseRun(input: {
     ...(input.planBaseMode !== undefined ? { planBaseMode: input.planBaseMode } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.effort !== undefined ? { effort: input.effort } : {}),
+    ...(input.fastMode !== undefined ? { fastMode: input.fastMode } : {}),
+    ...(input.ultracode !== undefined ? { ultracode: input.ultracode } : {}),
+    ...(input.ultracodeAvailable !== undefined ? { ultracodeAvailable: input.ultracodeAvailable } : {}),
     ...(input.editFrom ? { editFrom: input.editFrom } : {}),
     ...(input.editFromAt ? { editFromAt: input.editFromAt } : {}),
     ...(input.local ? { local: true } : {}),
@@ -627,6 +636,9 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       return {
         ...run,
         ...(message.effort !== undefined ? { effort: message.effort } : {}),
+        ...(message.fastMode !== undefined ? { fastMode: message.fastMode } : {}),
+        ...(message.ultracode !== undefined ? { ultracode: message.ultracode } : {}),
+        ...(message.ultracodeAvailable !== undefined ? { ultracodeAvailable: message.ultracodeAvailable } : {}),
       };
     }
     case 'background_tasks': {
@@ -747,6 +759,9 @@ function replaySnapshot(snapshot: RunSnapshot): RunView {
   if (snapshot.planBaseMode !== undefined) run = { ...run, planBaseMode: snapshot.planBaseMode };
   if (snapshot.model) run = { ...run, model: snapshot.model };
   if (snapshot.effort !== undefined) run = { ...run, effort: snapshot.effort };
+  if (snapshot.fastMode !== undefined) run = { ...run, fastMode: snapshot.fastMode };
+  if (snapshot.ultracode !== undefined) run = { ...run, ultracode: snapshot.ultracode };
+  if (snapshot.ultracodeAvailable !== undefined) run = { ...run, ultracodeAvailable: snapshot.ultracodeAvailable };
   // The snapshot is authoritative for the stage: an absent field means the
   // stage is unknown or was cleared, never a value carried by an older replay.
   const snapshotStage = knownStage(snapshot.stage);
@@ -919,6 +934,9 @@ function runFromResync(payload: RunResyncPayload, existing: RunView | undefined)
     ...(snapshot.planBaseMode !== undefined ? { planBaseMode: snapshot.planBaseMode } : {}),
     ...(snapshot.model ? { model: snapshot.model } : {}),
     ...(snapshot.effort !== undefined ? { effort: snapshot.effort } : {}),
+    ...(snapshot.fastMode !== undefined ? { fastMode: snapshot.fastMode } : {}),
+    ...(snapshot.ultracode !== undefined ? { ultracode: snapshot.ultracode } : {}),
+    ...(snapshot.ultracodeAvailable !== undefined ? { ultracodeAvailable: snapshot.ultracodeAvailable } : {}),
     ...(knownStage(snapshot.stage) ? { stage: knownStage(snapshot.stage) } : {}),
     // The payload's items come from the server accumulator, which keeps an
     // older turn's blocks as they were when a steer cut it. Settle those
@@ -963,6 +981,8 @@ export type RunsAction =
       planBaseMode?: PermissionMode | null;
       model?: string;
       effort?: string | null;
+      fastMode?: boolean | null;
+      ultracode?: boolean | null;
       editFrom?: string;
       editFromAt?: string;
       /** Web-only: ordinary send recorded as in flight on this connection. */
@@ -1173,6 +1193,8 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         ...(action.planBaseMode !== undefined ? { planBaseMode: action.planBaseMode } : {}),
         ...(action.model ? { model: action.model } : {}),
         ...(action.effort !== undefined ? { effort: action.effort } : {}),
+        ...(typeof action.fastMode === 'boolean' ? { fastMode: action.fastMode } : {}),
+        ...(typeof action.ultracode === 'boolean' ? { ultracode: action.ultracode } : {}),
         ...(action.editFrom ? { editFrom: action.editFrom } : {}),
         ...(action.editFromAt ? { editFromAt: action.editFromAt } : {}),
         ...(action.delivery ? { delivery: action.delivery } : {}),
