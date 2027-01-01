@@ -11,6 +11,7 @@ import { machOFor, resolveTargetArch } from './arch.mjs';
 import {
   DEFAULT_APP_NAME,
   EXIT_CODES,
+  appLaunchEnv,
   classifyProcesses,
   dryRunLines,
   evaluateAttach,
@@ -383,14 +384,15 @@ function installBundle(paths) {
 
 async function launchApp() {
   const plan = planLaunch({ appPath: APP_PATH, isolated: target.isolated, env: process.env });
+  const env = appLaunchEnv(process.env);
   if (plan.mode === 'open') {
-    execFileSync(plan.command, plan.args, { cwd: repoRoot, stdio: 'ignore' });
+    execFileSync(plan.command, plan.args, { cwd: repoRoot, stdio: 'ignore', env });
     return;
   }
   if (!existsSync(plan.command)) throw new Error(`找不到可执行文件：${plan.command}`);
   const child = spawn(plan.command, plan.args, {
     cwd: repoRoot,
-    env: { ...process.env, ...plan.env },
+    env: { ...env, ...plan.env },
     detached: true,
     stdio: 'ignore',
   });

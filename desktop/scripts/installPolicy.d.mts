@@ -49,6 +49,8 @@ export function planLaunch(input: {
   env?: Record<string, string | undefined>;
 }): LaunchPlan;
 
+export function appLaunchEnv(env?: Record<string, string | undefined>): Record<string, string | undefined>;
+
 export function stagingPaths(input: { appPath: string; pid: number; nowMs: number }): {
   parentDir: string;
   appName: string;

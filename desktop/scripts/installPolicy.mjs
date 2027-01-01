@@ -135,6 +135,16 @@ export function planLaunch({ appPath, isolated, env = {} }) {
   };
 }
 
+/**
+ * Launch the installed app as Electron even when the installer itself runs in
+ * an Electron host that sets ELECTRON_RUN_AS_NODE (e.g. an agent terminal).
+ */
+export function appLaunchEnv(env = {}) {
+  const next = { ...env };
+  delete next.ELECTRON_RUN_AS_NODE;
+  return next;
+}
+
 /** Staging and backup live beside the target bundle, never hardcoded /Applications. */
 export function stagingPaths({ appPath, pid, nowMs }) {
   const parentDir = path.dirname(appPath);

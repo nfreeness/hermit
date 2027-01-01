@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   EXIT_CODES,
   PASS_THROUGH_ENV_KEYS,
+  appLaunchEnv,
   classifyProcesses,
   dryRunLines,
   evaluateAttach,
@@ -181,6 +182,19 @@ test('planLaunch uses open for the normal install and direct spawn with isolated
   for (const key of ['HERMIT_DESKTOP_HOME', 'HERMIT_DESKTOP_PORT', 'HERMIT_DESKTOP_USER_DATA']) {
     assert.ok(PASS_THROUGH_ENV_KEYS.includes(key));
   }
+});
+
+test('appLaunchEnv strips ELECTRON_RUN_AS_NODE so the installed app starts as Electron', () => {
+  const env = {
+    ELECTRON_RUN_AS_NODE: '1',
+    PATH: '/usr/bin',
+    HERMIT_DESKTOP_HOME: '/tmp/hermit-home',
+  };
+  const cleaned = appLaunchEnv(env);
+  assert.equal(cleaned.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(cleaned.PATH, '/usr/bin');
+  assert.equal(cleaned.HERMIT_DESKTOP_HOME, '/tmp/hermit-home');
+  assert.equal(env.ELECTRON_RUN_AS_NODE, '1');
 });
 
 test('staging, backup and interrupted-swap recovery stay in the target parent directory', () => {
@@ -469,6 +483,7 @@ test('install.mjs source orchestrates shells only and no longer stops the server
   assert.doesNotMatch(source, /await\s+server\.stop/);
   assert.match(source, /--app-path/);
   assert.match(source, /planLaunch/);
+  assert.match(source, /appLaunchEnv\(process\.env\)/);
   assert.match(source, /evaluateAttach/);
   assert.match(source, /planRollback/);
   assert.match(source, /exitCodeForOutcome\(/);
