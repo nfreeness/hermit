@@ -130,7 +130,7 @@ export function GoalBar({
         className={view.icon.className}
         {...(iconLabel ? { role: 'img', 'aria-label': iconLabel } : { 'aria-hidden': true })}
       >
-        <TargetIcon size={14} strokeWidth={2} />
+        <TargetIcon size={14} />
       </span>
       {view.titleKey === 'limited-budget' ? (
         <Tip text={budgetHint} side="top" wide touch>
@@ -182,34 +182,34 @@ export function GoalBar({
         {view.showCancel ? (
           <Tip text={t`取消编辑`} side="top">
             <button className="interaction-btn" onClick={onCancelEdit} aria-label={t`取消编辑`}>
-              <XIcon size={14} strokeWidth={2} />
+              <XIcon size={14} />
             </button>
           </Tip>
         ) : view.showEdit ? (
           <Tip text={t`编辑目标`} side="top">
             <button className="interaction-btn" onClick={onEdit} aria-label={t`编辑目标`}>
-              <SquarePenIcon size={14} strokeWidth={2} />
+              <SquarePenIcon size={14} />
             </button>
           </Tip>
         ) : null}
         {view.showStop ? (
           <Tip text={t`暂停目标`} side="top">
             <button className="interaction-btn" onClick={onStop} aria-label={t`暂停目标`}>
-              <PauseIcon size={14} strokeWidth={2} />
+              <PauseIcon size={14} />
             </button>
           </Tip>
         ) : null}
         {view.showContinue ? (
           <Tip text={t`继续目标`} side="top">
             <button className="interaction-btn continue" onClick={onContinue} aria-label={t`继续目标`}>
-              <PlayIcon size={14} strokeWidth={2.5} />
+              <PlayIcon size={14} />
             </button>
           </Tip>
         ) : null}
         {view.showClear ? (
           <Tip text={t`清除目标`} side="top">
             <button className="interaction-btn danger" onClick={onClear} aria-label={t`清除目标`}>
-              <TrashIcon size={14} strokeWidth={2} />
+              <TrashIcon size={14} />
             </button>
           </Tip>
         ) : null}

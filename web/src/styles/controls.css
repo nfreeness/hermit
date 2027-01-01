@@ -94,7 +94,7 @@
   padding: 0 12px;
   border: var(--line-width) solid var(--border-strong);
   background: var(--card);
-  font-size: 12.5px;
+  font-size: var(--text-base);
   color: var(--text-soft);
 }
 
@@ -128,7 +128,7 @@
   padding: 0 12px;
   border: 0;
   background: var(--surface-hover-strong);
-  font-size: 12.5px;
+  font-size: var(--text-base);
   color: var(--text-primary);
 }
 
@@ -143,7 +143,7 @@
 .btn-quiet.small {
   height: 24px;
   padding: 0 8px;
-  font-size: 12px;
+  font-size: var(--text-sm);
 }
 
 /* ----------------------------- primary --------------------------------- */
@@ -153,7 +153,7 @@
   padding: 0 14px;
   background: var(--accent);
   color: var(--accent-cta-fg);
-  font-size: 12.8px;
+  font-size: var(--text-base);
   font-weight: 500;
 }
 
@@ -341,7 +341,7 @@
   gap: 2px;
   padding: var(--segmented-pad);
   border-radius: var(--radius-surface);
-  background: var(--surface-chip);
+  background: var(--segmented-track-bg);
 }
 
 .hm-segmented.small {
@@ -366,9 +366,8 @@
   bottom: var(--segmented-pad);
   left: 0;
   z-index: 0;
-  border: var(--line-width) solid var(--border-default);
   border-radius: calc(var(--radius-surface) - var(--segmented-pad));
-  background: var(--surface-elevated);
+  background: var(--segmented-active-bg);
   pointer-events: none;
 }
 
@@ -392,7 +391,7 @@
   border: 0;
   border-radius: calc(var(--radius-surface) - var(--segmented-pad));
   background: transparent;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   font-size: var(--text-base);
   transition:
     background var(--motion-fast) var(--motion-ease-move),
@@ -983,7 +982,7 @@
 .ui-tip.rich {
   padding: 10px 13px;
   border-radius: var(--radius-surface);
-  font-size: 12.5px;
+  font-size: var(--text-base);
   line-height: 1.5;
 }
 
@@ -1218,7 +1217,7 @@
   border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
   border-top-color: currentColor;
   border-radius: var(--radius-circle);
-  animation: spin 0.7s linear infinite;
+  animation: spin var(--motion-spin) linear infinite;
   display: inline-block;
 }
 
@@ -1229,18 +1228,6 @@
 @keyframes spin {
   to {
     transform: rotate(360deg);
-  }
-}
-
-@keyframes pulse {
-  0% {
-    box-shadow: 0 0 0 0 rgba(63, 191, 107, 0.45);
-  }
-  70% {
-    box-shadow: 0 0 0 5px rgba(63, 191, 107, 0);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(63, 191, 107, 0);
   }
 }
 

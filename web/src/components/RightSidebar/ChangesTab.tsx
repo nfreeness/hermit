@@ -119,12 +119,12 @@ function LayoutTools({
       <TipGroup>
         <TipItem text={splitLabel} side="bottom">
           <button type="button" className="diff-tool" aria-pressed={split} aria-label={splitLabel} onClick={onSplit}>
-            {split ? <Columns2Icon size={13} /> : <Rows2Icon size={13} />}
+            {split ? <Columns2Icon size={14} /> : <Rows2Icon size={14} />}
           </button>
         </TipItem>
         <TipItem text={wrapLabel} side="bottom">
           <button type="button" className="diff-tool" aria-pressed={wrap} aria-label={wrapLabel} onClick={onWrap}>
-            <WrapTextIcon size={13} />
+            <WrapTextIcon size={14} />
           </button>
         </TipItem>
       </TipGroup>

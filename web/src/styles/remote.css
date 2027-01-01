@@ -756,7 +756,7 @@
 }
 
 .remote-spin {
-  animation: spin 0.9s linear infinite;
+  animation: spin var(--motion-spin) linear infinite;
 }
 
 @media (max-width: 760px) {

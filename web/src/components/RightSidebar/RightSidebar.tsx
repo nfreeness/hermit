@@ -79,11 +79,11 @@ interface TabBarProps {
 }
 
 const TOOL_ICONS: Record<string, ReactNode> = {
-  files: <FoldersIcon size={13} />,
-  changes: <FileDiffIcon size={13} />,
-  tasks: <SquareActivityIcon size={13} />,
-  sidechat: <SideChatIcon size={13} />,
-  terminal: <SquareTerminalIcon size={13} />,
+  files: <FoldersIcon size={14} />,
+  changes: <FileDiffIcon size={14} />,
+  tasks: <SquareActivityIcon size={14} />,
+  sidechat: <SideChatIcon size={14} />,
+  terminal: <SquareTerminalIcon size={14} />,
 };
 
 function TabBar({
@@ -122,7 +122,7 @@ function TabBar({
               if (event.key === 'Enter' || event.key === ' ') onSelect(tab.id);
             }}
           >
-            <span className="hm-tab-icon">{TOOL_ICONS[tab.kind] ?? <FileIcon size={13} />}</span>
+            <span className="hm-tab-icon">{TOOL_ICONS[tab.kind] ?? <FileIcon size={14} />}</span>
             <TabLabel>{tab.title}</TabLabel>
             <button
               className="hm-tab-close"
@@ -181,7 +181,7 @@ function TabBar({
                   aria-label={t`退出全屏`}
                   aria-pressed
                 >
-                  <MinimizeIcon size={15} />
+                  <MinimizeIcon size={16} />
                 </button>
               </TipItem>
             ) : (
@@ -204,7 +204,7 @@ function TabBar({
                     aria-label={t`全屏`}
                     aria-pressed={false}
                   >
-                    <MaximizeIcon size={15} />
+                    <MaximizeIcon size={16} />
                   </button>
                 </TipItem>
                 <TipItem

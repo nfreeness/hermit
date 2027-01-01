@@ -70,7 +70,7 @@ export function HarnessLogo({
       return (
         <svg {...shared}>
           <title>{label ?? 'Claude Code'}</title>
-          <path clipRule="evenodd" d={CLAUDE_BRAND} fill="#D97757" fillRule="evenodd" />
+          <path clipRule="evenodd" d={CLAUDE_BRAND} fill="#D97A45" fillRule="evenodd" />
         </svg>
       );
     }

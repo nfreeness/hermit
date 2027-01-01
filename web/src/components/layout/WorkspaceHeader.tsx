@@ -243,7 +243,7 @@ export function WorkspaceHeader({
             aria-label={t`${runningTasks} 个后台任务运行中，打开后台任务面板`}
             onClick={onOpenTasks}
           >
-            <SquareActivityIcon size={13} className="task-pill-icon" />
+            <SquareActivityIcon size={14} className="task-pill-icon" />
             <span>{runningTasks}</span>
             <RunningRing className="task-pill-ring" />
           </button>

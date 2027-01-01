@@ -202,6 +202,16 @@ CSS 约定：
 
 `web/src/styles` 下的组件文件不使用 `[data-theme-family='…']` 分支：家族差异一律走 token。
 
+表面与强调色的职责：
+
+- `surface` 是页面底；`surface-card` 是页内卡片与内联块（clay 浅色用暖纸色，石墨继承
+  `surface-elevated`）；`surface-elevated` 只给浮层、对话框、菜单、输入框与 select 触发器等
+  浮起控件；`surface-elevated-soft` 给气泡、代码块等次级内联底。新内联卡片用 `surface-card`，
+  不要用 `surface-elevated`。
+- 主侧栏、折叠浮出的侧栏与设置导航统一用 `sidebar-bg`。
+- `accent-cta-bg` 是有色填充（按钮底），`accent-text` 是强调色文字与图标；填充色不直接当
+  文字色用，两者在 clay 下取不同深浅以满足对比度。
+
 终端配色和语法高亮都属于主题的一部分，但两者的分层不同：
 
 - `term-bg` / `term-fg` / `term-cursor` 是终端窗格的表面与墨色，按 family × mode

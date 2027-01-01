@@ -13,7 +13,6 @@
   --muted: var(--text-tertiary);
   --accent: var(--accent-cta-bg);
   --accent-soft: var(--surface-chip);
-  --accent-text: var(--accent-cta-bg);
   --code-bg: var(--surface-elevated-soft);
   --bubble: var(--surface-elevated-soft);
   --shadow: var(--shadow-popover);

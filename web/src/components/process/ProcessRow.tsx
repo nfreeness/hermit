@@ -139,12 +139,12 @@ export function ProcessRow({
           <span className="process-caret" aria-hidden>
             {expandable ? (
               expanded ? (
-                <ChevronDown size={13} />
+                <ChevronDown size={14} />
               ) : (
-                <ChevronRight size={13} />
+                <ChevronRight size={14} />
               )
             ) : (
-              <ChevronRight size={13} />
+              <ChevronRight size={14} />
             )}
           </span>
         )}

@@ -115,17 +115,17 @@ export function QueuePanel({
                 <>
                   <Tip text={t`立即发送（打断当前轮次）`} side="top">
                     <button onClick={() => onSendQueueNow(item.id)} aria-label={t`立即发送`}>
-                      <CornerDownLeftIcon size={13} />
+                      <CornerDownLeftIcon size={14} />
                     </button>
                   </Tip>
                   <Tip text={t`编辑`} side="top">
                     <button onClick={() => setEditing({ id: item.id, text: item.text })} aria-label={t`编辑排队消息`}>
-                      <PencilIcon size={13} />
+                      <PencilIcon size={14} />
                     </button>
                   </Tip>
                   <Tip text={t`删除`} side="top">
                     <button onClick={() => onRemoveQueue(item.id)} aria-label={t`删除排队消息`}>
-                      <XIcon size={13} />
+                      <XIcon size={14} />
                     </button>
                   </Tip>
                 </>

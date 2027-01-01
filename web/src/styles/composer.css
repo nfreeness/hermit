@@ -46,7 +46,7 @@
 .composer-box {
   position: relative;
   min-height: calc(86px * var(--ui-scale));
-  padding: 11px 11px 6px;
+  padding: 12px 12px 8px;
   /* The card is drawn, not boxed: a hairline ring plus the composer shadow
      reads as one floating surface, and the ring follows the corner radius
      without the 1px inset a solid border adds to the text column. */
@@ -72,7 +72,7 @@
   display: flex;
   align-items: center;
   gap: 16px;
-  padding: 15px 16px 15px 18px;
+  padding: 16px;
   border-radius: var(--composer-radius);
   background: var(--chat-input-bg);
   box-shadow:
@@ -822,7 +822,7 @@
 .new-chat-brand {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
 }
 

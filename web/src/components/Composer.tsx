@@ -1225,7 +1225,7 @@ export function Composer({
                 aria-expanded={plusOpen}
                 disabled={disabled}
               >
-                <PlusIcon size={15} />
+                <PlusIcon size={16} />
               </button>
             </Tip>
             {plusOpen && (
@@ -1309,7 +1309,7 @@ export function Composer({
                 >
                   <ClipboardListIcon size={14} />
                   <span>{t`计划模式`}</span>
-                  {chatMode === 'plan' && <CheckIcon size={13} className="menu-check" />}
+                  {chatMode === 'plan' && <CheckIcon size={14} className="menu-check" />}
                 </button>
               </PopoverLayer>
             )}
@@ -1378,7 +1378,7 @@ export function Composer({
                           <span className="popover-title">{option.label}</span>
                           <span className="popover-desc">{option.hint}</span>
                         </span>
-                        {permissionMode === option.value && <CheckIcon size={13} className="menu-check" />}
+                        {permissionMode === option.value && <CheckIcon size={14} className="menu-check" />}
                       </button>
                     </Fragment>
                   ))}
@@ -1460,7 +1460,7 @@ export function Composer({
                 aria-label={running ? (sendNowInLoop ? t`立即发送` : t`排队发送`) : t`发送`}
               >
                 <span className={`send-glyph${uploading > 0 ? ' is-uploading' : ''}`} aria-hidden>
-                  <ArrowUpIcon size={15} />
+                  <ArrowUpIcon size={16} />
                   <span className="spinner" />
                 </span>
               </button>

@@ -448,11 +448,11 @@
   backdrop-filter: none;
   /* Search is pushed over the page like a conversation detail. The scrim is
      the page: sliding it reveals whatever stays underneath. */
-  animation: mobile-page-in 260ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+  animation: mobile-page-in var(--motion-enter) var(--motion-ease-out) both;
 }
 
 .modal-scrim.search-scrim-phone.is-closing {
-  animation: mobile-page-out 220ms cubic-bezier(0.4, 0, 1, 1) both;
+  animation: mobile-page-out var(--motion-base) var(--motion-ease-out) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -481,7 +481,7 @@
 /* iOS zooms the whole page when a focused field is under 16px, which would
    break the fixed full-screen layout. */
 .search-dialog-phone .search-input {
-  font-size: 16px;
+  font-size: var(--text-lg);
 }
 
 /* The field owns the focus tint; the dialog frame has no border on a phone. */

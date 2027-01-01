@@ -29,6 +29,8 @@ const ROLE_VALUES = [
   'var(--radius-surface)',
   'var(--radius-pill)',
   'var(--radius-circle)',
+  'var(--radius-tag)',
+  'var(--radius-stat)',
   'var(--menu-radius)',
   'var(--menu-item-radius)',
   'var(--dialog-radius)',

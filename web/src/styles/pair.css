@@ -31,12 +31,12 @@
 }
 
 .gate-card h1 {
-  font-size: 18px;
+  font-size: var(--text-xl);
   margin: 0 0 8px;
 }
 
 .gate-card p {
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--muted);
   line-height: 1.6;
   margin: 0 0 16px;
@@ -49,14 +49,14 @@
   background: var(--code-bg);
   border-radius: var(--radius-control);
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--text-soft);
 }
 
 .gate-hint {
   display: block;
   margin-top: 8px;
-  font-size: 12px;
+  font-size: var(--text-sm);
 }
 
 .gate-card form {
@@ -86,7 +86,7 @@
   background: var(--bg-subtle);
   outline: 0;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--text-sm);
 }
 
 .gate-card input:not(.hm-input):focus {
@@ -96,7 +96,7 @@
 .gate-card input.pair-code {
   height: 32px;
   text-align: center;
-  font-size: 18px;
+  font-size: var(--text-xl);
   letter-spacing: 0.24em;
   /* The tracking adds a trailing gap; pull it back so the group looks centred. */
   text-indent: 0.24em;
@@ -119,7 +119,7 @@
 
 .pair-error {
   margin: 12px 0 0;
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 1.5;
   color: var(--danger);
 }
@@ -135,5 +135,5 @@
    fallback, so the form needs a lead-in line of its own. */
 .gate-or {
   margin: 16px 0 8px;
-  font-size: 12px;
+  font-size: var(--text-sm);
 }

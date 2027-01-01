@@ -36,7 +36,7 @@ function ApprovalCard({
   return (
     <div className={`approval-card approval-${approval.kind}`}>
       <div className="approval-head">
-        <span className="approval-icon">{plan ? <PlanIcon size={16} /> : <TargetIcon size={15} />}</span>
+        <span className="approval-icon">{plan ? <PlanIcon size={16} /> : <TargetIcon size={16} />}</span>
         <span className="approval-title">{plan ? t`计划` : t`Claude 提议一个目标`}</span>
         <span className="approval-tag">{plan ? t`待批准` : t`目标`}</span>
       </div>
@@ -76,7 +76,7 @@ function ApprovalCard({
             onAnswer(approval.id, false, feedback.trim() || undefined);
           }}
         >
-          {!plan && <XIcon size={13} />}
+          {!plan && <XIcon size={14} />}
           {feedbackOpen ? t`确认拒绝` : t`拒绝`}
         </button>
         {secondary && (
@@ -88,7 +88,7 @@ function ApprovalCard({
           className="btn-primary small"
           onClick={() => onAnswer(approval.id, true, undefined, plan ? 'primary' : undefined)}
         >
-          {!plan && <CheckIcon size={13} />}
+          {!plan && <CheckIcon size={14} />}
           {plan ? (primary ? planOptionLabel(primary.targetMode) : t`批准并执行`) : t`批准目标`}
         </button>
       </div>
@@ -119,7 +119,7 @@ export function PlanHandoffCard({
     <div className="approval-card approval-plan" aria-busy={busy}>
       <div className="approval-head">
         <span className="approval-icon">
-          <ClipboardListIcon size={15} />
+          <ClipboardListIcon size={16} />
         </span>
         <span className="approval-title">{t`计划待实施`}</span>
         <span className="approval-tag">{t`待实施`}</span>

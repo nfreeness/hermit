@@ -1,19 +1,23 @@
 {
   "accent-cta-bg": {
     "$type": "color",
-    "$value": "#d97757"
+    "$value": "#b5532f"
   },
   "accent-cta-bg-hover": {
     "$type": "color",
-    "$value": "#c6613f"
+    "$value": "#a9552a"
   },
   "accent-cta-bg-pressed": {
     "$type": "color",
-    "$value": "#b5532f"
+    "$value": "#964a25"
   },
   "accent-cta-fg": {
     "$type": "color",
     "$value": "#ffffff"
+  },
+  "accent-text": {
+    "$type": "color",
+    "$value": "#e89a76"
   },
   "ask-option-hover": {
     "$type": "color",
@@ -42,6 +46,10 @@
   "danger-soft": {
     "$type": "color",
     "$value": "#682626"
+  },
+  "dev-accent": {
+    "$type": "color",
+    "$value": "#d97757"
   },
   "diff-add-bg": {
     "$type": "color",
@@ -75,6 +83,10 @@
     "$type": "color",
     "$value": "rgba(0, 0, 0, 0.55)"
   },
+  "preview-clay-accent": {
+    "$type": "color",
+    "$value": "#d97757"
+  },
   "search-highlight-active-bg": {
     "$type": "color",
     "$value": "#d97757"
@@ -89,7 +101,15 @@
   },
   "search-highlight-text": {
     "$type": "color",
-    "$value": "#e8977c"
+    "$value": "#e89a76"
+  },
+  "segmented-active-bg": {
+    "$type": "color",
+    "$value": "#3b3a37"
+  },
+  "segmented-track-bg": {
+    "$type": "color",
+    "$value": "#1f1e1d"
   },
   "send-btn-bg": {
     "$type": "color",
@@ -151,6 +171,10 @@
     "$type": "color",
     "$value": "#262624"
   },
+  "surface-card": {
+    "$type": "color",
+    "$value": "#30302e"
+  },
   "surface-card-ivory": {
     "$type": "color",
     "$value": "#30302e"
@@ -181,7 +205,7 @@
   },
   "switch-on-bg": {
     "$type": "color",
-    "$value": "var(--chart-2)"
+    "$value": "#5b9dff"
   },
   "switch-on-fg": {
     "$type": "color",

@@ -8,14 +8,12 @@ import {
   ArrowUpDown,
   ArrowUpRight,
   Bell,
-  Binary,
   Bot,
   Brain,
   CalendarDays,
   ChartColumn,
   ChartLine,
   Check,
-  CircleDollarSign,
   CircleHelp,
   ChevronDown as ChevronDownGlyph,
   ChevronLeft,
@@ -60,7 +58,6 @@ import {
   Maximize,
   Menu,
   MessageSquare,
-  MessageSquareText,
   MessagesSquare,
   Minimize,
   MonitorSmartphone,
@@ -110,7 +107,7 @@ type Props = LucideProps & { size?: number };
 
 function wrap(Component: LucideIcon, defaultProps?: LucideProps) {
   return function Icon(props: Props) {
-    const { size = 16, strokeWidth = 1.8, ...rest } = props;
+    const { size = 16, strokeWidth = 1.5, ...rest } = props;
     return <Component size={size} strokeWidth={strokeWidth} {...defaultProps} {...rest} />;
   };
 }
@@ -140,7 +137,6 @@ export const ScrollTextIcon = wrap(ScrollText);
 export const ToolIcon = wrap(Wrench);
 export const WorkflowIcon = wrap(Workflow);
 export const BrainIcon = wrap(Brain);
-export const BinaryIcon = wrap(Binary);
 export const TrashIcon = wrap(Trash2);
 export const CheckIcon = wrap(Check);
 export const GripVerticalIcon = wrap(GripVertical);
@@ -168,10 +164,8 @@ export const Columns2Icon = wrap(Columns2);
 export const Rows2Icon = wrap(Rows2);
 export const WrapTextIcon = wrap(WrapText);
 export const SideChatIcon = wrap(MessagesSquare);
-export const DollarIcon = wrap(CircleDollarSign);
 export const EyeIcon = wrap(Eye);
 export const MessageIcon = wrap(MessageSquare);
-export const MessageSquareTextIcon = wrap(MessageSquareText);
 export const RefreshIcon = wrap(RefreshCw);
 export const ArrowLeftIcon = wrap(ArrowLeft);
 export const ExternalIcon = wrap(ExternalLink);

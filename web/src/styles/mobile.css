@@ -36,7 +36,7 @@
     height: auto;
     flex-basis: auto;
     transform: translateX(-102%);
-    transition: transform 0.22s cubic-bezier(0.32, 0.72, 0, 1);
+    transition: transform var(--motion-base) var(--motion-ease-out);
     box-shadow: none;
   }
 
@@ -50,7 +50,7 @@
     position: fixed;
     inset: 0;
     background: var(--overlay-modal);
-    animation: fade-in 0.15s ease-out;
+    animation: fade-in var(--motion-fast) var(--motion-ease-out);
     z-index: 60;
     /* Same top edge as the drawer: the app bar stays live above the scrim. */
     top: calc(var(--titlebar-height) + var(--safe-top));
@@ -112,7 +112,7 @@
   }
 
   .head-title {
-    font-size: 13.5px;
+    font-size: var(--text-md);
   }
 
   .head-right {
@@ -121,7 +121,7 @@
   .pending-pill {
     height: 23px;
     padding: 0 7px;
-    font-size: 10.4px;
+    font-size: var(--text-xs);
   }
 
   /* The dock still floats over a full-height transcript here, so the bottom
@@ -263,7 +263,7 @@
 
   .rsb-tab {
     min-width: 78px;
-    font-size: 12px;
+    font-size: var(--text-sm);
   }
 
   /* The workbench is already a full-screen sheet on a phone. The tooltip
@@ -306,7 +306,7 @@
   }
 
   .welcome h1 {
-    font-size: 19px;
+    font-size: var(--text-xl);
   }
 
   /* The empty-state welcome sits higher than on desktop, where it also carries
@@ -365,7 +365,7 @@
 
 @media (pointer: coarse) {
   .terminal-host .xterm {
-    font-size: 12px;
+    font-size: var(--text-sm);
   }
 
   /* Chrome icons stay visually compact (38px header, 36px rail, 30px tab

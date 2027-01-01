@@ -402,7 +402,7 @@ export function SearchPalette({ open, projects, onClose, onOpen, phone = false }
               >
                 {!trimmed && (
                   <span className="search-row-icon">
-                    <MessageIcon size={15} />
+                    <MessageIcon size={16} />
                   </span>
                 )}
                 <span className="search-row-head">

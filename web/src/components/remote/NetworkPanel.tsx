@@ -68,7 +68,7 @@ export function NetworkPanel({ status, busy, probeError, onRetry }: Props) {
         <div className="remote-network-actions">
           <Tip text={busy ? t`检测中…` : t`重新检测`} side="bottom">
             <Button variant="icon" onClick={onRetry} disabled={busy} aria-label={t`重新检测`}>
-              <RefreshIcon size={15} className={busy ? 'remote-spin' : undefined} />
+              <RefreshIcon size={16} className={busy ? 'remote-spin' : undefined} />
             </Button>
           </Tip>
         </div>

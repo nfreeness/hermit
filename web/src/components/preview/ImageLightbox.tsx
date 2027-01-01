@@ -359,23 +359,23 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
         </Tip>
         <Tip text={t`重置缩放`} side="top">
           <button onClick={reset} aria-label={t`重置缩放`}>
-            <RotateCcwIcon size={15} />
+            <RotateCcwIcon size={16} />
           </button>
         </Tip>
         <span className="lightbox-sep" />
         <Tip text={t`复制图片`} side="top">
           <button onClick={() => void copy()} aria-label={t`复制图片`}>
-            <CopyIcon size={15} />
+            <CopyIcon size={16} />
           </button>
         </Tip>
         <Tip text={t`另存为`} side="top">
           {saveMode === 'download' ? (
             <a href={source} download={name} aria-label={t`另存为`}>
-              <DownloadIcon size={15} />
+              <DownloadIcon size={16} />
             </a>
           ) : (
             <a href={source} target="_blank" rel="noreferrer noopener" aria-label={t`另存为`}>
-              <DownloadIcon size={15} />
+              <DownloadIcon size={16} />
             </a>
           )}
         </Tip>

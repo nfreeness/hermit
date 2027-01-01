@@ -125,7 +125,7 @@ export function FilesTab({
             }}
             aria-label={t`返回文件列表`}
           >
-            <ArrowLeftIcon size={15} />
+            <ArrowLeftIcon size={16} />
           </button>
           <Tip text={file.path} side="top" wide>
             <span className="file-preview-name">{file.name}</span>
@@ -183,7 +183,7 @@ export function FilesTab({
         </Tip>
       </div>
       <div className="files-search">
-        <SearchIcon size={13} />
+        <SearchIcon size={14} />
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
@@ -210,7 +210,7 @@ export function FilesTab({
             {entry.type === 'dir' ? <FolderIcon size={14} /> : <FileIcon size={14} />}
             <span className="file-name">{entry.name}</span>
             {entry.type !== 'dir' && <span className="file-size">{formatBytes(entry.size)}</span>}
-            {entry.type === 'dir' && <ChevronRight size={13} />}
+            {entry.type === 'dir' && <ChevronRight size={14} />}
           </button>
         ))}
         {!loading && listing && filtered.length === 0 && <div className="empty-hint">{t`这个目录是空的`}</div>}

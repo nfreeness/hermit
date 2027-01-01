@@ -214,20 +214,20 @@ function ToolBlock({
         )}
         {waiting ? (
           <span className="tool-state waiting" aria-label={t`等待确认`}>
-            <QuestionIcon size={13} className="focus-waiting" />
+            <QuestionIcon size={14} className="focus-waiting" />
           </span>
         ) : block.running && !live ? (
           // An external writer's snapshot only says the call has no result
           // yet; a spinner is the honest mark for that, not a token animation.
           <span className="tool-state running" aria-label={t`运行中`}>
-            <LoaderCircleIcon size={13} className="focus-spinner" />
+            <LoaderCircleIcon size={14} className="focus-spinner" />
           </span>
         ) : block.isError ? (
           <StatusTag tone="danger" label={exitCode === null ? t`失败` : t`失败，退出码 ${exitCode}`}>
             {exitCode === null ? t`失败` : t`退出码 ${exitCode}`}
           </StatusTag>
         ) : null}
-        <span className="tool-caret">{open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
+        <span className="tool-caret">{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</span>
       </div>
       {open && (
         <div className="tool-body" id={bodyId}>
@@ -382,7 +382,7 @@ export function ThinkingBlock({
           </>
         )}
         <span className="thinking-toggle" aria-hidden>
-          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </span>
       </button>
       {open && (
@@ -425,7 +425,7 @@ export function CompactItem({ item }: { item: Extract<Item, { kind: 'compact' }>
         disabled={!item.summary}
       >
         <span className="compact-icon" aria-hidden>
-          <PackageIcon size={13} />
+          <PackageIcon size={14} />
         </span>
         <span className="compact-title">{t`上下文已压缩`}</span>
         <span className="compact-meta">
@@ -438,7 +438,7 @@ export function CompactItem({ item }: { item: Extract<Item, { kind: 'compact' }>
         </span>
         {item.summary && (
           <span className="compact-caret" aria-hidden>
-            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           </span>
         )}
       </button>
@@ -455,7 +455,7 @@ export function RecapItem({ item }: { item: Extract<Item, { kind: 'recap' }> }) 
   return (
     <div className="note-card recap-item">
       <div className="recap-head">
-        <SparkIcon size={13} />
+        <SparkIcon size={14} />
         <span>{t`对话回顾`}</span>
       </div>
       <div className="recap-body">
@@ -560,7 +560,7 @@ export function WrapUpCard({
   return (
     <div className="note-card wrapup-card">
       <div className="wrapup-head">
-        <SparkIcon size={13} />
+        <SparkIcon size={14} />
         <span>{t`小结`}</span>
         <Tip text={t`关闭小结`} side="top">
           <button
@@ -722,7 +722,7 @@ export function UserBubble({ text, onOpenSession }: { text: string; onOpenSessio
           onClick={() => setExpanded((value) => !value)}
         >
           <span>{expanded ? t`收起` : t`显示更多`}</span>
-          {expanded ? <ChevronUpIcon size={13} /> : <ChevronDown size={13} />}
+          {expanded ? <ChevronUpIcon size={14} /> : <ChevronDown size={14} />}
         </button>
       )}
     </div>

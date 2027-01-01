@@ -498,7 +498,7 @@
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 12px;
+  font-size: var(--text-sm);
 }
 
 .drp-preset:hover {
@@ -528,7 +528,7 @@
 
 .drp-zone-label {
   color: var(--text-tertiary);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
 }
 
 .drp-head {
@@ -571,7 +571,7 @@
 .drp-weekdays span {
   padding: 4px 0;
   color: var(--text-tertiary);
-  font-size: 11px;
+  font-size: var(--text-xs);
   text-align: center;
 }
 
@@ -586,7 +586,7 @@
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   font-variant-numeric: tabular-nums;
 }
 
@@ -620,6 +620,6 @@
 .drp-foot {
   padding-top: 4px;
   color: var(--text-tertiary);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   text-align: center;
 }

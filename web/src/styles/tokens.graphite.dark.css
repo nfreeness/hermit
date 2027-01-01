@@ -3,6 +3,7 @@
   --accent-cta-bg-hover: #ededed;
   --accent-cta-bg-pressed: #dcdcdc;
   --accent-cta-fg: #0d0d0d;
+  --accent-text: var(--accent-cta-bg);
   --ask-badge-bg: rgba(255, 255, 255, 0.08);
   --ask-badge-text: #afafaf;
   --ask-card-bg: #303030;
@@ -18,17 +19,17 @@
   --border-strong: rgba(255, 255, 255, 0.20);
   --button-secondary-hover: rgba(255, 255, 255, 0.10);
   --button-secondary-pressed: rgba(255, 255, 255, 0.16);
-  --chart-1: #8b7cff;
-  --chart-2: #5b9dff;
-  --chart-3: #2dd4bf;
-  --chart-4: #f5a623;
-  --chart-5: #f87171;
-  --chart-6: #b47aff;
+  --chart-1: #60a5fa;
+  --chart-2: #d6b46a;
+  --chart-3: #9cc48a;
+  --chart-4: #c59ab8;
+  --chart-5: #d99a8a;
+  --chart-6: #a8a8a2;
   --chat-input-bg: #303030;
   --composer-pill-bg: #303030;
   --danger: #ff6764;
   --danger-soft: #4d100e;
-  --dev-accent: #f59e0b;
+  --dev-accent: #d97a45;
   --diff-add-bg: #1f3124;
   --diff-add-text: #41c977;
   --diff-del-bg: #3c1f1b;
@@ -40,7 +41,7 @@
   --preview-graphite-accent: #0d0d0d;
   --preview-graphite-bg: #ffffff;
   --preview-graphite-bg-dark: #212121;
-  --preview-clay-accent: #d97757;
+  --preview-clay-accent: #d97a45;
   --preview-clay-bg: #faf9f5;
   --preview-clay-bg-dark: #262624;
   --preview-ink-dark: #ffffff;
@@ -50,6 +51,8 @@
   --search-highlight-active-fg: #0d0d0d;
   --search-highlight-bg: rgba(2, 133, 255, 0.24);
   --search-highlight-text: #339cff;
+  --segmented-active-bg: #ffffff;
+  --segmented-track-bg: #f0f0f3;
   --send-btn-bg: #f3f3f3;
   --send-btn-disabled-bg: rgba(255, 255, 255, 0.16);
   --send-btn-disabled-icon: rgba(255, 255, 255, 0.30);
@@ -67,6 +70,7 @@
   --success: #40c977;
   --success-soft: #003716;
   --surface: #212121;
+  --surface-card: var(--surface-elevated);
   --surface-card-ivory: #303030;
   --surface-chip: rgba(255, 255, 255, 0.08);
   --surface-elevated: #303030;
@@ -74,7 +78,7 @@
   --surface-hover: rgba(255, 255, 255, 0.08);
   --surface-hover-soft: rgba(255, 255, 255, 0.05);
   --surface-hover-strong: rgba(255, 255, 255, 0.12);
-  --switch-on-bg: var(--chart-2);
+  --switch-on-bg: #5b9dff;
   --switch-on-fg: #ffffff;
   --syntax-comment: #8f8f8f;
   --syntax-function: #ffe48c;
@@ -106,7 +110,7 @@
   --text-placeholder: #8f8f8f;
   --text-primary: #ffffff;
   --text-secondary: #afafaf;
-  --text-tertiary: #8f8f8f;
+  --text-tertiary: #9a9a9a;
   --text-tertiary-stone: #9f9f9f;
   --thinking-body-text: #afafaf;
   --tooltip-bg: #414141;

@@ -159,6 +159,14 @@
     "$type": "color",
     "$value": "#0169cc"
   },
+  "segmented-active-bg": {
+    "$type": "color",
+    "$value": "#ffffff"
+  },
+  "segmented-track-bg": {
+    "$type": "color",
+    "$value": "#f0f0f3"
+  },
   "send-btn-bg": {
     "$type": "color",
     "$value": "#181818"
@@ -185,11 +193,11 @@
   },
   "sidebar-bg": {
     "$type": "color",
-    "$value": "#f9f9f9"
+    "$value": "#f7f7f8"
   },
   "sidebar-item-active": {
     "$type": "color",
-    "$value": "#f0f0f0"
+    "$value": "#eaeaed"
   },
   "sidebar-item-active-fg": {
     "$type": "color",
@@ -197,7 +205,7 @@
   },
   "sidebar-item-hover": {
     "$type": "color",
-    "$value": "rgba(13, 13, 13, 0.025)"
+    "$value": "rgba(13, 13, 13, 0.035)"
   },
   "sidebar-item-meta": {
     "$type": "color",
@@ -313,7 +321,7 @@
   },
   "text-tertiary": {
     "$type": "color",
-    "$value": "#8f8f8f"
+    "$value": "#737373"
   },
   "text-tertiary-stone": {
     "$type": "color",

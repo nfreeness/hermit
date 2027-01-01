@@ -89,7 +89,7 @@ function McpRow({
         {onEdit && (
           <Tip text={t`编辑配置`} side="top">
             <Button variant="icon" aria-label={t`编辑 ${name} 配置`} onClick={onEdit}>
-              <SettingsIcon size={15} />
+              <SettingsIcon size={16} />
             </Button>
           </Tip>
         )}

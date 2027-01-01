@@ -114,7 +114,7 @@ export function TerminalPanel({ cwd, sessionId, open, resolvedTheme, themeFamily
           <TipGroup>
             <TipItem text={t`收起终端`} side="bottom">
               <button className="btn-icon" onClick={onClose} aria-label={t`收起终端`}>
-                <ChevronDown size={15} />
+                <ChevronDown size={16} />
               </button>
             </TipItem>
           </TipGroup>

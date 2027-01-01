@@ -21,11 +21,6 @@ msgstr "\r\n"
 "[90m[處理程序已結束{0}][0m\r\n"
 ""
 
-#. placeholder {0}: formatDurationMinutes(active.remainingMinutes)
-#: src/components/costs/charts.tsx
-msgid " · {0}后重置"
-msgstr " · {0}後重置"
-
 #: src/components/remote/DevicePanel.tsx
 msgid " · {online} 台在线"
 msgstr " · {online} 台線上"
@@ -109,6 +104,7 @@ msgid "。请让备份目录可写后重试："
 msgstr "。請讓備份目錄可寫後重試："
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "· 时区"
 msgstr "· 時區"
 
@@ -180,10 +176,6 @@ msgstr "{0} {title}"
 
 #. placeholder {0}: list.length
 #. placeholder {0}: sessionCount.toString()
-#. placeholder {0}: summary.totalSessions
-#: src/components/costs/charts.tsx
-#: src/components/costs/CostsView.tsx
-#: src/components/mobile/MobileCostsView.tsx
 #: src/components/Sidebar.tsx
 #: src/components/sidebar/ProjectHoverCard.tsx
 msgid "{0} 个会话"
@@ -191,14 +183,9 @@ msgstr "{0} 個工作階段"
 
 #. placeholder {0}: summary.sessions.length
 #. placeholder {1}: summary.totalSessions
-#: src/components/mobile/MobileCostsView.tsx
-msgid "{0} 个会话 · 共 {1} 个"
-msgstr "{0} 個工作階段 · 共 {1} 個"
-
-#. placeholder {0}: summary.sessions.length
-#. placeholder {1}: summary.totalSessions
 #. placeholder {2}: summary.indexedFiles
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "{0} 个会话 · 共 {1} 个 · {2} 个文件"
 msgstr "{0} 個工作階段 · 共 {1} 個 · {2} 個檔案"
 
@@ -347,14 +334,6 @@ msgstr "{0} 項待儲存"
 msgid "{0} 默认提示词"
 msgstr "{0} 預設提示詞"
 
-#. placeholder {0}: formatHourMinute(active.start)
-#. placeholder {1}: formatHourMinute(active.end)
-#. placeholder {2}: money( active.costUsd, )
-#. placeholder {3}: showReset ? t` · ${formatDurationMinutes(active.remainingMinutes)}后重置` : ''
-#: src/components/costs/charts.tsx
-msgid "{0}–{1} · {2}{3}"
-msgstr "{0}–{1} · {2}{3}"
-
 #. placeholder {0}: PROCESS_KIND_LABEL[kind]
 #. placeholder {0}: item.label
 #. placeholder {1}: activity.label
@@ -492,11 +471,6 @@ msgstr "{primary} 切換分頁，{secondary} 切換工作階段"
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "{promptName} 的更多操作"
 msgstr "{promptName} 的更多操作"
-
-#. placeholder {0}: formatDurationMinutes((resetAt - now) / 60_000)
-#: src/components/costs/PlanUsageCard.tsx
-msgid "{range} · {0}后重置"
-msgstr "{range} · {0}後重置"
 
 #: src/components/costs/PlanUsageCard.tsx
 msgid "{range} · 已重置"
@@ -6546,7 +6520,7 @@ msgstr "更新"
 msgid "更新了计划"
 msgstr "已更新計畫"
 
-#. placeholder {0}: formatDateTime(summary.generatedAt, { seconds: true })
+#. placeholder {0}: formatSessionListTime(summary.generatedAt)
 #: src/components/costs/CostsView.tsx
 msgid "更新于 {0}"
 msgstr "更新於 {0}"
@@ -9695,6 +9669,11 @@ msgstr "程序啟動包裝器"
 #: src/components/terminal/TerminalPane.tsx
 msgid "进程已退出"
 msgstr "處理程序已結束"
+
+#. placeholder {0}: formatDurationMinutes(active.remainingMinutes)
+#: src/components/costs/charts.tsx
+msgid "进行中 · {0}后重置"
+msgstr "進行中 · {0}後重置"
 
 #: src/components/InteractionBars.tsx
 msgid "进行中的目标"

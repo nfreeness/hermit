@@ -16,7 +16,7 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   padding: 0 12px;
   background: transparent;
   z-index: 14;
@@ -52,9 +52,9 @@
 }
 
 .head-title {
-  font-size: 14px;
+  font-size: var(--text-md);
   font-weight: 500;
-  letter-spacing: -0.012em;
+  letter-spacing: 0;
   max-width: min(40vw, 520px);
   overflow: hidden;
   white-space: nowrap;
@@ -73,9 +73,9 @@
   background: transparent;
   color: var(--text-primary);
   font-family: inherit;
-  font-size: 14px;
+  font-size: var(--text-md);
   font-weight: 500;
-  letter-spacing: -0.012em;
+  letter-spacing: 0;
 }
 
 /* 同上：标题本身已经是唯一的编辑目标，不再叠一圈焦点环。 */
@@ -100,7 +100,7 @@
   padding: 0 9px;
   border: var(--line-width) solid transparent;
   border-radius: var(--radius-pill);
-  font-size: 11.3px;
+  font-size: var(--text-xs);
   white-space: nowrap;
 }
 
@@ -122,6 +122,12 @@
   animation: pulse-warn 1.8s infinite;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .pending-dot {
+    animation: none;
+  }
+}
+
 /* The title-bar trigger for live background work: a static panel mark and the
    count, matching the pending pill's height and the header controls' rhythm.
    It follows the title on the left, not the trailing controls on the right. */
@@ -137,7 +143,7 @@
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   transition:
@@ -221,7 +227,7 @@
   flex-direction: column;
   max-width: var(--chat-column-width);
   margin: 0 auto;
-  gap: 17px;
+  gap: 16px;
   padding-bottom: 6px;
 }
 
@@ -250,7 +256,7 @@
    hover; nothing in the footer shows at rest. */
 .message-footer .message-action {
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--motion-fast) var(--motion-ease-out);
 }
 
 /* A disabled action has its own opacity, which would otherwise keep it on
@@ -284,10 +290,10 @@
   display: inline;
   margin: 0;
   color: var(--text-tertiary);
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity var(--motion-fast) var(--motion-ease-out);
   user-select: none;
 }
 
@@ -327,7 +333,7 @@
 .focus-spinner {
   flex: 0 0 auto;
   color: var(--text-tertiary);
-  animation: spin 1.3s linear infinite;
+  animation: spin var(--motion-spin) linear infinite;
 }
 
 /* An external CLI has the turn open and is blocked on the reader: nothing is
@@ -335,18 +341,6 @@
 .focus-waiting {
   flex: 0 0 auto;
   color: var(--warning);
-}
-
-/* A live row sweeps one highlight across all of its text at once. The class is
-   applied to the row container (see `.row-shimmer` in process.css); only these
-   keyframes live here because the message timeline owns the timing. */
-@keyframes shimmer-sweep {
-  from {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: 0% 0;
-  }
 }
 
 /* Prose, every tool call, and thinking in transcript order. Process rows keep
@@ -375,7 +369,7 @@
 .turn-text {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -462,7 +456,7 @@
   background: transparent;
   color: var(--text-tertiary);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--text-xs);
   text-align: left;
   transition: color var(--motion-fast);
 }
@@ -472,7 +466,7 @@
   content: '•';
   flex: 0 0 auto;
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1;
 }
 
@@ -489,7 +483,7 @@
   flex: 0 0 auto;
   color: var(--text-tertiary);
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--text-xs);
 }
 
 .internal-head:not(:disabled):hover .internal-type {
@@ -524,7 +518,7 @@
   margin: 2px 0 6px;
   padding: 0 10px;
   color: var(--text-tertiary);
-  font-size: 11px;
+  font-size: var(--text-xs);
 }
 
 /* A recap or steered message inside the turn is a card and gets its own air. */
@@ -617,7 +611,7 @@
   border-radius: var(--radius-pill);
   background: var(--surface-elevated);
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 16px;
   white-space: nowrap;
 }
@@ -715,7 +709,7 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 500;
   line-height: 1.45;
 }
@@ -729,7 +723,7 @@
   padding: 0;
   border-top: 0;
   color: var(--text-tertiary);
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1.5;
   white-space: pre-wrap;
 }
@@ -778,7 +772,7 @@
 .assistant-body {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 
 .message-action {
@@ -793,7 +787,7 @@
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--muted);
-  font-size: 11.3px;
+  font-size: var(--text-xs);
 }
 
 .message-action:disabled {
@@ -970,7 +964,7 @@
   gap: 6px;
   margin-bottom: 5px;
   color: var(--text-tertiary);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 
@@ -1003,7 +997,7 @@
   gap: 6px;
   margin-bottom: 6px;
   color: var(--text-tertiary);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 
@@ -1046,7 +1040,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--accent-cta-bg);
+  color: var(--accent-text);
 }
 
 .plan-item.pending .plan-marker::before {
@@ -1089,7 +1083,7 @@
   gap: 6px;
   margin-bottom: 5px;
   color: var(--text-tertiary);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 
@@ -1150,7 +1144,7 @@
   margin-top: 10px;
   border: var(--line-width) solid var(--border-default);
   border-radius: var(--radius-surface);
-  background: var(--surface-elevated);
+  background: var(--surface-card);
 }
 
 .tc-head {
@@ -1160,7 +1154,7 @@
   padding: 10px 12px;
   border-radius: var(--radius-surface) var(--radius-surface) 0 0;
   background: transparent;
-  transition: background-color 120ms ease;
+  transition: background-color var(--motion-fast) var(--motion-ease-out);
 }
 
 /* A one-file card is only the header, so the header also owns the bottom
@@ -1219,7 +1213,7 @@
 }
 
 .tc-title {
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
@@ -1229,7 +1223,7 @@
 
 .tc-stats {
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 16px;
   white-space: nowrap;
 }
@@ -1239,7 +1233,7 @@
   align-items: center;
   gap: 3px;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 16px;
   white-space: nowrap;
 }
@@ -1256,7 +1250,7 @@
   border-radius: var(--radius-pill);
   background: var(--surface-elevated);
   color: var(--text-secondary);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 
@@ -1281,7 +1275,7 @@
   border-radius: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: var(--text-base);
   text-align: left;
 }
 
@@ -1295,13 +1289,13 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: var(--text-base);
 }
 
 .tc-file-stat {
   flex: 0 0 auto;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   white-space: nowrap;
 }
 
@@ -1316,14 +1310,13 @@
   border-radius: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--text-sm);
   font-weight: 500;
   text-align: left;
 }
 
 .tc-more:hover {
-  background: var(--surface-hover);
-  color: var(--text-primary);
+  background: var(--surface-hover-soft);
 }
 
 .tc-sub {
@@ -1335,7 +1328,7 @@
   border-radius: 0 0 var(--radius-surface) var(--radius-surface);
   padding: 8px 14px;
   color: var(--text-tertiary);
-  font-size: 11px;
+  font-size: var(--text-xs);
 }
 
 /* Diff preview: anchored to the hovered row and clamped to the viewport by
@@ -1369,14 +1362,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--text-secondary);
 }
 
 .tc-preview-stat {
   flex: 0 0 auto;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   white-space: nowrap;
 }
 
@@ -1394,7 +1387,7 @@
 .tc-preview-note {
   padding: 12px;
   color: var(--text-tertiary);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
 }
 
 .tc-diff {
@@ -1402,7 +1395,7 @@
   min-width: 100%;
   padding: 6px 0;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   line-height: 1.6;
 }
 
@@ -1464,7 +1457,7 @@
 .turn-meta {
   align-self: center;
   color: var(--muted);
-  font-size: 10.8px;
+  font-size: var(--text-xs);
   letter-spacing: 0.01em;
   padding: 1px 0 3px;
   display: flex;
@@ -1511,7 +1504,7 @@
   gap: 6px;
   padding: 0 10px;
   border-radius: var(--radius-pill);
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1;
 }
 
@@ -1534,14 +1527,14 @@
   gap: 7px;
   padding: 8px 11px;
   border-bottom: var(--line-width) solid var(--border);
-  font-size: 12.3px;
+  font-size: var(--text-sm);
   font-weight: 600;
   color: var(--text-soft);
 }
 
 .todo-count {
   margin-left: auto;
-  font-size: 10.8px;
+  font-size: var(--text-xs);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -1558,7 +1551,7 @@
   align-items: flex-start;
   gap: 8px;
   padding: 4px 4px;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   line-height: 1.45;
   color: var(--text-soft);
 }
@@ -1611,10 +1604,10 @@
 .permission-card {
   border: var(--line-width) solid var(--border-default);
   border-radius: var(--request-card-radius);
-  background: var(--surface-elevated);
+  background: var(--surface-card);
   box-shadow: var(--shadow-card);
   overflow: hidden;
-  animation: fade-in 0.18s ease-out;
+  animation: fade-in var(--motion-base) var(--motion-ease-out);
 }
 
 .permission-head {
@@ -1651,7 +1644,7 @@
   background: var(--surface-elevated-soft);
   color: var(--text-tertiary);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   line-height: 16px;
 }
 
@@ -1680,7 +1673,7 @@
   background: var(--surface);
   color: var(--text-secondary);
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1720,7 +1713,7 @@
   gap: 10px;
   border: var(--line-width) solid var(--border-default);
   border-radius: var(--radius-surface);
-  background: var(--surface-elevated);
+  background: var(--surface-card);
   box-shadow: var(--shadow-card);
   color: var(--text-secondary);
   font-size: var(--text-base);
@@ -1814,7 +1807,7 @@
 }
 
 .goal-edit-mark {
-  color: var(--accent-cta-bg);
+  color: var(--accent-text);
 }
 
 .goal-actions {
@@ -1853,13 +1846,13 @@
 
 /* The resume control uses the accent CTA ink. */
 .interaction-btn.continue {
-  color: var(--accent-cta-bg);
+  color: var(--accent-text);
   filter: none;
 }
 
 .interaction-btn.continue:hover {
   background: var(--surface-hover);
-  color: var(--accent-cta-bg);
+  color: var(--accent-text);
 }
 
 @media (pointer: coarse) {
@@ -1893,7 +1886,7 @@
 .composer-popover {
   width: 252px;
   overflow-y: auto;
-  animation: pop-in 0.13s ease-out;
+  animation: pop-in var(--motion-fast) var(--motion-ease-out);
 }
 
 .model-chip {
@@ -1965,7 +1958,7 @@
   flex-direction: column;
   width: 272px;
   overflow: hidden;
-  animation: pop-in 0.13s ease-out;
+  animation: pop-in var(--motion-fast) var(--motion-ease-out);
 }
 
 /*
@@ -2383,7 +2376,7 @@ button.model-picker-prompt:hover {
 .model-invalid {
   flex: 0 0 auto;
   color: var(--danger);
-  font-size: 10px;
+  font-size: var(--text-xs);
   white-space: nowrap;
 }
 
@@ -2413,7 +2406,7 @@ button.model-picker-prompt:hover {
   border-radius: inherit;
   background: color-mix(in srgb, var(--card) 88%, transparent);
   color: var(--accent-text);
-  font-size: 12.5px;
+  font-size: var(--text-base);
   pointer-events: none;
 }
 
@@ -2430,24 +2423,24 @@ button.model-picker-prompt:hover {
 }
 
 .approval-card {
-  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
-  background: color-mix(in srgb, var(--accent-soft) 45%, var(--card));
+  border: var(--line-width) solid var(--border-default);
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface-card));
   border-radius: var(--radius-surface);
   padding: 10px 12px;
-  box-shadow: 0 6px 20px rgba(20, 40, 90, 0.07);
-  animation: fade-in 0.18s ease-out;
+  box-shadow: var(--shadow-card);
+  animation: fade-in var(--motion-base) var(--motion-ease-out);
 }
 
 .approval-goal {
   border-color: color-mix(in srgb, var(--warning) 35%, var(--border));
-  background: color-mix(in srgb, var(--warning-soft) 55%, var(--card));
+  background: color-mix(in srgb, var(--warning-soft) 55%, var(--surface-card));
 }
 
 .approval-head {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
 }
 
@@ -2468,7 +2461,7 @@ button.model-picker-prompt:hover {
 
 .approval-tag {
   flex: 0 0 auto;
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   color: var(--muted);
   background: var(--card);
   border: var(--line-width) solid var(--border);
@@ -2483,7 +2476,7 @@ button.model-picker-prompt:hover {
   padding: 0 14px 12px;
   border-color: var(--border-default);
   border-radius: var(--request-card-radius);
-  background: var(--surface-elevated);
+  background: var(--surface-card);
   box-shadow: var(--shadow-card);
 }
 
@@ -2578,8 +2571,8 @@ button.model-picker-prompt:hover {
   padding: 9px 11px;
   border: var(--line-width) solid var(--border);
   border-radius: var(--radius-surface);
-  background: var(--card);
-  font-size: 13px;
+  background: var(--surface-card);
+  font-size: var(--text-base);
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -2594,7 +2587,7 @@ button.model-picker-prompt:hover {
   outline: 0;
   resize: vertical;
   background: var(--card);
-  font-size: 12.5px;
+  font-size: var(--text-base);
   line-height: 1.5;
 }
 
@@ -2616,7 +2609,7 @@ button.model-picker-prompt:hover {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  font-size: 12px;
+  font-size: var(--text-sm);
 }
 
 .btn-ghost.small {
@@ -2684,7 +2677,7 @@ button.model-picker-prompt:hover {
   stroke: currentColor;
   stroke-width: 2.6;
   stroke-linecap: round;
-  transition: stroke-dasharray 0.25s;
+  transition: stroke-dasharray var(--motion-enter) var(--motion-ease-out);
 }
 
 /* Placed above the ring by `PopoverLayer`; the shared menu contract caps its
@@ -2699,19 +2692,19 @@ button.model-picker-prompt:hover {
   border-radius: var(--menu-radius);
   background: var(--card);
   box-shadow: var(--shadow);
-  animation: pop-in 0.13s ease-out;
+  animation: pop-in var(--motion-fast) var(--motion-ease-out);
 }
 
 .context-popover-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12.3px;
+  font-size: var(--text-sm);
   font-weight: 600;
 }
 
 .context-percent {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
 }
 
 .context-percent.ok {
@@ -2729,7 +2722,7 @@ button.model-picker-prompt:hover {
 .context-numbers {
   margin-top: 8px;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-soft);
 }
 
@@ -2750,7 +2743,7 @@ button.model-picker-prompt:hover {
 
 .context-meta {
   margin-top: 6px;
-  font-size: 10.7px;
+  font-size: var(--text-xs);
   line-height: 1.45;
   color: var(--muted);
 }
@@ -2767,16 +2760,16 @@ button.model-picker-prompt:hover {
 .context-tip-title {
   align-self: center;
   color: color-mix(in srgb, var(--tooltip-fg) 62%, transparent);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
 }
 
 .context-tip-value {
-  font-size: 13.5px;
+  font-size: var(--text-md);
   font-variant-numeric: tabular-nums;
 }
 
 .context-tip-meta {
-  font-size: 12.5px;
+  font-size: var(--text-base);
   font-variant-numeric: tabular-nums;
 }
 
@@ -2793,7 +2786,7 @@ button.model-picker-prompt:hover {
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10.8px;
+  font-size: var(--text-xs);
   color: var(--text-soft);
 }
 
@@ -2810,7 +2803,7 @@ button.model-picker-prompt:hover {
 
 .context-note {
   margin-top: 6px;
-  font-size: 10.2px;
+  font-size: var(--text-xs);
   line-height: 1.45;
   color: var(--muted);
 }
@@ -2828,7 +2821,7 @@ button.model-picker-prompt:hover {
   border-radius: var(--dialog-radius);
   background: var(--card);
   box-shadow: var(--shadow-dialog);
-  animation: pop-in 0.15s ease-out;
+  animation: pop-in var(--motion-fast) var(--motion-ease-out);
 }
 
 .confirm-head {
@@ -2841,8 +2834,8 @@ button.model-picker-prompt:hover {
 .confirm-head h2 {
   flex: 1;
   margin: 2px 0 0;
-  font-size: 15.5px;
-  letter-spacing: -0.015em;
+  font-size: var(--text-lg);
+  letter-spacing: 0;
 }
 
 .confirm-head .btn-icon {
@@ -2851,7 +2844,7 @@ button.model-picker-prompt:hover {
 
 .confirm-message {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 1.58;
   color: var(--text-soft);
 }
@@ -2862,7 +2855,7 @@ button.model-picker-prompt:hover {
   border-radius: var(--radius-control);
   background: var(--bg-subtle);
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   line-height: 1.5;
 }
 
@@ -2901,13 +2894,13 @@ button.model-picker-prompt:hover {
 }
 
 .whats-new-version {
-  font-size: 13px;
+  font-size: var(--text-base);
   font-weight: 600;
   color: var(--text-primary);
 }
 
 .whats-new-meta time {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--text-tertiary);
 }
 
@@ -2925,7 +2918,7 @@ button.model-picker-prompt:hover {
   border-radius: var(--radius-control);
   background: var(--bg-subtle);
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
 }
 
 /* Off-screen user-message rows skip layout/paint; the fallback height keeps the
@@ -3173,13 +3166,13 @@ img.welcome-icon {
 }
 
 .welcome h1 {
-  font-size: 21px;
+  font-size: var(--text-title);
   margin: 0 0 8px;
   letter-spacing: -0.02em;
 }
 
 .welcome p {
-  font-size: 13.5px;
+  font-size: var(--text-md);
   color: var(--muted);
   line-height: 1.65;
   margin: 0 0 20px;

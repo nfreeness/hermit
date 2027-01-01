@@ -65,6 +65,10 @@
   --radius-surface: var(--radius-lg);
   --radius-pill: var(--radius-full);
   --radius-circle: 50%;
+  /* A label reads as a label, not a button: small rounded rectangle. */
+  --radius-tag: 4px;
+  /* Stat cards sit one step above content cards in the usage dashboard. */
+  --radius-stat: var(--radius-xl);
 
   /* One width for every solid neutral border and every separator drawn as a
      filled box. 2x/3x screens draw it as a hairline; on 1x it stays a whole CSS
@@ -124,10 +128,12 @@
   /* type */
   --app-font-ui-default:
     -apple-system-body, ui-sans-serif, -apple-system, system-ui, 'Segoe UI',
-    'Helvetica', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+    'Helvetica', 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    'Noto Sans TC', 'PingFang TC', 'Microsoft JhengHei', sans-serif;
   --app-font-code-default:
     ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Consolas, 'Liberation Mono',
-    monospace;
+    'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans TC', 'PingFang TC',
+    'Microsoft JhengHei', monospace;
   --app-ui-font-size: 14px;
   --app-code-font-size: 12px;
   --ui-scale: calc(var(--app-ui-font-size) / 14);
@@ -144,6 +150,7 @@
   --text-lg: calc(15px * var(--ui-scale));
   --text-xl: calc(18px * var(--ui-scale));
   --text-title: calc(24px * var(--ui-scale));
+  --text-stat: calc(24px * var(--ui-scale));
   /* One reading column. The transcript, the dock cards above the composer and
      the composer card all cap at this width and keep the same inline gutter, so
      their left and right edges line up at every viewport width; the draft page
@@ -233,23 +240,24 @@
   /* Sidebar rows keep a 30px rhythm at the default 14px UI size and grow with
      the UI font setting once the line box needs more, so a 24px title is never
      clipped by the row. */
-  --sidebar-text-line: max(20px, calc(var(--app-ui-font-size) * 1.4286));
-  --sidebar-row-height: max(30px, calc(var(--sidebar-text-line) + 10px));
+  --sidebar-text-line: max(21px, calc(var(--app-ui-font-size) * 1.5));
+  --sidebar-row-height: max(32px, calc(var(--sidebar-text-line) + 10px));
   --sidebar-head-height: max(26px, calc(var(--sidebar-text-line) + 6px));
   /* 脚注行（显示全部 / 空项目）比会话行矮一档，随 UI 字号一起长高。 */
   --sidebar-foot-height: max(28px, calc(var(--text-sm) * 1.6 + 8px));
   /* 组间距：视图组、置顶、项目这些顶层分组之间用它；分组内部的条目用 1px。
      侧栏顶部也是同一档：品牌、新建会话、置顶、项目四段之间等距。 */
-  --sidebar-group-gap: 14px;
+  --sidebar-group-gap: 16px;
   /* 项目文件夹之间单独一档：它们是「项目」组内的条目，不跟顶层组间距一起放大。 */
-  --sidebar-project-gap: 1px;
+  --sidebar-project-gap: 2px;
 
   /* motion */
-  --motion-fast: 150ms;
+  --motion-fast: 120ms;
   --motion-base: 200ms;
   --motion-enter: 250ms;
-  --motion-ease-move: cubic-bezier(0.4, 0, 0.2, 1);
-  --motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-ease-move: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --motion-spin: 0.9s;
 
   --header-height: 48px;
 
@@ -266,6 +274,13 @@
      with a little extra room above them, and ends one group gap before the
      list instead of after a button's leftover padding. */
   --sidebar-header-height: 44px;
+}
+
+:root:lang(zh-TW) {
+  --app-font-ui-default:
+    -apple-system-body, ui-sans-serif, -apple-system, system-ui, 'Segoe UI',
+    'Helvetica', 'Noto Sans TC', 'PingFang TC', 'Microsoft JhengHei',
+    'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
 }
 
 :root[data-theme='dark'] {

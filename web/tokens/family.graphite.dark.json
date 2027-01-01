@@ -313,7 +313,7 @@
   },
   "text-tertiary": {
     "$type": "color",
-    "$value": "#8f8f8f"
+    "$value": "#9a9a9a"
   },
   "text-tertiary-stone": {
     "$type": "color",

@@ -120,7 +120,7 @@ export function ActivityRow({
         {elapsed && <span className="activity-time">{elapsed}</span>}
         {hasBody && (
           <span className="activity-caret" aria-hidden>
-            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
           </span>
         )}
       </button>

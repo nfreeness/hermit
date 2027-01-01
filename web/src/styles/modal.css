@@ -22,7 +22,7 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  animation: pop-in 0.16s ease-out;
+  animation: pop-in var(--motion-base) var(--motion-ease-out);
 }
 
 .modal-head {
@@ -33,7 +33,7 @@
 }
 
 .modal-head h2 {
-  font-size: 15px;
+  font-size: var(--text-lg);
   margin: 0;
 }
 
@@ -52,7 +52,7 @@
   border-radius: var(--radius-control);
   background: var(--bg-subtle);
   font-family: var(--mono);
-  font-size: 11.8px;
+  font-size: var(--text-sm);
   outline: 0;
 }
 
@@ -76,7 +76,7 @@
   border: 0;
   border-radius: var(--radius-control);
   background: transparent;
-  font-size: 13px;
+  font-size: var(--text-base);
   color: var(--text-soft);
   text-align: left;
 }
@@ -101,7 +101,7 @@
 }
 
 .git-badge {
-  font-size: 9.5px;
+  font-size: var(--text-xs);
   color: var(--accent-text);
   background: var(--accent-soft);
   padding: 1px 5px;
@@ -121,7 +121,7 @@
   flex: 1;
   min-width: 0;
   font-family: var(--mono);
-  font-size: 10.8px;
+  font-size: var(--text-xs);
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -135,6 +135,6 @@
 
 .form-error {
   color: var(--danger);
-  font-size: 12px;
+  font-size: var(--text-sm);
   padding: 0 16px 8px;
 }

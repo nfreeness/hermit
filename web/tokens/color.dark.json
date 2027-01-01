@@ -15,6 +15,10 @@
     "$type": "color",
     "$value": "#151515"
   },
+  "accent-text": {
+    "$type": "color",
+    "$value": "var(--accent-cta-bg)"
+  },
   "ask-option-hover": {
     "$type": "color",
     "$value": "rgba(255, 255, 255, 0.06)"
@@ -29,27 +33,27 @@
   },
   "chart-1": {
     "$type": "color",
-    "$value": "#8b7cff"
+    "$value": "#60a5fa"
   },
   "chart-2": {
     "$type": "color",
-    "$value": "#5b9dff"
+    "$value": "#d6b46a"
   },
   "chart-3": {
     "$type": "color",
-    "$value": "#2dd4bf"
+    "$value": "#9cc48a"
   },
   "chart-4": {
     "$type": "color",
-    "$value": "#f5a623"
+    "$value": "#c59ab8"
   },
   "chart-5": {
     "$type": "color",
-    "$value": "#f87171"
+    "$value": "#d99a8a"
   },
   "chart-6": {
     "$type": "color",
-    "$value": "#b47aff"
+    "$value": "#a8a8a2"
   },
   "chat-input-bg": {
     "$type": "color",
@@ -69,7 +73,7 @@
   },
   "dev-accent": {
     "$type": "color",
-    "$value": "#f59e0b"
+    "$value": "#d97a45"
   },
   "diff-add-bg": {
     "$type": "color",
@@ -113,7 +117,7 @@
   },
   "preview-clay-accent": {
     "$type": "color",
-    "$value": "#d97757"
+    "$value": "#d97a45"
   },
   "preview-clay-bg": {
     "$type": "color",
@@ -150,6 +154,14 @@
   "search-highlight-text": {
     "$type": "color",
     "$value": "#93c5fd"
+  },
+  "segmented-active-bg": {
+    "$type": "color",
+    "$value": "#3c3c3c"
+  },
+  "segmented-track-bg": {
+    "$type": "color",
+    "$value": "#1f1f1f"
   },
   "send-btn-bg": {
     "$type": "color",
@@ -203,6 +215,10 @@
     "$type": "color",
     "$value": "#181818"
   },
+  "surface-card": {
+    "$type": "color",
+    "$value": "var(--surface-elevated)"
+  },
   "surface-card-ivory": {
     "$type": "color",
     "$value": "#1f1f1f"
@@ -233,7 +249,7 @@
   },
   "switch-on-bg": {
     "$type": "color",
-    "$value": "var(--chart-2)"
+    "$value": "#5b9dff"
   },
   "switch-on-fg": {
     "$type": "color",
@@ -357,11 +373,11 @@
   },
   "text-secondary": {
     "$type": "color",
-    "$value": "rgba(255, 255, 255, 0.55)"
+    "$value": "rgba(255, 255, 255, 0.72)"
   },
   "text-tertiary": {
     "$type": "color",
-    "$value": "rgba(255, 255, 255, 0.4)"
+    "$value": "rgba(255, 255, 255, 0.56)"
   },
   "text-tertiary-stone": {
     "$type": "color",

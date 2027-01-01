@@ -462,7 +462,7 @@ export function ExtensionsView({
                     disabled={refreshBusy}
                     onClick={runRefresh}
                   >
-                    <RefreshIcon size={15} className={refreshBusy ? 'ext-spin' : undefined} />
+                    <RefreshIcon size={16} className={refreshBusy ? 'ext-spin' : undefined} />
                   </Button>
                 </Tip>
               ) : (

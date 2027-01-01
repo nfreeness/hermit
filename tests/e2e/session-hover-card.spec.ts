@@ -171,7 +171,7 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await expect(card).toHaveAttribute('role', 'tooltip');
   await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.group);
   await expect(card.locator('.session-card-title .engine-mark')).toBeVisible();
-  await expect(card.locator('.session-card-title .engine-mark path')).toHaveAttribute('fill', '#D97757');
+  await expect(card.locator('.session-card-title .engine-mark path')).toHaveAttribute('fill', '#D97A45');
   await expect(card.locator('.session-card-title-text')).toHaveCSS('white-space', 'nowrap');
   await expect(card.locator('.session-card-title-text')).toHaveCSS('text-overflow', 'ellipsis');
   await expect(card.locator('.session-card-title-text')).toHaveCSS('overflow', 'hidden');
@@ -349,7 +349,7 @@ test('hiding sidebar runtime icons collapses the row and keeps the brand mark in
   const card = page.locator('.ui-hover-card');
   await expect(card).toBeVisible();
   await expect(card.locator('.session-card-title .engine-mark')).toBeVisible();
-  await expect(card.locator('.session-card-title .engine-mark path')).toHaveAttribute('fill', '#D97757');
+  await expect(card.locator('.session-card-title .engine-mark path')).toHaveAttribute('fill', '#D97A45');
   await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.group);
   await page.screenshot({ path: path.join(artifacts, 'session-card-brand-mark.png') });
 });

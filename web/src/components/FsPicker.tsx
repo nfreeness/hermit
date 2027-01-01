@@ -90,7 +90,7 @@ export function FsPicker({ open, onClose, onPick }: Props) {
                 onClick={() => void load(entry.path)}
                 onDoubleClick={() => onPick(entry.path)}
               >
-                <FolderIcon size={15} />
+                <FolderIcon size={16} />
                 <span className="dir-name">{entry.name}</span>
                 {entry.isGitRepo && <span className="git-badge">git</span>}
                 <ChevronRight size={14} />

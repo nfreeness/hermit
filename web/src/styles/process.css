@@ -257,7 +257,7 @@
   overflow: auto;
   color: var(--text-secondary);
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--text-sm);
   line-height: 1.55;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1115,7 +1115,7 @@
 .tool-io-label {
   align-self: start;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   letter-spacing: 0.03em;
 }
 
@@ -1124,7 +1124,7 @@
 .tool-io-text {
   min-width: 0;
   font-family: var(--mono);
-  font-size: 11.6px;
+  font-size: var(--text-sm);
   line-height: 1.5;
 }
 
@@ -1133,7 +1133,7 @@
 .tool-plain {
   margin: 2px 0 4px 22px;
   font-family: var(--mono);
-  font-size: 11.6px;
+  font-size: var(--text-sm);
   line-height: 1.5;
   color: var(--text-secondary);
 }
@@ -1152,7 +1152,7 @@
   display: block;
   margin: 6px 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--text-xs);
 }
 
 /* The toggle sits where the hidden middle was, between the kept head and tail. */
@@ -1164,7 +1164,7 @@
   background: none;
   color: var(--muted);
   font: inherit;
-  font-size: 11px;
+  font-size: var(--text-xs);
   cursor: default;
 }
 
@@ -1413,35 +1413,9 @@
   }
 }
 
-/* A live row sweeps one highlight across all of its text at once. The class
-   goes on the row container, not on a fragment: `background-clip: text` paints
-   the gradient through every descendant text node, so the label, separator,
-   target and clock share one moving band. SVG icons and the status dot keep
-   their own `currentColor`.
-
-   Declared at the end of this layer on purpose: the row rules above reset
-   `background` with shorthands, and this layer is imported after
-   workspace.css. */
+/* Live rows keep plain text; the status dot and ring carry the running cue,
+   not a moving gradient. The class stays on the row container so existing
+   markup does not need a second notion of "running". */
 .row-shimmer {
-  background-image: linear-gradient(
-    90deg,
-    var(--text-tertiary) 0%,
-    var(--text-tertiary) 40%,
-    var(--text-primary) 50%,
-    var(--text-tertiary) 60%,
-    var(--text-tertiary) 100%
-  );
-  background-size: 400% 100%;
-  background-repeat: no-repeat;
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: shimmer-sweep 2s linear infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .row-shimmer {
-    animation: none;
-    background-position: 50% 0;
-  }
+  color: var(--text-primary);
 }

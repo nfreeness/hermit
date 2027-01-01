@@ -75,7 +75,7 @@ export function DevicePanel({
       <div className="settings-card remote-devices">
         {error && (
           <div className="remote-device remote-device-error">
-            <WarningIcon size={15} />
+            <WarningIcon size={16} />
             <span className="remote-device-text">
               {t`无法加载设备列表：`}
               {error}
@@ -135,10 +135,10 @@ export function DevicePanel({
                     autoFocus
                   />
                   <Button variant="icon" type="submit" disabled={savingLabel || !editLabel.trim()} aria-label={t`保存`}>
-                    <CheckIcon size={15} />
+                    <CheckIcon size={16} />
                   </Button>
                   <Button variant="icon" onClick={onCancelRename} aria-label={t`取消`}>
-                    <XIcon size={15} />
+                    <XIcon size={16} />
                   </Button>
                 </form>
               ) : (

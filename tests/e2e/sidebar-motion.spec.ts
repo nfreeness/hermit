@@ -720,11 +720,11 @@ test('adjacent project spacing follows the collapse transition, and collapse-all
 
     expect(spacing).toBeTruthy();
     if (spacing) {
-      expect(spacing.initial).toBeCloseTo(14, 1);
-      expect(spacing.closing.some((value) => value > 1 && value < 14)).toBe(true);
-      expect(spacing.finalClosing).toBeCloseTo(1, 1);
-      expect(spacing.opening.some((value) => value > 1 && value < 14)).toBe(true);
-      expect(spacing.finalOpening).toBeCloseTo(14, 1);
+      expect(spacing.initial).toBeCloseTo(16, 1);
+      expect(spacing.closing.some((value) => value > 2 && value < 16)).toBe(true);
+      expect(spacing.finalClosing).toBeCloseTo(2, 1);
+      expect(spacing.opening.some((value) => value > 2 && value < 16)).toBe(true);
+      expect(spacing.finalOpening).toBeCloseTo(16, 1);
     }
     await page.waitForTimeout(260);
 
@@ -2216,12 +2216,12 @@ test.describe('reduced motion', () => {
     expect(result.closed.inert).toBe(false);
     expect(result.closed.ariaHidden).toBeNull();
     expect(result.closed.transitionDuration).toBe('0s');
-    if (result.closed.nextGap !== null) expect(result.closed.nextGap).toBeCloseTo(1, 1);
+    if (result.closed.nextGap !== null) expect(result.closed.nextGap).toBeCloseTo(2, 1);
     expect(result.opened.className).toContain('open');
     expect(result.opened.className).not.toContain('closing');
     expect(result.opened.hidden).toBe(false);
     expect(result.opened.rows).toBe(5);
-    if (result.opened.nextGap !== null) expect(result.opened.nextGap).toBeCloseTo(14, 1);
+    if (result.opened.nextGap !== null) expect(result.opened.nextGap).toBeCloseTo(16, 1);
   });
 
   test('actions and show-all emit no ghost or arrival classes', async ({ page, request }) => {

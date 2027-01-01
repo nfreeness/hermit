@@ -68,7 +68,7 @@ export function markdownItem(item: Item, rawOptions: ExportRenderOptions, transl
         .map((block) => {
           if (block.kind === 'text') return closeUnclosedFence(sessionReferencePlainText(block.text));
           if (block.kind === 'thinking') {
-            return details(`💭 ${tr.t('thinking')}`, closeUnclosedFence(block.text.trim() || tr.t('noContent')));
+            return details(tr.t('thinking'), closeUnclosedFence(block.text.trim() || tr.t('noContent')));
           }
           if (block.name === 'AskUserQuestion') return '';
           return toolMarkdown(block, options, tr);

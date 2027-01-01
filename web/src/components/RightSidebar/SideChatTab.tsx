@@ -118,7 +118,7 @@ export function SideChatTab({
       <div className="sidechat-composer">
         <textarea
           value={text}
-          placeholder={t`问一个侧边问题…`}
+          placeholder={t`问侧边问题`}
           rows={1}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {

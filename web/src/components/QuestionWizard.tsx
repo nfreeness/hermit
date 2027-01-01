@@ -598,7 +598,7 @@ function QuestionWizardBody({
                         value={answer.custom}
                         rows={2}
                         maxLength={2000}
-                        placeholder={t`输入你的回答…`}
+                        placeholder={t`回答`}
                         disabled={submitting}
                         onChange={(event) => onCustomChange(event.target.value)}
                         onKeyDown={(event) => {
@@ -685,7 +685,7 @@ function QuestionWizardBody({
                   value={answer.custom}
                   rows={3}
                   maxLength={2000}
-                  placeholder={t`输入你的回答…`}
+                  placeholder={t`回答`}
                   disabled={submitting}
                   onChange={(event) => onCustomChange(event.target.value)}
                   onKeyDown={(event) => {

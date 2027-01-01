@@ -101,7 +101,7 @@
   padding: 0 2px 0 2px;
   border-right: var(--line-width) solid transparent;
   border-radius: var(--radius-surface);
-  background: color-mix(in oklab, var(--surface) 65%, var(--sidebar-bg));
+  background: var(--sidebar-bg);
   box-shadow: var(--shadow-popover);
   animation: sidebar-peek-in var(--motion-fast) var(--motion-ease-move);
 }

@@ -67,7 +67,7 @@ export function QuestionRow({ item, pending = false }: { item: QuestionItem; pen
           <span className="tool-label">{detail}</span>
         </span>
         <span className="tool-caret" aria-hidden>
-          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
         </span>
       </div>
       {open && (

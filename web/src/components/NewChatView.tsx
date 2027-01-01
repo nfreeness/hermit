@@ -120,7 +120,7 @@ export function NewChatView({ projects, projectPath, fallback, onSelectProject, 
               <span className="project-popover-body">
                 <span className="project-popover-name">{t`添加项目…`}</span>
               </span>
-              <PlusIcon size={13} />
+              <PlusIcon size={14} />
             </button>
             <div className="popover-sep" />
             {projects.map((project) => {
@@ -145,7 +145,7 @@ export function NewChatView({ projects, projectPath, fallback, onSelectProject, 
                       {missing ? t`${project.path}（目录不存在）` : project.path}
                     </span>
                   </span>
-                  {selected && <CheckIcon size={13} />}
+                  {selected && <CheckIcon size={14} />}
                 </button>
               );
             })}

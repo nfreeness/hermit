@@ -15,6 +15,10 @@
     "$type": "color",
     "$value": "#fcfcfc"
   },
+  "accent-text": {
+    "$type": "color",
+    "$value": "var(--accent-cta-bg)"
+  },
   "ask-badge-bg": {
     "$type": "color",
     "$value": "var(--surface-chip)"
@@ -25,7 +29,7 @@
   },
   "ask-card-bg": {
     "$type": "color",
-    "$value": "var(--surface-elevated)"
+    "$value": "var(--surface-card)"
   },
   "ask-card-border": {
     "$type": "color",
@@ -77,27 +81,27 @@
   },
   "chart-1": {
     "$type": "color",
-    "$value": "#6c5ce7"
+    "$value": "#2563eb"
   },
   "chart-2": {
     "$type": "color",
-    "$value": "#2f80ed"
+    "$value": "#8a6a1f"
   },
   "chart-3": {
     "$type": "color",
-    "$value": "#14b8a6"
+    "$value": "#4f7a4a"
   },
   "chart-4": {
     "$type": "color",
-    "$value": "#f2994a"
+    "$value": "#8a5570"
   },
   "chart-5": {
     "$type": "color",
-    "$value": "#eb5757"
+    "$value": "#9a5b4b"
   },
   "chart-6": {
     "$type": "color",
-    "$value": "#9b51e0"
+    "$value": "#6f6f6a"
   },
   "chat-input-bg": {
     "$type": "color",
@@ -117,7 +121,7 @@
   },
   "dev-accent": {
     "$type": "color",
-    "$value": "#d97706"
+    "$value": "#d97a45"
   },
   "diff-add-bg": {
     "$type": "color",
@@ -165,7 +169,7 @@
   },
   "preview-clay-accent": {
     "$type": "color",
-    "$value": "#d97757"
+    "$value": "#d97a45"
   },
   "preview-clay-bg": {
     "$type": "color",
@@ -202,6 +206,14 @@
   "search-highlight-text": {
     "$type": "color",
     "$value": "#2f5fb3"
+  },
+  "segmented-active-bg": {
+    "$type": "color",
+    "$value": "#ffffff"
+  },
+  "segmented-track-bg": {
+    "$type": "color",
+    "$value": "#f0f0f0"
   },
   "send-btn-bg": {
     "$type": "color",
@@ -271,6 +283,10 @@
     "$type": "color",
     "$value": "#f2f2ed"
   },
+  "surface-card": {
+    "$type": "color",
+    "$value": "var(--surface-elevated)"
+  },
   "surface-card-ivory": {
     "$type": "color",
     "$value": "#fdfdf8"
@@ -301,7 +317,7 @@
   },
   "switch-on-bg": {
     "$type": "color",
-    "$value": "var(--chart-2)"
+    "$value": "#2f80ed"
   },
   "switch-on-fg": {
     "$type": "color",
@@ -425,11 +441,11 @@
   },
   "text-secondary": {
     "$type": "color",
-    "$value": "rgba(0, 0, 0, 0.56)"
+    "$value": "rgba(0, 0, 0, 0.68)"
   },
   "text-tertiary": {
     "$type": "color",
-    "$value": "rgba(0, 0, 0, 0.44)"
+    "$value": "rgba(0, 0, 0, 0.56)"
   },
   "text-tertiary-stone": {
     "$type": "color",

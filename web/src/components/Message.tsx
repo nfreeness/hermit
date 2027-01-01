@@ -2009,7 +2009,7 @@ function TurnViewImpl({
                     <>
                       {externalWaiting && (
                         <span className="turn-running-status" aria-hidden>
-                          <QuestionIcon size={13} className="focus-waiting" />
+                          <QuestionIcon size={14} className="focus-waiting" />
                         </span>
                       )}
                       {header.kind === 'frozen-waiting' ? (
@@ -2046,7 +2046,7 @@ function TurnViewImpl({
                     <>
                       {headerSnapshot.externalWaiting && (
                         <span className="turn-running-status" aria-hidden>
-                          <QuestionIcon size={13} className="focus-waiting" />
+                          <QuestionIcon size={14} className="focus-waiting" />
                         </span>
                       )}
                       {headerSnapshot.kind === 'frozen-waiting' ? (
@@ -2081,7 +2081,7 @@ function TurnViewImpl({
               </span>
               {canToggle && (
                 <span className="turn-head-caret" aria-hidden>
-                  <ChevronDown size={13} />
+                  <ChevronDown size={14} />
                 </span>
               )}
             </button>

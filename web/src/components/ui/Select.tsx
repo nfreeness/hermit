@@ -216,7 +216,7 @@ export function Select({
                 ) : (
                   <span>{option.label}</span>
                 )}
-                {active && <CheckIcon size={13} className="menu-check" />}
+                {active && <CheckIcon size={14} className="menu-check" />}
               </button>
             );
           })}

@@ -149,7 +149,7 @@ export function FilePreviewOverlay({ target, onClose, onOpenImage, onOpenInRight
       <div className="file-preview">
         <header className="file-preview-head">
           <span className="file-preview-icon">
-            <FileSearchIcon size={15} />
+            <FileSearchIcon size={16} />
           </span>
           <Tip text={target.path} side="top" wide>
             <span className="file-preview-path">

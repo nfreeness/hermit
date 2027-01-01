@@ -20,11 +20,19 @@ body {
   font-family: var(--font);
   font-size: var(--text-md);
   -webkit-font-smoothing: antialiased;
+  line-break: strict;
   overscroll-behavior: none;
   /* Clickability is shown by hover colour, never by a hand cursor. Inheriting
      default from here also keeps text inside clickable rows on the arrow
      instead of the I-beam that `cursor: auto` would pick. */
   cursor: default;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
 }
 
 button {

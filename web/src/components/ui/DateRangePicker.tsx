@@ -305,13 +305,13 @@ export function DateRangePicker({
           )}
           <div className="drp-head">
             <button type="button" className="drp-nav" aria-label={t`上个月`} onClick={() => moveMonth(-1)}>
-              <ChevronLeftIcon size={15} aria-hidden="true" />
+              <ChevronLeftIcon size={16} aria-hidden="true" />
             </button>
             <span className="drp-title" aria-live="polite">
               {monthLabel}
             </span>
             <button type="button" className="drp-nav" aria-label={t`下个月`} onClick={() => moveMonth(1)}>
-              <ChevronRight size={15} aria-hidden="true" />
+              <ChevronRight size={16} aria-hidden="true" />
             </button>
           </div>
           <div className="drp-weekdays" aria-hidden="true">

@@ -440,7 +440,7 @@ export function ModelSelector({
             </span>
           </>
         )}
-        <ChevronDown size={13} />
+        <ChevronDown size={14} />
       </button>
 
       {open && (
@@ -465,7 +465,7 @@ export function ModelSelector({
                     label={t`运行时`}
                     items={tabs.map((item) => ({
                       id: item,
-                      label: <EngineMark backend={item} size={15} variant="brand" />,
+                      label: <EngineMark backend={item} size={16} variant="brand" />,
                       ariaLabel: backendName(item),
                       tip: created ? t`已创建会话不能切换运行时` : backendName(item),
                       disabled: true,
@@ -480,7 +480,7 @@ export function ModelSelector({
                       label={t`运行时`}
                       items={tabs.map((item) => ({
                         id: item,
-                        label: <EngineMark backend={item} size={15} variant="brand" />,
+                        label: <EngineMark backend={item} size={16} variant="brand" />,
                         ariaLabel: backendName(item),
                         tip: backendName(item),
                         disabled: allBackends.find((entry) => entry.backend === item)?.available === false,
@@ -530,7 +530,7 @@ export function ModelSelector({
                       <span className="model-picker-prompt-label">{t`系统提示词`}</span>
                       <span className="model-picker-prompt-value">{promptDisplay}</span>
                       {promptMissing && <span className="model-invalid">{t`已失效`}</span>}
-                      <ChevronRight size={13} className="model-picker-prompt-icon" />
+                      <ChevronRight size={14} className="model-picker-prompt-icon" />
                     </button>
                   </Tip>
                 )}
@@ -787,7 +787,7 @@ export function ModelSelector({
                         setView('root');
                       }}
                     >
-                      <EngineMark backend={info.backend} size={15} variant="brand" />
+                      <EngineMark backend={info.backend} size={16} variant="brand" />
                       <span className="model-option-body">
                         <span className="model-option-name">{backendName(info.backend)}</span>
                         {!info.available && <span className="model-option-desc">{t`本机未安装，无法新建会话`}</span>}
@@ -803,7 +803,7 @@ export function ModelSelector({
                           aria-pressed={pinned}
                           onClick={() => onTogglePinnedBackend(info.backend)}
                         >
-                          {pinned ? <PinOffIcon size={13} /> : <PinIcon size={13} />}
+                          {pinned ? <PinOffIcon size={14} /> : <PinIcon size={14} />}
                         </button>
                       </Tip>
                     )}
@@ -825,7 +825,7 @@ function ChevronLeftGlyph() {
       <path
         d="M7.5 2.5 4 6l3.5 3.5"
         stroke="currentColor"
-        strokeWidth="1.3"
+        strokeWidth="1.5"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
