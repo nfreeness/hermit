@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { E2E_AREAS, E2E_BASE_SPECS, classifyE2e } from '../../scripts/e2e-scope.mjs';
+
+/**
+ * PR 的 e2e 路由必须保守：只有显式映射的叶子区域才缩小范围，其余一律全量。
+ * 映射里的 spec 必须真实存在，避免改名后静默漏跑。
+ */
+
+const script = path.join(process.cwd(), 'scripts/e2e-scope.mjs');
+const allSpecs = [...E2E_BASE_SPECS, ...E2E_AREAS.flatMap((area) => area.specs)];
+
+test('every mapped spec and base spec exists on disk', () => {
+  for (const spec of new Set(allSpecs)) {
+    assert.ok(fs.existsSync(path.join(process.cwd(), spec)), spec);
+  }
+});
+
+test('each area has at least one source directory that exists', () => {
+  const samples: Record<string, string> = {
+    costs: 'web/src/components/costs/CostsView.tsx',
+    diagnostics: 'web/src/diagnostics/clientLog.ts',
+    extensions: 'web/src/components/extensions/ExtensionsView.tsx',
+    remote: 'web/src/components/remote/RemoteView.tsx',
+    terminal: 'web/src/components/terminal/TerminalPanel.tsx',
+    export: 'web/src/export/session-export.ts',
+  };
+  for (const area of E2E_AREAS) {
+    const sample = samples[area.name];
+    assert.ok(sample, area.name);
+    assert.ok(fs.existsSync(path.join(process.cwd(), sample)), sample);
+    assert.ok(
+      area.paths.some((pattern) => pattern.test(sample)),
+      area.name,
+    );
+  }
+});
+
+test('shared web paths, server, config and e2e helpers fall back to full', () => {
+  for (const file of [
+    'web/src/App.tsx',
+    'web/src/components/Sidebar.tsx',
+    'web/src/components/ui/Button.tsx',
+    'web/src/components/layout/AppShell.tsx',
+    'web/src/components/settings/SettingsView.tsx',
+    'web/src/styles/tokens.css',
+    'web/tokens/color.json',
+    'web/src/locales/zh-CN.po',
+    'web/src/state/clientStore.ts',
+    'server/src/agent/run.ts',
+    'packages/protocol/src/index.ts',
+    'playwright.config.ts',
+    'tests/e2e/corpus.ts',
+    'packages/export/src/generated/styles.ts',
+    'packages/export/src/generated/locales.ts',
+    'scripts/e2e-server.mjs',
+  ]) {
+    assert.equal(classifyE2e([file]).e2e_mode, 'full', file);
+  }
+});
+
+test('mapped leaf areas run their specs plus the cross-cutting base set on one shard', () => {
+  const result = classifyE2e(['web/src/components/costs/CostsView.tsx']);
+  assert.equal(result.e2e_mode, 'affected');
+  const specs = result.e2e_specs.split(' ');
+  assert.ok(specs.includes('tests/e2e/costs-view.spec.ts'));
+  for (const base of E2E_BASE_SPECS) assert.ok(specs.includes(base), base);
+  assert.match(result.e2e_matrix, /"total":1/);
+});
+
+test('changes across multiple mapped areas union their specs; any unmapped file returns full', () => {
+  const union = classifyE2e([
+    'web/src/components/costs/CostsView.tsx',
+    'web/src/components/terminal/TerminalPanel.tsx',
+  ]);
+  assert.equal(union.e2e_mode, 'affected');
+  assert.ok(union.e2e_specs.includes('tests/e2e/costs-view.spec.ts'));
+  assert.ok(union.e2e_specs.includes('tests/e2e/terminal-owner.spec.ts'));
+
+  const mixed = classifyE2e(['web/src/components/costs/CostsView.tsx', 'web/src/components/Sidebar.tsx']);
+  assert.equal(mixed.e2e_mode, 'full');
+});
+
+test('changing only e2e spec files runs those specs plus the base set', () => {
+  const result = classifyE2e(['tests/e2e/costs-view.spec.ts']);
+  assert.equal(result.e2e_mode, 'affected');
+  assert.ok(result.e2e_specs.split(' ').includes('tests/e2e/costs-view.spec.ts'));
+});
+
+test('skip, no e2e, force full and empty diffs behave as documented', () => {
+  assert.equal(classifyE2e(['web/src/components/costs/CostsView.tsx'], { runE2e: false }).e2e_mode, 'none');
+  assert.equal(classifyE2e(['web/src/components/costs/CostsView.tsx'], { force: 'skip' }).e2e_mode, 'none');
+  const full = classifyE2e(['web/src/components/costs/CostsView.tsx'], { force: 'full' });
+  assert.equal(full.e2e_mode, 'full');
+  assert.match(full.e2e_matrix, /"total":4/);
+  assert.equal(classifyE2e([]).e2e_mode, 'full');
+});
+
+test('CLI prints key=value lines for the workflow', () => {
+  const result = spawnSync(process.execPath, [script], {
+    input: 'web/src/diagnostics/clientLog.ts\n',
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const lines = Object.fromEntries(
+    result.stdout
+      .trim()
+      .split('\n')
+      .map((line) => line.split('=')),
+  );
+  assert.equal(lines.e2e_mode, 'affected');
+  assert.ok(lines.e2e_specs.includes('tests/e2e/diagnostics-ui.spec.ts'));
+  assert.ok(JSON.parse(lines.e2e_matrix).include.length === 1);
+});

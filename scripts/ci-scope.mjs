@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 按改动范围决定 CI 要跑哪些验证。
+ * 按改动范围决定 CI 要跑哪些验证（行为契约）。
  *
  * 输入：`git diff --name-only --no-renames origin/main...HEAD` 的文件列表（stdin，一行一个）。
  * 输出：GitHub Actions 的 `key=value` 行，由 workflow 追加到 `$GITHUB_OUTPUT`。
@@ -10,19 +10,29 @@
  * 调用方必须带 `--no-renames`：重命名会展开成旧路径与新路径，否则被移动的
  * 协议/检查脚本路径会在分类里消失。
  *
+ * 契约：
+ * - docs：只改文档，跑格式与文档链接。
+ * - ci：CI 配置、根目录验证脚本与 `.claude/`，跑格式、文档链接、类型与单测，
+ *   不跑服务端测试、web 构建与 e2e（合并门禁仍拒绝本地合并）。
+ * - server / web / desktop：对应包；`packages/export` 显式归共享包全量。
+ * - full：协议、根配置/锁文件、被引用的门禁脚本、共享包或认不出的路径。
+ *
  * 用法：
  *   git diff --name-only --no-renames origin/main...HEAD | node scripts/ci-scope.mjs
- *   node scripts/ci-scope.mjs --force docs|server|web|desktop|full
+ *   node scripts/ci-scope.mjs --force docs|ci|server|web|desktop|full
+ *   node scripts/ci-scope.mjs --e2e full|skip
  *
- * `--force` 只给 workflow_dispatch 调试用，正常门禁不传。
+ * `--force` 只给 workflow_dispatch 调试用，正常门禁不传；`--e2e full`
+ * 给合并门禁强制全量 e2e，`--e2e skip` 显式跳过 e2e。
  */
 
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { classifyE2e } from './e2e-scope.mjs';
 
 const DOCS = [/^docs\//, /^LICEN[CS]E(?:\.md)?$/i, /\.md$/i];
 /**
- * 构建/测试配置与检查脚本：任意一层都算，防止改子包配置或检查脚本绕过 CI。
+ * 构建/测试配置与被引用的门禁脚本：任意层都算，防止改子包配置或检查脚本绕过 CI。
  * `tests/perf/**` 与 `tests/tsconfig*.json` 是门禁阈值/测试类型配置，也归这里。
  */
 const INFRA = [
@@ -34,19 +44,21 @@ const INFRA = [
   /(?:^|\/)playwright\.config\./,
   /(?:^|\/)vite\.config\./,
   /(?:^|\/)lingui\.config\./,
-  /^\.github\//,
-  /(?:^|\/)scripts\//,
-  /^\.claude\//,
+  /\/scripts\//,
   /^\.node-version$/,
   /^\.nvmrc$/,
   /^tests\/perf\//,
 ];
+/**
+ * CI 契约：workflow、`.claude/` 与根目录验证脚本。根 `scripts/` 里只有
+ * 开发服务器、依赖安装与 e2e 工具链会影响运行/端到端，其余是检查脚本。
+ */
+const CI_PATHS = [/^\.github\//, /^\.claude\//, /^scripts\//];
+const RUNTIME_SCRIPTS = [/^scripts\/(?:dev-server|ensure-deps|e2e-(?:server|sharded))/];
 const PROTOCOL = [/^packages\/protocol\//];
-const WEB = [
-  /^web\//,
-  // 由 web/tokens 与 web/src/styles 生成，web 构建会校验过期。
-  /^packages\/export\/src\/generated\/styles\.ts$/,
-];
+/** 共享导出包：服务端渲染与 web 客户端都消费，按全量运行时处理。 */
+const EXPORT_PACKAGE = [/^packages\/export\//];
+const WEB = [/^web\//, /^packages\/export\/src\/generated\/styles\.ts$/];
 const SERVER = [/^server\//];
 const DESKTOP = [/^desktop\//, /^app\//];
 /** 普通测试源码：本地合并门槛忽略它们，但门禁步骤仍按完整 diff 选检查。 */
@@ -56,15 +68,17 @@ const TEST_SOURCE = [/^tests\//, /\.(?:test|spec)\.[cm]?[jt]sx?$/];
  * 纯分类：文件列表 → 运行项。`force` 只接受 --force 的取值。
  * 空列表按全量处理：没有 diff 说明判断依据缺失。
  */
-export function classifyChanges(files, force = null) {
-  if (force) return forcedFlags(force);
+export function classifyChanges(files, force = null, { e2eForce = 'auto' } = {}) {
+  if (force) return withE2e(forcedFlags(force), [], e2eForce);
 
   const list = files.map(normalizePath).filter(Boolean);
-  if (list.length === 0) return flags({ full: true });
+  if (list.length === 0) return withE2e(flags({ full: true }), [], e2eForce);
 
   let docs = false;
+  let ci = false;
   let infra = false;
   let protocol = false;
+  let exportPackage = false;
   let web = false;
   let server = false;
   let desktop = false;
@@ -72,23 +86,37 @@ export function classifyChanges(files, force = null) {
 
   for (const file of list) {
     if (matches(INFRA, file)) infra = true;
+    else if (matches(RUNTIME_SCRIPTS, file)) unknown = true;
+    else if (matches(CI_PATHS, file)) ci = true;
     else if (matches(PROTOCOL, file)) protocol = true;
     else if (matches(WEB, file)) web = true;
+    else if (matches(EXPORT_PACKAGE, file)) exportPackage = true;
     else if (matches(SERVER, file)) server = true;
     else if (matches(DESKTOP, file)) desktop = true;
     else if (matches(DOCS, file)) docs = true;
     else unknown = true;
   }
 
-  const docsOnly = docs && !infra && !protocol && !web && !server && !desktop && !unknown;
-  return flags({ docsOnly, infra, protocol, web, server, desktop, unknown });
+  const docsOnly = docs && !ci && !infra && !protocol && !exportPackage && !web && !server && !desktop && !unknown;
+  return withE2e(
+    flags({ docsOnly, ci, infra, protocol, exportPackage, web, server, desktop, unknown }),
+    list,
+    e2eForce,
+  );
+}
+
+function withE2e(base, files, e2eForce) {
+  const e2e = classifyE2e(files, { runE2e: base.run_e2e, force: e2eForce });
+  return { ...base, ...e2e, run_e2e: e2e.e2e_mode !== 'none' };
 }
 
 function flags({
   full = false,
   docsOnly = false,
+  ci = false,
   infra = false,
   protocol = false,
+  exportPackage = false,
   web = false,
   server = false,
   desktop = false,
@@ -106,22 +134,25 @@ function flags({
     };
   }
 
-  // 协议、根配置/检查脚本和认不出的路径都会影响运行时，按全量验证。
-  const runtime = infra || protocol || unknown;
+  // 协议、根配置/检查脚本、共享包和认不出的路径都会影响运行时，按全量验证。
+  const runtime = infra || protocol || exportPackage || unknown;
   const areas = [web, server, desktop].filter(Boolean).length;
+  const ciOnly = ci && !web && !server && !desktop;
   const scope = docsOnly
     ? 'docs'
     : runtime
       ? 'full'
-      : areas > 1
-        ? 'mixed'
-        : web
-          ? 'web'
-          : server
-            ? 'server'
-            : desktop
-              ? 'desktop'
-              : 'full';
+      : ciOnly
+        ? 'ci'
+        : areas > 1
+          ? 'mixed'
+          : web
+            ? 'web'
+            : server
+              ? 'server'
+              : desktop
+                ? 'desktop'
+                : 'full';
 
   return {
     scope,
@@ -148,6 +179,9 @@ export function localMergeBlockReason(files) {
   if (scope === 'full') {
     return '改动触及协议、验证基础设施、共享包或无法归类的路径';
   }
+  if (scope === 'ci') {
+    return '改动触及 CI 配置或验证脚本（验证基础设施）';
+  }
   if (scope === 'mixed') {
     return '改动跨多个包';
   }
@@ -155,7 +189,7 @@ export function localMergeBlockReason(files) {
 }
 
 function isLocalMergeIgnored(file) {
-  if (matches(INFRA, file)) return false;
+  if (matches(INFRA, file) || matches(CI_PATHS, file)) return false;
   if (matches(DOCS, file)) return true;
   return matches(TEST_SOURCE, file);
 }
@@ -164,6 +198,8 @@ function forcedFlags(force) {
   switch (force) {
     case 'docs':
       return flags({ docsOnly: true });
+    case 'ci':
+      return flags({ ci: true });
     case 'server':
       return flags({ server: true });
     case 'web':
@@ -173,7 +209,7 @@ function forcedFlags(force) {
     case 'full':
       return flags({ full: true });
     default:
-      throw new Error(`未知的 --force 取值：${force}；可用 docs|server|web|desktop|full`);
+      throw new Error(`未知的 --force 取值：${force}；可用 docs|ci|server|web|desktop|full`);
   }
 }
 
@@ -189,8 +225,13 @@ function main() {
   const args = process.argv.slice(2);
   const forceIndex = args.indexOf('--force');
   const force = forceIndex >= 0 ? args[forceIndex + 1] : null;
+  const e2eIndex = args.indexOf('--e2e');
+  const e2eForce = e2eIndex >= 0 ? args[e2eIndex + 1] : 'auto';
+  if (!['auto', 'full', 'skip'].includes(e2eForce)) {
+    throw new Error(`未知的 --e2e 取值：${e2eForce}；可用 auto|full|skip`);
+  }
   const files = force ? [] : readStdin();
-  const result = classifyChanges(files, force);
+  const result = classifyChanges(files, force, { e2eForce });
   for (const [key, value] of Object.entries(result)) {
     process.stdout.write(`${key}=${value}\n`);
   }

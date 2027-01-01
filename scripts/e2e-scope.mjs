@@ -1,0 +1,174 @@
+#!/usr/bin/env node
+/**
+ * 决定 CI 跑哪些 e2e spec。输入与 `scripts/ci-scope.mjs` 相同：`git diff
+ * --name-only --no-renames` 的文件列表（stdin，一行一个）。
+ *
+ * 原则：默认全量。只有整批改动都落在显式映射的叶子功能区（且没有触碰
+ * 共享层、配置、服务端或 e2e 工具链）时，才缩小到该区域的 spec 加一组
+ * 横切基础 spec；其余一律返回 `full`。合并门禁（`pnpm merge:ci`）显式
+ * 传 `--e2e full`，nightly `main-full` 始终全量，所以 PR 上的映射漏检
+ * 最迟在合并前被抓住。
+ *
+ * 输出 `e2e_mode=full|affected|none`、`e2e_specs=...`（affected 时的空格
+ * 分隔 spec 列表）和 `e2e_matrix=<json>`（GitHub Actions 矩阵）。
+ *
+ * 用法：
+ *   git diff --name-only --no-renames origin/main...HEAD | node scripts/e2e-scope.mjs
+ *   node scripts/e2e-scope.mjs --run-e2e false
+ *   node scripts/e2e-scope.mjs --e2e full|skip
+ */
+
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+/** 全量分片数：与本地 `pnpm test:e2e:sharded` 默认值一致，按 macOS 并发额度取 4。 */
+export const E2E_SHARDS = 4;
+
+/**
+ * 每次受影响运行都带上的横切 spec：壳与基础布局、主要交互集合、侧栏导航、
+ * 懒加载视图。叶子功能区的映射只补该区域特有的 spec。
+ */
+const BASE_SPECS = [
+  'tests/e2e/smoke.spec.ts',
+  'tests/e2e/features.spec.ts',
+  'tests/e2e/sidebar-nav.spec.ts',
+  'tests/e2e/lazy-view-skeleton.spec.ts',
+];
+
+/**
+ * 叶子功能区 → 该区域特有的 spec。只收路径明确、与共享层隔离的组件目录；
+ * 其余 web 路径（App、布局、侧栏、会话、消息、横切组件、状态、样式、i18n、
+ * 设置页等）没有映射，一律回退全量。
+ */
+const AREAS = [
+  {
+    name: 'costs',
+    paths: [/^web\/src\/components\/costs\//, /^web\/src\/components\/mobile\/MobileCosts/],
+    specs: ['tests/e2e/costs-view.spec.ts'],
+  },
+  {
+    name: 'diagnostics',
+    paths: [/^web\/src\/diagnostics\//],
+    specs: ['tests/e2e/diagnostics-log.spec.ts', 'tests/e2e/diagnostics-ui.spec.ts'],
+  },
+  {
+    name: 'extensions',
+    paths: [/^web\/src\/components\/extensions\//],
+    specs: [],
+  },
+  {
+    name: 'remote',
+    paths: [/^web\/src\/components\/remote\//],
+    specs: ['tests/e2e/remote-loading.spec.ts'],
+  },
+  {
+    name: 'terminal',
+    paths: [/^web\/src\/components\/terminal\//],
+    specs: ['tests/e2e/terminal-owner.spec.ts', 'tests/e2e/multi-window.spec.ts'],
+  },
+  {
+    name: 'export',
+    // generated/* 由导出样式与文案源生成，改动共享样式，归全量。
+    paths: [/^packages\/export\/(?!src\/generated\/)/, /^web\/src\/export\//],
+    specs: [],
+  },
+];
+
+const SPEC_FILE = /^tests\/e2e\/[^/]+\.spec\.ts$/;
+
+/**
+ * 纯分类：文件列表 → e2e 运行模式。
+ * `force`：`auto` 按文件列表；`full` 强制全量（合并门禁用）；`skip` 强制跳过。
+ */
+export function classifyE2e(files, { runE2e = true, force = 'auto' } = {}) {
+  if (force === 'skip' || !runE2e) return e2eResult('none');
+  if (force === 'full') return e2eResult('full');
+
+  const list = files.map(normalizePath).filter(Boolean);
+  if (list.length === 0) return e2eResult('full');
+
+  const specs = new Set(BASE_SPECS);
+  let matchedAny = false;
+  for (const file of list) {
+    if (SPEC_FILE.test(file)) {
+      specs.add(file);
+      matchedAny = true;
+      continue;
+    }
+    const area = AREAS.find((candidate) => matches(candidate.paths, file));
+    if (!area) return e2eResult('full');
+    for (const spec of area.specs) specs.add(spec);
+    matchedAny = true;
+  }
+  if (!matchedAny) return e2eResult('full');
+  return e2eResult('affected', [...specs].sort());
+}
+
+function e2eResult(mode, specs = []) {
+  if (mode === 'none') {
+    return { e2e_mode: 'none', e2e_specs: '', e2e_matrix: matrix(E2E_SHARDS) };
+  }
+  if (mode === 'affected') {
+    return { e2e_mode: 'affected', e2e_specs: specs.join(' '), e2e_matrix: matrix(1) };
+  }
+  return { e2e_mode: 'full', e2e_specs: '', e2e_matrix: matrix(E2E_SHARDS) };
+}
+
+function matrix(total) {
+  return JSON.stringify({
+    include: Array.from({ length: total }, (_, index) => ({ shard: index + 1, total })),
+  });
+}
+
+function matches(patterns, file) {
+  return patterns.some((pattern) => pattern.test(file));
+}
+
+function normalizePath(file) {
+  return String(file).replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  const force = argValue(args, '--e2e') ?? 'auto';
+  if (!['auto', 'full', 'skip'].includes(force)) {
+    fail(`未知的 --e2e 取值：${force}；可用 auto|full|skip`);
+  }
+  const runE2eArg = argValue(args, '--run-e2e');
+  const runE2e = runE2eArg === null || runE2eArg === '' ? true : runE2eArg === 'true';
+  const files = readStdin();
+  const result = classifyE2e(files, { runE2e, force });
+  for (const [key, value] of Object.entries(result)) {
+    process.stdout.write(`${key}=${value}\n`);
+  }
+}
+
+function argValue(args, flag) {
+  const index = args.indexOf(flag);
+  if (index < 0) return null;
+  return args[index + 1] ?? '';
+}
+
+function readStdin() {
+  try {
+    return readFileSync(0, 'utf8')
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function fail(message) {
+  console.error(message);
+  process.exit(1);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}
+
+/** 供测试与 ci-scope 读取的映射表；不要在外部修改。 */
+export const E2E_AREAS = AREAS;
+export const E2E_BASE_SPECS = BASE_SPECS;

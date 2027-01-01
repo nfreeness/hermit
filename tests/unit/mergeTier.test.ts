@@ -62,7 +62,7 @@ test('verification infrastructure stays in full and blocks merge:local even unde
   ]) {
     const reason = localMergeBlockReason([file]);
     assert.notEqual(reason, null, file);
-    assert.match(String(reason), /协议、验证基础设施|跨多个包/, file);
+    assert.match(String(reason), /验证基础设施|跨多个包/, file);
   }
 });
 

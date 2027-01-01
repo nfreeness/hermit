@@ -4,13 +4,14 @@
  *   --local：不碰远端。在当前分支按 `git diff main...HEAD` 分类本地跑非性能、
  *            非 e2e 检查，全绿才 ff 合并进本地 main（快车道）。跨包、协议、
  *            构建/测试配置与检查脚本（full/mixed）会被直接拒绝，提示走 merge:ci。
- *   --ci：推任务分支到远端，跑托管 CI（verify + e2e，不含性能），绿了只 ff
- *         合并进本地 main，不推 main（标准/高风险档）。
+ *   --ci：推任务分支到远端，跑托管 CI（静态/平台测试/构建 + 全量分片 e2e，
+ *         不含性能），绿了只 ff 合并进本地 main，不推 main（标准/高风险档）。
  *   默认：同 --ci，但合并后还会推送 main（同步远端/发版，仅在明确要求时用）。
  *
- * 不发 PR 也能用：`workflow_dispatch` 对任意 ref 生效，跑的是和 PR 完全
- * 相同的 verify + 全量 e2e。性能门禁、桌面门禁与 8h soak 只在自托管 Mac
- * 定时或手动触发，见 docs/DEVELOPMENT.md#合并与验证分档。
+ * 不发 PR 也能用：`workflow_dispatch` 对任意 ref 生效；合并门禁显式传
+ * `e2e=full`，始终跑全量分片 e2e（PR 只跑受影响 spec），兜住路由映射漏检。
+ * 性能门禁、桌面门禁与 8h soak 只在自托管 Mac 定时或手动触发，见
+ * docs/DEVELOPMENT.md#合并与验证分档。
  *
  * 用法：
  *   pnpm merge:local                              # 本地门禁后合并当前分支到本地 main
@@ -76,11 +77,11 @@ function main() {
 
     step('对分支跑全量 CI');
     if (dryRun) {
-      console.log(`  gh workflow run CI --ref ${branch}`);
+      console.log(`  gh workflow run CI --ref ${branch} -f e2e=full`);
       console.log('  gh run list --workflow CI --branch …（等待全量 CI 完成）');
     } else {
       const known = new Set(listRuns(branch).map((entry) => entry.databaseId));
-      run(['gh', 'workflow', 'run', 'CI', '--ref', branch]);
+      run(['gh', 'workflow', 'run', 'CI', '--ref', branch, '-f', 'e2e=full']);
       const result = waitForCi(branch, known);
       if (result.conclusion !== 'success') {
         const detail = result.failedJob
@@ -267,7 +268,7 @@ function printScope(branch) {
       .filter(Boolean);
     const scope = classifyChanges(files);
     step(`改动范围：${scope.scope}`);
-    console.log(`  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}`);
+    console.log(`  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}  e2e=全量分片（合并门禁）`);
   } catch {
     // 分类只用于提示，失败不阻塞合并。
   }
