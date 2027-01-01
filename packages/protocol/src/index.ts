@@ -113,6 +113,12 @@ export interface ModelInfo {
   supportedEffortLevels?: EffortLevel[];
   supportsAdaptiveThinking?: boolean;
   supportsFastMode?: boolean;
+  /**
+   * Whether this model accepts Ultracode. The init model list does not carry
+   * it; Hermit learns it from the runtime's session settings and caches it per
+   * model. Absent means unknown, not unsupported.
+   */
+  supportsUltracode?: boolean;
   supportsAutoMode?: boolean;
 }
 
@@ -481,6 +487,14 @@ export interface SessionSummary {
    * CLI.
    */
   preferredEffort?: string | null;
+  /** Fast mode the CLI was last observed to apply; absent means unknown. */
+  fastMode?: boolean;
+  /** Hermit's fast-mode choice; null means no override. */
+  preferredFastMode?: boolean | null;
+  /** Ultracode the CLI was last observed to apply; absent means unknown. */
+  ultracode?: boolean;
+  /** Hermit's Ultracode choice; null means no override. */
+  preferredUltracode?: boolean | null;
   /**
    * The system prompt fixed when the session was created. Absent for sessions
    * Hermit did not bind (old or external sessions); an explicit "minimal"
@@ -1578,6 +1592,12 @@ export interface RunSnapshot {
   model?: string;
   /** The effort this run last applied, for reconnect hydration. */
   effort?: string | null;
+  /** Fast mode this run last applied, for reconnect hydration. */
+  fastMode?: boolean;
+  /** Ultracode this run last applied, for reconnect hydration. */
+  ultracode?: boolean;
+  /** Whether the runtime currently reports Ultracode can take effect. */
+  ultracodeAvailable?: boolean;
   /**
    * The user message this run replaced (edit-and-resend). The client trims
    * the transcript at this row until the new branch is confirmed on disk.
@@ -1933,6 +1953,8 @@ export const SIDEBAR_BLOCK_PROJECTS = '@projects';
 export interface BackendSelection {
   model?: string | null;
   effort?: string | null;
+  fastMode?: boolean | null;
+  ultracode?: boolean | null;
 }
 
 export interface ConfigRecoveryInfo {
@@ -2436,6 +2458,8 @@ export interface QueuedMessage {
   planBaseMode?: PermissionMode | null;
   model?: string;
   effort?: string | null;
+  fastMode?: boolean | null;
+  ultracode?: boolean | null;
   createdAt: string;
   /**
    * The key that queued this message, kept server-side so revoking a device
@@ -2501,6 +2525,8 @@ export type ClientMsg =
       images?: string[];
       model?: string;
       effort?: string | null;
+      fastMode?: boolean | null;
+      ultracode?: boolean | null;
       /** Draft only: the system prompt chosen for this first run. */
       systemPromptId?: string;
       /**
@@ -2578,6 +2604,8 @@ export type ClientMsg =
   | { type: 'exit_plan'; sessionId?: string; runId?: string }
   | { type: 'set_model'; runId: string; model: string }
   | { type: 'set_effort'; runId: string; effort: string | null }
+  | { type: 'set_fast_mode'; runId: string; fastMode: boolean | null }
+  | { type: 'set_ultracode'; runId: string; ultracode: boolean | null }
   | {
       type: 'refresh_capabilities';
       runId?: string;
@@ -2614,6 +2642,8 @@ export type ClientMsg =
       planBaseMode?: PermissionMode | null;
       model?: string;
       effort?: string | null;
+      fastMode?: boolean | null;
+      ultracode?: boolean | null;
       /** Draft only, and only when the server can no longer find the run. */
       systemPromptId?: string;
       /**
@@ -2951,8 +2981,16 @@ export type ServerMsg =
        * could not read it; `null` means the model sends no effort parameter.
        */
       effort?: string | null;
-      /** Filled in by the run manager; the runner only reports `effort`. */
+      /** Fast mode the runtime last applied; absent means unread. */
+      fastMode?: boolean;
+      /** Whether the runtime reports Ultracode is available for the current model. */
+      ultracodeAvailable?: boolean;
+      /** Ultracode the runtime last applied; absent means unread. */
+      ultracode?: boolean;
+      /** Filled in by the run manager; runners only report observed values. */
       preferredEffort?: string | null;
+      preferredFastMode?: boolean | null;
+      preferredUltracode?: boolean | null;
     }
   | { type: 'queue_state'; state: QueueState }
   | {
@@ -3286,6 +3324,10 @@ export type ServerErrorCode =
   | 'model_required'
   | 'effort_level_unknown'
   | 'effort_state_unknown'
+  | 'fast_mode_state_unknown'
+  | 'ultracode_state_unknown'
+  | 'fast_mode_invalid'
+  | 'ultracode_invalid'
   | 'models_need_turn'
   | 'task_id_invalid'
   | 'task_ended'
