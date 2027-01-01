@@ -47,7 +47,7 @@
 
 - 不写正式状态（`~/.hermit-ai`），不手动改运行时存储（`~/.claude`、`~/.codex`）；验证用隔离状态目录或 e2e 语料，见 [`docs/VERIFY.md`](docs/VERIFY.md)。
 - 不按进程名批量杀进程，不抢其他会话正在跑的 dev 端口或状态目录；先读实例的 `instance.json` 确认 pid 与目录。
-- `pnpm desktop:install` 会替换已安装应用；先确认没有运行中的会话。发布与公证见 [`docs/OPERATIONS.md`](docs/OPERATIONS.md)。
+- `pnpm desktop:install` 只退出并替换旧壳，不停止 server，运行中的会话/任务/终端继续（无需先停会话）；不要手工删除已安装 App。发布与公证见 [`docs/OPERATIONS.md`](docs/OPERATIONS.md)。
 - 真实模型回合会消耗用户账号额度：任务书一次列全必须真实跑的路径与回合次数上限，按 [`docs/VERIFY.md`](docs/VERIFY.md#真实模型回合) 执行；隔离语料、回放、app-server 探针和纯 UI / 主题 / 语言检查不算，不应省略。
 
 ## 文案与多语言
