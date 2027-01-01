@@ -8,7 +8,7 @@ import { Textarea } from '../ui/Textarea';
 import { PlusIcon, TrashIcon, XIcon } from '../Icons';
 import { RowMenu } from '../ui/RowMenu';
 import type { ToastNotify } from '../ui/Toast';
-import { SettingActionRow, SettingPicker } from './SettingRows';
+import { SettingPicker } from './SettingRows';
 import { backendName } from '../../utils/backend';
 import { builtinPromptChoices, builtinPromptId, isBuiltinPromptId } from '../../utils/prompts';
 import { t } from '@lingui/core/macro';
@@ -208,7 +208,13 @@ export function SystemPromptsSection({
         ))}
       </div>
 
-      <h3 className="settings-subhead">{t`自定义提示词`}</h3>
+      <div className="settings-subhead-row">
+        <h3 className="settings-subhead">{t`自定义提示词`}</h3>
+        <Button variant="primary" size="sm" onClick={openCreate} disabled={corrupt}>
+          <PlusIcon size={15} />
+          {t`新建提示词`}
+        </Button>
+      </div>
       <div className="settings-card">
         {!corrupt &&
           prompts !== null &&
@@ -246,7 +252,7 @@ export function SystemPromptsSection({
                       {
                         key: 'delete',
                         label: t`删除`,
-                        icon: <TrashIcon size={15} />,
+                        icon: <TrashIcon size={16} />,
                         danger: true,
                         disabled: isDefault,
                         onSelect: () => setConfirmDelete(prompt),
@@ -257,7 +263,6 @@ export function SystemPromptsSection({
               );
             })
           ))}
-        <SettingActionRow label={t`新建提示词`} icon={<PlusIcon size={16} />} onClick={openCreate} disabled={corrupt} />
       </div>
 
       {draft && (

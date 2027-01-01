@@ -197,7 +197,7 @@ function SidebarMore({
         }}
       >
         <span className="sidebar-nav-icon">
-          <LayoutGridIcon size={15} />
+          <LayoutGridIcon size={16} />
         </span>
         <span>{t`更多`}</span>
       </button>
@@ -246,7 +246,7 @@ function SidebarMore({
             }}
           >
             <span className="sidebar-nav-icon">
-              <SlidersHorizontalIcon size={15} />
+              <SlidersHorizontalIcon size={16} />
             </span>
             <span>{t`自定义侧栏`}</span>
           </button>
@@ -470,7 +470,7 @@ function SidebarNavCustomize({
                     }
                   }}
                 >
-                  <GripVerticalIcon size={15} />
+                  <GripVerticalIcon size={16} />
                 </button>
               </Tip>
             </div>

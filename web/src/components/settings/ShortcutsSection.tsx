@@ -259,7 +259,7 @@ export function ShortcutsSection({
         )}
         {!keystrokeMode && query && (
           <button type="button" className="shortcut-search-clear" aria-label={t`清空搜索`} onClick={() => setQuery('')}>
-            <XIcon size={13} />
+            <XIcon size={14} />
           </button>
         )}
         <Tip text={keystrokeMode ? t`按文字搜索` : t`按按键搜索`} side="bottom">
@@ -271,7 +271,7 @@ export function ShortcutsSection({
             aria-pressed={keystrokeMode}
             onClick={toggleKeystrokeMode}
           >
-            <KeyboardIcon size={15} />
+            <KeyboardIcon size={16} />
           </Button>
         </Tip>
       </div>
@@ -362,7 +362,7 @@ export function ShortcutsSection({
                                   aria-label={t`恢复“${definition.label}”的默认快捷键`}
                                   onClick={() => resetOne(definition.id)}
                                 >
-                                  <RotateCcwIcon size={13} />
+                                  <RotateCcwIcon size={14} />
                                 </Button>
                               </TipItem>
                             ) : (
@@ -374,7 +374,7 @@ export function ShortcutsSection({
                                   aria-label={t`更改“${definition.label}”的快捷键`}
                                   onClick={() => startRecording(definition.id)}
                                 >
-                                  <PencilIcon size={13} />
+                                  <PencilIcon size={14} />
                                 </Button>
                               </TipItem>
                             )}
@@ -387,7 +387,7 @@ export function ShortcutsSection({
                                   aria-label={t`清除“${definition.label}”的快捷键`}
                                   onClick={() => applyBinding(definition.id, null)}
                                 >
-                                  <TrashIcon size={13} />
+                                  <TrashIcon size={14} />
                                 </Button>
                               </TipItem>
                             ) : (
@@ -399,7 +399,7 @@ export function ShortcutsSection({
                                   aria-label={t`恢复“${definition.label}”的默认快捷键`}
                                   onClick={() => resetOne(definition.id)}
                                 >
-                                  <RotateCcwIcon size={13} />
+                                  <RotateCcwIcon size={14} />
                                 </Button>
                               </TipItem>
                             )}

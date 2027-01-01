@@ -8,6 +8,7 @@ import {
   RIGHT_MAXIMIZE_OVERSHOOT,
   RIGHT_MIN,
   SIDEBAR_MAX,
+  SIDEBAR_MIN,
   TERMINAL_MAX,
   TERMINAL_MIN,
 } from '../../state/layout';
@@ -108,7 +109,7 @@ export function AppShell({
 
   const sidebarResize = useResizablePanel({
     value: sidebarWidth,
-    min: 220,
+    min: SIDEBAR_MIN,
     max: SIDEBAR_MAX,
     axis: 'x',
     onChange: onSidebarWidth,
@@ -167,7 +168,7 @@ export function AppShell({
           orientation="vertical"
           label={t`调整主侧栏宽度`}
           value={sidebarWidth}
-          min={220}
+          min={SIDEBAR_MIN}
           max={SIDEBAR_MAX}
           dragging={sidebarResize.dragging}
           onPointerDown={sidebarResize.onPointerDown}

@@ -490,7 +490,7 @@ export function MobileShell({ tab, onTab, onPreloadTab, detail, pageForTab, righ
                   onTab(item.id);
                 }}
               >
-                <Icon size={22} strokeWidth={active ? 2.1 : 1.8} />
+                <Icon size={22} />
                 <span>{item.label}</span>
               </button>
             );

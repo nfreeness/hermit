@@ -52,6 +52,12 @@ html.desktop-mac {
   -webkit-app-region: no-drag;
 }
 
+/* The settings content pane keeps a transparent title band above its
+   scrollable page; the band drags the window just like the chat header. */
+.desktop-shell .settings-content-header {
+  -webkit-app-region: drag;
+}
+
 /* macOS traffic lights stay over the sidebar top bar; its toggle and history
    controls start to their right. */
 .desktop-mac .sidebar-topbar {

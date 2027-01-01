@@ -124,7 +124,7 @@ export function SettingsSkeleton({
     <div className="settings-view settings-skeleton" aria-busy="true">
       <aside className="settings-nav">
         {topbar}
-        <nav aria-label={t`设置分类`}>
+        <nav className="sidebar-scroll hm-scroll-reserve" aria-label={t`设置分类`}>
           {[0, 1].map((group) => (
             <div className="settings-nav-group" key={group}>
               <div className="settings-nav-label">
@@ -140,10 +140,13 @@ export function SettingsSkeleton({
           ))}
         </nav>
       </aside>
-      <div className="settings-content hm-scroll-reserve">
-        <div className="settings-content-inner">
-          <SettingsCardSkeleton />
-          <SettingsCardSkeleton />
+      <div className="settings-main">
+        <div className="settings-content-header" />
+        <div className="settings-content hm-scroll-reserve">
+          <div className="settings-content-inner">
+            <SettingsCardSkeleton />
+            <SettingsCardSkeleton />
+          </div>
         </div>
       </div>
     </div>

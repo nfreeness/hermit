@@ -80,7 +80,7 @@ export function ArchivedSection({ projects, loading = false, onOpen, onRestore, 
                   onClick={() => onOpen(session)}
                   aria-label={t`打开：${session.title}`}
                 >
-                  <ArchiveIcon size={15} className="archived-icon" />
+                  <ArchiveIcon size={16} className="archived-icon" />
                   <span className="archived-text">
                     <span className="archived-title">{session.title}</span>
                     <span className="archived-meta">
@@ -96,13 +96,13 @@ export function ArchivedSection({ projects, loading = false, onOpen, onRestore, 
                       {
                         key: 'restore',
                         label: t`取消归档`,
-                        icon: <ArchiveRestoreIcon size={15} />,
+                        icon: <ArchiveRestoreIcon size={16} />,
                         onSelect: () => onRestore(session),
                       },
                       {
                         key: 'delete',
                         label: t`删除`,
-                        icon: <TrashIcon size={15} />,
+                        icon: <TrashIcon size={16} />,
                         danger: true,
                         onSelect: () => onDelete(session),
                       },

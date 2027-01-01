@@ -494,8 +494,7 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
       projects.map((project) => ({
         value: project.path,
         label: project.name,
-        description: project.path,
-        icon: <FolderIcon size={13} />,
+        icon: <FolderIcon size={14} />,
       })),
     [projects],
   );
@@ -566,7 +565,7 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
           />
           <Tip text={t`重新加载`}>
             <button type="button" className="btn-ghost small" onClick={() => void load()}>
-              <RefreshIcon size={13} />
+              <RefreshIcon size={14} />
               {t`刷新`}
             </button>
           </Tip>
@@ -576,7 +575,7 @@ export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: P
             disabled={loading || projectScopeUnavailable || currentSnapshot === null}
             onClick={openRaw}
           >
-            <FolderIcon size={13} />
+            <FolderIcon size={14} />
             {t`原始 JSON`}
           </button>
         </div>

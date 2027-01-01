@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type CSSProperties,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -12259,6 +12260,9 @@ export default function App() {
       onDeleteSession={(session) => setConfirm({ kind: 'delete-session', session })}
       onBack={closeSettings}
       topbar={settingsTopbar}
+      sidebarWidth={layout.sidebarWidth}
+      onSidebarWidth={(value) => layoutState.patch({ sidebarWidth: value })}
+      onResetSidebar={layoutState.resetSidebar}
       mobile={isMobile}
       mobilePage={effectiveMobileSettingsPage}
       onMobilePageChange={changeMobileSettingsPage}
@@ -13577,7 +13581,9 @@ export default function App() {
     return (
       <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notifyByView.chat}>
         <>
-          <div className="settings-page">{settingsNode}</div>
+          <div className="settings-page" style={{ '--sidebar-width': `${layout.sidebarWidth}px` } as CSSProperties}>
+            {settingsNode}
+          </div>
           <WorkbenchOverlays
             pickerOpen={pickerOpen}
             onClosePicker={() => setPickerOpen(false)}

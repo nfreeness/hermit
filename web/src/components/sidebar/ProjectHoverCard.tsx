@@ -18,11 +18,11 @@ export function ProjectHoverCard({ name, sessionCount, path }: Props) {
   return (
     <div className="project-card">
       <div className="project-card-title">
-        <FolderIcon size={13} aria-hidden="true" />
+        <FolderIcon size={14} aria-hidden="true" />
         <span>{name}</span>
       </div>
       <div className="project-card-count">
-        <MessageIcon size={13} aria-hidden="true" />
+        <MessageIcon size={14} aria-hidden="true" />
         <span>{t`${sessionCount.toString()} 个会话`}</span>
       </div>
       <div className="project-card-divider" aria-hidden="true" />

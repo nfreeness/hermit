@@ -1,5 +1,8 @@
 import { useLayoutEffect } from 'react';
 import type { ReactNode } from 'react';
+import { ResizeHandle } from '../layout/ResizeHandle';
+import { useResizablePanel } from '../layout/useResizablePanel';
+import { SIDEBAR_MAX, SIDEBAR_MIN } from '../../state/layout';
 import type {
   AgentBackend,
   AgentBackendInfo,
@@ -111,6 +114,10 @@ interface Props {
   onBack: () => void;
   /** Desktop back control and title, rendered at the top of the nav column. */
   topbar?: ReactNode;
+  /** Shared window-level sidebar width; dragging clamps at its minimum. */
+  sidebarWidth: number;
+  onSidebarWidth: (value: number) => void;
+  onResetSidebar: () => void;
   /** Phone layout: an index page, then one pushed section page at a time. */
   mobile?: boolean;
   mobilePage?: SettingsTab | null;
@@ -150,9 +157,9 @@ function buildTabGroups(): SettingsTabGroup[] {
       id: 'agents',
       label: t`运行时`,
       items: [
+        { id: 'prompts', label: t`系统提示词`, icon: ScrollTextIcon },
         { id: 'claude', label: 'Claude Code', mark: 'claude-code' },
         { id: 'codex', label: 'Codex', mark: 'codex' },
-        { id: 'prompts', label: t`系统提示词`, icon: ScrollTextIcon },
       ],
     },
     {
@@ -227,6 +234,9 @@ export function SettingsView({
   onDeleteSession,
   onBack,
   topbar = null,
+  sidebarWidth,
+  onSidebarWidth,
+  onResetSidebar,
   mobile = false,
   mobilePage = null,
   onMobilePageChange,
@@ -262,6 +272,15 @@ export function SettingsView({
     ...group,
     items: group.items.filter((item) => item.id !== 'codex' || hasCodex),
   })).filter((group) => group.items.length > 0);
+
+  const sidebarResize = useResizablePanel({
+    value: sidebarWidth,
+    min: SIDEBAR_MIN,
+    max: SIDEBAR_MAX,
+    axis: 'x',
+    onChange: onSidebarWidth,
+    onReset: onResetSidebar,
+  });
   // The phone index is the app's settings, not the desktop developer console.
   const mobileGroups = visibleGroups
     .map((group) => ({
@@ -395,7 +414,7 @@ export function SettingsView({
     <div className="settings-view">
       <aside className="settings-nav">
         {topbar}
-        <nav aria-label={t`设置分类`}>
+        <nav className="sidebar-scroll hm-scroll-reserve" aria-label={t`设置分类`}>
           {visibleGroups.map((group) => (
             <div key={group.id} className="settings-nav-group">
               {group.label && <div className="settings-nav-label">{group.label}</div>}
@@ -406,7 +425,7 @@ export function SettingsView({
                   onClick={() => onTabChange(item.id)}
                   aria-current={activeTab === item.id ? 'page' : undefined}
                 >
-                  <TabIcon item={item} size={16} />
+                  <TabIcon item={item} size={15} />
                   {item.label}
                 </button>
               ))}
@@ -414,8 +433,23 @@ export function SettingsView({
           ))}
         </nav>
       </aside>
-      <div className="settings-content hm-scroll-reserve">
-        <div className="settings-content-inner">{section}</div>
+      <ResizeHandle
+        orientation="vertical"
+        label={t`调整主侧栏宽度`}
+        value={sidebarWidth}
+        min={SIDEBAR_MIN}
+        max={SIDEBAR_MAX}
+        dragging={sidebarResize.dragging}
+        onPointerDown={sidebarResize.onPointerDown}
+        onKeyDown={sidebarResize.onKeyDown}
+        onDoubleClick={sidebarResize.onDoubleClick}
+        className="sidebar-resizer settings-resizer"
+      />
+      <div className="settings-main">
+        <div className="settings-content-header" />
+        <div className="settings-content hm-scroll-reserve">
+          <div className="settings-content-inner">{section}</div>
+        </div>
       </div>
     </div>
   );

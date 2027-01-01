@@ -315,7 +315,7 @@ export function CodexSection({ cwd = null, revision = 0 }: Props) {
             onChange={(event) => setQuery(event.target.value)}
           />
           <button type="button" className="btn-ghost small" onClick={() => void load()}>
-            <RefreshIcon size={13} />
+            <RefreshIcon size={14} />
             {t`刷新`}
           </button>
           {writable && fields.length > 0 && (

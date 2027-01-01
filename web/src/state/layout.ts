@@ -33,6 +33,7 @@ const DEFAULT_LAYOUT: LayoutState = {
   terminalHeight: 240,
 };
 
+export const SIDEBAR_MIN = 220;
 export const SIDEBAR_MAX = 360;
 export const RIGHT_MIN = 280;
 /* The chat column keeps at least this much room on desktop, so the workbench
@@ -59,7 +60,7 @@ function sanitizeLayout(value: unknown): LayoutState {
   const rightOpen = raw.rightOpen === true;
   return {
     sidebarOpen: raw.sidebarOpen !== false,
-    sidebarWidth: clamp(Number(raw.sidebarWidth) || DEFAULT_LAYOUT.sidebarWidth, 220, SIDEBAR_MAX),
+    sidebarWidth: clamp(Number(raw.sidebarWidth) || DEFAULT_LAYOUT.sidebarWidth, SIDEBAR_MIN, SIDEBAR_MAX),
     rightOpen,
     rightWidth: clamp(Number(raw.rightWidth) || DEFAULT_LAYOUT.rightWidth, RIGHT_MIN, RIGHT_CEILING),
     // Maximizing is a mode of an open panel, not a state of its own.

@@ -2082,7 +2082,7 @@ export function Sidebar({
     );
     const statusSlot = (
       <span className="session-slot" aria-hidden={pending === 0 && !running && !externalWaiting && !unread}>
-        {running && <LoaderCircleIcon size={13} className="session-spinner" />}
+        {running && <LoaderCircleIcon size={14} className="session-spinner" />}
         {pending > 0 && (
           <Tip text={t`${pending} 个待处理`}>
             <span className="session-pending">{pending > 99 ? '99+' : pending}</span>
@@ -2400,7 +2400,7 @@ export function Sidebar({
         {renamingProject === project.path ? (
           <div className="project-toggle project-rename">
             <span className={`project-folder-icon ${hasRunning ? 'running' : ''}`} aria-hidden>
-              {isOpen ? <FolderOpenIcon size={15} /> : <FolderIcon size={15} />}
+              {isOpen ? <FolderOpenIcon size={16} /> : <FolderIcon size={16} />}
             </span>
             <input
               ref={projectRenameRef}
@@ -2434,7 +2434,7 @@ export function Sidebar({
               onDragEnd={!page ? () => finishProjectDrag(false) : undefined}
             >
               <span className={`project-folder-icon ${hasRunning ? 'running' : ''}`} aria-hidden>
-                {isOpen ? <FolderOpenIcon size={15} /> : <FolderIcon size={15} />}
+                {isOpen ? <FolderOpenIcon size={16} /> : <FolderIcon size={16} />}
               </span>
               <ScrollingText className="project-name" text={project.name} hoverRoot=".project-row" />
               {page && list.length > 0 && (
