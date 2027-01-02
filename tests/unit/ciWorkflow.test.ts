@@ -52,7 +52,7 @@ test('changes 步骤保留重命名的旧路径，并输出 e2e 路由与矩阵'
   assert.match(changes, /--e2e/);
 });
 
-test('静态检查、构建各只跑一次；平台测试矩阵 fail-fast 且覆盖 node 26', () => {
+test('静态检查、构建各只跑一次；平台测试矩阵 fail-fast 且只跑 Node 24', () => {
   const staticBlock = jobBlock(ci, 'static');
   assert.match(staticBlock, /runs-on: ubuntu-latest/);
   assert.doesNotMatch(staticBlock, /strategy:/);
@@ -64,7 +64,8 @@ test('静态检查、构建各只跑一次；平台测试矩阵 fail-fast 且覆
   const tests = jobBlock(ci, 'tests');
   assert.match(tests, /fail-fast: true/);
   assert.match(tests, /vars\.MACOS_RUNNER \|\| 'macos-latest'/);
-  assert.match(tests, /node: '26\.15\.0'/);
+  assert.doesNotMatch(tests, /26\.15\.0/);
+  assert.match(tests, /node-version-file: \.node-version/);
   assert.match(
     tests,
     /needs\.changes\.outputs\.run_unit == 'true' \|\| needs\.changes\.outputs\.run_server_tests == 'true'/,

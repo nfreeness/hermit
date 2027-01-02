@@ -2,7 +2,7 @@
 
 ## 1. 环境
 
-- Node.js 24.24+（与 Electron 内置 Node 对齐；Node 26.13+ 已验证）
+- Node.js 24.24+（与 Electron 内置 Node 对齐）
 - pnpm
 - 至少一个已接入的运行时已安装并登录（Claude Code CLI 或 Codex，终端里能直接运行）
 - macOS / Linux；Windows 的 PTY 支持未验证
@@ -114,7 +114,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 单台 Mac 与单个 GitHub 账号下的验证分工：
 
 - **本地**：受影响包的检查、真实运行证据；`merge:local` 跑格式、文档、CSS、deadcode、类型、单测、受影响 server 测试 / web 构建、i18n 与发布剥离检查，不跑性能与 e2e。
-- **托管 CI**（GitHub Ubuntu + 托管 macOS runner，当前 Namespace）：PR 与 `merge:ci` / `merge:main` 按改动范围跑静态检查、平台测试、web 构建与 e2e，是标准/高风险档的合并门禁。PR 的 e2e 只跑受影响 spec（`scripts/e2e-scope.mjs` 显式映射的叶子功能区，其余共享层/未知路径回退全量）；合并门禁显式传 `e2e=full` 跑全量分片，nightly 再兜底一次。
+- **托管 CI**（GitHub 托管的 Ubuntu 与 macOS runner）：PR 与 `merge:ci` / `merge:main` 按改动范围跑静态检查、平台测试、web 构建与 e2e，是标准/高风险档的合并门禁。PR 的 e2e 只跑受影响 spec（`scripts/e2e-scope.mjs` 显式映射的叶子功能区，其余共享层/未知路径回退全量）；合并门禁显式传 `e2e=full` 跑全量分片，nightly 再兜底一次。
 - **自托管 Mac**：只跑定时或手动重型任务（`perf-gate`、`perf-desktop`、`soak`）；PR、普通 dispatch 与合并 CI 不触发自托管，避免排队和抢本机资源。
 - 夜间 `main-full` / `flake-watch` 兜底全量与 flake；nightly 变红或超过一个月的 soak 未通过时，发版前必须补跑并修复。
 
@@ -124,7 +124,7 @@ CI 按行为契约拆成 DAG 并汇总到单一必需检查 `required`（`script
 
 - `changes`：运行 `scripts/ci-scope.mjs`，输出 `run_typecheck` / `run_unit` / `run_server_tests` / `run_web_build` / `run_e2e` 与 e2e 路由（`e2e-scope.mjs`：`full` 4 片、`affected` 1 片、`none`）。
 - `static`：只在 Ubuntu 跑一次 `pnpm check`、`pnpm check:docs`，以及按范围的 `check:css`、`deadcode`、`typecheck`。
-- `tests`：`test:unit`、`test:server` 在 Ubuntu、macOS、Ubuntu + Node 26 三个矩阵平台跑；任一平台失败会取消同矩阵其余平台。
+- `tests`：`test:unit`、`test:server` 在 Ubuntu、macOS 两个平台跑（都使用 `.node-version` 的 Node 24）；任一平台失败会取消同矩阵其余平台。
 - `build`：只在 Ubuntu 跑一次 `lingui extract --clean` catalog 校验、`pnpm -C web run build` 与发布构建剥离检查。
 - `e2e`：在 macOS 上等前三个 job 通过后启动；全量按 4 片并行（`playwright test --shard k/4`），PR 只跑受影响 spec，`--grep-invert @quarantine`，失败分片各自上传 `e2e-test-results-<k>`。单 spec 调试走独立的 `e2e (single spec)` job，不参与 `required`。
 - `pr-title`：PR 标题前缀校验。
