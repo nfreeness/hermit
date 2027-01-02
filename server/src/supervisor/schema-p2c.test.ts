@@ -81,6 +81,11 @@ test('SupervisorState round-trips new fields and full runner records', () => {
         deadAt: '2026-01-01T02:00:00.000Z',
         deathReason: 'runner_dead',
       }),
+      runnerRecord({
+        generation: 6,
+        state: 'unresponsive',
+        unresponsiveFrom: 'draining',
+      }),
     ],
     outboxPendingReplay: [4, 5],
     activeExports: [3, '4'],
@@ -115,9 +120,23 @@ test('runner records are validated strictly field by field', () => {
     ['retiredAt', 7],
     ['deadAt', ''],
     ['deathReason', ''],
+    ['unresponsiveFrom', 'unresponsive'],
+    ['unresponsiveFrom', 'retired'],
+    ['unresponsiveFrom', 'dead'],
+    ['unresponsiveFrom', ''],
+    ['unresponsiveFrom', 1],
   ] as const) {
     assert.equal(parseSupervisorState(stateWith({ ...base, [field]: value })), null, `${field}=${String(value)}`);
   }
+  for (const origin of ['trial', 'active', 'draining'] as const) {
+    const parsed = parseSupervisorState(stateWith({ ...base, state: 'unresponsive', unresponsiveFrom: origin }));
+    assert.equal(parsed?.runners[0]?.state, 'unresponsive');
+    assert.equal(parsed?.runners[0]?.unresponsiveFrom, origin);
+  }
+  // Legacy unresponsive records without unresponsiveFrom stay valid.
+  const legacyUnresponsive = parseSupervisorState(stateWith({ ...base, state: 'unresponsive' }));
+  assert.ok(legacyUnresponsive);
+  assert.equal(Object.hasOwn(legacyUnresponsive.runners[0] ?? {}, 'unresponsiveFrom'), false);
   for (const badDrained of [
     null,
     'drained',

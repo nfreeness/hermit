@@ -161,17 +161,49 @@ test('adoptRunner is idempotent, advances nextGeneration and rejects conflicting
   expectFail(adoptRunner(base, { ...record(6), generation: 0 }), 'runner_invalid_generation');
 });
 
-test('markUnresponsive/recoverRunner/markDraining follow the live transition graph', () => {
+test('markUnresponsive/recoverRunner preserve the live state and clear unresponsiveFrom', () => {
   const s1 = must(registerRunner(baseState({ nextGeneration: 1 }), record(1)));
-  const unresponsive = markUnresponsive(s1, 1);
-  assert.equal(unresponsive.ok, true);
-  if (!unresponsive.ok) return;
-  assert.equal(unresponsive.state.runners[0]?.state, 'unresponsive');
-  // Idempotent.
-  assert.equal(markUnresponsive(unresponsive.state, 1).ok, true);
-  const recovered = recoverRunner(unresponsive.state, 1);
-  assert.equal(recovered.ok, true);
-  if (recovered.ok) assert.equal(recovered.state.runners[0]?.state, 'active');
+  // trial -> unresponsive -> trial, then activation still works.
+  const trialUnresponsive = markUnresponsive(s1, 1);
+  assert.equal(trialUnresponsive.ok, true);
+  if (!trialUnresponsive.ok) return;
+  assert.equal(trialUnresponsive.state.runners[0]?.state, 'unresponsive');
+  assert.equal(trialUnresponsive.state.runners[0]?.unresponsiveFrom, 'trial');
+  // Idempotent, keeping the original live state.
+  const trialAgain = markUnresponsive(trialUnresponsive.state, 1);
+  assert.equal(trialAgain.ok, true);
+  if (!trialAgain.ok) return;
+  assert.equal(trialAgain.state.runners[0]?.unresponsiveFrom, 'trial');
+  const recoveredTrial = recoverRunner(trialAgain.state, 1);
+  assert.equal(recoveredTrial.ok, true);
+  if (!recoveredTrial.ok) return;
+  assert.equal(recoveredTrial.state.runners[0]?.state, 'trial');
+  assert.equal(Object.hasOwn(recoveredTrial.state.runners[0] ?? {}, 'unresponsiveFrom'), false);
+  const active = activateRunner(recoveredTrial.state, 1, { heartbeatAt: '2027-01-01T00:00:01.000Z' });
+  assert.equal(active.ok, true);
+  if (!active.ok) return;
+  assert.equal(active.state.runners[0]?.state, 'active');
+  assert.equal(active.state.runners[0]?.lastHeartbeatAt, '2027-01-01T00:00:01.000Z');
+  // Idempotent activation; an unresponsive record cannot be activated directly.
+  assert.equal(activateRunner(active.state, 1).ok, true);
+  const activeUnresponsive = must(markUnresponsive(active.state, 1));
+  assert.equal(activeUnresponsive.runners[0]?.state, 'unresponsive');
+  assert.equal(activeUnresponsive.runners[0]?.unresponsiveFrom, 'active');
+  expectFail(activateRunner(activeUnresponsive, 1), 'invalid_transition');
+  const recoveredActive = recoverRunner(activeUnresponsive, 1);
+  assert.equal(recoveredActive.ok, true);
+  if (recoveredActive.ok) {
+    assert.equal(recoveredActive.state.runners[0]?.state, 'active');
+    assert.equal(Object.hasOwn(recoveredActive.state.runners[0] ?? {}, 'unresponsiveFrom'), false);
+  }
+  // Legacy unresponsive records without unresponsiveFrom fall back to active.
+  const legacyUnresponsive = baseState({ nextGeneration: 1, runners: [record(1, 'unresponsive')] });
+  const legacyRecovered = recoverRunner(legacyUnresponsive, 1);
+  assert.equal(legacyRecovered.ok, true);
+  if (legacyRecovered.ok) {
+    assert.equal(legacyRecovered.state.runners[0]?.state, 'active');
+    assert.equal(Object.hasOwn(legacyRecovered.state.runners[0] ?? {}, 'unresponsiveFrom'), false);
+  }
   // Already healthy states are a no-op for recovery.
   for (const state of ['trial', 'active', 'draining'] as const) {
     const healthy = baseState({ nextGeneration: 1, runners: [record(1, state)] });
@@ -179,17 +211,54 @@ test('markUnresponsive/recoverRunner/markDraining follow the live transition gra
     assert.equal(result.ok, true, state);
     if (result.ok) assert.equal(result.state.runners[0]?.state, state);
   }
+  // draining -> unresponsive -> draining, and draining can still retire afterwards.
   const draining = markDraining(s1, 1);
   assert.equal(draining.ok, true);
   if (!draining.ok) return;
   assert.equal(draining.state.runners[0]?.state, 'draining');
   assert.equal(markDraining(draining.state, 1).ok, true);
-  // A draining runner that misses heartbeats can become unresponsive and recover to active.
   const drainingUnresponsive = must(markUnresponsive(draining.state, 1));
   assert.equal(drainingUnresponsive.runners[0]?.state, 'unresponsive');
+  assert.equal(drainingUnresponsive.runners[0]?.unresponsiveFrom, 'draining');
+  // Repeated unresponsive marking keeps the original state.
+  assert.equal(must(markUnresponsive(drainingUnresponsive, 1)).runners[0]?.unresponsiveFrom, 'draining');
   const recoveredFromDraining = recoverRunner(drainingUnresponsive, 1);
   assert.equal(recoveredFromDraining.ok, true);
-  if (recoveredFromDraining.ok) assert.equal(recoveredFromDraining.state.runners[0]?.state, 'active');
+  if (!recoveredFromDraining.ok) return;
+  assert.equal(recoveredFromDraining.state.runners[0]?.state, 'draining');
+  assert.equal(Object.hasOwn(recoveredFromDraining.state.runners[0] ?? {}, 'unresponsiveFrom'), false);
+  const retiredFromDraining = markRetired(recoveredFromDraining.state, 1, { at: '2027-01-01T00:00:02.000Z' });
+  assert.equal(retiredFromDraining.ok, true);
+  if (retiredFromDraining.ok) assert.equal(retiredFromDraining.state.runners[0]?.state, 'retired');
+  // Transitions out of unresponsive clear the remembered state.
+  const drainingFromUnresponsive = markDraining(drainingUnresponsive, 1);
+  assert.equal(drainingFromUnresponsive.ok, true);
+  if (drainingFromUnresponsive.ok) {
+    assert.equal(drainingFromUnresponsive.state.runners[0]?.state, 'draining');
+    assert.equal(Object.hasOwn(drainingFromUnresponsive.state.runners[0] ?? {}, 'unresponsiveFrom'), false);
+  }
+  const retiringUnresponsive = markRetired(drainingUnresponsive, 1, { at: '2027-01-01T00:00:03.000Z' });
+  assert.equal(retiringUnresponsive.ok, true);
+  if (retiringUnresponsive.ok) {
+    assert.equal(retiringUnresponsive.state.runners[0]?.state, 'retired');
+    assert.equal(Object.hasOwn(retiringUnresponsive.state.runners[0] ?? {}, 'unresponsiveFrom'), false);
+  }
+  const deadFromUnresponsive = markDead(trialUnresponsive.state, 1, { at: '2027-01-01T00:00:04.000Z' });
+  assert.equal(deadFromUnresponsive.ok, true);
+  if (deadFromUnresponsive.ok) {
+    assert.equal(deadFromUnresponsive.state.runners[0]?.state, 'dead');
+    assert.equal(Object.hasOwn(deadFromUnresponsive.state.runners[0] ?? {}, 'unresponsiveFrom'), false);
+  }
+  const staleTrial = baseState({
+    nextGeneration: 1,
+    runners: [{ ...record(1, 'trial'), unresponsiveFrom: 'draining' }],
+  });
+  const activatedStale = activateRunner(staleTrial, 1);
+  assert.equal(activatedStale.ok, true);
+  if (activatedStale.ok) {
+    assert.equal(activatedStale.state.runners[0]?.state, 'active');
+    assert.equal(Object.hasOwn(activatedStale.state.runners[0] ?? {}, 'unresponsiveFrom'), false);
+  }
   const retired = must(markRetired(s1, 1, { at: '2027-01-01T00:00:02.000Z' }));
   expectFail(markUnresponsive(retired, 1), 'invalid_transition');
   expectFail(markDraining(retired, 1), 'invalid_transition');

@@ -89,7 +89,7 @@ function runRole(fixture: GcFixture, overrides: Parameters<GcFixture['run']>[0] 
 function generatorRecord(
   release: FixtureRelease,
   generation: number,
-  state: 'retired' | 'dead' | 'active' | 'trial',
+  state: 'retired' | 'dead' | 'active' | 'trial' | 'draining' | 'unresponsive',
   extra: Record<string, unknown> = {},
 ): Record<string, unknown> {
   return {
@@ -534,6 +534,25 @@ test('outboxDrained with unreadable ack file rejects without clearing the genera
     assert.ok(entry?.reasons.includes('runner_outbox_pending'));
     const rejected = fixture.logs.find((event) => event.msg === 'runtime_gc_outbox_drained_rejected');
     assert.equal(rejected?.data?.reason, 'ack_unreadable');
+  });
+});
+
+test('GC ignores unresponsiveFrom metadata on unresponsive runner records', async () => {
+  await withFixture(async (fixture) => {
+    const active = setupActive(fixture);
+    const release = runnerRelease(fixture);
+    fixture.makeGeneration(32);
+    fixture.writeSupervisor(
+      makeSupervisorState(fixture.runtimeRoot, active, {
+        runners: [{ ...generatorRecord(release, 32, 'unresponsive'), unresponsiveFrom: 'draining' }],
+      }),
+    );
+    const summary = await runRole(fixture);
+    assert.equal(summary.skipped, null);
+    const entry = entryOf(summary, 'runner/32');
+    assert.equal(entry?.action, 'protected');
+    assert.ok(entry?.reasons.includes('runner_unresponsive'));
+    assert.equal(existsSync(path.join(fixture.home, 'runner', '32')), true);
   });
 });
 

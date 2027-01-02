@@ -37,6 +37,12 @@ function isLiveState(state: SupervisorRunnerRecord['state']): boolean {
   return state === 'trial' || state === 'active' || state === 'draining' || state === 'unresponsive';
 }
 
+function withoutUnresponsiveFrom(record: SupervisorRunnerRecord): SupervisorRunnerRecord {
+  if (record.unresponsiveFrom === undefined) return record;
+  const { unresponsiveFrom: _unresponsiveFrom, ...rest } = record;
+  return rest;
+}
+
 function withRunners(state: SupervisorState, runners: SupervisorRunnerRecord[]): SupervisorState {
   return pruneRetired({ ...state, runners });
 }
@@ -91,7 +97,7 @@ export function activateRunner(
   return {
     ok: true,
     state: replaceRunner(state, {
-      ...record,
+      ...withoutUnresponsiveFrom(record),
       state: 'active',
       ...(options.heartbeatAt ? { lastHeartbeatAt: options.heartbeatAt } : {}),
     }),
@@ -132,21 +138,33 @@ export function adoptRunner(state: SupervisorState, record: SupervisorRunnerReco
   };
 }
 
-/** Heartbeat window exceeded: mark a live Runner `unresponsive` (idempotent). */
+/**
+ * Heartbeat window exceeded: mark a live Runner `unresponsive` (idempotent)
+ * and remember which live state it came from so recovery cannot promote it.
+ */
 export function markUnresponsive(state: SupervisorState, generation: number): RunnerStateResult {
   const record = findRunner(state, generation);
   if (!record) return { ok: false, reason: 'runner_not_found' };
   if (record.state === 'unresponsive') return { ok: true, state };
-  if (!isLiveState(record.state)) return { ok: false, reason: 'invalid_transition' };
-  return { ok: true, state: replaceRunner(state, { ...record, state: 'unresponsive' }) };
+  if (record.state === 'trial' || record.state === 'active' || record.state === 'draining') {
+    return {
+      ok: true,
+      state: replaceRunner(state, { ...record, state: 'unresponsive', unresponsiveFrom: record.state }),
+    };
+  }
+  return { ok: false, reason: 'invalid_transition' };
 }
 
-/** A heartbeat arrived again: clear `unresponsive` back to `active`. */
+/** A heartbeat arrived again: restore the remembered live state and clear the marker. */
 export function recoverRunner(state: SupervisorState, generation: number): RunnerStateResult {
   const record = findRunner(state, generation);
   if (!record) return { ok: false, reason: 'runner_not_found' };
   if (record.state === 'unresponsive') {
-    return { ok: true, state: replaceRunner(state, { ...record, state: 'active' }) };
+    const previous = record.unresponsiveFrom ?? 'active';
+    return {
+      ok: true,
+      state: replaceRunner(state, { ...withoutUnresponsiveFrom(record), state: previous }),
+    };
   }
   if (record.state === 'trial' || record.state === 'active' || record.state === 'draining') {
     return { ok: true, state };
@@ -160,7 +178,10 @@ export function markDraining(state: SupervisorState, generation: number): Runner
   if (!record) return { ok: false, reason: 'runner_not_found' };
   if (record.state === 'draining') return { ok: true, state };
   if (!isLiveState(record.state)) return { ok: false, reason: 'invalid_transition' };
-  return { ok: true, state: replaceRunner(state, { ...record, state: 'draining' }) };
+  return {
+    ok: true,
+    state: replaceRunner(state, { ...withoutUnresponsiveFrom(record), state: 'draining' }),
+  };
 }
 
 export interface RunnerTerminalOptions {
@@ -186,7 +207,7 @@ function markTerminal(
   if (record.state === target) return { ok: true, state: addPending(state) };
   if (!isLiveState(record.state)) return { ok: false, reason: 'invalid_transition' };
   const next: SupervisorRunnerRecord = {
-    ...record,
+    ...withoutUnresponsiveFrom(record),
     state: target,
     ...(target === 'retired' ? { retiredAt: options.at } : { deadAt: options.at }),
     ...(options.deathReason ? { deathReason: options.deathReason } : {}),

@@ -109,6 +109,7 @@ export interface SupervisorRunnerRecord {
   socketPath: string;
   startedAt: string;
   state: SupervisorRunnerState;
+  unresponsiveFrom?: 'trial' | 'active' | 'draining';
   lastEventSeq?: number;
   lastHeartbeatAt?: string;
   retiredAt?: string;
@@ -412,6 +413,13 @@ export function parseSupervisorRunnerRecord(raw: unknown): SupervisorRunnerRecor
   for (const field of ['processStart', 'lastHeartbeatAt', 'retiredAt', 'deadAt', 'deathReason'] as const) {
     if (raw[field] !== undefined && !isNonEmptyString(raw[field])) return null;
   }
+  let unresponsiveFrom: SupervisorRunnerRecord['unresponsiveFrom'];
+  if (raw.unresponsiveFrom !== undefined) {
+    if (raw.unresponsiveFrom !== 'trial' && raw.unresponsiveFrom !== 'active' && raw.unresponsiveFrom !== 'draining') {
+      return null;
+    }
+    unresponsiveFrom = raw.unresponsiveFrom;
+  }
   if (raw.lastEventSeq !== undefined && !isNonNegativeInt(raw.lastEventSeq)) return null;
   let outboxDrained: RunnerOutboxDrained | undefined;
   if (raw.outboxDrained !== undefined) {
@@ -426,6 +434,7 @@ export function parseSupervisorRunnerRecord(raw: unknown): SupervisorRunnerRecor
     socketPath: raw.socketPath,
     startedAt: raw.startedAt,
     state,
+    ...(unresponsiveFrom ? { unresponsiveFrom } : {}),
     ...(typeof raw.processStart === 'string' ? { processStart: raw.processStart } : {}),
     ...(typeof raw.lastEventSeq === 'number' ? { lastEventSeq: raw.lastEventSeq } : {}),
     ...(typeof raw.lastHeartbeatAt === 'string' ? { lastHeartbeatAt: raw.lastHeartbeatAt } : {}),
