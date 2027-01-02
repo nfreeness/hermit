@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { SERVER_CAPABILITIES } from '@hermit/protocol';
+import { PROTOCOL_EPOCH, SESSION_BOUNDED_DETAIL_CAPABILITY, serverAdvertisedCapabilities } from '@hermit/protocol';
 import { setToken } from '../../web/src/api.ts';
 import {
   applyServerMetaCapabilities,
@@ -66,15 +66,17 @@ test.after(() => {
 });
 
 test('readMetaCapabilities keeps known capabilities in server order and ignores unknown names', () => {
-  const full = readMetaCapabilities({ capabilities: [...SERVER_CAPABILITIES] });
+  const advertised = [...serverAdvertisedCapabilities(PROTOCOL_EPOCH)];
+  assert.ok(advertised.includes(SESSION_BOUNDED_DETAIL_CAPABILITY));
+  const full = readMetaCapabilities({ capabilities: advertised });
   assert.equal(full.invalidReason, null);
-  assert.deepEqual(full.capabilities, [...SERVER_CAPABILITIES]);
+  assert.deepEqual(full.capabilities, advertised);
 
   const filtered = readMetaCapabilities({
-    capabilities: ['future_capability', 'resync', 'another_future', 'resync', ...SERVER_CAPABILITIES.slice(1)],
+    capabilities: ['future_capability', 'resync', 'another_future', 'resync', ...advertised.slice(1)],
   });
   assert.equal(filtered.invalidReason, null);
-  assert.deepEqual(filtered.capabilities, ['resync', ...SERVER_CAPABILITIES.slice(1)]);
+  assert.deepEqual(filtered.capabilities, ['resync', ...advertised.slice(1)]);
 });
 
 test('readMetaCapabilities treats a missing field as the old-server baseline with no error', () => {
@@ -120,7 +122,7 @@ test('loadServerCapabilities reads /api/meta once and applies its capabilities',
   const urls: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     urls.push(String(input));
-    return responseJson({ capabilities: [...SERVER_CAPABILITIES] });
+    return responseJson({ capabilities: [...serverAdvertisedCapabilities(PROTOCOL_EPOCH)] });
   }) as typeof fetch;
   const { report, logs } = captureLogs();
   await loadServerCapabilities({ log: report as never });

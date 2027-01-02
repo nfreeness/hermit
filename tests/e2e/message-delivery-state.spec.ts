@@ -97,11 +97,11 @@ async function installSocket(
     },
   };
   await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
-    mock.connections += 1;
     if (offline) {
       void ws.close();
       return;
     }
+    mock.connections += 1;
     sendRaw = (payload) => ws.send(payload);
     closeRaw = () => ws.close();
     const server = ws.connectToServer();
@@ -744,7 +744,11 @@ test('offline keeps the composer editable, shows the reconnect row, and gates se
     .toBe(true);
   await expect(input).toHaveText(text);
   expect(runCount(mock)).toBe(before);
-  await expect(status.locator('button')).toHaveCount(0);
+  // The one connection row keeps its manual retry even while the browser
+  // reports offline; a send failure must not add a second row or action.
+  await expect(status).toHaveCount(1);
+  await expect(status.locator('button')).toHaveCount(1);
+  await expect(status.getByRole('button', { name: '重试' })).toBeVisible();
 });
 
 test('a send during the brief recovery window keeps the input without claiming a disconnect', async ({ page }) => {
@@ -752,6 +756,9 @@ test('a send during the brief recovery window keeps the input without claiming a
   await openSession(page, SESSION_ID);
   await page.waitForLoadState('networkidle');
   const text = '恢复窗口内发送';
+  // Hold off a successful auto-reconnect so the send below always lands in
+  // the silent recovery window instead of racing the replacement socket.
+  mock.setOffline(true);
   await mock.close();
   // The browser is still online, so the transient recovery row stays quiet.
   await expect(page.locator('.connection-status')).toHaveCount(0);
@@ -768,6 +775,7 @@ test('a send during the brief recovery window keeps the input without claiming a
   expect(runCount(mock)).toBe(before);
   await expect(page.locator('.connection-status')).toHaveCount(0);
 
+  mock.setOffline(false);
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect.poll(() => mock.connections, { timeout: 8_000 }).toBeGreaterThanOrEqual(2);
   await expect(page.locator('.connection-status')).toHaveCount(0);

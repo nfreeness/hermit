@@ -386,10 +386,6 @@ test.describe('session outline navigation', () => {
       }
     });
     let failuresRemaining = 2;
-    let releaseSecondFailure!: () => void;
-    const secondFailureGate = new Promise<void>((resolve) => {
-      releaseSecondFailure = resolve;
-    });
     let outlineRequests = 0;
     await page.route(
       (url) => url.pathname === `/api/sessions/${OUTLINE_SESSION}/outline`,
@@ -397,7 +393,6 @@ test.describe('session outline navigation', () => {
         outlineRequests += 1;
         if (failuresRemaining > 0) {
           failuresRemaining -= 1;
-          if (failuresRemaining === 0) await secondFailureGate;
           await route.fulfill({
             status: 500,
             contentType: 'application/json',
@@ -411,20 +406,19 @@ test.describe('session outline navigation', () => {
     await withCompact(page, false);
     await openOutlineSession(page);
     const error = page.locator('[data-outline-status="error"]');
+    // The reconcile coordinator runs one automatic retry before surfacing the
+    // single shared data notice; the transcript stays readable throughout.
     await expect(error).toContainText('会话更新失败，已显示的内容仍可阅读');
+    expect(outlineRequests).toBe(2);
+    await expect(page.locator('.transcript-status')).toHaveCount(1);
     await expect(page.locator('.messages')).toBeVisible();
     await expect(page.locator('.head-title')).toHaveText(OUTLINE_PROMPT);
-    await error.getByRole('button', { name: '重试' }).click();
-    await expect.poll(() => outlineRequests).toBe(2);
-    await expect(error).toHaveCount(0);
-    releaseSecondFailure();
-    await expect(error).toContainText('会话更新失败，已显示的内容仍可阅读');
-    await expect(page.locator('.messages')).toBeVisible();
     await error.getByRole('button', { name: '重试' }).click();
     const nav = page.locator('.message-nav');
     await expect(nav).toHaveAttribute('data-outline-loaded', '600', { timeout: 20_000 });
     await expect(nav).toHaveAttribute('data-outline-total', '600');
     await expect(error).toHaveCount(0);
+    expect(outlineRequests).toBeGreaterThanOrEqual(3);
     await expect
       .poll(
         () =>
@@ -680,7 +674,9 @@ test.describe('session outline navigation', () => {
     const real = (await realResponse.json()) as SessionOutlinePage;
     const total = 4010;
     const items = outlineFixtureItems(real.items, total, 'synthetic', '合成');
-    let failuresRemaining = 1;
+    // Two failures cover the open reconcile's automatic retry as well as the
+    // initial auto-fill page, so the single data notice is actually surfaced.
+    let failuresRemaining = 2;
     let cursorRequests = 0;
     await page.route(
       (url) => url.pathname === `/api/sessions/${navId}/outline`,

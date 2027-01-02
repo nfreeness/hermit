@@ -11,11 +11,13 @@ import {
   PROTOCOL_EPOCH_CAPABILITY,
   RUN_CURSOR_V2_CAPABILITY,
   SERVER_CAPABILITIES,
+  SESSION_BOUNDED_DETAIL_CAPABILITY,
   clientCapabilitiesAtEpoch,
   clientCapabilitiesForServer,
   initialClientCapabilities,
   normalizeClientCapabilitiesV2,
   protocolEpochOf,
+  serverAdvertisedCapabilities,
   serverCapabilitiesAtEpoch,
 } from '@hermit/protocol';
 import { parseClientMessage } from '../../server/src/ws/parse-client-message.ts';
@@ -234,4 +236,46 @@ test('normalizeClientCapabilitiesV2 filters unknown names and keeps registry ord
   const unknownLong = normalizeClientCapabilitiesV2(Array.from({ length: 33 }, (_, i) => `future_${i}`));
   assert.equal(unknownLong.ok, true);
   assert.deepEqual(unknownLong.issue, { kind: 'truncated', received: 33, kept: 0 });
+});
+
+test('additive capabilities negotiate by advertised name without changing baseline tables', () => {
+  const additive = [SESSION_BOUNDED_DETAIL_CAPABILITY];
+  for (const name of additive) {
+    assert.ok(CAPABILITY_TABLE.some((entry) => entry.name === name && 'additive' in entry && entry.additive === true));
+    assert.equal(CLIENT_CAPABILITIES.includes(name as never), false);
+    assert.equal(SERVER_CAPABILITIES.includes(name as never), false);
+    assert.equal(clientCapabilitiesAtEpoch(PROTOCOL_EPOCH).includes(name as never), false);
+    assert.equal(serverCapabilitiesAtEpoch(PROTOCOL_EPOCH).includes(name as never), false);
+    assert.equal(initialClientCapabilities().includes(name as never), false);
+  }
+
+  const advertisedV1 = serverAdvertisedCapabilities(1);
+  assert.deepEqual(advertisedV1, [...SERVER_CAPABILITIES, ...additive]);
+  // Old 0.2.4 hello advertises the baseline only, so the new client stays on it.
+  assert.deepEqual(clientCapabilitiesForServer([...SERVER_CAPABILITIES], undefined), [...CLIENT_CAPABILITIES]);
+  // Current server default-off hello advertises baseline plus additive names.
+  assert.deepEqual(clientCapabilitiesForServer(advertisedV1), [...CLIENT_CAPABILITIES, ...additive]);
+
+  const advertisedV2 = serverAdvertisedCapabilities(PROTOCOL_EPOCH);
+  assert.deepEqual(advertisedV2, [...serverCapabilitiesAtEpoch(PROTOCOL_EPOCH), ...additive]);
+  assert.deepEqual(clientCapabilitiesForServer(advertisedV2, PROTOCOL_EPOCH), [
+    ...CLIENT_CAPABILITIES,
+    RUN_CURSOR_V2_CAPABILITY,
+    ...additive,
+  ]);
+
+  // The legacy parser accepts additive names once advertised, but still rejects
+  // epoch-2 extension names so a 0.2.4 peer never receives them in client_state.
+  const negotiated = clientCapabilitiesForServer(advertisedV1);
+  assert.ok(parseClientMessage(JSON.stringify({ type: 'client_state', visible: true, capabilities: negotiated })));
+  assert.equal(
+    parseClientMessage(
+      JSON.stringify({ type: 'client_state', visible: true, capabilities: [...negotiated, RUN_CURSOR_V2_CAPABILITY] }),
+    ),
+    null,
+  );
+
+  const normalized = normalizeClientCapabilitiesV2([...additive, 'resync', RUN_CURSOR_V2_CAPABILITY]);
+  assert.equal(normalized.ok, true);
+  assert.deepEqual(normalized.ok && normalized.capabilities, ['resync', RUN_CURSOR_V2_CAPABILITY, ...additive]);
 });

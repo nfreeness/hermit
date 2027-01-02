@@ -123,8 +123,8 @@ async function installSocket(page: Page): Promise<{
     type: 'session_tail_skip',
     sessionId,
     epoch,
-    reason: 'oversized',
-    detail: 'latest-unit-over-limit',
+    reason: 'none',
+    scope: 'capability',
     stateOrder: order,
     releaseOrder: order,
   });
@@ -160,7 +160,7 @@ async function installSocket(page: Page): Promise<{
             parsed.entries.some((entry) => (entry as { id?: unknown })?.id === unavailableSessionId)
           ) {
             const entries = (parsed.entries as Array<Record<string, unknown>>).map((entry) =>
-              entry?.id === unavailableSessionId ? { ...entry, status: 'skipped', reason: 'oversized' } : entry,
+              entry?.id === unavailableSessionId ? { ...entry, status: 'skipped', reason: 'none' } : entry,
             );
             ws.send(JSON.stringify({ ...parsed, entries }));
             const entry = entries.find((candidate) => candidate?.id === unavailableSessionId);
@@ -293,8 +293,8 @@ test('empty broadcasts and a tail skip keep the loaded older window through a co
       type: 'session_tail_skip',
       sessionId: fixture.id,
       epoch,
-      reason: 'oversized',
-      detail: 'latest-unit-over-limit',
+      reason: 'none',
+      scope: 'capability',
       stateOrder: order,
       releaseOrder: order,
     });

@@ -8,9 +8,11 @@ import {
   CLIENT_LOG_EVENT_LEVELS,
   FRAME_CHUNKS_CAPABILITY,
   SERVER_CAPABILITIES,
+  SESSION_BOUNDED_DETAIL_CAPABILITY,
   SESSION_ORIGIN_RUN_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
+  serverAdvertisedCapabilities,
 } from '@hermit/protocol';
 
 function source(path: string): string {
@@ -64,8 +66,8 @@ test('T27: hard window, ring, memory, SQLite and client budgets stay fixed', () 
 });
 
 test('T27: single tail variant and negotiated capabilities stay explicit', () => {
-  // `tail=1` is the only variant; the two negotiated capabilities are
-  // advertised only after hello, and internal evidence stays off the wire.
+  // `tail=1` is the only variant; the negotiated capabilities are advertised
+  // only after hello, and internal evidence stays off the wire.
   assert.deepEqual(
     [...CLIENT_CAPABILITIES],
     ['resync', FRAME_CHUNKS_CAPABILITY, SESSION_TAIL_CAPABILITY, VIEW_SUBSCRIPTION_CAPABILITY],
@@ -81,6 +83,9 @@ test('T27: single tail variant and negotiated capabilities stay explicit', () =>
       'server_stop',
     ],
   );
+  // Optional additive capabilities stay out of the frozen 0.2.4 baseline and
+  // are advertised by current servers for negotiation after hello.
+  assert.deepEqual([...serverAdvertisedCapabilities(1)], [...SERVER_CAPABILITIES, SESSION_BOUNDED_DETAIL_CAPABILITY]);
 
   const productionRoots = ['packages/protocol/src', 'server/src', 'web/src'];
   const files: string[] = [];
