@@ -61,7 +61,12 @@ export type NoticeCode =
   | 'peer_message_held'
   | 'peer_message_held_mode'
   | 'peer_message_held_no_mode'
-  | 'peer_message_held_setting';
+  | 'peer_message_held_setting'
+  | 'peer_delivery_expired'
+  | 'peer_delivery_denied'
+  | 'peer_delivery_refused'
+  | 'peer_delivery_dropped'
+  | 'peer_delivery_failed';
 
 export type ImageMediaType = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
 

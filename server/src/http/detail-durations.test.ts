@@ -359,7 +359,7 @@ test('a Codex turn without a record keeps its native duration through the detail
 
 function expectedMetaVersion(id: string, file: string): string {
   return versionIdentityFor(
-    transcriptVersionInputs({ file, sessionId: id, parserVersion: 5, turnDurations: readTurnDurations(id) }),
+    transcriptVersionInputs({ file, sessionId: id, parserVersion: 6, turnDurations: readTurnDurations(id) }),
   ).metaVersion;
 }
 

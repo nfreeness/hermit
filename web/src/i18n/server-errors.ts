@@ -273,6 +273,17 @@ const noticeText: Record<NoticeCode, Translate> = {
     detail
       ? t`来自 ${detail} 的消息因跨会话消息设置被暂存，尚未送达`
       : t`其他会话的消息因跨会话消息设置被暂存，尚未送达`,
+  peer_delivery_expired: (detail) =>
+    detail ? t`发给 ${detail} 的跨会话消息未送达：未获批准，已过期` : t`跨会话消息未送达：未获批准，已过期`,
+  peer_delivery_denied: (detail) =>
+    detail ? t`发给 ${detail} 的跨会话消息未送达：对方用户已拒绝` : t`跨会话消息未送达：对方用户已拒绝`,
+  peer_delivery_refused: (detail) =>
+    detail
+      ? t`发给 ${detail} 的跨会话消息未送达：对方会话不接收跨会话消息`
+      : t`跨会话消息未送达：对方会话不接收跨会话消息`,
+  peer_delivery_dropped: (detail) =>
+    detail ? t`发给 ${detail} 的跨会话消息未送达：对方会话已丢弃` : t`跨会话消息未送达：对方会话已丢弃`,
+  peer_delivery_failed: (detail) => (detail ? t`发给 ${detail} 的跨会话消息未送达` : t`跨会话消息未送达`),
 };
 
 export function errorText(code: unknown, fallback: string, detail?: string): string {

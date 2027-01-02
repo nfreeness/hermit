@@ -67,6 +67,28 @@ test('warnings keep their level and info-level lines stay out', () => {
   );
 });
 
+test('cross-session delivery warnings stay hidden from the live stream', () => {
+  for (const content of [
+    "Cross-session message expired without approval (recipient: @peer-project-d3). It was never approved, so it wasn't delivered and nothing is waiting in that session. Claude was told.",
+    "Cross-session message held by the receiving session (recipient: @peer-project-d3). Claude in that session hasn't seen it.",
+    'Cross-session message released after approval (recipient: @peer-project-d3). It was approved and released to that session.',
+  ]) {
+    assert.equal(
+      parseInformational(
+        {
+          type: 'system',
+          subtype: 'informational',
+          content,
+          level: 'warning',
+          uuid: 'u-peer-delivery',
+        },
+        'run-1',
+      ),
+      null,
+    );
+  }
+});
+
 test('empty or malformed informational lines are ignored', () => {
   assert.equal(
     parseInformational(

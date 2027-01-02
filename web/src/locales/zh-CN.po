@@ -3265,6 +3265,26 @@ msgstr "发现新版本 v{0}"
 msgid "发现新版本 v{0}。"
 msgstr "发现新版本 v{0}。"
 
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达"
+msgstr "发给 {detail} 的跨会话消息未送达"
+
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达：对方会话不接收跨会话消息"
+msgstr "发给 {detail} 的跨会话消息未送达：对方会话不接收跨会话消息"
+
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达：对方会话已丢弃"
+msgstr "发给 {detail} 的跨会话消息未送达：对方会话已丢弃"
+
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达：对方用户已拒绝"
+msgstr "发给 {detail} 的跨会话消息未送达：对方用户已拒绝"
+
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达：未获批准，已过期"
+msgstr "发给 {detail} 的跨会话消息未送达：未获批准，已过期"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "发给模型时每条技能描述的最大字符数，超出会被截断"
 msgstr "发给模型时每条技能描述的最大字符数，超出会被截断"
@@ -9253,6 +9273,26 @@ msgstr "跟随系统"
 #: src/components/settings/claude-code/schema.ts
 msgid "跨会话消息处理"
 msgstr "跨会话消息处理"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达"
+msgstr "跨会话消息未送达"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达：对方会话不接收跨会话消息"
+msgstr "跨会话消息未送达：对方会话不接收跨会话消息"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达：对方会话已丢弃"
+msgstr "跨会话消息未送达：对方会话已丢弃"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达：对方用户已拒绝"
+msgstr "跨会话消息未送达：对方用户已拒绝"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达：未获批准，已过期"
+msgstr "跨会话消息未送达：未获批准，已过期"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "跨机器消息需确认"

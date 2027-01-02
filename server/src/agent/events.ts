@@ -1,5 +1,6 @@
 import type { GoalState, PermissionMode, ServerMsg } from '@hermit/protocol';
 import { readInformational } from '../claude/informational.js';
+import { classifyPeerDeliveryText } from '../claude/peer-delivery.js';
 
 interface SessionInitInfo {
   sessionId: string;
@@ -47,19 +48,18 @@ export function parseSessionInit(
 export function parseInformational(msg: Record<string, unknown>, runId: string): { event: ServerMsg } | null {
   const feedback = readInformational(msg);
   if (!feedback) return null;
-  return {
-    event: {
-      type: 'notice',
-      runId,
-      item: {
-        kind: 'notice',
-        id: feedback.id,
-        timestamp: new Date().toISOString(),
-        text: feedback.text,
-        level: feedback.level,
-      },
-    },
+  // Cross-session delivery feedback is shown from the persisted model notice
+  // instead; SDK transcripts do not persist this live warning, so emitting it
+  // here would duplicate the notice while the run is open.
+  if (classifyPeerDeliveryText(feedback.text)) return null;
+  const item = {
+    kind: 'notice' as const,
+    id: feedback.id,
+    timestamp: new Date().toISOString(),
+    text: feedback.text,
+    level: feedback.level,
   };
+  return { event: { type: 'notice', runId, item } };
 }
 
 export function parseActiveGoal(msg: Record<string, unknown>): GoalState | null {

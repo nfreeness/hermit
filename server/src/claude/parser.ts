@@ -181,6 +181,15 @@ import {
   type UsageLike,
 } from './parser-context.js';
 import { isPeerRow, readPeerUserRow, readQueuedPeerMessage } from './peer-message.js';
+import {
+  classifyPeerDeliveryText,
+  peerDeliveryMsgIds,
+  peerDeliveryNoticeText,
+  readPeerDeliveryPrompt,
+  readPeerDeliveryRow,
+  type PeerDeliveryCode,
+  type PeerDeliveryFeedback,
+} from './peer-delivery.js';
 
 // The patterns are anchored to the start of the result: a `cat` of another
 // transcript, or any output that happens to contain this boilerplate, must not
@@ -1052,6 +1061,19 @@ interface ParseState {
   turnState: { current: TurnInfo | null };
   promptTurns: Map<string, TurnInfo>;
   /**
+   * Terminal delivery outcomes already turned into a notice. The CLI emits a
+   * warning row and a model-facing notice for the same outcome, without a
+   * shared recipient or id, so the two channels pair one-to-one per outcome
+   * group in arrival order; `missing` names the counterpart that can still pair.
+   */
+  peerDeliveryEvents: {
+    group: string;
+    missing: 'model' | 'informational' | null;
+    item: Extract<Item, { kind: 'notice' }> | null;
+  }[];
+  /** Model notice ids already handled, so a replayed row cannot emit twice. */
+  peerDeliveryModelKeys: Set<string>;
+  /**
    * File edits per turn, folded as tool results arrive. Kept separate from
    * `TurnInfo.changes` (the wire shape) because it carries the absolute path
    * and edit count the parser needs to merge repeated edits to one file.
@@ -1207,6 +1229,8 @@ function createParseState(
     turns: [],
     turnState: { current: null },
     promptTurns: new Map(),
+    peerDeliveryEvents: [],
+    peerDeliveryModelKeys: new Set(),
     turnChanges: new Map(),
     turnOpaque: new Set(),
     seenUuids: new Set(),
@@ -1661,6 +1685,78 @@ function pushNotice(
     text,
     level,
     ...(worded ? { code: worded.code, ...(worded.detail ? { detail: worded.detail } : {}) } : {}),
+  });
+}
+
+/** Drops and generic failures word the same event differently across channels. */
+function peerDeliveryGroup(code: PeerDeliveryCode): string {
+  return code === 'peer_delivery_dropped' || code === 'peer_delivery_failed' ? 'terminal_failure' : code;
+}
+
+function pushPeerDeliveryNotice(
+  state: ParseState,
+  delivery: PeerDeliveryFeedback,
+  rawText: string,
+  timestamp: string | null,
+  seed: string,
+  source: 'model' | 'informational',
+  exactId?: string,
+): void {
+  if (delivery.action !== 'notice' || !state.collectItems) return;
+  if (source === 'model') {
+    const ids = peerDeliveryMsgIds(peerDeliveryNoticeText(rawText) ?? rawText);
+    if (ids.length > 0) {
+      const key = ids.join(',');
+      if (state.peerDeliveryModelKeys.has(key)) return;
+      state.peerDeliveryModelKeys.add(key);
+    }
+  }
+  const group = peerDeliveryGroup(delivery.code);
+  const paired = state.peerDeliveryEvents.find((entry) => entry.group === group && entry.missing === source);
+  if (paired) {
+    // Legacy or interactive transcripts can persist both the warning row and
+    // the model notice. When the model notice came first, keep its place but
+    // adopt the warning row's id and recipient detail so both channels agree.
+    paired.missing = null;
+    if (source !== 'informational' || !exactId) return;
+    if (paired.item && state.items.includes(paired.item)) {
+      touchWeight(state, paired.item);
+      paired.item.id = exactId;
+      paired.item.timestamp = timestamp;
+      paired.item.text = delivery.text;
+      paired.item.level = 'warning';
+      paired.item.code = delivery.code;
+      if (delivery.detail) paired.item.detail = delivery.detail;
+      else delete paired.item.detail;
+      return;
+    }
+    const upgraded: Extract<Item, { kind: 'notice' }> = {
+      kind: 'notice',
+      id: exactId,
+      timestamp,
+      text: delivery.text,
+      level: 'warning',
+      code: delivery.code,
+      ...(delivery.detail ? { detail: delivery.detail } : {}),
+    };
+    pushNoticeItem(state, upgraded);
+    paired.item = upgraded;
+    return;
+  }
+  const item: Extract<Item, { kind: 'notice' }> = {
+    kind: 'notice',
+    id: exactId ?? `notice-${seed}-${state.index}`,
+    timestamp,
+    text: delivery.text,
+    level: 'warning',
+    code: delivery.code,
+    ...(delivery.detail ? { detail: delivery.detail } : {}),
+  };
+  pushNoticeItem(state, item);
+  state.peerDeliveryEvents.push({
+    group,
+    missing: source === 'model' ? 'informational' : 'model',
+    item,
   });
 }
 
@@ -2134,6 +2230,21 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
         }
         return;
       }
+      const delivery = readPeerDeliveryPrompt(attachment);
+      if (delivery) {
+        const rowUuid = typeof row.uuid === 'string' && row.uuid ? row.uuid : undefined;
+        const noticeText = peerDeliveryNoticeText(attachment.prompt) ?? contentToText(attachment.prompt);
+        pushPeerDeliveryNotice(
+          state,
+          delivery,
+          noticeText,
+          timestamp,
+          rowUuid ?? String(attachment.source_uuid ?? state.index),
+          'model',
+          rowUuid,
+        );
+        return;
+      }
       const hadEnvelope = hasSessionReferenceContext(attachment.prompt);
       const prompt = stripPromptContent(attachment.prompt);
       const text = contentToText(prompt).trim();
@@ -2319,13 +2430,18 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
       // runner so a notice survives a refresh or a run snapshot removal.
       const feedback = readInformational(row);
       if (feedback) {
-        pushNoticeItem(state, {
-          kind: 'notice',
-          id: feedback.id,
-          timestamp,
-          text: feedback.text,
-          level: feedback.level,
-        });
+        const delivery = classifyPeerDeliveryText(feedback.text);
+        if (delivery) {
+          pushPeerDeliveryNotice(state, delivery, feedback.text, timestamp, feedback.id, 'informational', feedback.id);
+        } else {
+          pushNoticeItem(state, {
+            kind: 'notice',
+            id: feedback.id,
+            timestamp,
+            text: feedback.text,
+            level: feedback.level,
+          });
+        }
       } else {
         // `info` is transcript-only in the CLI; it stays in the internal lane.
         pushInternal(state, row, String(row.uuid ?? 'system'), entry.line);
@@ -2363,6 +2479,21 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
         pushItem(state, { kind: 'agent_message', id, timestamp, ...peer });
       }
       state.index++;
+      return;
+    }
+    const delivery = readPeerDeliveryRow(row);
+    if (delivery) {
+      const message = row.message as Record<string, unknown> | undefined;
+      const rowUuid = typeof row.uuid === 'string' && row.uuid ? row.uuid : undefined;
+      pushPeerDeliveryNotice(
+        state,
+        delivery,
+        contentToText(message?.content),
+        timestamp,
+        rowUuid ?? String(state.index),
+        'model',
+        rowUuid,
+      );
       return;
     }
   }

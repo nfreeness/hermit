@@ -88,6 +88,21 @@ test('server-worded notices translate from their code', () => {
   );
   assert.equal(errorText('peer_message_held_setting', 'fallback'), '其他会话的消息因跨会话消息设置被暂存，尚未送达');
   assert.equal(errorText('peer_message_held', 'fallback', 'hermit-34'), '来自 hermit-34 的消息已被暂存，尚未送达');
+  assert.equal(errorText('peer_delivery_expired', 'fallback'), '跨会话消息未送达：未获批准，已过期');
+  assert.equal(
+    errorText('peer_delivery_expired', 'fallback', '@peer-project-d3'),
+    '发给 @peer-project-d3 的跨会话消息未送达：未获批准，已过期',
+  );
+  assert.equal(
+    errorText('peer_delivery_denied', 'fallback', '@peer-project-d3'),
+    '发给 @peer-project-d3 的跨会话消息未送达：对方用户已拒绝',
+  );
+  assert.equal(errorText('peer_delivery_refused', 'fallback'), '跨会话消息未送达：对方会话不接收跨会话消息');
+  assert.equal(
+    errorText('peer_delivery_dropped', 'fallback', '@peer-project-d3'),
+    '发给 @peer-project-d3 的跨会话消息未送达：对方会话已丢弃',
+  );
+  assert.equal(errorText('peer_delivery_failed', 'fallback'), '跨会话消息未送达');
 });
 
 test('file_search_busy is a known code and follows the active locale', () => {

@@ -3265,6 +3265,26 @@ msgstr "Version v{0} available"
 msgid "发现新版本 v{0}。"
 msgstr "Version v{0} is available."
 
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达"
+msgstr "A cross-session message to {detail} was not delivered"
+
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达：对方会话不接收跨会话消息"
+msgstr "A cross-session message to {detail} was not delivered: the other session does not accept cross-session messages"
+
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达：对方会话已丢弃"
+msgstr "A cross-session message to {detail} was not delivered: the other session dropped it"
+
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达：对方用户已拒绝"
+msgstr "A cross-session message to {detail} was not delivered: the recipient declined it"
+
+#: src/i18n/server-errors.ts
+msgid "发给 {detail} 的跨会话消息未送达：未获批准，已过期"
+msgstr "A cross-session message to {detail} was not delivered: it expired before approval"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "发给模型时每条技能描述的最大字符数，超出会被截断"
 msgstr "Maximum characters per skill description sent to the model; longer ones are truncated"
@@ -9253,6 +9273,26 @@ msgstr "System"
 #: src/components/settings/claude-code/schema.ts
 msgid "跨会话消息处理"
 msgstr "Cross-session message handling"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达"
+msgstr "A cross-session message was not delivered"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达：对方会话不接收跨会话消息"
+msgstr "A cross-session message was not delivered: the other session does not accept cross-session messages"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达：对方会话已丢弃"
+msgstr "A cross-session message was not delivered: the other session dropped it"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达：对方用户已拒绝"
+msgstr "A cross-session message was not delivered: the recipient declined it"
+
+#: src/i18n/server-errors.ts
+msgid "跨会话消息未送达：未获批准，已过期"
+msgstr "A cross-session message was not delivered: it expired before approval"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "跨机器消息需确认"
