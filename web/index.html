@@ -34,15 +34,63 @@
             mode === 'dark' ||
             (mode === 'system' &&
               window.matchMedia('(prefers-color-scheme: dark)').matches);
-          const families = { graphite: 1, clay: 1 };
+          // Pre-CSS paint: mirror `tokens.*.json` surface values so the first
+          // frame and the browser chrome already match the chosen family. The
+          // map doubles as the family whitelist.
+          const surfaces = {
+            absolutely: { light: '#f9f9f7', dark: '#2d2d2b' },
+            ayu: { light: '#10141c', dark: '#10141c' },
+            catppuccin: { light: '#eff1f5', dark: '#1e1e2e' },
+            clay: { light: '#fcfcf9', dark: '#262624' },
+            codex: { light: '#ffffff', dark: '#111111' },
+            dracula: { light: '#282a36', dark: '#282a36' },
+            everforest: { light: '#fdf6e3', dark: '#2d353b' },
+            github: { light: '#ffffff', dark: '#0d1117' },
+            graphite: { light: '#ffffff', dark: '#212121' },
+            gruvbox: { light: '#fbf1c7', dark: '#282828' },
+            linear: { light: '#fcfcfd', dark: '#0f0f11' },
+            lobster: { light: '#111827', dark: '#111827' },
+            material: { light: '#212121', dark: '#212121' },
+            matrix: { light: '#040805', dark: '#040805' },
+            monokai: { light: '#272822', dark: '#272822' },
+            'night-owl': { light: '#011627', dark: '#011627' },
+            nord: { light: '#2e3440', dark: '#2e3440' },
+            notion: { light: '#ffffff', dark: '#191919' },
+            og: { light: '#343541', dark: '#343541' },
+            one: { light: '#fafafa', dark: '#282c34' },
+            oscurange: { light: '#0b0b0f', dark: '#0b0b0f' },
+            proof: { light: '#f5f3ed', dark: '#f5f3ed' },
+            raycast: { light: '#ffffff', dark: '#101010' },
+            'rose-pine': { light: '#faf4ed', dark: '#232136' },
+            sentry: { light: '#2d2935', dark: '#2d2935' },
+            solarized: { light: '#fdf6e3', dark: '#002b36' },
+            temple: { light: '#02120c', dark: '#02120c' },
+            'tokyo-night': { light: '#1a1b26', dark: '#1a1b26' },
+            vercel: { light: '#ffffff', dark: '#000000' },
+            'vscode-plus': { light: '#ffffff', dark: '#1e1e1e' },
+            xcode: { light: '#ffffff', dark: '#1f1f24' },
+          };
           let family = (appearance && appearance.themeFamily) || 'graphite';
-          if (!families[family]) family = 'graphite';
+          if (!surfaces[family]) family = 'graphite';
           const resolved = dark ? 'dark' : 'light';
+          const surface = surfaces[family][resolved];
+          const surfaceTone = (hex) => {
+            const value = hex.replace('#', '');
+            const channel = (offset) => {
+              const c = Number.parseInt(value.slice(offset, offset + 2), 16) / 255;
+              return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+            };
+            const luminance =
+              0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4);
+            return luminance < 0.35 ? 'dark' : 'light';
+          };
+          const tone = surfaceTone(surface);
           const root = document.documentElement;
           root.dataset.theme = resolved;
           root.dataset.themeFamily = family;
           root.dataset.themeMode = mode;
-          root.style.colorScheme = resolved;
+          root.dataset.themeTone = tone;
+          root.style.colorScheme = tone;
           // These limits match APPEARANCE_LIMITS; a unit test executes this
           // script and compares against the protocol constants so the inline
           // copy cannot drift.
@@ -60,12 +108,8 @@
           root.style.setProperty('--code-scale', String(code / 14));
           // Pre-CSS paint: mirror `tokens.*.json` surface values so the first
           // frame and the browser chrome already match the chosen family.
-          const surfaces = {
-            graphite: { light: '#ffffff', dark: '#212121' },
-            clay: { light: '#faf9f5', dark: '#262624' },
-          };
           const meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute('content', surfaces[family][resolved]);
+          if (meta) meta.setAttribute('content', surface);
         } catch {}
       })();
     </script>

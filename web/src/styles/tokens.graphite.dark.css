@@ -1,3 +1,4 @@
+@layer tokens {
 :root[data-theme-family='graphite'][data-theme='dark'] {
   --accent-cta-bg: #f3f3f3;
   --accent-cta-bg-hover: #ededed;
@@ -38,21 +39,18 @@
   --focus-ring: #0285ff;
   --link: #339cff;
   --overlay-modal: rgba(0, 0, 0, 0.50);
-  --preview-graphite-accent: #0d0d0d;
-  --preview-graphite-bg: #ffffff;
-  --preview-graphite-bg-dark: #212121;
-  --preview-clay-accent: #d97a45;
-  --preview-clay-bg: #faf9f5;
-  --preview-clay-bg-dark: #262624;
+  --preview-accent: #0d0d0d;
+  --preview-dark-bg: #212121;
   --preview-ink-dark: #ffffff;
   --preview-ink-light: #000000;
+  --preview-light-bg: #ffffff;
   --scrollbar-thumb: #333333;
   --search-highlight-active-bg: #0285ff;
   --search-highlight-active-fg: #0d0d0d;
   --search-highlight-bg: rgba(2, 133, 255, 0.24);
   --search-highlight-text: #339cff;
-  --segmented-active-bg: #ffffff;
-  --segmented-track-bg: #f0f0f3;
+  --segmented-active-bg: #3c3c3c;
+  --segmented-track-bg: #1f1f1f;
   --send-btn-bg: #f3f3f3;
   --send-btn-disabled-bg: rgba(255, 255, 255, 0.16);
   --send-btn-disabled-icon: rgba(255, 255, 255, 0.30);
@@ -121,4 +119,5 @@
   --hairline: rgba(255, 255, 255, 0.12);
   --md-code-bg: rgba(255, 255, 255, 0.10);
   --md-pre-bg: #101010;
+}
 }

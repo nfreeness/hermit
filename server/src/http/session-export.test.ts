@@ -38,7 +38,7 @@ const {
   renderSessionExport,
   rootVariableStyle,
 } = await import('@hermit/export');
-const { EXPORT_TOKEN_CSS } = await import('@hermit/export/css');
+const { EXPORT_BASE_TOKEN_CSS, EXPORT_FAMILY_TOKEN_CSS } = await import('@hermit/export/css');
 const { RunManager } = await import('../agent/run-manager.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const { startTurnClock } = await import('../agent/turn-clock.js');
@@ -225,24 +225,45 @@ test('HTML renderer carries locale, theme family x mode and user font scaling', 
   assert.equal(rootVariableStyle({ uiFontSize: 14, codeFontSize: 12 }).includes('--ui-scale: 1;'), true);
 });
 
-test('generated token CSS mirrors web/tokens/*.json for both families and modes', () => {
-  const tokens = (name: string) =>
-    JSON.parse(fs.readFileSync(path.join(process.cwd(), '..', 'web', 'tokens', name), 'utf8'));
+test('generated token CSS mirrors web/tokens/*.json for every family and mode', () => {
+  const tokensDir = path.join(process.cwd(), '..', 'web', 'tokens');
+  const tokens = (name: string) => JSON.parse(fs.readFileSync(path.join(tokensDir, name), 'utf8'));
   const light = tokens('color.light.json');
   const dark = tokens('color.dark.json');
-  const clayDark = tokens('family.clay.dark.json');
+  const families = fs
+    .readdirSync(tokensDir)
+    .map((file) => file.match(/^family\.(.+)\.light\.json$/)?.[1])
+    .filter((id): id is string => Boolean(id))
+    .sort();
   for (const key of Object.keys(light).slice(0, 10)) {
-    assert.ok(EXPORT_TOKEN_CSS.includes(`--${key}: ${light[key].$value ?? light[key].value};`), key);
+    assert.ok(EXPORT_BASE_TOKEN_CSS.includes(`--${key}: ${light[key].$value ?? light[key].value};`), key);
   }
   for (const key of Object.keys(dark).slice(0, 10)) {
-    assert.ok(EXPORT_TOKEN_CSS.includes(`--${key}: ${dark[key].$value ?? dark[key].value};`), key);
+    assert.ok(EXPORT_BASE_TOKEN_CSS.includes(`--${key}: ${dark[key].$value ?? dark[key].value};`), key);
   }
-  for (const key of Object.keys(clayDark).slice(0, 10)) {
-    assert.ok(EXPORT_TOKEN_CSS.includes(`--${key}: ${clayDark[key].$value ?? clayDark[key].value};`), key);
+  assert.deepEqual(Object.keys(EXPORT_FAMILY_TOKEN_CSS).sort(), families);
+  for (const family of families) {
+    const familyCss = EXPORT_FAMILY_TOKEN_CSS[family];
+    const familyDark = tokens(`family.${family}.dark.json`);
+    for (const key of Object.keys(familyDark).slice(0, 10)) {
+      assert.ok(
+        familyCss.includes(`--${key}: ${familyDark[key].$value ?? familyDark[key].value};`),
+        `${family} ${key}`,
+      );
+    }
+    assert.ok(familyCss.includes(`:root[data-theme-family='${family}'] {`), `${family} light selector`);
+    assert.ok(familyCss.includes(`:root[data-theme-family='${family}'][data-theme='dark'] {`), `${family} dark`);
   }
-  assert.ok(EXPORT_TOKEN_CSS.includes(":root[data-theme-family='graphite'][data-theme='dark']"));
-  assert.ok(EXPORT_TOKEN_CSS.includes(":root[data-theme-family='clay'][data-theme='dark']"));
-  assert.equal(/@import\s+.*xterm/i.test(EXPORT_TOKEN_CSS), false);
+  assert.equal(/@import\s+.*xterm/i.test(EXPORT_BASE_TOKEN_CSS), false);
+});
+
+test('standalone export only embeds the selected family token CSS', async () => {
+  const { exportAppStylesheet } = await import('@hermit/export');
+  const family = 'nord';
+  const other = 'tokyo-night';
+  const css = exportAppStylesheet(family);
+  assert.ok(css.includes(`:root[data-theme-family='${family}'] {`));
+  assert.equal(css.includes(`:root[data-theme-family='${other}'] {`), false);
 });
 
 test('local and server renderers produce structurally equivalent output', async () => {

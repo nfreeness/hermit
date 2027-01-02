@@ -1266,29 +1266,15 @@
   align-items: stretch;
 }
 
-/* Three theme cards share one line on the phone. A fixed 104px card plus the
-   row inset only fits two on a 390px screen, which left the third mode on a
-   line of its own; equal columns fit any width and keep both pickers aligned. */
-.mobile-settings-content .picker-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+.mobile-settings-content .settings-row.theme-row .hm-segmented {
+  display: flex;
+  align-self: stretch;
   width: 100%;
 }
 
-.mobile-settings-content .picker-card {
-  width: auto;
-  min-width: 0;
-}
-
-.mobile-settings-content .picker-ring {
-  width: 100%;
-  box-sizing: border-box;
-}
-
-.mobile-settings-content .mode-thumb,
-.mobile-settings-content .family-swatch {
-  width: 100%;
+.mobile-settings-content .settings-row.theme-row .hm-segmented-item {
+  flex: 1 1 0;
+  justify-content: center;
 }
 
 .mobile-settings-content .cs-control {

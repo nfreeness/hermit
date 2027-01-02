@@ -335,11 +335,8 @@ msgid "{0} 默认提示词"
 msgstr "{0} 預設提示詞"
 
 #. placeholder {0}: PROCESS_KIND_LABEL[kind]
-#. placeholder {0}: item.label
 #. placeholder {1}: activity.label
-#. placeholder {1}: item.description
 #: src/components/process/ActivityRow.tsx
-#: src/components/settings/AppearanceSection.tsx
 msgid "{0}：{1}"
 msgstr "{0}：{1}"
 
@@ -1512,10 +1509,6 @@ msgstr "個待處理"
 msgid "个待处理请求"
 msgstr "個待處理請求"
 
-#: src/components/settings/AppearanceSection.tsx
-msgid "中性黑白"
-msgstr "中性黑白"
-
 #: src/components/message/blocks.tsx
 msgid "中间内容未保留"
 msgstr "中間內容未保留"
@@ -1553,10 +1546,6 @@ msgstr "主模型過載時依序嘗試，以逗號分隔"
 #: src/components/settings/claude-code/schema.ts
 msgid "主线程代理"
 msgstr "主執行緒代理"
-
-#: src/components/settings/AppearanceSection.tsx
-msgid "主题"
-msgstr "主題"
 
 #: src/components/settings/AppearanceSection.tsx
 msgid "主题风格"
@@ -4152,10 +4141,6 @@ msgstr "失敗，結束代碼 {exitCode}"
 msgid "头名称"
 msgstr "標頭名稱"
 
-#: src/components/settings/AppearanceSection.tsx
-msgid "奶油陶土"
-msgstr "奶油陶土"
-
 #: src/components/PermissionCards.tsx
 #: src/components/settings/claude-code/schema.ts
 msgid "始终允许"
@@ -4960,6 +4945,10 @@ msgstr "目前的 config.json 會被替換為空白設定，專案、分區和�
 #: src/i18n/server-errors.ts
 msgid "当前不在计划模式"
 msgstr "目前不在計畫模式"
+
+#: src/components/Sidebar.tsx
+msgid "当前为开发环境"
+msgstr "目前為開發環境"
 
 #: src/i18n/server-errors.ts
 msgid "当前会话已有一个侧边提问在进行"
@@ -8111,10 +8100,6 @@ msgstr "相對於專案根目錄。留空則使用 ~/.claude/plans/"
 msgid "知道了"
 msgstr "知道了"
 
-#: src/components/settings/AppearanceSection.tsx
-msgid "石墨"
-msgstr "石墨"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "破坏性操作，用户意图可放行。每行一条，可写 $defaults"
 msgstr "破壞性操作，依使用者意圖可放行。每行一條，可寫 $defaults。"
@@ -10187,10 +10172,6 @@ msgstr "限定組織 UUID"
 #: src/components/settings/claude-code/schema.ts
 msgid "除事件驱动外每隔 N 秒重跑一次"
 msgstr "除事件驅動外，每隔 N 秒重新執行一次。"
-
-#: src/components/settings/AppearanceSection.tsx
-msgid "陶土"
-msgstr "陶土"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "隐藏"

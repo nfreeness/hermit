@@ -18,12 +18,14 @@
    skin: shape, type, layout and elevation live in tokens.css and are shared by
    every family, so the later family rules only override colour. */
 @import './tokens.css' layer(tokens);
-/* Family colour overrides paint on `:root[data-theme-family='…']`. They must
-   stay after the base dark block; the family dark selector wins on specificity. */
-@import './tokens.graphite.css' layer(tokens);
-@import './tokens.graphite.dark.css' layer(tokens);
-@import './tokens.clay.css' layer(tokens);
-@import './tokens.clay.dark.css' layer(tokens);
+/* Preview values for every family, generated from the same preview tokens so
+   the theme dropdown can show its small swatches before a family's lazy CSS
+   is loaded. */
+@import './theme-previews.css' layer(tokens);
+/* Family colour overrides paint on `:root[data-theme-family='…']`. They are
+   loaded on demand by `theme/familyCss.ts` (the glob there injects them in the
+   `tokens` layer, after these base blocks) because there are too many to ship
+   in the entry stylesheet. */
 /* Base resets first, so component rules always win at equal specificity. */
 @import './reset.css' layer(components);
 /* Markdown was the lowest-priority component surface before the split files;

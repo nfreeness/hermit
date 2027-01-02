@@ -7,6 +7,8 @@ import { usePhoneLayout } from '../../utils/media';
 interface SettingOption {
   value: string;
   label: string;
+  /** A leading mark shown before the label in the list and on the trigger. */
+  icon?: ReactNode;
 }
 
 function RowText({ label, description }: { label: string; description?: string }) {
@@ -122,6 +124,7 @@ export function SettingPicker({
       >
         <RowText label={label} description={description} />
         <span className="settings-row-value">
+          {selected?.icon}
           <span className="settings-row-value-text">{selected?.label ?? placeholder ?? value}</span>
           <ChevronRight size={16} />
         </span>
@@ -142,6 +145,7 @@ export function SettingPicker({
                   setOpen(false);
                 }}
               >
+                {option.icon}
                 <span className="ctx-menu-label">{option.label}</span>
                 {active && <CheckIcon size={16} />}
               </button>

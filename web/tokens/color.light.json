@@ -155,29 +155,13 @@
     "$type": "color",
     "$value": "rgba(0, 0, 0, 0.5)"
   },
-  "preview-graphite-accent": {
+  "preview-accent": {
     "$type": "color",
     "$value": "#0d0d0d"
   },
-  "preview-graphite-bg": {
-    "$type": "color",
-    "$value": "#ffffff"
-  },
-  "preview-graphite-bg-dark": {
+  "preview-dark-bg": {
     "$type": "color",
     "$value": "#212121"
-  },
-  "preview-clay-accent": {
-    "$type": "color",
-    "$value": "#d97a45"
-  },
-  "preview-clay-bg": {
-    "$type": "color",
-    "$value": "#faf9f5"
-  },
-  "preview-clay-bg-dark": {
-    "$type": "color",
-    "$value": "#262624"
   },
   "preview-ink-dark": {
     "$type": "color",
@@ -186,6 +170,10 @@
   "preview-ink-light": {
     "$type": "color",
     "$value": "#000000"
+  },
+  "preview-light-bg": {
+    "$type": "color",
+    "$value": "#ffffff"
   },
   "scrollbar-thumb": {
     "$type": "color",

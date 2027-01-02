@@ -1,3 +1,4 @@
+@layer tokens {
 :root[data-theme-family='graphite'] {
   --accent-cta-bg: #181818;
   --accent-cta-bg-hover: #303030;
@@ -38,14 +39,11 @@
   --focus-ring: #0169cc;
   --link: #0169cc;
   --overlay-modal: rgba(0, 0, 0, 0.30);
-  --preview-graphite-accent: #0d0d0d;
-  --preview-graphite-bg: #ffffff;
-  --preview-graphite-bg-dark: #212121;
-  --preview-clay-accent: #d97a45;
-  --preview-clay-bg: #faf9f5;
-  --preview-clay-bg-dark: #262624;
+  --preview-accent: #0d0d0d;
+  --preview-dark-bg: #212121;
   --preview-ink-dark: #ffffff;
   --preview-ink-light: #000000;
+  --preview-light-bg: #ffffff;
   --scrollbar-thumb: #ededed;
   --search-highlight-active-bg: #0169cc;
   --search-highlight-active-fg: #ffffff;
@@ -121,4 +119,5 @@
   --hairline: rgba(13, 13, 13, 0.10);
   --md-code-bg: rgba(13, 13, 13, 0.06);
   --md-pre-bg: #fcfcfc;
+}
 }

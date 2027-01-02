@@ -75,7 +75,7 @@ export function inspectUiBundle(dir: string): UiBundleInspection {
       dir: resolved,
       realDir,
       indexHtml,
-      // The desktop window always gets the plain shell: the dev wordmark and
+      // The desktop window always gets the plain shell: the dev marker and
       // DEV_CSP belong to the server's dev-supervisor UI only.
       shellCsp: shellDelivery(indexHtml, { dev: false }).csp,
       plainCsp: contentSecurityPolicy(),

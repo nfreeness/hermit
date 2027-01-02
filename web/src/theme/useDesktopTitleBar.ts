@@ -27,12 +27,18 @@ function readHeaderColors(): { color: string; symbolColor: string } | null {
 export function useDesktopTitleBar(appearance: AppearancePreferences, resolved: 'light' | 'dark'): void {
   useEffect(() => {
     if (!isWindowsDesktopShell) return;
-    // applyAppearance writes the theme in an effect of its own; one frame
-    // later the computed colors belong to the new theme, not the previous one.
-    const frame = window.requestAnimationFrame(() => {
+    const sync = () => {
       const colors = readHeaderColors();
       if (colors) void desktopBridge?.setTitleBarOverlay?.(colors);
-    });
-    return () => window.cancelAnimationFrame(frame);
+    };
+    // applyAppearance writes the theme in an effect of its own and the family
+    // CSS arrives asynchronously; wait one frame for the initial paint and
+    // re-read after `hermit:appearance` announces the settled stylesheet.
+    const frame = window.requestAnimationFrame(sync);
+    window.addEventListener('hermit:appearance', sync);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener('hermit:appearance', sync);
+    };
   }, [appearance, resolved]);
 }

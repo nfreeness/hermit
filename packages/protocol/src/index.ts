@@ -1690,9 +1690,49 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 
 /**
  * Visual family. Each family owns a complete palette; light/dark are modes of
- * that family, not separate families.
+ * that family, not separate families. Families stay in alphabetical order so
+ * the theme picker lists them alphabetically too. Token files under
+ * `web/tokens/` must match this list (guarded by a unit test).
  */
-export type ThemeFamily = 'graphite' | 'clay';
+export const THEME_FAMILIES = [
+  'absolutely',
+  'ayu',
+  'catppuccin',
+  'clay',
+  'codex',
+  'dracula',
+  'everforest',
+  'github',
+  'graphite',
+  'gruvbox',
+  'linear',
+  'lobster',
+  'material',
+  'matrix',
+  'monokai',
+  'night-owl',
+  'nord',
+  'notion',
+  'og',
+  'one',
+  'oscurange',
+  'proof',
+  'raycast',
+  'rose-pine',
+  'sentry',
+  'solarized',
+  'temple',
+  'tokyo-night',
+  'vercel',
+  'vscode-plus',
+  'xcode',
+] as const;
+
+export type ThemeFamily = (typeof THEME_FAMILIES)[number];
+
+export function isThemeFamily(value: unknown): value is ThemeFamily {
+  return typeof value === 'string' && (THEME_FAMILIES as readonly string[]).includes(value);
+}
 
 export interface AppearancePreferences {
   themeFamily: ThemeFamily;
@@ -1810,8 +1850,7 @@ export function normalizeAppearance(value: unknown): AppearancePreferences {
     raw.themeMode === 'light' || raw.themeMode === 'dark' || raw.themeMode === 'system'
       ? raw.themeMode
       : DEFAULT_APPEARANCE.themeMode;
-  const themeFamily: ThemeFamily =
-    raw.themeFamily === 'graphite' || raw.themeFamily === 'clay' ? raw.themeFamily : DEFAULT_APPEARANCE.themeFamily;
+  const themeFamily: ThemeFamily = isThemeFamily(raw.themeFamily) ? raw.themeFamily : DEFAULT_APPEARANCE.themeFamily;
   return {
     themeFamily,
     themeMode,

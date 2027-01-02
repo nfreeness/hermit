@@ -1,4 +1,4 @@
-import type { SessionDetail } from '@hermit/protocol';
+import { isThemeFamily, type SessionDetail } from '@hermit/protocol';
 import { sessionExportFilename } from '@hermit/export/meta';
 import type { ExportFormat, ExportRenderOptions } from '@hermit/export';
 import { t } from '@lingui/core/macro';
@@ -23,7 +23,8 @@ export function currentExportOptions(): ExportRenderOptions {
   const appearance = getDevicePrefsSnapshot().values.appearance;
   const root = typeof document !== 'undefined' ? document.documentElement : null;
   const theme = root?.dataset.theme === 'dark' ? 'dark' : 'light';
-  const themeFamily = root?.dataset.themeFamily === 'clay' ? 'clay' : (appearance?.themeFamily ?? 'graphite');
+  const domFamily = root?.dataset.themeFamily;
+  const themeFamily = isThemeFamily(domFamily) ? domFamily : (appearance?.themeFamily ?? 'graphite');
   return {
     locale: getLocale(),
     origin: serverOrigin(),

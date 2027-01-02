@@ -21,7 +21,7 @@ export function* renderExportHtmlChunks(detail: SessionDetail, rawOptions: Expor
   const options = normalizeRenderOptions(rawOptions);
   const tr = createTranslator(options.locale);
   const title = detail.summary.title || tr.t('untitledSession');
-  const css = exportAppStylesheet().replace(/<\/style/gi, '<\\/style');
+  const css = exportAppStylesheet(options.themeFamily).replace(/<\/style/gi, '<\\/style');
   const rootStyle = rootVariableStyle(options);
   const head = `<!doctype html>
 <html lang="${options.locale}" data-theme-family="${options.themeFamily}" data-theme="${options.theme}"${

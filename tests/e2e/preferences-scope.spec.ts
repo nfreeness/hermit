@@ -119,7 +119,7 @@ test('appearance and locale stay local while account writes leave them alone', a
     await openApp(second);
 
     await openSettings(page, '外观');
-    await page.getByRole('radio', { name: modeLabel }).click();
+    await page.getByRole('tab', { name: modeLabel }).click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', modeValue);
     // Cross-window: the other window follows without a reload.
     await expect(second.locator('html')).toHaveAttribute('data-theme', modeValue);

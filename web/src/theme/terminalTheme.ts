@@ -1,12 +1,12 @@
 import type { ITheme } from '@xterm/xterm';
-import type { ResolvedTheme } from './appearance';
+import { surfaceTone, type ResolvedTheme } from './tone';
 
 /**
- * ANSI colours live in the base token JSON (`term-ansi-*`), one set per mode
- * only: the palette describes what terminal programs mean by colour, so
- * switching the UI family must not repaint `git status`. `term-bg` / `term-fg`
- * / `term-cursor` still follow the family because they are the pane's surface
- * and ink. The constants below are only the fallback used before the
+ * ANSI colours are part of the theme contract (`term-ansi-*`): preset families
+ * use the source theme's terminal palette when it has one and otherwise derive
+ * one from that theme's semantic colours; the built-in families inherit the
+ * base palette. `term-bg` / `term-fg` / `term-cursor` follow the same
+ * family × mode. The constants below are only the fallback used before the
  * stylesheet is applied (first paint, SSR-less boot) — never the source of
  * truth for an active theme.
  */
@@ -77,12 +77,16 @@ function cssVar(name: string, fallback: string): string {
 
 export function terminalTheme(resolved: ResolvedTheme): ITheme {
   const fallback = FALLBACK_ANSI[resolved];
+  const background = cssVar('--term-bg', resolved === 'dark' ? '#101214' : '#ffffff');
+  // A dark-only family in light mode still has a dark terminal surface; pick
+  // the selection wash from the actual `--term-bg` tone, not the mode.
+  const tone = surfaceTone(background) ?? resolved;
   const theme = {
-    background: cssVar('--term-bg', resolved === 'dark' ? '#101214' : '#ffffff'),
+    background,
     foreground: cssVar('--term-fg', resolved === 'dark' ? '#e8e6e0' : '#22221f'),
     cursor: cssVar('--term-cursor', resolved === 'dark' ? '#eeeeee' : '#3c3f43'),
     cursorAccent: cssVar('--term-bg', resolved === 'dark' ? '#101214' : '#ffffff'),
-    selectionBackground: resolved === 'dark' ? 'rgba(238, 238, 238, 0.22)' : 'rgba(60, 63, 67, 0.2)',
+    selectionBackground: tone === 'dark' ? 'rgba(238, 238, 238, 0.22)' : 'rgba(60, 63, 67, 0.2)',
   } as ITheme;
   for (const [suffix, key] of ANSI_KEYS) {
     // `key` is a colour-valued field on ITheme; the cast keeps the assignment

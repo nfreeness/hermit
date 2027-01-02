@@ -138,7 +138,10 @@ export function installMobileThemeSync(): void {
   if (!bridge?.setTheme) return;
   const sync = () => {
     const root = document.documentElement;
-    const dark = root.dataset.theme === 'dark';
+    // The status-bar icons follow the actual surface tone, not the mode
+    // setting: a dark-only family in light mode still sits on a dark surface.
+    const tone = root.dataset.themeTone;
+    const dark = tone ? tone === 'dark' : root.dataset.theme === 'dark';
     const styles = getComputedStyle(root);
     const bg = styles.getPropertyValue('--bg').trim();
     // Custom properties normally resolve var() here; fall back to the source

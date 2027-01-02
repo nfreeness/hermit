@@ -654,12 +654,12 @@ if (targetPlatform === 'win32') {
 if (existsSync(exportPackage) && hostTarget && existsSync(stagedNodeBinary) && problems.length === 0) {
   try {
     const smoke = `import { renderSessionExport } from '@hermit/export';
-import { EXPORT_COMPONENT_CSS, EXPORT_TOKEN_CSS } from '@hermit/export/css';
+import { EXPORT_COMPONENT_CSS, EXPORT_FAMILY_TOKEN_CSS } from '@hermit/export/css';
 const detail = { summary: { id: 'smoke', projectId: 'p', projectPath: '/tmp', title: 'Smoke', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', messageCount: 1, model: null, permissionMode: null, costUsd: null, size: 0 }, items: [{ kind: 'user', id: 'u1', timestamp: null, text: 'hello' }] };
 const en = renderSessionExport(detail, 'markdown', { locale: 'en', origin: 'https://example.test', themeFamily: 'graphite', theme: 'light', uiFontSize: 14, codeFontSize: 12 });
 const zh = renderSessionExport(detail, 'markdown', { locale: 'zh-CN', origin: 'https://example.test', themeFamily: 'graphite', theme: 'light', uiFontSize: 14, codeFontSize: 12 });
 if (!en.includes('**User**') || !zh.includes('**用户**')) throw new Error('locale render mismatch');
-if (!EXPORT_TOKEN_CSS.includes('--surface:') || !EXPORT_COMPONENT_CSS.includes('--bg:')) throw new Error('stylesheet missing tokens');
+if (!EXPORT_FAMILY_TOKEN_CSS.graphite?.includes('--surface:') || !EXPORT_COMPONENT_CSS.includes('--bg:')) throw new Error('stylesheet missing tokens');
 console.log('export-smoke-ok');`;
     const output = execFileSync(stagedNodeBinary, ['--import', 'tsx', '--input-type=module', '-e', smoke], {
       encoding: 'utf8',

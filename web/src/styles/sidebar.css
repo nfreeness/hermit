@@ -74,6 +74,8 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  /* The wordmark takes the theme's paired primary ink, like the rest of the
+     sidebar text, rather than the accent colour. */
   color: var(--text-primary);
   font-size: var(--text-lg);
   font-weight: 600;
@@ -99,7 +101,7 @@ img.brand-mark {
 }
 
 /* The wordmark stays on one line: with the header's navigation pair the row
-   is tight, and a wrapped "Hermit / Dev" reads as two labels. A narrow column
+   is tight, and a wrapped wordmark reads as two labels. A narrow column
    truncates it instead. */
 .brand-name {
   min-width: 0;
@@ -113,12 +115,6 @@ img.brand-mark {
 .sidebar .brand-mark {
   width: calc(20px * var(--ui-scale));
   height: calc(20px * var(--ui-scale));
-}
-
-/* Dev builds append "Dev"; the whole wordmark takes the dev accent so the
-   environment reads at a glance. */
-.brand-name-dev {
-  color: var(--dev-accent);
 }
 
 .sidebar-head-actions {
@@ -2368,6 +2364,25 @@ html[data-focus-modality='keyboard'] .sidebar-nav-customize-row:focus-visible {
 .sidebar-update-btn:hover {
   background: var(--sidebar-item-hover);
   color: var(--sidebar-nav-text);
+}
+
+/* Dev builds replace the update slot with a fixed-orange marker; it is a
+   status label, not a control, and does not follow the family accent. */
+.sidebar-dev-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 30px;
+  padding: 0 4px;
+  color: var(--dev-accent);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
 }
 
 .sidebar-update-progress {

@@ -297,6 +297,16 @@
     0 10px 28px rgba(0, 0, 0, 0.34);
 }
 
+/* The actual surface tone wins over the mode above: dark-only families in
+   light mode and proof in dark mode still need matching native controls. */
+:root[data-theme-tone='light'] {
+  color-scheme: light;
+}
+
+:root[data-theme-tone='dark'] {
+  color-scheme: dark;
+}
+
 @media (min-resolution: 2dppx) {
   :root {
     --line-width: 0.5px;

@@ -3,6 +3,7 @@ import { stat as statAsync } from 'node:fs/promises';
 import type { Request, Response } from 'express';
 import {
   LOCALES,
+  isThemeFamily,
   type AppLocale,
   type ExportFormat,
   type ExportPrepareResponse,
@@ -34,7 +35,7 @@ export function parseExportQuery(query: Record<string, unknown>): ExportQuery | 
   if (rawFormat !== 'markdown' && rawFormat !== 'html') return null;
   const rawLocale = typeof query.locale === 'string' ? query.locale : 'zh-CN';
   const locale: AppLocale = (LOCALES as readonly string[]).includes(rawLocale) ? (rawLocale as AppLocale) : 'zh-CN';
-  const themeFamily: ThemeFamily = query.themeFamily === 'clay' ? 'clay' : 'graphite';
+  const themeFamily: ThemeFamily = isThemeFamily(query.themeFamily) ? query.themeFamily : 'graphite';
   const theme = query.theme === 'dark' ? 'dark' : 'light';
   const clamp = (value: unknown, min: number, max: number, fallback: number): number => {
     const n = Math.round(Number(value));

@@ -114,12 +114,16 @@ export function TerminalView({
   useEffect(() => {
     // useAppearance writes `data-theme-family` in an effect on the App (the
     // parent), and child effects run first: reading the cascade synchronously
-    // here would still return the previous family's surface. Wait one frame so
-    // the token variables are the ones this render selected.
-    const frame = window.requestAnimationFrame(() => {
-      setTerminalTheme(terminalId, terminalTheme(resolvedTheme));
-    });
-    return () => window.cancelAnimationFrame(frame);
+    // here would still return the previous family's surface. The family CSS is
+    // loaded asynchronously too, so `hermit:appearance` fires again once it is
+    // in the cascade; re-read then instead of leaving xterm on the base palette.
+    const applyTheme = () => setTerminalTheme(terminalId, terminalTheme(resolvedTheme));
+    const frame = window.requestAnimationFrame(applyTheme);
+    window.addEventListener('hermit:appearance', applyTheme);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener('hermit:appearance', applyTheme);
+    };
   }, [terminalId, resolvedTheme, themeFamily]);
 
   useEffect(() => {

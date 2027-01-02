@@ -159,6 +159,14 @@
     "$type": "color",
     "$value": "#339cff"
   },
+  "segmented-active-bg": {
+    "$type": "color",
+    "$value": "#3c3c3c"
+  },
+  "segmented-track-bg": {
+    "$type": "color",
+    "$value": "#1f1f1f"
+  },
   "send-btn-bg": {
     "$type": "color",
     "$value": "#f3f3f3"

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { APPEARANCE_LIMITS, DEFAULT_APPEARANCE } from '@hermit/protocol';
+import { APPEARANCE_LIMITS, DEFAULT_APPEARANCE, THEME_FAMILIES } from '@hermit/protocol';
+import { surfaceTone } from '../../web/src/theme/tone.ts';
 
 const html = readFileSync(new URL('../../web/index.html', import.meta.url), 'utf8');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '';
@@ -12,12 +13,19 @@ interface BootResult {
   dataset: Record<string, string>;
   props: Map<string, string>;
   meta: string;
+  colorScheme: string;
 }
 
 function runBoot(storage: Record<string, string>): BootResult {
   const data = new Map(Object.entries(storage));
   const props = new Map<string, string>();
   const dataset: Record<string, string> = {};
+  const rootStyle = {
+    colorScheme: '',
+    setProperty(key: string, value: string) {
+      props.set(key, value);
+    },
+  };
   const meta = {
     content: '',
     setAttribute(_name: string, value: string) {
@@ -27,12 +35,7 @@ function runBoot(storage: Record<string, string>): BootResult {
   const document = {
     documentElement: {
       dataset,
-      style: {
-        colorScheme: '',
-        setProperty(key: string, value: string) {
-          props.set(key, value);
-        },
-      },
+      style: rootStyle,
     },
     querySelector: () => meta,
   };
@@ -49,7 +52,7 @@ function runBoot(storage: Record<string, string>): BootResult {
     JSON,
   });
 
-  return { dataset, props, meta: meta.content };
+  return { dataset, props, meta: meta.content, colorScheme: rootStyle.colorScheme };
 }
 
 test('boot reads the device store before the legacy keys', () => {
@@ -151,11 +154,73 @@ test('boot literals stay in sync with the device store and token sources', () =>
     assert.ok(key, 'device store declares every boot key');
     assert.ok(html.includes(`'${key}'`), `index.html boot script reads ${key}`);
   }
+});
 
-  const colors = JSON.parse(
-    readFileSync(new URL('../../web/tokens/color.light.json', import.meta.url), 'utf8'),
-  ) as Record<string, { $value: string }>;
-  for (const token of ['preview-graphite-bg', 'preview-graphite-bg-dark', 'preview-clay-bg', 'preview-clay-bg-dark']) {
-    assert.ok(html.includes(colors[token].$value), `index.html boot script mirrors ${token}`);
+test('boot falls back to graphite for an unknown family', () => {
+  const result = runBoot({
+    'hermit.prefs.v1': JSON.stringify({
+      version: 1,
+      values: {
+        appearance: { themeFamily: 'neon', themeMode: 'light', uiFontSize: 14, codeFontSize: 12 },
+      },
+    }),
+  });
+  assert.equal(result.dataset.themeFamily, 'graphite');
+  assert.equal(result.meta, '#ffffff');
+});
+
+test('boot logo tone follows the actual surface, not the mode', () => {
+  const darkOnly = runBoot({
+    'hermit.prefs.v1': JSON.stringify({
+      version: 1,
+      values: {
+        appearance: { themeFamily: 'tokyo-night', themeMode: 'light', uiFontSize: 14, codeFontSize: 12 },
+      },
+    }),
+  });
+  assert.equal(darkOnly.dataset.theme, 'light');
+  assert.equal(darkOnly.dataset.themeTone, 'dark');
+  assert.equal(darkOnly.colorScheme, 'dark');
+  const lightOnly = runBoot({
+    'hermit.prefs.v1': JSON.stringify({
+      version: 1,
+      values: {
+        appearance: { themeFamily: 'proof', themeMode: 'dark', uiFontSize: 14, codeFontSize: 12 },
+      },
+    }),
+  });
+  assert.equal(lightOnly.dataset.theme, 'dark');
+  assert.equal(lightOnly.dataset.themeTone, 'light');
+  assert.equal(lightOnly.colorScheme, 'light');
+});
+
+test('boot surface colours stay in sync with every family token file', () => {
+  type TokenMap = Record<string, { $value?: string; value?: string }>;
+  const readTokens = (name: string): TokenMap =>
+    JSON.parse(readFileSync(new URL(`../../web/tokens/${name}`, import.meta.url), 'utf8')) as TokenMap;
+  const value = (tokens: TokenMap, key: string): string | undefined => tokens[key]?.$value ?? tokens[key]?.value;
+  for (const family of THEME_FAMILIES) {
+    const light = readTokens(`family.${family}.light.json`);
+    const dark = readTokens(`family.${family}.dark.json`);
+    const lightSurface = value(light, 'surface');
+    assert.ok(lightSurface, `${family} light defines surface`);
+    const darkSurface = value(dark, 'surface') ?? lightSurface;
+    for (const [mode, expected] of [
+      ['light', lightSurface],
+      ['dark', darkSurface],
+    ] as const) {
+      const result = runBoot({
+        'hermit.prefs.v1': JSON.stringify({
+          version: 1,
+          values: {
+            appearance: { themeFamily: family, themeMode: mode, uiFontSize: 14, codeFontSize: 12 },
+          },
+        }),
+      });
+      assert.equal(result.dataset.themeFamily, family);
+      assert.equal(result.meta, expected, `${family} ${mode} theme-color`);
+      assert.equal(result.dataset.themeTone, surfaceTone(expected), `${family} ${mode} surface tone`);
+      assert.equal(result.colorScheme, surfaceTone(expected), `${family} ${mode} color-scheme`);
+    }
   }
 });

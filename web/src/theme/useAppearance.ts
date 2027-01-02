@@ -22,26 +22,16 @@ export function useAppearance(server: AppearancePreferences | null | undefined) 
   // this component only applies and edits, so a late arrival can never be
   // mistaken for a local choice.
   useEffect(() => {
-    const next = applyAppearance(appearance);
+    const next = applyAppearance(appearance, (applied) => desktopBridge?.reportAppearance?.(applied));
     setResolved(next);
-    desktopBridge?.reportAppearance?.({
-      mode: appearance.themeMode,
-      family: appearance.themeFamily,
-      resolved: next,
-    });
   }, [appearance]);
 
   useEffect(() => {
     const media = window.matchMedia('(prefers-color-scheme: dark)');
     const onChange = () => {
       if (appearance.themeMode !== 'system') return;
-      const next = applyAppearance(appearance);
+      const next = applyAppearance(appearance, (applied) => desktopBridge?.reportAppearance?.(applied));
       setResolved(next);
-      desktopBridge?.reportAppearance?.({
-        mode: appearance.themeMode,
-        family: appearance.themeFamily,
-        resolved: next,
-      });
     };
     media.addEventListener('change', onChange);
     return () => media.removeEventListener('change', onChange);

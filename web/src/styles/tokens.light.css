@@ -38,14 +38,11 @@
   --focus-ring: #417cdd;
   --link: #1d4ed8;
   --overlay-modal: rgba(0, 0, 0, 0.5);
-  --preview-graphite-accent: #0d0d0d;
-  --preview-graphite-bg: #ffffff;
-  --preview-graphite-bg-dark: #212121;
-  --preview-clay-accent: #d97a45;
-  --preview-clay-bg: #faf9f5;
-  --preview-clay-bg-dark: #262624;
+  --preview-accent: #0d0d0d;
+  --preview-dark-bg: #212121;
   --preview-ink-dark: #ffffff;
   --preview-ink-light: #000000;
+  --preview-light-bg: #ffffff;
   --scrollbar-thumb: #e1e1dc;
   --search-highlight-active-bg: #417cdd;
   --search-highlight-active-fg: #ffffff;

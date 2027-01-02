@@ -1,5 +1,15 @@
-import type { AppearancePreferences, ThemeFamily, ThemeMode } from '@hermit/protocol';
+import {
+  isThemeFamily,
+  THEME_FAMILIES,
+  type AppearancePreferences,
+  type ThemeFamily,
+  type ThemeMode,
+} from '@hermit/protocol';
+import type { ReactNode } from 'react';
 import { Input } from '../ui/Input';
+import { SegmentedTabs } from '../ui/SegmentedTabs';
+import { LaptopIcon, MoonIcon, SunIcon } from '../Icons';
+import { SettingPicker } from './SettingRows';
 import { CODE_FONT_MAX, CODE_FONT_MIN, UI_FONT_MAX, UI_FONT_MIN } from '../../theme/appearance';
 import { t } from '@lingui/core/macro';
 import { i18n } from '../../i18n/core';
@@ -12,82 +22,94 @@ interface Props {
   onCodeFontSize: (size: number) => void;
 }
 
-function buildFamilies(): { id: ThemeFamily; label: string; description: string }[] {
-  return [
-    { id: 'graphite', label: t`石墨`, description: t`中性黑白` },
-    { id: 'clay', label: t`陶土`, description: t`奶油陶土` },
-  ];
-}
+/** Theme family names are proper nouns and stay as-is in every locale. */
+const FAMILY_LABELS: Record<ThemeFamily, string> = {
+  graphite: 'Graphite',
+  clay: 'Clay',
+  absolutely: 'Absolutely',
+  ayu: 'Ayu',
+  catppuccin: 'Catppuccin',
+  codex: 'Codex',
+  dracula: 'Dracula',
+  everforest: 'Everforest',
+  github: 'GitHub',
+  gruvbox: 'Gruvbox',
+  linear: 'Linear',
+  lobster: 'Lobster',
+  material: 'Material',
+  matrix: 'Matrix',
+  monokai: 'Monokai',
+  'night-owl': 'Night Owl',
+  nord: 'Nord',
+  notion: 'Notion',
+  og: 'OG',
+  one: 'One',
+  oscurange: 'Oscurange',
+  proof: 'Proof',
+  raycast: 'Raycast',
+  'rose-pine': 'Rose Pine',
+  sentry: 'Sentry',
+  solarized: 'Solarized',
+  temple: 'Temple',
+  'tokyo-night': 'Tokyo Night',
+  vercel: 'Vercel',
+  'vscode-plus': 'VS Code Plus',
+  xcode: 'Xcode',
+};
 
-function buildThemes(): { mode: ThemeMode; label: string }[] {
-  return [
-    { mode: 'light', label: t`浅色` },
-    { mode: 'dark', label: t`深色` },
-    { mode: 'system', label: t`跟随系统` },
-  ];
-}
-
-let FAMILIES = buildFamilies();
-let THEMES = buildThemes();
-i18n.on('change', () => {
-  FAMILIES = buildFamilies();
-  THEMES = buildThemes();
-});
-
-/**
- * The display-mode thumbnail: a 92×60 mini window — sidebar with avatar and
- * two bars, a right-aligned user bubble, three reply lines, and the composer
- * with the send dot. Colours come from the selected family's light/dark preview
- * tokens, so both variants stay honest while the setting is switched.
- */
-function MiniWindow({ family, mode }: { family: ThemeFamily; mode: 'light' | 'dark' }) {
+function ThemePreview({ family }: { family: ThemeFamily }) {
   return (
-    <span className={`mini-window ${family} ${mode}`} aria-hidden>
-      <span className="mw-sidebar">
-        <span className="mw-avatar" />
-        <span className="mw-bar mw-bar-a" />
-        <span className="mw-bar mw-bar-b" />
-      </span>
-      <span className="mw-bubble" />
-      <span className="mw-line mw-line-a" />
-      <span className="mw-line mw-line-b" />
-      <span className="mw-line mw-line-c" />
-      <span className="mw-composer">
-        <span className="mw-send" />
-      </span>
+    <span className="theme-preview" data-family={family} aria-hidden="true">
+      Aa
     </span>
   );
 }
 
-function ModeCard({
-  family,
-  mode,
-  label,
-  active,
-  onClick,
-}: {
-  family: ThemeFamily;
-  mode: ThemeMode;
-  label: string;
-  active: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button className="picker-card" role="radio" aria-checked={active} aria-label={label} onClick={onClick}>
-      <span className={`picker-ring ${active ? 'active' : ''}`}>
-        <span className={`mode-thumb ${family}`}>
-          <MiniWindow family={family} mode={mode === 'dark' ? 'dark' : 'light'} />
-          {mode === 'system' && (
-            <span className="mode-thumb-half">
-              <MiniWindow family={family} mode="dark" />
-            </span>
-          )}
-        </span>
-      </span>
-      <span className={`picker-label ${active ? 'active' : ''}`}>{label}</span>
-    </button>
-  );
+function buildFamilies(): { value: ThemeFamily; label: string; icon: ReactNode }[] {
+  return THEME_FAMILIES.map((id) => ({
+    value: id,
+    label: FAMILY_LABELS[id],
+    icon: <ThemePreview family={id} />,
+  }));
 }
+
+function buildThemes(): { id: ThemeMode; label: ReactNode }[] {
+  return [
+    {
+      id: 'light',
+      label: (
+        <>
+          <SunIcon size={16} aria-hidden="true" />
+          <span>{t`浅色`}</span>
+        </>
+      ),
+    },
+    {
+      id: 'dark',
+      label: (
+        <>
+          <MoonIcon size={16} aria-hidden="true" />
+          <span>{t`深色`}</span>
+        </>
+      ),
+    },
+    {
+      id: 'system',
+      label: (
+        <>
+          <LaptopIcon size={16} aria-hidden="true" />
+          <span>{t`跟随系统`}</span>
+        </>
+      ),
+    },
+  ];
+}
+
+const FAMILIES = buildFamilies();
+let THEMES = buildThemes();
+i18n.on('change', () => {
+  THEMES = buildThemes();
+});
 
 function SizeRow({
   label,
@@ -154,54 +176,25 @@ export function AppearanceSection({ appearance, onThemeFamily, onThemeMode, onUi
       </header>
 
       <div className="settings-card">
-        <div className="settings-row theme-row">
-          <div className="settings-row-label">
-            <div>{t`主题风格`}</div>
-          </div>
-          <div className="picker-grid" role="radiogroup" aria-label={t`主题风格`}>
-            {FAMILIES.map((item) => {
-              const active = appearance.themeFamily === item.id;
-              return (
-                <button
-                  key={item.id}
-                  className="picker-card"
-                  role="radio"
-                  aria-checked={active}
-                  aria-label={t`${item.label}：${item.description}`}
-                  onClick={() => onThemeFamily(item.id)}
-                >
-                  <span className={`picker-ring ${active ? 'active' : ''}`}>
-                    <span className={`family-swatch ${item.id}`} aria-hidden>
-                      <span className="fs-rail" />
-                      <span className="fs-body">
-                        <span className="fs-line" />
-                        <span className="fs-accent" />
-                      </span>
-                    </span>
-                  </span>
-                  <span className="picker-desc">{item.description}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        <SettingPicker
+          label={t`主题风格`}
+          value={appearance.themeFamily}
+          options={FAMILIES}
+          onChange={(value) => {
+            if (isThemeFamily(value)) onThemeFamily(value);
+          }}
+        />
 
         <div className="settings-row theme-row">
           <div className="settings-row-label">
             <div>{t`明暗`}</div>
           </div>
-          <div className="picker-grid" role="radiogroup" aria-label={t`主题`}>
-            {THEMES.map((item) => (
-              <ModeCard
-                key={item.mode}
-                family={appearance.themeFamily}
-                mode={item.mode}
-                label={item.label}
-                active={appearance.themeMode === item.mode}
-                onClick={() => onThemeMode(item.mode)}
-              />
-            ))}
-          </div>
+          <SegmentedTabs<ThemeMode>
+            items={THEMES}
+            value={appearance.themeMode}
+            onChange={onThemeMode}
+            label={t`明暗`}
+          />
         </div>
       </div>
 

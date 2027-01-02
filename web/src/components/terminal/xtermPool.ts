@@ -38,10 +38,11 @@ export function getTerminal(terminalId: string, fontSize = 12): PooledTerminal {
     scrollback: 5000,
     allowProposedApi: true,
     // Prompt themes paint powerline segments with an explicit background and
-    // ANSI `black` as the ink; our ANSI black is a mid grey, which drops to
-    // ~1.15:1 on the blue segment. xterm resolves this against the cell's own
-    // background, so the ink is darkened instead of us repainting the palette
-    // (which would change what programs mean by black). 4.5 is WCAG AA.
+    // ANSI `black` as the ink; theme-derived ANSI black can be a mid grey or
+    // nearly the terminal background, which drops below readable contrast on a
+    // coloured segment. xterm resolves this against the cell's own background,
+    // so the ink is adjusted instead of repainting the palette (which would
+    // change what programs mean by black). 4.5 is WCAG AA.
     minimumContrastRatio: 4.5,
     theme: undefined,
   });

@@ -48,6 +48,7 @@ import {
   Image,
   Info,
   Keyboard,
+  Laptop,
   Layers,
   LayoutDashboard,
   LayoutGrid,
@@ -61,6 +62,7 @@ import {
   MessagesSquare,
   Minimize,
   MonitorSmartphone,
+  Moon,
   MoreHorizontal,
   Package,
   Palette,
@@ -90,6 +92,7 @@ import {
   SquareActivity,
   SquarePen,
   SquareTerminal,
+  Sun,
   Target,
   Terminal,
   Trash2,
@@ -152,6 +155,9 @@ export const PencilLineIcon = wrap(PencilLine);
 export const CopyIcon = wrap(Copy);
 export const PanelRightIcon = wrap(PanelRight);
 export const TerminalIcon = wrap(Terminal);
+export const LaptopIcon = wrap(Laptop);
+export const MoonIcon = wrap(Moon);
+export const SunIcon = wrap(Sun);
 export const MonitorSmartphoneIcon = wrap(MonitorSmartphone);
 export const GlobeIcon = wrap(Globe);
 export const FileIcon = wrap(File);

@@ -1,0 +1,394 @@
+{
+  "accent-cta-bg": {
+    "$type": "color",
+    "$value": "#427e81"
+  },
+  "accent-cta-bg-hover": {
+    "$type": "color",
+    "$value": "#3a6f72"
+  },
+  "accent-cta-bg-pressed": {
+    "$type": "color",
+    "$value": "#326062"
+  },
+  "accent-cta-fg": {
+    "$type": "color",
+    "$value": "#ffffff"
+  },
+  "accent-text": {
+    "$type": "color",
+    "$value": "#3b7174"
+  },
+  "ask-option-hover": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.035)"
+  },
+  "border-default": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.1)"
+  },
+  "border-strong": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.16)"
+  },
+  "chart-1": {
+    "$type": "color",
+    "$value": "#458588"
+  },
+  "chart-2": {
+    "$type": "color",
+    "$value": "#b07d1b"
+  },
+  "chart-3": {
+    "$type": "color",
+    "$value": "#716c0d"
+  },
+  "chart-4": {
+    "$type": "color",
+    "$value": "#b16286"
+  },
+  "chart-5": {
+    "$type": "color",
+    "$value": "#cc241d"
+  },
+  "chart-6": {
+    "$type": "color",
+    "$value": "#757062"
+  },
+  "chat-input-bg": {
+    "$type": "color",
+    "$value": "#fcf3cf"
+  },
+  "composer-pill-bg": {
+    "$type": "color",
+    "$value": "#fcf5d6"
+  },
+  "danger": {
+    "$type": "color",
+    "$value": "#bd221b"
+  },
+  "danger-soft": {
+    "$type": "color",
+    "$value": "#f5d8b3"
+  },
+  "diff-add-bg": {
+    "$type": "color",
+    "$value": "#ede4af"
+  },
+  "diff-add-text": {
+    "$type": "color",
+    "$value": "#696812"
+  },
+  "diff-del-bg": {
+    "$type": "color",
+    "$value": "#f4d4af"
+  },
+  "diff-del-text": {
+    "$type": "color",
+    "$value": "#b9211a"
+  },
+  "draft-indicator": {
+    "$type": "color",
+    "$value": "#3b7174"
+  },
+  "focus-ring": {
+    "$type": "color",
+    "$value": "#458588"
+  },
+  "link": {
+    "$type": "color",
+    "$value": "#3b7174"
+  },
+  "overlay-modal": {
+    "$type": "color",
+    "$value": "rgba(0, 0, 0, 0.45)"
+  },
+  "preview-accent": {
+    "$type": "color",
+    "$value": "#458588"
+  },
+  "preview-dark-bg": {
+    "$type": "color",
+    "$value": "#282828"
+  },
+  "preview-ink-dark": {
+    "$type": "color",
+    "$value": "#ebdbb2"
+  },
+  "preview-ink-light": {
+    "$type": "color",
+    "$value": "#3c3836"
+  },
+  "preview-light-bg": {
+    "$type": "color",
+    "$value": "#fbf1c7"
+  },
+  "scrollbar-thumb": {
+    "$type": "color",
+    "$value": "#e0d7b3"
+  },
+  "search-highlight-active-bg": {
+    "$type": "color",
+    "$value": "#427e81"
+  },
+  "search-highlight-active-fg": {
+    "$type": "color",
+    "$value": "#ffffff"
+  },
+  "search-highlight-bg": {
+    "$type": "color",
+    "$value": "rgba(69, 133, 136, 0.16)"
+  },
+  "search-highlight-text": {
+    "$type": "color",
+    "$value": "#3b7174"
+  },
+  "segmented-active-bg": {
+    "$type": "color",
+    "$value": "#fcf5d9"
+  },
+  "segmented-track-bg": {
+    "$type": "color",
+    "$value": "#f0e6be"
+  },
+  "send-btn-bg": {
+    "$type": "color",
+    "$value": "#427e81"
+  },
+  "send-btn-disabled-bg": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.14)"
+  },
+  "send-btn-disabled-icon": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.3)"
+  },
+  "send-btn-hover-bg": {
+    "$type": "color",
+    "$value": "#3a6f72"
+  },
+  "send-btn-icon": {
+    "$type": "color",
+    "$value": "#ffffff"
+  },
+  "send-btn-pressed-bg": {
+    "$type": "color",
+    "$value": "#326062"
+  },
+  "sidebar-bg": {
+    "$type": "color",
+    "$value": "#f2e9c0"
+  },
+  "sidebar-item-active": {
+    "$type": "color",
+    "$value": "#ece2bb"
+  },
+  "sidebar-item-active-fg": {
+    "$type": "color",
+    "$value": "#3c3836"
+  },
+  "sidebar-item-hover": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.05)"
+  },
+  "status-running": {
+    "$type": "color",
+    "$value": "#458588"
+  },
+  "success": {
+    "$type": "color",
+    "$value": "#676712"
+  },
+  "success-soft": {
+    "$type": "color",
+    "$value": "#eae1b1"
+  },
+  "surface": {
+    "$type": "color",
+    "$value": "#fbf1c7"
+  },
+  "surface-card": {
+    "$type": "color",
+    "$value": "#f7edc4"
+  },
+  "surface-card-ivory": {
+    "$type": "color",
+    "$value": "#fcf6db"
+  },
+  "surface-chip": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.05)"
+  },
+  "surface-elevated": {
+    "$type": "color",
+    "$value": "#fcf5d8"
+  },
+  "surface-elevated-soft": {
+    "$type": "color",
+    "$value": "#f4ebc2"
+  },
+  "surface-hover": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.05)"
+  },
+  "surface-hover-soft": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.035)"
+  },
+  "surface-hover-strong": {
+    "$type": "color",
+    "$value": "rgba(60, 56, 54, 0.09)"
+  },
+  "switch-on-bg": {
+    "$type": "color",
+    "$value": "#427e81"
+  },
+  "switch-on-fg": {
+    "$type": "color",
+    "$value": "#ffffff"
+  },
+  "syntax-comment": {
+    "$type": "color",
+    "$value": "#74685d"
+  },
+  "syntax-function": {
+    "$type": "color",
+    "$value": "#925f10"
+  },
+  "syntax-keyword": {
+    "$type": "color",
+    "$value": "#9d0006"
+  },
+  "syntax-number": {
+    "$type": "color",
+    "$value": "#8f3f71"
+  },
+  "syntax-string": {
+    "$type": "color",
+    "$value": "#716c0d"
+  },
+  "syntax-type": {
+    "$type": "color",
+    "$value": "#925f10"
+  },
+  "term-ansi-black": {
+    "$type": "color",
+    "$value": "#ebdbb2"
+  },
+  "term-ansi-blue": {
+    "$type": "color",
+    "$value": "#458588"
+  },
+  "term-ansi-bright-black": {
+    "$type": "color",
+    "$value": "#928374"
+  },
+  "term-ansi-bright-blue": {
+    "$type": "color",
+    "$value": "#076678"
+  },
+  "term-ansi-bright-cyan": {
+    "$type": "color",
+    "$value": "#427b58"
+  },
+  "term-ansi-bright-green": {
+    "$type": "color",
+    "$value": "#79740e"
+  },
+  "term-ansi-bright-magenta": {
+    "$type": "color",
+    "$value": "#8f3f71"
+  },
+  "term-ansi-bright-red": {
+    "$type": "color",
+    "$value": "#9d0006"
+  },
+  "term-ansi-bright-white": {
+    "$type": "color",
+    "$value": "#3c3836"
+  },
+  "term-ansi-bright-yellow": {
+    "$type": "color",
+    "$value": "#b57614"
+  },
+  "term-ansi-cyan": {
+    "$type": "color",
+    "$value": "#689d6a"
+  },
+  "term-ansi-green": {
+    "$type": "color",
+    "$value": "#98971a"
+  },
+  "term-ansi-magenta": {
+    "$type": "color",
+    "$value": "#b16286"
+  },
+  "term-ansi-red": {
+    "$type": "color",
+    "$value": "#cc241d"
+  },
+  "term-ansi-white": {
+    "$type": "color",
+    "$value": "#7c6f64"
+  },
+  "term-ansi-yellow": {
+    "$type": "color",
+    "$value": "#d79921"
+  },
+  "term-bg": {
+    "$type": "color",
+    "$value": "#fbf1c7"
+  },
+  "term-cursor": {
+    "$type": "color",
+    "$value": "#458588"
+  },
+  "term-fg": {
+    "$type": "color",
+    "$value": "#4b4742"
+  },
+  "text-disabled": {
+    "$type": "color",
+    "$value": "#b2ab90"
+  },
+  "text-inverse": {
+    "$type": "color",
+    "$value": "#ffffff"
+  },
+  "text-placeholder": {
+    "$type": "color",
+    "$value": "#8b8571"
+  },
+  "text-primary": {
+    "$type": "color",
+    "$value": "#3c3836"
+  },
+  "text-secondary": {
+    "$type": "color",
+    "$value": "#6d685c"
+  },
+  "text-tertiary": {
+    "$type": "color",
+    "$value": "#6e6859"
+  },
+  "text-tertiary-stone": {
+    "$type": "color",
+    "$value": "#6d6959"
+  },
+  "tooltip-bg": {
+    "$type": "color",
+    "$value": "#1e1c1b"
+  },
+  "tooltip-fg": {
+    "$type": "color",
+    "$value": "#fffefc"
+  },
+  "warning": {
+    "$type": "color",
+    "$value": "#835c14"
+  },
+  "warning-soft": {
+    "$type": "color",
+    "$value": "#ede0b2"
+  }
+}

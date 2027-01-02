@@ -3,9 +3,9 @@
  *
  * The packaged shell creates its first window while the local server is still
  * starting. A small, strictly allow-listed cache lets that window paint the
- * right light/dark background immediately; it never stores tokens, session
- * content, URLs or anything else from the page. A window that starts hidden
- * (login item) loads nothing until it is first shown.
+ * active family's actual surface and logo tone immediately; it never stores
+ * tokens, session content, URLs or anything else from the page. A window that
+ * starts hidden (login item) loads nothing until it is first shown.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -16,11 +16,15 @@ export const STARTUP_CACHE_MAX_BYTES = 4096;
 
 export type StartupThemeMode = 'light' | 'dark' | 'system';
 export type StartupResolvedTheme = 'light' | 'dark';
+export type StartupSurfaceTone = 'light' | 'dark';
 
 export interface StartupAppearance {
   mode: StartupThemeMode;
   family: string;
   resolved: StartupResolvedTheme;
+  /** Actual family surface; lets the skeleton match the palette, not the mode. */
+  surface?: string;
+  tone?: StartupSurfaceTone;
 }
 
 export interface StartupCache {
@@ -30,19 +34,25 @@ export interface StartupCache {
 
 const THEME_MODES = new Set<string>(['light', 'dark', 'system']);
 const RESOLVED_THEMES = new Set<string>(['light', 'dark']);
+const TONES = new Set<string>(['light', 'dark']);
+const SURFACE_RE = /^#[0-9a-f]{6}$/i;
 const FAMILY_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-/** Accept only the three display fields; anything else in the payload is dropped. */
+/** Accept only the display fields; anything else in the payload is dropped. */
 export function sanitizeAppearance(raw: unknown): StartupAppearance | null {
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Record<string, unknown>;
   if (typeof value.mode !== 'string' || !THEME_MODES.has(value.mode)) return null;
   if (typeof value.resolved !== 'string' || !RESOLVED_THEMES.has(value.resolved)) return null;
   if (typeof value.family !== 'string' || !FAMILY_RE.test(value.family)) return null;
+  const surface =
+    typeof value.surface === 'string' && SURFACE_RE.test(value.surface) ? value.surface.toLowerCase() : null;
+  const tone = typeof value.tone === 'string' && TONES.has(value.tone) ? (value.tone as StartupSurfaceTone) : null;
   return {
     mode: value.mode as StartupThemeMode,
     family: value.family,
     resolved: value.resolved as StartupResolvedTheme,
+    ...(surface && tone ? { surface, tone } : {}),
   };
 }
 
@@ -91,21 +101,24 @@ export function writeStartupCache(file: string, cache: StartupCache): void {
   }
 }
 
-export function skeletonBackground(resolved: StartupResolvedTheme): string {
+export function skeletonBackground(resolved: StartupResolvedTheme, surface?: string): string {
+  if (surface) return surface;
   return resolved === 'dark' ? '#141414' : '#f5f5f4';
 }
 
 /** Inline, script-free skeleton: no network, no token, no user content. */
 export function skeletonHtml(cache: StartupCache | null): string {
-  const resolved = cache?.appearance?.resolved ?? 'light';
-  const background = skeletonBackground(resolved);
-  const logo = resolved === 'dark' ? STARTUP_LOGO_DARK : STARTUP_LOGO_LIGHT;
+  const appearance = cache?.appearance;
+  const resolved = appearance?.resolved ?? 'light';
+  const tone = appearance?.tone ?? resolved;
+  const background = skeletonBackground(resolved, appearance?.surface);
+  const logo = tone === 'dark' ? STARTUP_LOGO_DARK : STARTUP_LOGO_LIGHT;
   return `<!doctype html>
-<html lang="zh-CN" data-theme="${resolved}">
+<html lang="zh-CN" data-theme="${tone}">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
-<meta name="color-scheme" content="${resolved}">
+<meta name="color-scheme" content="${tone}">
 <title>Hermit</title>
 <style>
 html,body{height:100%;margin:0;background:${background}}

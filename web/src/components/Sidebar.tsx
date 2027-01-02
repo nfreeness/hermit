@@ -88,6 +88,7 @@ import type { SidebarMode } from './sidebar/mode';
 import { Brand } from './Brand';
 import { MobileRootHeader } from './mobile/MobileShell';
 import { HistoryControls } from './layout/HistoryControls';
+import { isDevBuild } from '../env';
 import { SidebarToggle } from './layout/SidebarToggle';
 import { useOverlayBack } from '../utils/overlayBack';
 import { writeSessionDrag } from '../utils/sessionDrag';
@@ -3108,7 +3109,7 @@ export function Sidebar({
           </HoverCardGroupProvider>
         </div>
 
-        {!page && (onOpenSettings || updateAction) && (
+        {!page && (onOpenSettings || updateAction || isDevBuild) && (
           <div className="sidebar-foot">
             {onOpenSettings && (
               <button
@@ -3127,31 +3128,39 @@ export function Sidebar({
                 <span>{t`设置`}</span>
               </button>
             )}
-            {updateAction && (
-              <Tip text={updateAction.label} side="top">
-                <button
-                  type="button"
-                  className="sidebar-update-btn"
-                  aria-label={updateAction.label}
-                  onClick={updateAction.onClick}
-                >
-                  <DownloadIcon size={16} />
-                  {updateAction.progress !== undefined && (
-                    <svg className="sidebar-update-progress" viewBox="0 0 24 24" aria-hidden>
-                      <circle className="sidebar-update-progress-track" cx="12" cy="12" r="10" />
-                      <circle
-                        className="sidebar-update-progress-value"
-                        cx="12"
-                        cy="12"
-                        r="10"
-                        pathLength={100}
-                        strokeDasharray={`${Math.max(0, Math.min(100, updateAction.progress))} 100`}
-                      />
-                    </svg>
-                  )}
-                  {updateAction.tone && <span className="sidebar-update-badge" data-tone={updateAction.tone} />}
-                </button>
+            {isDevBuild ? (
+              <Tip text={t`当前为开发环境`} side="top">
+                <span className="sidebar-dev-badge" aria-label={t`当前为开发环境`}>
+                  DEV
+                </span>
               </Tip>
+            ) : (
+              updateAction && (
+                <Tip text={updateAction.label} side="top">
+                  <button
+                    type="button"
+                    className="sidebar-update-btn"
+                    aria-label={updateAction.label}
+                    onClick={updateAction.onClick}
+                  >
+                    <DownloadIcon size={16} />
+                    {updateAction.progress !== undefined && (
+                      <svg className="sidebar-update-progress" viewBox="0 0 24 24" aria-hidden>
+                        <circle className="sidebar-update-progress-track" cx="12" cy="12" r="10" />
+                        <circle
+                          className="sidebar-update-progress-value"
+                          cx="12"
+                          cy="12"
+                          r="10"
+                          pathLength={100}
+                          strokeDasharray={`${Math.max(0, Math.min(100, updateAction.progress))} 100`}
+                        />
+                      </svg>
+                    )}
+                    {updateAction.tone && <span className="sidebar-update-badge" data-tone={updateAction.tone} />}
+                  </button>
+                </Tip>
+              )
             )}
           </div>
         )}

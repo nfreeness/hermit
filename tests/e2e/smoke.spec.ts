@@ -34,8 +34,9 @@ test.beforeEach(async ({ page }) => {
 
 test('shell, sidebar and composer match the target layout', async ({ page }) => {
   const errors = await openApp(page);
-  // Playwright runs against the Vite dev server, which carries the dev wordmark.
-  await expect(page.locator('.brand-name')).toHaveText('Hermit Dev');
+  // The wordmark is identical across builds; Vite dev builds mark themselves in the sidebar footer.
+  await expect(page.locator('.brand-name')).toHaveText('Hermit');
+  await expect(page.locator('.sidebar-dev-badge')).toHaveText('DEV');
   await expect(page.getByRole('button', { name: '搜索会话' })).toBeVisible();
   await expect(page.locator('.new-chat-btn')).toBeVisible();
   await expect(page.locator('.sidebar [data-nav-id="settings"]')).toBeVisible();
@@ -92,7 +93,7 @@ test('settings page: tabs, dark mode and font sizes', async ({ page, request }) 
 
   // Settings opens on 通用; appearance controls live behind the 外观 tab.
   await page.getByRole('button', { name: '外观', exact: true }).click();
-  await page.getByRole('radio', { name: /深色/ }).click();
+  await page.getByRole('tab', { name: /深色/ }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await page.screenshot({ path: path.join(artifacts, 'settings-dark.png') });
 
@@ -146,7 +147,7 @@ test('settings page: tabs, dark mode and font sizes', async ({ page, request }) 
   await page.locator('.sidebar [data-nav-id="settings"]').click();
   await page.getByRole('button', { name: '外观', exact: true }).click();
   const modeLabel = original.themeMode === 'dark' ? '深色' : original.themeMode === 'light' ? '浅色' : '跟随系统';
-  await page.getByRole('radio', { name: modeLabel }).click();
+  await page.getByRole('tab', { name: modeLabel }).click();
   await page.getByRole('spinbutton', { name: '界面字号（像素）' }).fill(String(original.uiFontSize));
   await page.getByRole('spinbutton', { name: '界面字号（像素）' }).blur();
   await page.getByRole('spinbutton', { name: '代码字号（像素）' }).fill(String(original.codeFontSize));

@@ -1,10 +1,12 @@
-import { EXPORT_COMPONENT_CSS, EXPORT_TOKEN_CSS } from './generated/styles.js';
+import type { ThemeFamily } from '@hermit/protocol';
+import { EXPORT_BASE_TOKEN_CSS, EXPORT_COMPONENT_CSS, EXPORT_FAMILY_TOKEN_CSS } from './generated/styles.js';
 import type { ExportTranslator } from './i18n.js';
 import type { ExportRenderOptions } from './types.js';
 
 /** Full application stylesheet for a standalone exported document. */
-export function exportAppStylesheet(): string {
-  return `${EXPORT_TOKEN_CSS}\n${EXPORT_COMPONENT_CSS}`;
+export function exportAppStylesheet(themeFamily: ThemeFamily = 'graphite'): string {
+  const family = EXPORT_FAMILY_TOKEN_CSS[themeFamily] ?? '';
+  return `${EXPORT_BASE_TOKEN_CSS}\n${family}\n${EXPORT_COMPONENT_CSS}`;
 }
 
 export function rootVariableStyle(options: Pick<ExportRenderOptions, 'uiFontSize' | 'codeFontSize'>): string {

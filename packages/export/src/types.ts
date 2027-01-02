@@ -1,4 +1,4 @@
-import type { AppLocale, ThemeFamily } from '@hermit/protocol';
+import { isThemeFamily, type AppLocale, type ThemeFamily } from '@hermit/protocol';
 
 export type ExportFormat = 'markdown' | 'html';
 
@@ -24,7 +24,7 @@ export function normalizeRenderOptions(
 ): ExportRenderOptions {
   const uiFontSize = clampFont(input.uiFontSize, 11, 16, 14);
   const codeFontSize = clampFont(input.codeFontSize, 8, 24, 12);
-  const themeFamily: ThemeFamily = input.themeFamily === 'clay' ? 'clay' : 'graphite';
+  const themeFamily: ThemeFamily = isThemeFamily(input.themeFamily) ? input.themeFamily : 'graphite';
   return {
     locale: input.locale,
     origin: (input.origin ?? '').replace(/\/+$/, ''),

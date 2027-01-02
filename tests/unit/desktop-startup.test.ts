@@ -18,10 +18,24 @@ import {
 import { STARTUP_LOGO_DARK, STARTUP_LOGO_LIGHT } from '../../desktop/electron/startupLogos.ts';
 
 const appearance = { mode: 'dark', family: 'graphite', resolved: 'dark' } as const;
+const themedAppearance = {
+  mode: 'light',
+  family: 'tokyo-night',
+  resolved: 'light',
+  surface: '#1a1b26',
+  tone: 'dark',
+} as const;
 
 test('valid startup cache round-trips appearance only', () => {
-  const cache: StartupCache = { version: STARTUP_CACHE_VERSION, appearance };
+  const cache: StartupCache = { version: STARTUP_CACHE_VERSION, appearance: themedAppearance };
   assert.deepEqual(parseStartupCache(JSON.parse(serializeStartupCache(cache))), cache);
+});
+
+test('invalid or partial surface hints are dropped instead of failing the cache', () => {
+  assert.deepEqual(sanitizeAppearance({ ...appearance, surface: 'red', tone: 'dark' }), appearance);
+  assert.deepEqual(sanitizeAppearance({ ...appearance, surface: '#1a1b26', tone: 'dim' }), appearance);
+  assert.deepEqual(sanitizeAppearance({ ...appearance, surface: '#1a1b26' }), appearance);
+  assert.deepEqual(sanitizeAppearance(themedAppearance), themedAppearance);
 });
 
 test('serialize drops tokens, URLs and unknown fields', () => {
@@ -91,6 +105,27 @@ test('skeleton is script-free, network-free and theme-aware', () => {
     assert.match(html, /default-src 'none'/);
   }
   assert.match(skeletonDataUrl(null), /^data:text\/html;charset=utf-8,/);
+});
+
+test('skeleton matches the actual surface and logo tone instead of the mode', () => {
+  const darkOnlyInLightMode = skeletonHtml({ version: STARTUP_CACHE_VERSION, appearance: themedAppearance });
+  assert.match(darkOnlyInLightMode, /data-theme="dark"/);
+  assert.match(darkOnlyInLightMode, /background:#1a1b26/);
+  assert.ok(darkOnlyInLightMode.includes(STARTUP_LOGO_DARK));
+
+  const lightOnlyInDarkMode = skeletonHtml({
+    version: STARTUP_CACHE_VERSION,
+    appearance: {
+      mode: 'dark',
+      family: 'proof',
+      resolved: 'dark',
+      surface: '#f5f3ed',
+      tone: 'light',
+    },
+  });
+  assert.match(lightOnlyInDarkMode, /data-theme="light"/);
+  assert.match(lightOnlyInDarkMode, /background:#f5f3ed/);
+  assert.ok(lightOnlyInDarkMode.includes(STARTUP_LOGO_LIGHT));
 });
 
 test('skeleton logo matches the shipped product mark', () => {

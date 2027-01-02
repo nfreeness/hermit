@@ -47,10 +47,6 @@
     "$type": "color",
     "$value": "#682626"
   },
-  "dev-accent": {
-    "$type": "color",
-    "$value": "#d97757"
-  },
   "diff-add-bg": {
     "$type": "color",
     "$value": "#1f3124"
@@ -83,9 +79,9 @@
     "$type": "color",
     "$value": "rgba(0, 0, 0, 0.55)"
   },
-  "preview-clay-accent": {
+  "scrollbar-thumb": {
     "$type": "color",
-    "$value": "#d97757"
+    "$value": "#393936"
   },
   "search-highlight-active-bg": {
     "$type": "color",
@@ -134,10 +130,6 @@
   "send-btn-pressed-bg": {
     "$type": "color",
     "$value": "#b5532f"
-  },
-  "scrollbar-thumb": {
-    "$type": "color",
-    "$value": "#393936"
   },
   "sidebar-bg": {
     "$type": "color",

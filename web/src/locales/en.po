@@ -335,11 +335,8 @@ msgid "{0} 默认提示词"
 msgstr "{0} default prompt"
 
 #. placeholder {0}: PROCESS_KIND_LABEL[kind]
-#. placeholder {0}: item.label
 #. placeholder {1}: activity.label
-#. placeholder {1}: item.description
 #: src/components/process/ActivityRow.tsx
-#: src/components/settings/AppearanceSection.tsx
 msgid "{0}：{1}"
 msgstr "{0}: {1}"
 
@@ -1512,10 +1509,6 @@ msgstr "pending"
 msgid "个待处理请求"
 msgstr "pending requests"
 
-#: src/components/settings/AppearanceSection.tsx
-msgid "中性黑白"
-msgstr "Neutral black and white"
-
 #: src/components/message/blocks.tsx
 msgid "中间内容未保留"
 msgstr "Middle part not kept"
@@ -1553,10 +1546,6 @@ msgstr "Fallback models to try in order when the main model is overloaded, comma
 #: src/components/settings/claude-code/schema.ts
 msgid "主线程代理"
 msgstr "Main thread agent"
-
-#: src/components/settings/AppearanceSection.tsx
-msgid "主题"
-msgstr "Theme"
 
 #: src/components/settings/AppearanceSection.tsx
 msgid "主题风格"
@@ -4152,10 +4141,6 @@ msgstr "Failed, exit code {exitCode}"
 msgid "头名称"
 msgstr "Header"
 
-#: src/components/settings/AppearanceSection.tsx
-msgid "奶油陶土"
-msgstr "Cream clay"
-
 #: src/components/PermissionCards.tsx
 #: src/components/settings/claude-code/schema.ts
 msgid "始终允许"
@@ -4960,6 +4945,10 @@ msgstr "The current config.json will be replaced with an empty configuration; pr
 #: src/i18n/server-errors.ts
 msgid "当前不在计划模式"
 msgstr "Not in plan mode"
+
+#: src/components/Sidebar.tsx
+msgid "当前为开发环境"
+msgstr "Development environment"
 
 #: src/i18n/server-errors.ts
 msgid "当前会话已有一个侧边提问在进行"
@@ -8111,10 +8100,6 @@ msgstr "Relative to the project root. Leave empty to use ~/.claude/plans/"
 msgid "知道了"
 msgstr "Got it"
 
-#: src/components/settings/AppearanceSection.tsx
-msgid "石墨"
-msgstr "Graphite"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "破坏性操作，用户意图可放行。每行一条，可写 $defaults"
 msgstr "Destructive actions that may pass on user intent. One per line; $defaults allowed."
@@ -10187,10 +10172,6 @@ msgstr "Restrict organization UUID"
 #: src/components/settings/claude-code/schema.ts
 msgid "除事件驱动外每隔 N 秒重跑一次"
 msgstr "Rerun every N seconds in addition to event triggers."
-
-#: src/components/settings/AppearanceSection.tsx
-msgid "陶土"
-msgstr "Clay"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "隐藏"

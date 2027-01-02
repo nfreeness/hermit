@@ -33,6 +33,8 @@ import { installPerfObserver } from './perf/observe';
 import { installClientLog, logClientEvent } from './diagnostics/clientLog';
 import { installServerCapabilities } from './serverCapabilities';
 import { serverOrigin, setServerBaseInvalidReporter } from './serverBase';
+import { isThemeFamily } from '@hermit/protocol';
+import { loadFamilyCss } from './theme/familyCss';
 import './styles/index.css';
 
 // Keep the shell sized to the visible area while a phone keyboard is open.
@@ -89,6 +91,12 @@ async function start() {
   const token = chooseToken(urlToken, nativeToken);
   if (token) setToken(token);
   installMobileThemeSync();
+  // The boot script already put the chosen family on <html>; load its colour
+  // rules before the first React commit so the first content frame is themed.
+  // A failed stylesheet request must not block the app or the native splash:
+  // render with the base palette and let the next appearance sync retry.
+  const bootFamily = document.documentElement.dataset.themeFamily;
+  if (isThemeFamily(bootFamily)) await loadFamilyCss(bootFamily).catch(() => undefined);
   const root = createRoot(document.getElementById('root')!);
   // Commit the first React tree synchronously: the double rAF below must land
   // after real content exists, or the native splash hides over a blank page.

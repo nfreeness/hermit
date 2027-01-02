@@ -1,8 +1,8 @@
 /**
- * The app mark has two versions: an ink pebble for the light theme and a paper
- * pebble for the dark one. Both are rendered and CSS picks by `data-theme`, so
- * switching themes repaints without React having to subscribe to the root
- * attribute.
+ * The app mark has two versions: an ink pebble for light surfaces and a paper
+ * pebble for dark surfaces. Both are rendered and CSS picks by the resolved
+ * surface tone (`data-theme-tone`), not by the light/dark mode setting, so a
+ * family whose light mode is itself dark still gets the right mark.
  */
 export function LogoMark({ className = '' }: { className?: string }) {
   const base = className.trim();

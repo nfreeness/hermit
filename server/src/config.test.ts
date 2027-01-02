@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { THEME_FAMILIES } from '@hermit/protocol';
 import {
   normalizeAppearance,
   normalizeDisplay,
@@ -10,8 +11,9 @@ import {
 } from './config.js';
 
 test('theme family keeps known ids and falls back for unknown values', () => {
-  assert.equal(normalizeAppearance({ themeFamily: 'graphite' }).themeFamily, 'graphite');
-  assert.equal(normalizeAppearance({ themeFamily: 'clay' }).themeFamily, 'clay');
+  for (const family of THEME_FAMILIES) {
+    assert.equal(normalizeAppearance({ themeFamily: family }).themeFamily, family);
+  }
   assert.equal(normalizeAppearance({ themeFamily: 'neon' }).themeFamily, 'graphite');
   assert.equal(normalizeAppearance(undefined).themeFamily, 'graphite');
 });
