@@ -4086,7 +4086,7 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
     HERMIT_RUNNER_STORAGE: '1',
   };
   const runF4a = (args, options = {}) =>
-    scenario.runWrapper(scenario.installWrapper, args, { cwd: scenario.dir, ...options, env: f4aEnv });
+    scenario.runWrapper(scenario.installWrapper, args, { cwd: scenario.dir, ...options, env: options.env ?? f4aEnv });
   const expectedRelease = createReleaseManifest({
     buildId,
     appVersion: templateManifest.version,
@@ -4784,6 +4784,113 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
     'F4a upgraded stop removes server.json and leaves no gc.lock',
     !existsSync(path.join(scenario.home, 'server.json')) && !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')),
   );
+  // F4a-on GC in the installed release: dry-run plans only the superseded
+  // release1 anchor/api, real cleanup deletes them and keeps release2/web/
+  // shared role deps+node intact.
+  const f4aGcEnv = {
+    ...f4aEnv,
+    HERMIT_RUNTIME_GC_GRACE_MS: '0',
+  };
+  const api2CleanupAbs = path.join(runtimeRoot, ...release2.dirs.api.split('/'));
+  const cleanupBefore = snapshotRuntimeShallow(scenario.home);
+  const f4aCleanupDry = runF4a(['cleanup', '--dry-run', '--json'], { env: f4aGcEnv });
+  const f4aCleanupDryPlan = f4aCleanupDry.json?.plan ?? {};
+  const cleanupAfterDry = snapshotRuntimeShallow(scenario.home);
+  checks.check(
+    'F4a cleanup dry-run plans release1 anchor/api removal and protects release2/web/role deps+node without writing',
+    f4aCleanupDry.exitCode === 0 &&
+      f4aCleanupDry.json?.ok === true &&
+      f4aCleanupDry.json?.dryRun === true &&
+      f4aCleanupDry.json?.roleLayout === true &&
+      f4aCleanupDry.json?.counts?.removedBuilds === 0 &&
+      f4aCleanupDryPlan.builds?.includes(expectedAnchorName) &&
+      !f4aCleanupDryPlan.builds?.includes(anchor2Name) &&
+      f4aCleanupDryPlan.roles?.api?.includes(apiRel) &&
+      !f4aCleanupDryPlan.roles?.api?.includes(release2.dirs.api) &&
+      !f4aCleanupDryPlan.roles?.web?.includes(webRel) &&
+      !f4aCleanupDryPlan.roles?.deps?.includes(templateManifest.depsKey) &&
+      !f4aCleanupDryPlan.roles?.node?.includes(templateManifest.nodeKey) &&
+      !f4aCleanupDryPlan.deps?.includes(templateManifest.depsKey) &&
+      !f4aCleanupDryPlan.nodes?.includes(templateManifest.nodeKey) &&
+      existsSync(anchorAbs) &&
+      existsSync(apiAbs) &&
+      JSON.stringify(cleanupBefore) === JSON.stringify(cleanupAfterDry),
+    {
+      exitCode: f4aCleanupDry.exitCode,
+      code: f4aCleanupDry.json?.code,
+      reason: f4aCleanupDry.json?.reason,
+      plan: f4aCleanupDryPlan,
+      graceMs: f4aCleanupDry.json?.graceMs,
+      skippedReasons: f4aCleanupDry.json?.skippedReasons,
+      entries: f4aCleanupDry.json?.entries,
+      stderrTail: f4aCleanupDry.stderr.trim().slice(-400),
+    },
+  );
+  const f4aCleanupReal = runF4a(['cleanup', '--json'], { env: f4aGcEnv });
+  const f4aCleanupRealJson = f4aCleanupReal.json;
+  checks.check(
+    'F4a real cleanup removes release1 anchor/api only and keeps release2/web/role deps+node',
+    f4aCleanupReal.exitCode === 0 &&
+      f4aCleanupRealJson?.ok === true &&
+      f4aCleanupRealJson?.dryRun === false &&
+      f4aCleanupRealJson?.roleLayout === true &&
+      f4aCleanupRealJson?.counts?.removedBuilds === 1 &&
+      f4aCleanupRealJson?.counts?.roles?.removed?.api === 1 &&
+      f4aCleanupRealJson?.counts?.roles?.removed?.web === 0 &&
+      f4aCleanupRealJson?.counts?.roles?.removed?.deps === 0 &&
+      f4aCleanupRealJson?.counts?.roles?.removed?.node === 0 &&
+      !existsSync(anchorAbs) &&
+      !existsSync(apiAbs) &&
+      existsSync(anchor2DirAbs) &&
+      existsSync(path.join(anchor2DirAbs, RELEASE_MARKER_FILE)) &&
+      existsSync(api2CleanupAbs) &&
+      existsSync(webAbs) &&
+      existsSync(path.join(webAbs, 'index.html')) &&
+      existsSync(roleDepsDir) &&
+      existsSync(path.join(roleDepsDir, 'node_modules')) &&
+      existsSync(depsMarkerPath) &&
+      existsSync(roleNodeDir) &&
+      existsSync(roleNodeBinary) &&
+      existsSync(nodeMarkerPath) &&
+      existsSync(path.join(runtimeRoot, 'deps', templateManifest.depsKey)) &&
+      existsSync(path.join(runtimeRoot, 'node', templateManifest.nodeKey)) &&
+      !existsSync(path.join(runtimeRoot, '.locks', 'gc.lock')) &&
+      !existsSync(path.join(runtimeRoot, '.locks', 'ops.lock')) &&
+      runtimeTempEntries(runtimeRoot).length === 0,
+    {
+      exitCode: f4aCleanupReal.exitCode,
+      code: f4aCleanupRealJson?.code,
+      reason: f4aCleanupRealJson?.reason,
+      counts: f4aCleanupRealJson?.counts,
+      stderrTail: f4aCleanupReal.stderr.trim().slice(-400),
+      remaining: {
+        anchor1: existsSync(anchorAbs),
+        api1: existsSync(apiAbs),
+        anchor2: existsSync(anchor2DirAbs),
+        api2: existsSync(api2CleanupAbs),
+        web: existsSync(webAbs),
+        roleDeps: existsSync(roleDepsDir),
+        roleNode: existsSync(roleNodeDir),
+        legacyDeps: existsSync(path.join(runtimeRoot, 'deps', templateManifest.depsKey)),
+        legacyNode: existsSync(path.join(runtimeRoot, 'node', templateManifest.nodeKey)),
+      },
+    },
+  );
+  checks.check(
+    'F4a cleanup leaves shared web/role deps/node marker files untouched',
+    [webMarkerPath, depsMarkerPath, nodeMarkerPath].every((file) => {
+      const before = untouchedBefore.get(file);
+      return (
+        before !== undefined &&
+        readFileSync(file, 'utf8') === before.raw &&
+        statSync(file).ino === before.ino &&
+        statSync(file).mtimeMs === before.mtimeMs
+      );
+    }),
+    {
+      webMarker: roleMarkerAt(webMarkerPath, 'web')?.buildId,
+    },
+  );
 
   const anchor2Abs = path.join(runtimeRoot, anchor2Name);
   const anchor2MarkerPath = path.join(anchor2Abs, '.hermit-runtime.json');
@@ -4834,6 +4941,9 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
   );
 
   for (const file of untouchedPaths) {
+    if (file === anchorMarkerPath || file === anchorReleasePath || file === apiMarkerPath) {
+      continue;
+    }
     const before = untouchedBefore.get(file);
     checks.check(
       `F4a upgrade leaves ${path.basename(path.dirname(file))}/${path.basename(file)} untouched`,
