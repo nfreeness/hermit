@@ -612,6 +612,32 @@ function runCliCleanup(fx: RoleFixture, port: number, extra: string[] = []): Pro
   });
 }
 
+/**
+ * Run a dry-run CLI cleanup that expects no other GC pass to hold `gc.lock`.
+ * Periodic Supervisor GC can still acquire the lock while the CLI process is
+ * booting, in which case cleanup exits `cleanup_locked`/`lock_busy`; retry that
+ * expected outcome a bounded number of times and fail fast on any other error.
+ */
+async function runCliCleanupWhenUnlocked(fx: RoleFixture, port: number, timeoutMs = 15_000): Promise<CliRunResult> {
+  const deadline = Date.now() + timeoutMs;
+  let last: CliRunResult | null = null;
+  while (Date.now() < deadline) {
+    const cli = await runCliCleanup(fx, port, ['--dry-run', '--json']);
+    last = cli;
+    if (cli.code === 0) return cli;
+    let payload: { code?: unknown; reason?: unknown } | null = null;
+    try {
+      payload = JSON.parse(cli.out.trim()) as { code?: unknown; reason?: unknown };
+    } catch {
+      payload = null;
+    }
+    if (payload?.code !== 'cleanup_locked' || payload.reason !== 'lock_busy') return cli;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.ok(last, 'cli cleanup never ran');
+  return last;
+}
+
 test('Supervisor hosted GC runs on startup with self-held rollback gc.lock, keeps it, and CLI cleanup skips lock_busy', {
   timeout: 120_000,
 }, async () => {
@@ -683,7 +709,7 @@ test('Supervisor hosted GC self-acquires/releases gc.lock when rollbackTarget is
     roleFlag: true,
     roleLayout: true,
     startupDelayMs: 120,
-    intervalMs: 400,
+    intervalMs: 1_200,
   });
   try {
     const health = await waitHealthy(port, spawned);
@@ -692,7 +718,7 @@ test('Supervisor hosted GC self-acquires/releases gc.lock when rollbackTarget is
       () => events(readLogLines(supervisorLog(fx, bootId)), 'runtime_gc_completed').length >= 1,
       10_000,
     );
-    assert.equal(fs.existsSync(gcLockFile(fx.stateDir)), false, 'GC must release its own gc.lock');
+    await waitForAsync(() => fs.existsSync(gcLockFile(fx.stateDir)) === false, 10_000);
     assert.equal(fs.existsSync(fx.garbageWebDir), false);
     const firstLines = readLogLines(supervisorLog(fx, bootId));
     const starts = events(firstLines, 'runtime_gc_started');
@@ -709,14 +735,25 @@ test('Supervisor hosted GC self-acquires/releases gc.lock when rollbackTarget is
     );
     const periodicLines = events(readLogLines(supervisorLog(fx, bootId)), 'runtime_gc_started');
     assert.ok(periodicLines.some((line) => line.data?.trigger === 'supervisor_periodic'));
+    await waitForAsync(
+      () =>
+        events(readLogLines(supervisorLog(fx, bootId)), 'runtime_gc_completed').some(
+          (line) => line.data?.trigger === 'supervisor_periodic',
+        ),
+      10_000,
+    );
+    await waitForAsync(() => fs.existsSync(gcLockFile(fx.stateDir)) === false, 10_000);
 
-    // CLI cleanup runs cleanly once no GC pass or Supervisor lock is active.
-    await waitForAsync(() => fs.existsSync(gcLockFile(fx.stateDir)) === false, 5000).catch(() => undefined);
-    const cli = await runCliCleanup(fx, port, ['--dry-run', '--json']);
-    assert.equal(cli.code, 0, cli.err);
+    // CLI cleanup runs cleanly once no GC pass or Supervisor lock is active;
+    // a periodic pass may start while the CLI boots, so retry lock_busy.
+    const cli = await runCliCleanupWhenUnlocked(fx, port);
+    assert.equal(cli.code, 0, `code=${cli.code} out=${cli.out} err=${cli.err}`);
     const payload = JSON.parse(cli.out.trim()) as Record<string, unknown>;
     assert.equal(payload.ok, true);
     assert.equal(payload.roleLayout, true);
+    assert.equal(payload.dryRun, true);
+    assert.equal(fs.existsSync(fx.apiDir), true);
+    assert.equal(fs.existsSync(fx.webDir), true);
 
     const stop = await stopViaApi(port, spawned);
     assert.equal(stop.code, 0, stop.stderr);
