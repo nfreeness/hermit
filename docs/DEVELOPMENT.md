@@ -114,7 +114,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 单台 Mac 与单个 GitHub 账号下的验证分工：
 
 - **本地**：受影响包的检查、真实运行证据；`merge:local` 跑格式、文档、CSS、deadcode、类型、单测、受影响 server 测试 / web 构建、i18n 与发布剥离检查，不跑性能与 e2e。
-- **托管 CI**（GitHub 托管的 Ubuntu 与 macOS runner）：PR 与 `merge:ci` / `merge:main` 按改动范围跑静态检查、平台测试、web 构建与 e2e，是标准/高风险档的合并门禁。PR 与合并门禁用同一套路由：e2e 只跑受影响 spec（`scripts/e2e-scope.mjs` 显式映射的叶子功能区），共享层/未知路径回退全量；桌面壳、原生 App、仅服务端/桌面消费的共享包、文档、普通单测与非 e2e 的脚本/工具配置不触发 e2e（`none`）；nightly `main-full` 再全量兜底一次。
+- **托管 CI**（GitHub 托管的 Ubuntu 与 macOS runner）：PR 与 `merge:ci` / `merge:main` 按改动范围跑静态检查、平台测试、web 构建与 e2e，是标准/高风险档的合并门禁。PR 与合并门禁用同一套路由：e2e 只跑受影响 spec（`scripts/e2e-scope.mjs` 显式映射的叶子功能区），共享层/未知路径回退全量；桌面壳、原生 App、仅服务端/桌面消费的共享包、文档、普通单测与非 e2e 的脚本/工具配置不触发 e2e（`none`）；根与 `web/` 的 `package.json` 改动不改浏览器运行时，也不触发 e2e（依赖变化看 `pnpm-lock.yaml`，未同步时 `--frozen-lockfile` 安装会失败）；nightly `main-full` 再全量兜底一次。
 - **自托管 Mac**：只跑定时或手动重型任务（`perf-gate`、`perf-desktop`、`soak`）；PR、普通 dispatch 与合并 CI 不触发自托管，避免排队和抢本机资源。
 - 夜间 `main-full` / `flake-watch` 兜底全量与 flake；nightly 变红或超过一个月的 soak 未通过时，发版前必须补跑并修复。
 

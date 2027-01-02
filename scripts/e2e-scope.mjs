@@ -98,7 +98,9 @@ const E2E_TOOLING = [/^scripts\/e2e-(?:server|sharded)\.mjs$/];
 /**
  * 与浏览器 e2e 无关的路径：桌面壳 / 原生 App 不参与 Playwright；服务端与桌面
  * 共享的运行时包不被 web 引用；文档、普通单测、根目录/子包检查脚本与工具配置
- * 不改变 web 渲染与 e2e 运行环境。命中这些路径不回退全量，只忽略。
+ * 不改变 web 渲染与 e2e 运行环境。根与 web 的 package.json 也只是脚本/依赖
+ * 清单：依赖变化必须同时改 pnpm-lock.yaml（仍回退全量），未同步的改动用
+ * `--frozen-lockfile` 安装即失败。命中这些路径不回退全量，只忽略。
  */
 const E2E_IGNORED = [
   /^desktop\//,
@@ -111,6 +113,8 @@ const E2E_IGNORED = [
   /^\.claude\//,
   /^biome\.jsonc?$/,
   /(?:^|\/)tsconfig[^/]*\.json$/,
+  /^package\.json$/,
+  /^web\/package\.json$/,
   /^scripts\//,
   /^web\/scripts\//,
   /^tests\/(?!e2e\/)/,

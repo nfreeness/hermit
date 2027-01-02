@@ -250,11 +250,18 @@ test('packages/export is an explicit shared runtime package, not unknown', () =>
 });
 
 test('root configuration is treated as full', () => {
-  for (const file of ['package.json', 'pnpm-lock.yaml', 'playwright.config.ts']) {
+  for (const file of ['pnpm-lock.yaml', 'playwright.config.ts']) {
     const result = classify([file]);
     assert.equal(result.scope, 'full', file);
     assert.equal(result.run_e2e, 'true', file);
     assert.equal(result.run_server_tests, 'true', file);
+  }
+  for (const file of ['package.json', 'web/package.json']) {
+    const result = classify([file]);
+    assert.equal(result.scope, 'full', file);
+    assert.equal(result.run_server_tests, 'true', file);
+    assert.equal(result.run_e2e, 'false', file);
+    assert.equal(result.e2e_mode, 'none', file);
   }
 });
 
