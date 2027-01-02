@@ -9,11 +9,15 @@
  * carry CJK text, and obsolete entries must be cleaned up after a copy change.
  *
  * Usage:
- *   node scripts/check-i18n.mjs [--catalog-dir <dir>] [--name <label>]
+ *   node scripts/check-i18n.mjs [--catalog-dir <dir>] [--name <label>] [--sync]
  *
  * `--catalog-dir` defaults to `src/locales` next to this script's package; the
- * export package passes its own `locales` directory.
+ * export package passes its own `locales` directory. `--sync` additionally runs
+ * `lingui extract --clean` into a temporary directory (the working tree is not
+ * touched) and fails when the checked-in catalogs are out of date with source.
+ * The export package is kept in sync by `build-assets --check` instead.
  */
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +34,7 @@ const catalogDir = argValue('--catalog-dir')
   ? path.resolve(process.cwd(), argValue('--catalog-dir'))
   : path.join(packageRoot, 'src/locales');
 const name = argValue('--name') ?? 'web';
+const sync = args.includes('--sync');
 const SOURCE_LOCALE = 'zh-CN';
 const LOCALES = ['zh-CN', 'en', 'zh-TW'];
 /** Han characters, including the extension blocks a translation can borrow. */
@@ -63,6 +68,68 @@ for (const locale of LOCALES) {
 
 const source = catalogs[SOURCE_LOCALE].filter((entry) => !entry.obsolete);
 const sourceIds = new Set(source.map(identity));
+
+/**
+ * Source ↔ catalog sync: extract into a temporary copy of the catalogs so the
+ * working tree stays untouched, then compare byte-for-byte. A source message
+ * added or removed without `lingui extract --clean` changes the output here.
+ */
+function checkCatalogSync() {
+  const tempDir = fs.mkdtempSync(path.join(packageRoot, '.i18n-check-'));
+  const tempCatalogs = path.join(tempDir, 'catalogs');
+  try {
+    fs.mkdirSync(tempCatalogs);
+    for (const locale of LOCALES) {
+      fs.copyFileSync(path.join(catalogDir, `${locale}.po`), path.join(tempCatalogs, `${locale}.po`));
+    }
+    const baseConfig = path.join(packageRoot, 'lingui.config.ts');
+    const relative = path.relative(tempDir, baseConfig).split(path.sep).join('/');
+    const specifier = relative.startsWith('.') ? relative : `./${relative}`;
+    const tempConfig = path.join(tempDir, 'lingui.config.ts');
+    fs.writeFileSync(
+      tempConfig,
+      [
+        `import base from ${JSON.stringify(specifier)};`,
+        'export default {',
+        '  ...base,',
+        `  rootDir: ${JSON.stringify(packageRoot)},`,
+        '  catalogs: base.catalogs.map((catalog) => ({',
+        '    ...catalog,',
+        `    path: ${JSON.stringify(path.join(tempCatalogs, '{locale}').split(path.sep).join('/'))},`,
+        '  })),',
+        '};',
+        '',
+      ].join('\n'),
+    );
+    const lingui = path.join(scriptDir, '..', 'node_modules', '.bin', 'lingui');
+    try {
+      execFileSync(lingui, ['extract', '--config', tempConfig, '--clean'], {
+        cwd: packageRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      const detail = [error.stdout, error.stderr].filter(Boolean).join('').trim() || error.message;
+      errors.push(`catalog 同步检查无法运行 lingui extract：${detail}`);
+      return;
+    }
+    const outOfSync = LOCALES.filter(
+      (locale) =>
+        !fs
+          .readFileSync(path.join(catalogDir, `${locale}.po`))
+          .equals(fs.readFileSync(path.join(tempCatalogs, `${locale}.po`))),
+    );
+    if (outOfSync.length > 0) {
+      errors.push(
+        `catalog 与源码不同步（${outOfSync.join(', ')}）：运行 \`pnpm -C web exec lingui extract --clean\` 后提交`,
+      );
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+if (sync) checkCatalogSync();
 
 for (const locale of LOCALES) {
   const active = catalogs[locale].filter((entry) => !entry.obsolete);

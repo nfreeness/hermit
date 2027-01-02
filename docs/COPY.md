@@ -380,7 +380,7 @@ CLI 接受 `manual` 作为 `default` 的别名；Hermit 内部值仍用 `default
 
 ## 12. 新增、修改、删除文案
 
-所有面向用户的文案都按这个顺序改。漏掉提取步骤时构建不会报错——catalog 里根本没有这条消息，检查只能覆盖已经提取的条目。
+所有面向用户的文案都按这个顺序改。漏掉提取步骤会被检查拦住：`pnpm -C web check:i18n` 与 `web build` 会在临时目录跑 `lingui extract --clean` 并比对工作区 catalog（不改动文件），源码与 catalog 不同步即失败；同时仍校验已有条目的翻译完整性。
 
 1. 在 zh-CN 里按 §2–§8 写；组件只用 `t` 宏，动态值用 `{name}` 占位符或 ICU plural。
 2. 跑 `pnpm -C web exec lingui extract`；新 msgid 会进入三份 catalog。
