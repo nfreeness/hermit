@@ -61,6 +61,7 @@ import {
 import { createTray, refreshTray } from './tray.js';
 import {
   devQuitConfirmDetail,
+  devQuitPromptNeeded,
   hasActiveWork,
   manualSwitchDialogSpec,
   normalizeCounts,
@@ -139,6 +140,12 @@ let serverReadyAt: number | null = null;
 const servingMode = servingModeFor({ packaged: app.isPackaged, env: process.env });
 const isDev = servingMode.mode === 'vite';
 const DEV_URL = servingMode.viteUrl;
+/**
+ * `pnpm dev` spawns this shell with `HERMIT_DEV_SUPERVISOR=1` and stops the
+ * server, web and window together when it exits. A standalone `pnpm
+ * desktop:dev` shell is not managed by that supervisor and quits on its own.
+ */
+const DEV_SUPERVISED = isDev && process.env.HERMIT_DEV_SUPERVISOR === '1';
 /**
  * The shipped app has no developer tools: the View menu drops the entry and
  * the webContents refuses to open them. The unpackaged dev shell keeps both,
@@ -1415,9 +1422,9 @@ async function refreshDevBusy(): Promise<void> {
   if (health) devBusy = health;
 }
 
-/** The dev shell's quit question, answered from the cached reading. */
+/** The supervised dev shell's quit question, answered from the cached reading. */
 function confirmDevQuit(): boolean {
-  if (!hasActiveWork(devBusy)) return true;
+  if (!devQuitPromptNeeded({ supervised: DEV_SUPERVISED, counts: devBusy })) return true;
   const choice = dialog.showMessageBoxSync({
     type: 'warning',
     buttons: [tr('dialog.cancel'), tr('dialog.quit')],
@@ -3173,7 +3180,7 @@ if (!gotLock) {
 
     try {
       await server.start();
-      if (isDev) {
+      if (DEV_SUPERVISED) {
         // Keep the quit confirmation's answer warm; the dev server is not ours
         // to ask synchronously.
         void refreshDevBusy();

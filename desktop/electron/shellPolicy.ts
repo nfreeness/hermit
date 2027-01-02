@@ -186,10 +186,19 @@ export function manualSwitchDialogSpec(
   };
 }
 
-export function devQuitConfirmDetail(counts: { activeRuns: number; activeTasks: number } | null | undefined): string {
-  const sessions = countText('sessions', counts?.activeRuns ?? 0);
-  const tasks = countText('tasks', counts?.activeTasks ?? 0);
-  return tr('dialog.devQuitBody', { sessions, tasks });
+export function devQuitConfirmDetail(counts: ActivityCounts | null | undefined): string {
+  return tr('dialog.devQuitBody', countValues(counts));
+}
+
+/**
+ * Only the `pnpm dev` supervisor turns a shell quit into stopping the whole dev
+ * environment; a standalone dev shell quits alone and asks nothing.
+ */
+export function devQuitPromptNeeded(input: {
+  supervised: boolean;
+  counts: ActivityCounts | null | undefined;
+}): boolean {
+  return input.supervised && hasActiveWork(input.counts);
 }
 
 /** The `before-quit` clean-exit and detach reason for a packaged shell exit. */

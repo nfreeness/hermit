@@ -37,6 +37,7 @@ import {
 import { setDesktopLocale, tr } from '../../desktop/electron/localeCore.ts';
 import {
   devQuitConfirmDetail,
+  devQuitPromptNeeded,
   downgradeConfirmDetail,
   hasActiveWork,
   manualSwitchDialogSpec,
@@ -515,6 +516,16 @@ test('busy counts cover runs, tasks and terminals', () => {
   assert.deepEqual(normalizeCounts({ activeRuns: 2 }), { activeRuns: 2, activeTasks: 0, activeTerminals: 0 });
 });
 
+test('only a supervisor-managed dev shell asks before quitting on active work', () => {
+  const terminal = { activeRuns: 0, activeTasks: 0, activeTerminals: 1 };
+  const idle = { activeRuns: 0, activeTasks: 0, activeTerminals: 0 };
+  assert.equal(devQuitPromptNeeded({ supervised: true, counts: terminal }), true);
+  assert.equal(devQuitPromptNeeded({ supervised: true, counts: idle }), false);
+  assert.equal(devQuitPromptNeeded({ supervised: true, counts: null }), false);
+  assert.equal(devQuitPromptNeeded({ supervised: false, counts: terminal }), false);
+  assert.equal(devQuitPromptNeeded({ supervised: false, counts: { activeRuns: 2, activeTasks: 1 } }), false);
+});
+
 test('tray server items never offer stop in dev and offer start only when stopped', () => {
   const kinds = (input: Parameters<typeof trayServerItems>[0]) => trayServerItems(input).map((item) => item.kind);
   assert.deepEqual(kinds({ dev: true, stopped: false, stopping: false }), ['restart']);
@@ -675,7 +686,8 @@ test('stop confirmation copy lists sessions, tasks and terminals and names the i
     assert.equal(/undefined|NaN/.test(unknown), false);
     assert.notEqual(unknown, stopConfirmDetail({ activeRuns: 0, activeTasks: 0, activeTerminals: 0 }));
     assert.notEqual(restartConfirmDetail(counts), '');
-    assert.notEqual(devQuitConfirmDetail({ activeRuns: 2, activeTasks: 1 }), '');
+    assert.notEqual(devQuitConfirmDetail({ activeRuns: 2, activeTasks: 1, activeTerminals: 3 }), '');
+    assert.match(devQuitConfirmDetail(counts), /3/);
     for (const reason of ['busy', 'identity_mismatch', 'token_mismatch', 'timeout', 'signal_failed']) {
       assert.notEqual(stopFailureText(reason), reason, `${locale}:${reason}`);
     }
@@ -683,7 +695,12 @@ test('stop confirmation copy lists sessions, tasks and terminals and names the i
   }
   setDesktopLocale('zh-CN');
   assert.match(stopConfirmDetail({ activeRuns: 1, activeTasks: 2, activeTerminals: 3 }), /终端/);
-  assert.match(devQuitConfirmDetail({ activeRuns: 1, activeTasks: 2 }), /退出会停止/);
+  assert.match(devQuitConfirmDetail({ activeRuns: 1, activeTasks: 2, activeTerminals: 3 }), /退出会停止/);
+  assert.match(
+    devQuitConfirmDetail({ activeRuns: 0, activeTasks: 0, activeTerminals: 1 }),
+    /0 个会话.*0 个后台任务.*1 个终端/,
+  );
+  assert.match(tr('dialog.devQuitTitle'), /任务/);
 });
 
 /* ---------------------------- system service tray --------------------------- */

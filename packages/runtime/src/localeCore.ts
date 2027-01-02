@@ -55,8 +55,9 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.busyTitle': '还有正在运行的任务',
     'dialog.busyBody':
       '{{sessions}}、{{tasks}}、{{terminals}}正在运行。重启会中断它们，重新打开 Hermit 会再次启动服务。',
-    'dialog.devQuitTitle': '还有正在运行的会话',
-    'dialog.devQuitBody': '{{sessions}}、{{tasks}}在运行。退出会停止它们。只想离开窗口，点左上角的红点即可。',
+    'dialog.devQuitTitle': '还有正在运行的任务',
+    'dialog.devQuitBody':
+      '{{sessions}}、{{tasks}}、{{terminals}}正在运行。退出会停止它们。只想离开窗口，点左上角的红点即可。',
     'dialog.stopServiceTitle': '停止本地服务？',
     'dialog.stopServiceBody': '{{sessions}}、{{tasks}}、{{terminals}}正在运行。',
     'dialog.stopServiceUnknownBody': '无法读取当前运行状态，可能有会话、任务或终端在运行。',
@@ -258,9 +259,9 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.busyTitle': 'Tasks are still running',
     'dialog.busyBody':
       '{{sessions}}, {{tasks}}, and {{terminals}} are running. Restarting will interrupt them; reopening Hermit starts the service again.',
-    'dialog.devQuitTitle': 'Sessions are still running',
+    'dialog.devQuitTitle': 'Tasks are still running',
     'dialog.devQuitBody':
-      '{{sessions}} and {{tasks}} are running. Quitting will stop them. To just leave the window, click the red button in the top-left corner.',
+      '{{sessions}}, {{tasks}}, and {{terminals}} are running. Quitting will stop them. To just leave the window, click the red button in the top-left corner.',
     'dialog.stopServiceTitle': 'Stop the local service?',
     'dialog.stopServiceBody': '{{sessions}}, {{tasks}}, and {{terminals}} are running.',
     'dialog.stopServiceUnknownBody':
@@ -484,8 +485,9 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.busyTitle': '還有執行中的工作',
     'dialog.busyBody':
       '{{sessions}}、{{tasks}}、{{terminals}}正在執行。重新啟動會中斷它們，重新開啟 Hermit 會再次啟動服務。',
-    'dialog.devQuitTitle': '還有執行中的工作階段',
-    'dialog.devQuitBody': '{{sessions}}、{{tasks}}正在執行。結束會停止它們。只想離開視窗，點左上角的紅點即可。',
+    'dialog.devQuitTitle': '還有執行中的工作',
+    'dialog.devQuitBody':
+      '{{sessions}}、{{tasks}}、{{terminals}}正在執行。結束會停止它們。只想離開視窗，點左上角的紅點即可。',
     'dialog.stopServiceTitle': '停止本機服務？',
     'dialog.stopServiceBody': '{{sessions}}、{{tasks}}、{{terminals}}正在執行。',
     'dialog.stopServiceUnknownBody': '無法讀取目前的執行狀態，可能有工作階段、工作或終端正在執行。',

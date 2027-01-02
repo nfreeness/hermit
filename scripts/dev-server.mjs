@@ -1000,7 +1000,13 @@ async function startDesktop() {
   const startedAt = Date.now();
   const child = spawn(PNPM, ['-C', 'desktop', 'dev'], {
     cwd: repoRoot,
-    env: { ...env, HERMIT_DESKTOP_URL: `http://localhost:${WEB_PORT}` },
+    env: {
+      ...env,
+      HERMIT_DESKTOP_URL: `http://localhost:${WEB_PORT}`,
+      // The shell only asks before quitting when this supervisor owns the exit
+      // and will stop the whole dev environment with it.
+      HERMIT_DEV_SUPERVISOR: '1',
+    },
     stdio: 'inherit',
     detached: true,
   });
