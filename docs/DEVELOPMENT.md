@@ -226,7 +226,7 @@ pnpm merge:main      # 同上并推送 main；仅在明确要求同步远端/发
 `HERMIT_PROTOCOL_V2` 是服务端协议 v2 的测试开关，不是用户设置项（不进入配置、设置界面或 `config.json`），只用于测试与受控验证。
 
 - 取值：未设置、空、`0`、`false` 关闭；`1`、`true` 开启（忽略首尾空白、大小写不敏感）。其余值按关闭处理并写一次结构化日志 `feature_flag_invalid`（`flag:'HERMIT_PROTOCOL_V2'`、截断到 64 字符的 `value`；同一原始值每进程只记一次，见 [OPERATIONS.md §4](OPERATIONS.md#日志)）。
-- 关闭时（默认）：`hello`、`/api/meta`、`/api/health` 不出现 `protocolEpoch`，`hello`/`/api/meta` 能力表为 epoch 1 基线加 additive 能力（`session_bounded_detail`；默认关闭时也声明，供新客户端在 hello 后按名协商；`CLIENT_CAPABILITIES`/`SERVER_CAPABILITIES` 与首帧 `initialClientCapabilities()` 仍为 0.2.4 基线且不含 additive），`client_state.capabilities` 走旧解析器（16 上限 + 白名单，白名单含基线加 additive，未知能力与 epoch 2 扩展能力仍整条拒绝），`run_resync` 不回显 `reset`。
+- 关闭时（默认）：`hello`、`/api/meta`、`/api/health` 不出现 `protocolEpoch`，`hello`/`/api/meta` 能力表为 epoch 1 基线加 additive 能力（`session_bounded_detail`、`session_state_watch`；默认关闭时也声明，供新客户端在 hello 后按名协商；`CLIENT_CAPABILITIES`/`SERVER_CAPABILITIES` 与首帧 `initialClientCapabilities()` 仍为 0.2.4 基线且不含 additive），`client_state.capabilities` 走旧解析器（16 上限 + 白名单，白名单含基线加 additive，未知能力与 epoch 2 扩展能力仍整条拒绝），`run_resync` 不回显 `reset`。
 - 开启时服务端按 epoch 2 声明 `protocolEpoch: 2` 与 epoch 2 能力表加 additive 能力，`client_state.capabilities` 走 v2 校验（未知过滤、去重、逻辑上限 32、硬上限 64），`run_resync` 接受 `cursor`/`reset` 并回显 `reset:true`；协议语义见 [ARCHITECTURE.md §4.1](ARCHITECTURE.md#websocket-ws)。
 - 测试代码用构造选项显式开启：`new Hub(..., { protocolV2: true })`、`apiRouter({ ...deps, protocolV2: true })`；显式选项优先于环境变量，未传时分别读取 `HERMIT_PROTOCOL_V2`。`protocol-flag.test.ts` 覆盖解析与日志，`hub-capabilities-v2.test.ts`、`protocol-epoch.test.ts` 覆盖开启/关闭两条路径。
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ContentOrder, Item, SessionDetail, SessionSummary } from '@hermit/protocol';
+import type { ContentOrder, Item, SessionDetail, SessionSummary, SessionTurnState } from '@hermit/protocol';
 import {
   BASE_CLIENT_CAPABILITIES,
   BOUNDED_FALLBACK_MAX_ATTEMPTS,
@@ -10,8 +10,10 @@ import {
   skipClassForMessage,
   skipFingerprint,
   type TailSkipMessage,
+  type TailStateMessage,
 } from '../../web/src/state/sessionTail.ts';
 import { TranscriptStore } from '../../web/src/state/transcriptStore.ts';
+import { finalStateTurnWorkedMs, stateTurnLiveView } from '../../web/src/utils/turns.ts';
 
 function order(ms: number, seq = 1, epoch = 'E1'): ContentOrder {
   return { epoch, ms, seq };
@@ -33,7 +35,7 @@ function summary(id = 's1'): SessionSummary {
   };
 }
 
-function connected(overrides: { boundedDetail?: boolean } = {}): SessionTailRuntime {
+function connected(overrides: { boundedDetail?: boolean; stateWatch?: boolean } = {}): SessionTailRuntime {
   const runtime = new SessionTailRuntime();
   runtime.setConnection({
     epoch: 'E1',
@@ -41,6 +43,7 @@ function connected(overrides: { boundedDetail?: boolean } = {}): SessionTailRunt
     online: true,
     connGen: 1,
     boundedDetail: overrides.boundedDetail ?? true,
+    stateWatch: overrides.stateWatch ?? true,
   });
   return runtime;
 }
@@ -70,6 +73,28 @@ function skipMessage(overrides: Partial<TailSkipMessage> = {}): TailSkipMessage 
     detail: 'latest-unit-over-limit',
     releaseOrder: order(20),
     stateOrder: order(21),
+    ...overrides,
+  };
+}
+
+function stateMessage(overrides: Partial<TailStateMessage> = {}): TailStateMessage {
+  return {
+    type: 'session_tail_state',
+    sessionId: 's1',
+    epoch: 'E1',
+    stateOrder: order(10),
+    summary: summary('s1'),
+    tasksComplete: true,
+    ...overrides,
+  };
+}
+
+function turnState(overrides: Partial<SessionTurnState> = {}): SessionTurnState {
+  return {
+    turnId: 't1',
+    phase: 'working',
+    workedMs: 5000,
+    updatedAt: 10_000,
     ...overrides,
   };
 }
@@ -301,10 +326,139 @@ test('bounded unverified responses retry once then notify once', () => {
   assert.deepEqual(runtime.noteBoundedUnverified('s1'), { retry: true, attempt: 1, notify: false });
 });
 
+test('state frames apply optional content versions, turnState and explicit stateGap', () => {
+  const runtime = connected();
+  const t = turnState();
+  assert.equal(
+    runtime.acceptState(
+      stateMessage({
+        stateOrder: order(10),
+        turnState: t,
+        tasks: [{ id: 'task-1', title: 'bg', status: 'running' } as never],
+        tasksComplete: true,
+      }),
+    ),
+    true,
+  );
+  const obs = runtime.getObservation('s1');
+  assert.deepEqual(obs?.turnState, t);
+  assert.equal(obs?.metaVersion, undefined);
+  assert.equal(obs?.contentOrder, undefined);
+
+  // Older global HLC order and old epoch are rejected.
+  assert.equal(runtime.acceptState(stateMessage({ stateOrder: order(9), summary: summary('s1') })), false);
+  assert.equal(runtime.acceptState(stateMessage({ stateOrder: order(11, 1, 'E2'), summary: summary('s1') })), false);
+
+  // A state gap at the same order still marks the observation and is observable.
+  const gap = runtime.acceptState(stateMessage({ stateOrder: order(10), stateGap: true }));
+  assert.equal(gap, true);
+  assert.equal(runtime.hasStateGap('s1'), true);
+  assert.equal(runtime.clearStateGapFlag('s1'), true);
+  assert.equal(runtime.hasStateGap('s1'), false);
+
+  // A stale minimal frame without a summary base is accepted.
+  assert.equal(
+    runtime.acceptState({
+      type: 'session_tail_state',
+      sessionId: 's2',
+      epoch: 'E1',
+      stateOrder: order(12),
+      tasksComplete: false,
+      stateStale: true,
+    }),
+    true,
+  );
+  assert.equal(runtime.getObservation('s2')?.stateStale, true);
+});
+
+test('state snapshots clear gaps only when applied and list rows use stateOrder CAS', () => {
+  const runtime = connected();
+  runtime.acceptState(stateMessage({ stateOrder: order(10), stateGap: true }));
+  assert.equal(runtime.hasStateGap('s1'), true);
+
+  // An older snapshot cannot overwrite the observation or clear the gap.
+  assert.equal(
+    runtime.acceptStateSnapshot({
+      sessionId: 's1',
+      epoch: 'E1',
+      stateOrder: order(9),
+      summary: summary('s1'),
+      tasksComplete: true,
+      turnState: turnState({ phase: 'completed' }),
+    }),
+    false,
+  );
+  assert.equal(runtime.hasStateGap('s1'), true);
+
+  const applied = runtime.acceptStateSnapshot({
+    sessionId: 's1',
+    epoch: 'E1',
+    stateOrder: order(20),
+    summary: summary('s1'),
+    tasksComplete: true,
+    turnState: turnState({ phase: 'completed' }),
+    stateGap: true,
+  });
+  assert.equal(applied, true);
+  assert.equal(runtime.hasStateGap('s1'), false);
+  assert.equal(runtime.getObservation('s1')?.turnState?.phase, 'completed');
+
+  // List row newer than the observation updates the observation overlay.
+  assert.equal(runtime.applyListState('s1', summary('s1'), order(25)), true);
+  assert.deepEqual(runtime.getObservation('s1')?.stateOrder, order(25));
+  // Equal or older list orders never overwrite a newer observation.
+  assert.equal(runtime.applyListState('s1', summary('s1'), order(25)), false);
+  assert.equal(runtime.applyListState('s1', summary('s1'), order(24)), false);
+  assert.deepEqual(runtime.getObservation('s1')?.stateOrder, order(25));
+
+  // A list row for a session with no observation seeds one.
+  assert.equal(runtime.applyListState('s3', summary('s3'), order(5)), true);
+  assert.equal(runtime.getObservation('s3')?.stateOrder.ms, 5);
+  assert.equal(runtime.listStateOrder('s3')?.ms, 5);
+  // State frame later than the list order still wins.
+  assert.equal(runtime.acceptState(stateMessage({ sessionId: 's3', stateOrder: order(8) })), true);
+  // A list row older than that frame is ignored.
+  assert.equal(runtime.applyListState('s3', summary('s3'), order(7)), false);
+  assert.equal(runtime.applyListState('s3', summary('s3'), order(9)), true);
+});
+
+test('digest state clock advances only while visible, freezes while waiting and adopts final workedMs', () => {
+  const serverNowMs = () => 1_000_000;
+  const working = turnState({ phase: 'working', workedMs: 5000, updatedAt: 990_000 });
+  const visible = stateTurnLiveView(working, { visible: true, serverNowMs, nowMs: 980_000 });
+  assert.equal(visible?.turnActiveMs, 5000);
+  // localUpdatedAt = updatedAt - (serverNow - now) = 990000 - 20000 = 970000
+  assert.equal(visible?.turnActiveAt, 970_000);
+  const hidden = stateTurnLiveView(working, { visible: false, serverNowMs, nowMs: 980_000 });
+  assert.equal(hidden?.turnActiveMs, 5000);
+  assert.equal(hidden?.turnActiveAt, undefined, 'hidden pages do not extrapolate locally');
+  assert.equal(hidden?.frozen, undefined);
+
+  const waiting = turnState({
+    phase: 'waiting',
+    workedMs: 31_200,
+    backgroundRunning: true,
+  });
+  const held = stateTurnLiveView(waiting, { visible: true, aborted: true, serverNowMs });
+  assert.equal(held?.turnActiveMs, undefined);
+  assert.equal(held?.frozen?.workedMs, 31_200);
+  assert.equal(held?.frozen?.backgroundTasks, 1);
+  assert.equal(held?.frozen?.aborted, true);
+
+  const completed = turnState({ phase: 'completed', turnId: 't1', workedMs: 2_158_000 });
+  assert.equal(stateTurnLiveView(completed, { visible: true, serverNowMs }), null);
+  assert.equal(finalStateTurnWorkedMs(completed, 't1'), 2_158_000);
+  assert.equal(finalStateTurnWorkedMs(completed, 'other'), undefined);
+  assert.equal(finalStateTurnWorkedMs(turnState({ phase: 'working' }), 't1'), undefined);
+  assert.equal(finalStateTurnWorkedMs(turnState({ phase: 'failed', workedMs: 42 }), 't1'), 42);
+});
+
 test('new capabilities are negotiated only after hello while base stays legacy-safe', () => {
   assert.equal(BASE_CLIENT_CAPABILITIES.includes('session_bounded_detail' as never), false);
-  const negotiated = negotiatedClientCapabilities(['session_tail', 'session_bounded_detail']);
+  assert.equal(BASE_CLIENT_CAPABILITIES.includes('session_state_watch' as never), false);
+  const negotiated = negotiatedClientCapabilities(['session_tail', 'session_bounded_detail', 'session_state_watch']);
   assert.equal(negotiated.includes('session_bounded_detail' as never), true);
+  assert.equal(negotiated.includes('session_state_watch' as never), true);
   assert.equal(negotiatedClientCapabilities(['session_tail']).includes('session_bounded_detail' as never), false);
 });
 

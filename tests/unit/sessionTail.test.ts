@@ -919,7 +919,7 @@ test('observations advance within an epoch, allow equal stateOrder only for newe
     runtime.acceptState(stateMessage('s1', { stateOrder: order(21), metaVersion: 'm1', contentOrder: order(6) })),
     true,
   );
-  assert.equal(runtime.getObservation('s1')?.contentOrder.ms, 6);
+  assert.equal(runtime.getObservation('s1')?.contentOrder?.ms, 6);
   // Incomparable epoch orders never replace or create.
   assert.equal(runtime.acceptState(stateMessage('s2', { stateOrder: { epoch: 'other', ms: 1, seq: 1 } })), false);
   assert.equal(runtime.getObservation('s2'), null);

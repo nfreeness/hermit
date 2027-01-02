@@ -106,6 +106,56 @@ function makeOversizedFixture(marker: string, headMarker: string, midMarker: str
   return fixture;
 }
 
+function makeStateFixture(): Fixture {
+  fs.mkdirSync(PROJECT_DIR, { recursive: true });
+  const id = randomUUID();
+  const fixture: Fixture = {
+    id,
+    file: path.join(PROJECT_DIR, `${id}.jsonl`),
+    cwd: repoRoot,
+    parent: null,
+    clock: Date.UTC(2026, 11, 20, 8, 0),
+    counter: 0,
+    turn: 0,
+  };
+  fixtures.add(fixture);
+  const toolId = `${id}-tool`;
+  const rows: Row[] = [];
+  const push = (row: Row) => {
+    rows.push(row);
+    fixture.parent = String(row.uuid);
+  };
+  const userUuid = `${id}-u-1`;
+  push({
+    ...baseRow(fixture, 'user', userUuid),
+    promptId: userUuid,
+    permissionMode: 'default',
+    message: { role: 'user', content: '状态平面提问' },
+  });
+  push({
+    ...baseRow(fixture, 'assistant', `${id}-a-1`),
+    message: {
+      id: `${id}-msg-1`,
+      model: 'claude-sonnet-4-5',
+      content: [{ type: 'tool_use', id: toolId, name: 'Read', input: { file_path: 'README.md' } }],
+    },
+  });
+  push({
+    ...baseRow(fixture, 'user', `${id}-r-1`),
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: 'read ok' }] },
+  });
+  push({
+    ...baseRow(fixture, 'assistant', `${id}-a-2`),
+    message: {
+      id: `${id}-msg-2`,
+      model: 'claude-sonnet-4-5',
+      content: [{ type: 'text', text: '状态平面回答' }],
+    },
+  });
+  fs.writeFileSync(fixture.file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  return fixture;
+}
+
 async function waitIndexed(request: APIRequestContext, id: string): Promise<void> {
   await expect
     .poll(
@@ -202,4 +252,79 @@ test('an oversized newest row opens bounded, survives switching and clears unrea
   await expect(row.locator('.session-unread')).toHaveCount(0, { timeout: 30_000 });
   await expect(page.locator('.markdown', { hasText: headMarker }).first()).toBeVisible({ timeout: 30_000 });
   expect(errors).toEqual([]);
+});
+
+test('an independent state frame updates the finished turn digest without a content frame', async ({
+  page,
+  request,
+}) => {
+  const fixture = makeStateFixture();
+  await waitIndexed(request, fixture.id);
+  const detailResponse = await request.get(`/api/sessions/${fixture.id}`, { headers });
+  expect(detailResponse.status()).toBe(200);
+  const detail = (await detailResponse.json()) as { turns?: Array<{ id: string }> };
+  const turnId = detail.turns?.[0]?.id;
+  expect(turnId).toBeTruthy();
+
+  let sendRaw: ((payload: string) => void) | null = null;
+  let orderEpoch = '';
+  type CapturedStateFrame = {
+    sessionId?: string;
+    epoch?: string;
+    stateOrder?: { epoch: string; ms: number; seq: number };
+    summary?: Record<string, unknown>;
+  };
+  let latestState: CapturedStateFrame | null = null;
+  await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
+    sendRaw = (payload) => ws.send(payload);
+    const server = ws.connectToServer();
+    ws.onMessage((message) => server.send(message));
+    server.onMessage((message) => {
+      try {
+        const text = typeof message === 'string' ? message : message.toString('utf8');
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        if (parsed.type === 'hello' && typeof parsed.orderEpoch === 'string') orderEpoch = parsed.orderEpoch;
+        if (parsed.type === 'session_tail_state' && parsed.sessionId === fixture.id) {
+          latestState = parsed as CapturedStateFrame;
+        }
+      } catch {
+        /* forward as-is */
+      }
+      ws.send(message);
+    });
+  });
+
+  await withCompact(page, false);
+  await page.goto(`/session/${fixture.id}?token=${encodeURIComponent(token)}`);
+  await expect(page.locator('.markdown', { hasText: '状态平面回答' })).toBeVisible({ timeout: 30_000 });
+  await expect.poll(() => latestState !== null && orderEpoch.length > 0, { timeout: 15_000 }).toBe(true);
+  await expect.poll(() => sendRaw !== null, { timeout: 10_000 }).toBe(true);
+  // Narrowing from the outer flow does not see the WebSocket callbacks' writes.
+  const base = latestState as CapturedStateFrame | null;
+  const send = sendRaw as ((payload: string) => void) | null;
+  if (!base || !send) throw new Error('the socket state frame was not captured');
+  const stateOrder = {
+    epoch: orderEpoch,
+    ms: Math.max(base.stateOrder?.ms ?? 0, Date.now()) + 5_000,
+    seq: 1,
+  };
+  // No content frame accompanies this update: only the independent state
+  // plane carries the final worked time, and the finished digest adopts it.
+  send(
+    JSON.stringify({
+      type: 'session_tail_state',
+      sessionId: fixture.id,
+      epoch: orderEpoch,
+      stateOrder,
+      ...(base.summary ? { summary: base.summary } : {}),
+      tasksComplete: true,
+      turnState: {
+        turnId,
+        phase: 'completed',
+        workedMs: 2_158_000,
+        updatedAt: Date.now(),
+      },
+    }),
+  );
+  await expect(page.locator('.turn-digest').first()).toContainText('已完成 35分58秒', { timeout: 15_000 });
 });

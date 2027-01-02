@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { PROTOCOL_EPOCH, SESSION_BOUNDED_DETAIL_CAPABILITY, serverAdvertisedCapabilities } from '@hermit/protocol';
+import {
+  PROTOCOL_EPOCH,
+  SESSION_BOUNDED_DETAIL_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
+  serverAdvertisedCapabilities,
+} from '@hermit/protocol';
 import { setToken } from '../../web/src/api.ts';
 import {
   applyServerMetaCapabilities,
@@ -68,6 +73,7 @@ test.after(() => {
 test('readMetaCapabilities keeps known capabilities in server order and ignores unknown names', () => {
   const advertised = [...serverAdvertisedCapabilities(PROTOCOL_EPOCH)];
   assert.ok(advertised.includes(SESSION_BOUNDED_DETAIL_CAPABILITY));
+  assert.ok(advertised.includes(SESSION_STATE_WATCH_CAPABILITY));
   const full = readMetaCapabilities({ capabilities: advertised });
   assert.equal(full.invalidReason, null);
   assert.deepEqual(full.capabilities, advertised);

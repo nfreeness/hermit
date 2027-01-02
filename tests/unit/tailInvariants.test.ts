@@ -10,6 +10,7 @@ import {
   SERVER_CAPABILITIES,
   SESSION_BOUNDED_DETAIL_CAPABILITY,
   SESSION_ORIGIN_RUN_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
   serverAdvertisedCapabilities,
@@ -85,7 +86,10 @@ test('T27: single tail variant and negotiated capabilities stay explicit', () =>
   );
   // Optional additive capabilities stay out of the frozen 0.2.4 baseline and
   // are advertised by current servers for negotiation after hello.
-  assert.deepEqual([...serverAdvertisedCapabilities(1)], [...SERVER_CAPABILITIES, SESSION_BOUNDED_DETAIL_CAPABILITY]);
+  assert.deepEqual(
+    [...serverAdvertisedCapabilities(1)],
+    [...SERVER_CAPABILITIES, SESSION_BOUNDED_DETAIL_CAPABILITY, SESSION_STATE_WATCH_CAPABILITY],
+  );
 
   const productionRoots = ['packages/protocol/src', 'server/src', 'web/src'];
   const files: string[] = [];

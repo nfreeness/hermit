@@ -479,8 +479,9 @@ test('upgrade from schema 8 adds the view store without clearing history or tail
     request.onerror = () => reject(request.error);
   });
 
-  // Opening at schema 9 upgrades in place and preserves the old rows.
-  assert.equal((await readList(name))?.etag, '\"old-list\"');
+  // Opening at schema 9 upgrades in place and preserves history/tail rows;
+  // the old list row carries the previous list version and is invalidated.
+  assert.equal(await readList(name), null);
   const core = await import('../../web/src/state/sessionCacheCore.ts');
   const tail = await core.readTailSegment(name, 's1');
   assert.equal(tail?.metaVersion, 'm1');

@@ -12,6 +12,7 @@ import {
   RUN_CURSOR_V2_CAPABILITY,
   SERVER_CAPABILITIES,
   SESSION_BOUNDED_DETAIL_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
   clientCapabilitiesAtEpoch,
   clientCapabilitiesForServer,
   initialClientCapabilities,
@@ -239,7 +240,7 @@ test('normalizeClientCapabilitiesV2 filters unknown names and keeps registry ord
 });
 
 test('additive capabilities negotiate by advertised name without changing baseline tables', () => {
-  const additive = [SESSION_BOUNDED_DETAIL_CAPABILITY];
+  const additive = [SESSION_BOUNDED_DETAIL_CAPABILITY, SESSION_STATE_WATCH_CAPABILITY];
   for (const name of additive) {
     assert.ok(CAPABILITY_TABLE.some((entry) => entry.name === name && 'additive' in entry && entry.additive === true));
     assert.equal(CLIENT_CAPABILITIES.includes(name as never), false);
