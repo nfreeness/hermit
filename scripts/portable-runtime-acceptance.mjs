@@ -4200,17 +4200,43 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
 
   const apiRel = releaseOnDisk?.dirs.api;
   const webRel = releaseOnDisk?.dirs.web;
+  const expectedRunnerRel = expectedRelease?.dirs.runner ?? null;
+  const runnerRel = releaseOnDisk?.dirs.runner ?? null;
+  const runnerAbs = runnerRel ? path.join(runtimeRoot, ...runnerRel.split('/')) : null;
   checks.check(
-    'F4a release dirs use api/<5-segment>, web/<webBuildKey> and current runner absence',
+    'F4a release dirs use api/<5-segment>, web/<webBuildKey> and runner role when runner-main exists',
     typeof apiRel === 'string' &&
       apiRel.startsWith('api/') &&
       apiRel.split('/').length === 2 &&
       apiRel.split('/')[1].split('-').length === 5 &&
       webRel === `web/${roleKeys.webBuildKey}` &&
-      releaseOnDisk?.dirs.runner === null &&
-      !existsSync(path.join(runtimeRoot, 'runner')),
-    { apiRel, webRel, runner: releaseOnDisk?.dirs.runner },
+      runnerRel === expectedRunnerRel &&
+      (expectedRunnerRel === null
+        ? !existsSync(path.join(runtimeRoot, 'runner'))
+        : runnerRel !== null &&
+          runnerAbs !== null &&
+          existsSync(path.join(runnerAbs, 'server', 'src', 'roles', 'runner-main.ts')) &&
+          existsSync(path.join(runnerAbs, '.hermit-runtime.json'))),
+    { apiRel, webRel, runner: runnerRel, expectedRunner: expectedRunnerRel },
   );
+  if (runnerRel !== null && runnerAbs !== null) {
+    const runnerMarker = roleMarkerAt(path.join(runnerAbs, '.hermit-runtime.json'), 'runner');
+    checks.check(
+      'F4a Runner role marker matches release identity',
+      runnerMarker !== null &&
+        runnerMarker.role === 'runner' &&
+        runnerMarker.runnerBuildKey === roleKeys.runnerBuildKey &&
+        runnerMarker.releaseBuildKey === templateManifest.buildKey &&
+        runnerMarker.buildId === buildId &&
+        runnerMarker.appVersion === templateManifest.version &&
+        runnerMarker.builtAt === templateManifest.builtAt &&
+        runnerMarker.platform === scenario.platform &&
+        runnerMarker.arch === scenario.arch &&
+        runnerMarker.depsKey === templateManifest.depsKey &&
+        runnerMarker.nodeKey === templateManifest.nodeKey,
+      { runnerMarker },
+    );
+  }
 
   const apiAbs = path.join(runtimeRoot, ...apiRel.split('/'));
   const webAbs = path.join(runtimeRoot, ...webRel.split('/'));
@@ -5051,7 +5077,7 @@ async function scenario8({ scenario, template, templateManifest, checks, evidenc
     roleDirs: {
       api: apiRel,
       web: webRel,
-      runner: null,
+      runner: runnerRel,
       apiMarker,
       webMarker,
       upgradedApi: release2.dirs.api,

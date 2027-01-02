@@ -29,12 +29,19 @@ const RUNNING_TESTS = process.env.NODE_TEST_CONTEXT !== undefined;
 export const BOOT_ID = randomBytes(6).toString('hex');
 
 const LOG_ROLE = getProcessLogRole();
+const RUNNER_GENERATION_RAW = LOG_ROLE === 'runner' ? process.env.HERMIT_RUNNER_GENERATION : undefined;
+const RUNNER_LOG_GENERATION =
+  RUNNER_GENERATION_RAW !== undefined && /^[1-9][0-9]*$/.test(RUNNER_GENERATION_RAW)
+    ? RUNNER_GENERATION_RAW
+    : 'unknown';
 const ROLE_LOG_FILE =
   LOG_ROLE === 'supervisor'
     ? path.join(LOGS_DIR, `supervisor-${BOOT_ID}.jsonl`)
     : LOG_ROLE === 'api'
       ? path.join(LOGS_DIR, `api-${BOOT_ID}.jsonl`)
-      : SERVER_LOG_FILE;
+      : LOG_ROLE === 'runner'
+        ? path.join(LOGS_DIR, `runner-${RUNNER_LOG_GENERATION}.jsonl`)
+        : SERVER_LOG_FILE;
 
 /** Supervisor boot id inherited by the supervised API (and its boot marker). */
 const SUPERVISOR_BOOT_ID =
@@ -49,6 +56,13 @@ function createRootLogger(): Logger {
           bootId: BOOT_ID,
           role: LOG_ROLE,
           pid: process.pid,
+          ...(LOG_ROLE === 'runner'
+            ? {
+                generation: /^[1-9][0-9]*$/.test(RUNNER_LOG_GENERATION)
+                  ? Number(RUNNER_LOG_GENERATION)
+                  : RUNNER_LOG_GENERATION,
+              }
+            : {}),
           ...(SUPERVISOR_BOOT_ID ? { supervisorBootId: SUPERVISOR_BOOT_ID } : {}),
         };
   return new Logger(

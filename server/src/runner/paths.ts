@@ -1,6 +1,9 @@
 import path from 'node:path';
 import { DATA_DIR, PROCESSES_FILE, QUEUE_FILE, RUNS_FILE, STATE_DIR } from '../config.js';
 import { runnerStorageEnabled } from './flag.js';
+import { RUNNER_GENERATION_ENV, runnerGeneration } from './generation.js';
+
+export { RUNNER_GENERATION_ENV, runnerGeneration };
 
 /**
  * Runner-domain storage layout.
@@ -19,21 +22,11 @@ import { runnerStorageEnabled } from './flag.js';
  * `runnerGeneration` and passes it explicitly.
  */
 export const RUNNER_DIR_NAME = 'runner';
-export const RUNNER_GENERATION_ENV = 'HERMIT_RUNNER_GENERATION';
 export const OUTBOX_ACK_FILE_NAME = 'runner-outbox-ack.json';
 export const SESSION_RUNTIME_FILE_NAME = 'session-runtime.json';
 export const OUTBOX_FILE_NAME = 'outbox.jsonl';
 export const OUTBOX_META_FILE_NAME = 'outbox.meta.json';
 export const TASK_INVENTORY_DIR_NAME = 'task-inventory';
-
-export function runnerGeneration(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env[RUNNER_GENERATION_ENV];
-  if (raw === undefined) return 1;
-  const normalized = raw.trim();
-  if (!/^[1-9][0-9]*$/.test(normalized)) return 1;
-  const value = Number(normalized);
-  return Number.isSafeInteger(value) ? value : 1;
-}
 
 export function runnerRootDir(stateDir: string = STATE_DIR): string {
   return path.join(stateDir, RUNNER_DIR_NAME);

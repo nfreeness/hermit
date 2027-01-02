@@ -60,6 +60,10 @@ function previousWith(
     lastRollback: null,
     ipcSocketPath: 'run/ipc-old.sock',
     apiSocketPath: null,
+    outboxPendingReplay: [],
+    activeExports: [],
+    activeExportsVersion: 0,
+    activeExportsUnknown: false,
   };
 }
 

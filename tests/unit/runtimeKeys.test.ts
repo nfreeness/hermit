@@ -221,12 +221,6 @@ test('role key change matrix: each input changes only the roles that consume it'
       unchanged: ['apiBuildKey', 'webBuildKey', 'runnerBuildKey'],
     },
     {
-      name: 'runner',
-      mutate: (root) => writeStageFile(root, 'server/src/runner/export-legacy.ts', 'export const exportLegacy = 1;\n'),
-      changed: ['runnerBuildKey', 'releaseBuildKey'],
-      unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey'],
-    },
-    {
       name: 'runner-main',
       mutate: (root) => writeStageFile(root, 'server/src/roles/runner-main.ts', 'export const runnerMain = 2;\n'),
       changed: ['runnerBuildKey', 'releaseBuildKey'],
@@ -748,13 +742,16 @@ test('role path classification covers every server/src top-level entry and known
   assert.equal(runtimeManifest.classifyRolePath('server/src/bootstrap.ts'), 'shared');
   assert.equal(runtimeManifest.classifyRolePath('server/src/roles/api-main.ts'), 'api');
   assert.equal(runtimeManifest.classifyRolePath('server/src/roles/runner-main.ts'), 'runner');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/runner/startup.ts'), 'api+runner');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/runner/export-legacy.ts'), 'runner');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/runner/startup.ts'), 'api');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/runner/export-legacy.ts'), 'unused');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/runner/paths.ts'), 'api+runner');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/supervisor/runner-spawn.ts'), 'runner');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/roles/supervised-runner.ts'), 'runner');
   assert.equal(runtimeManifest.classifyRolePath('server/src/http/api.ts'), 'api');
   assert.equal(runtimeManifest.classifyRolePath('server/src/http/auth.ts'), 'shared');
   assert.equal(runtimeManifest.classifyRolePath('server/src/state/instance.ts'), 'shared');
   assert.equal(runtimeManifest.classifyRolePath('server/src/supervisor/writer-gate.ts'), 'shared');
-  assert.equal(runtimeManifest.classifyRolePath('server/src/ipc/client.ts'), 'api');
+  assert.equal(runtimeManifest.classifyRolePath('server/src/ipc/client.ts'), 'api+runner');
   assert.equal(runtimeManifest.classifyRolePath('server/src/ipc/server.ts'), 'supervisor');
   assert.equal(runtimeManifest.classifyRolePath('server/src/cli/cleanup.ts'), 'unused');
   assert.equal(runtimeManifest.classifyRolePath('server/src/agent/feature-contract.ts'), 'unused');
@@ -805,6 +802,7 @@ const CLOSURE_FILES: ReadonlyArray<[string, string]> = [
   ['server/src/logging/client-log.ts', 'export const clientLog = 1;\n'],
   ['server/src/process/registry.ts', 'export const registry = 1;\n'],
   ['server/src/runner/export-legacy.ts', 'export const exportLegacy = 1;\n'],
+  ['server/src/roles/supervised-runner.ts', 'export const supervisedRunner = 1;\n'],
   ['server/src/cli/cleanup.ts', 'export const cleanup = 1;\n'],
   ['server/src/agent/feature-contract.ts', 'export const contract = 1;\n'],
   ['server/src/extensions/icons.ts', 'export const icons = 1;\n'],
@@ -873,8 +871,8 @@ test('role keys follow actual supervisor/api module closures (P1-1 regression)',
     },
     {
       file: 'server/src/ipc/client.ts',
-      changed: ['apiBuildKey', 'releaseBuildKey'],
-      unchanged: ['supervisorBuildKey', 'webBuildKey', 'runnerBuildKey'],
+      changed: ['apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'webBuildKey'],
     },
     {
       file: 'server/src/ipc/server.ts',
@@ -898,11 +896,16 @@ test('role keys follow actual supervisor/api module closures (P1-1 regression)',
     },
     {
       file: 'server/src/runner/startup.ts',
-      changed: ['apiBuildKey', 'runnerBuildKey', 'releaseBuildKey'],
-      unchanged: ['supervisorBuildKey', 'webBuildKey'],
+      changed: ['apiBuildKey', 'releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'webBuildKey', 'runnerBuildKey'],
     },
     {
       file: 'server/src/runner/export-legacy.ts',
+      changed: ['releaseBuildKey'],
+      unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey', 'runnerBuildKey'],
+    },
+    {
+      file: 'server/src/roles/supervised-runner.ts',
       changed: ['runnerBuildKey', 'releaseBuildKey'],
       unchanged: ['supervisorBuildKey', 'apiBuildKey', 'webBuildKey'],
     },
@@ -1112,11 +1115,11 @@ test('role path classification matches real server/src import closures', () => {
   assert.deepEqual(roleSetForPath('server/src/http/auth.ts'), ['api', 'runner', 'supervisor']);
   assert.deepEqual(roleSetForPath('server/src/state/instance.ts'), ['api', 'runner', 'supervisor']);
   assert.deepEqual(roleSetForPath('server/src/supervisor/writer-gate.ts'), ['api', 'runner', 'supervisor']);
-  assert.deepEqual(roleSetForPath('server/src/ipc/client.ts'), ['api']);
+  assert.deepEqual(roleSetForPath('server/src/ipc/client.ts'), ['api', 'runner']);
   assert.deepEqual(roleSetForPath('server/src/ipc/server.ts'), ['supervisor']);
   assert.deepEqual(roleSetForPath('server/src/cli/cleanup.ts'), []);
-  assert.deepEqual(roleSetForPath('server/src/runner/startup.ts'), ['api', 'runner']);
-  assert.deepEqual(roleSetForPath('server/src/runner/export-legacy.ts'), ['runner']);
+  assert.deepEqual(roleSetForPath('server/src/runner/startup.ts'), ['api']);
+  assert.deepEqual(roleSetForPath('server/src/runner/export-legacy.ts'), []);
   assert.deepEqual(roleSetForPath('server/src/new-unimported-module.ts'), []);
   assert.deepEqual(roleSetForPath('server/src/http/api.test.ts'), []);
 

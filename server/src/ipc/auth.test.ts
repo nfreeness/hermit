@@ -131,7 +131,13 @@ test('verifyHello reports stable failure reasons and validates optional fields',
   assert.equal(verifyHello(base, opts).ok, true);
   assert.deepEqual(verifyHello(null, opts), { ok: false, reason: 'bad_hello' });
   assert.deepEqual(verifyHello({ type: 'hello', role: 'supervisor' }, opts), { ok: false, reason: 'bad_role' });
-  assert.deepEqual(verifyHello({ ...base, role: 'runner' }, opts), { ok: false, reason: 'bad_role' });
+  assert.deepEqual(
+    verifyHello(
+      { ...base, role: 'runner', generation: 1, capabilities: [], socketPath: 'run/runner-1-abcdef12.sock' },
+      opts,
+    ),
+    { ok: false, reason: 'bad_role' },
+  );
   assert.deepEqual(verifyHello({ ...base, supervisorBootId: 'other' }, opts), { ok: false, reason: 'bad_boot' });
   assert.deepEqual(verifyHello({ ...base, proof: 'a'.repeat(64) }, opts), { ok: false, reason: 'bad_proof' });
   assert.equal(parseHello({ ...base, capabilities: ['a', 1] }), null);
@@ -214,6 +220,9 @@ test('wrong role, wrong key and bad pid are rejected with ipc_handshake_rejected
         bootId: 'runner-boot-1',
         pid: process.pid,
         socketPath: server.recordedPath,
+        generation: 1,
+        capabilities: [],
+        runnerSocketPath: 'run/runner-1-abcdef12.sock',
       }),
       (error: NodeJS.ErrnoException & { reason?: string }) =>
         error.code === 'ipc_handshake_rejected' && error.reason === 'bad_role',
@@ -304,6 +313,81 @@ test('handshake timeout rejects a silent client with a logged reason', async () 
     assert.equal(rejected?.data?.reason, 'timeout');
     assert.equal(rejected?.data?.result, 'rejected');
     assert.ok(IPC_HANDSHAKE_TIMEOUT_MS >= 1000);
+  } finally {
+    await server.close();
+  }
+});
+
+test('runner hello requires positive generation, capabilities and non-empty socketPath', async () => {
+  const stateDir = tempStateDir();
+  const key = await ensureIpcKey(stateDir, 'sup-boot-1');
+  const nonce = newHandshakeNonce();
+  const proof = computeHelloProof(key, {
+    role: 'runner',
+    supervisorBootId: 'sup-boot-1',
+    clientBootId: 'runner-boot-1',
+    nonce,
+  });
+  const runnerHello: IpcHello = {
+    type: 'hello',
+    role: 'runner',
+    bootId: 'runner-boot-1',
+    supervisorBootId: 'sup-boot-1',
+    pid: process.pid,
+    proof,
+    generation: 1,
+    capabilities: [],
+    socketPath: 'run/runner-1-abcdef12.sock',
+  };
+  const opts = { key, supervisorBootId: 'sup-boot-1', nonce, allowedRoles: ['api', 'runner'] as const };
+  assert.equal(parseHello(runnerHello)?.socketPath, 'run/runner-1-abcdef12.sock');
+  assert.deepEqual(verifyHello(runnerHello, opts).ok, true);
+  for (const malformed of [
+    { ...runnerHello, generation: undefined },
+    { ...runnerHello, generation: 0 },
+    { ...runnerHello, generation: -1 },
+    { ...runnerHello, generation: 1.5 },
+    { ...runnerHello, capabilities: undefined },
+    { ...runnerHello, socketPath: undefined },
+    { ...runnerHello, socketPath: '' },
+  ]) {
+    assert.equal(parseHello(malformed), null);
+    assert.deepEqual(verifyHello(malformed, opts), { ok: false, reason: 'bad_hello' });
+  }
+  // A bind-first runner never reports readiness via a second frame; a
+  // malformed hello is rejected and logged as ipc_handshake_rejected.
+  const { log, events } = fakeLog();
+  const server = await IpcServer.start({
+    stateDir,
+    bootId: 'sup-boot-1',
+    log,
+    allowedRoles: ['api', 'runner'],
+  });
+  try {
+    await assert.rejects(
+      IpcClient.connect({
+        stateDir,
+        supervisorBootId: 'sup-boot-1',
+        role: 'runner',
+        bootId: 'runner-boot-2',
+        pid: process.pid,
+        socketPath: server.recordedPath,
+        generation: 1,
+        capabilities: [],
+        // Missing runnerSocketPath => hello omits socketPath.
+      }),
+      (error: NodeJS.ErrnoException & { reason?: string }) =>
+        error.code === 'ipc_handshake_rejected' && error.reason === 'bad_hello',
+    );
+    assert.ok(
+      events.some(
+        (event) =>
+          event.message === 'ipc_handshake_rejected' &&
+          event.data?.role === 'runner' &&
+          event.data?.reason === 'bad_hello',
+      ),
+      JSON.stringify(events),
+    );
   } finally {
     await server.close();
   }

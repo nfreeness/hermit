@@ -25,6 +25,8 @@ export interface IpcClientOptions {
   capabilities?: string[];
   apiSocketPath?: string;
   apiMode?: 'active' | 'trial';
+  /** Runner role only: actual bound runner socket path reported in hello. */
+  runnerSocketPath?: string;
   connectTimeoutMs?: number;
   connectRetryMs?: number;
   handshakeTimeoutMs?: number;
@@ -127,6 +129,7 @@ async function performHandshake(connection: IpcConnection, options: IpcClientOpt
           ...(options.capabilities ? { capabilities: options.capabilities } : {}),
           ...(options.apiSocketPath ? { apiSocketPath: options.apiSocketPath } : {}),
           ...(options.apiMode ? { apiMode: options.apiMode } : {}),
+          ...(options.runnerSocketPath ? { socketPath: options.runnerSocketPath } : {}),
         };
         connection.send(hello);
         return;

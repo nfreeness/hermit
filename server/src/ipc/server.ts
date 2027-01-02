@@ -38,6 +38,15 @@ export interface IpcServerOptions {
 
 type ClientHandler = (session: IpcClientSession) => void;
 
+/** Best-effort role label for rejection logs when the hello failed validation. */
+function declaredRoleOf(message: unknown): string {
+  if (typeof message === 'object' && message !== null && !Array.isArray(message)) {
+    const role = (message as { role?: unknown }).role;
+    if (role === 'api' || role === 'runner') return role;
+  }
+  return 'unknown';
+}
+
 export class IpcServer {
   private readonly clientHandlers = new Set<ClientHandler>();
   private readonly sessions = new Set<IpcClientSession>();
@@ -180,7 +189,7 @@ export class IpcServer {
       clearTimeout(timer);
       unsubscribe();
       const parsed = parseHello(message);
-      declaredRole = parsed?.role ?? 'unknown';
+      declaredRole = parsed?.role ?? declaredRoleOf(message);
       const verified = verifyHello(message, {
         key: this.key,
         supervisorBootId: this.options.bootId,

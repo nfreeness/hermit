@@ -1,13 +1,50 @@
 /**
- * Framed JSON messages for the internal IPC channel.
+ * Framed messages for the internal IPC channel.
  *
- * Every frame is a 4-byte big-endian unsigned length followed by UTF-8 JSON,
- * capped at 1 MiB. Control traffic stays small; request/response frames carry
- * an `id` so callers can correlate them.
+ * JSON frames keep the original wire format: a 4-byte big-endian unsigned
+ * length followed by UTF-8 JSON, capped at 1 MiB. Control traffic stays small;
+ * request/response frames carry an `id` so callers can correlate them.
+ *
+ * Binary stream frames (P2c terminal relay, added without changing JSON
+ * frames) set the high bit of the 4-byte length word:
+ *   length word = 0x80000000 | bodyLength
+ *   body        = 4-byte BE header length | UTF-8 JSON header | raw payload
+ * The header is `{ streamId, seq, meta? }`. Old JSON-only peers fail closed on
+ * the high bit (length > 1 MiB) instead of misparsing; binary frames are only
+ * sent after capability negotiation by the caller.
  */
 import type net from 'node:net';
 
 export const IPC_MAX_FRAME_BYTES = 1024 * 1024;
+export const IPC_BINARY_FRAME_FLAG = 0x80000000;
+export const IPC_MAX_BINARY_HEADER_BYTES = 64 * 1024;
+const IPC_LENGTH_MASK = 0x7fffffff;
+
+export interface IpcJsonFrame {
+  frameKind: 'json';
+  message: unknown;
+}
+
+export interface IpcBinaryFrame {
+  frameKind: 'binary';
+  streamId: string;
+  seq: number;
+  meta: Record<string, unknown>;
+  payload: Buffer;
+}
+
+export type IpcFrame = IpcJsonFrame | IpcBinaryFrame;
+
+export interface IpcBinaryFrameInput {
+  streamId: string;
+  seq: number;
+  meta?: Record<string, unknown>;
+  payload: Buffer | Uint8Array;
+}
+
+export function isIpcBinaryFrame(value: unknown): value is IpcBinaryFrame {
+  return isPlainRecord(value) && value.frameKind === 'binary' && Buffer.isBuffer(value.payload);
+}
 
 export interface IpcRequest {
   type: 'request';
@@ -80,15 +117,67 @@ export function encodeFrame(message: unknown): Buffer {
   return frame;
 }
 
+/** Encode a binary stream frame (see module comment for the wire layout). */
+export function encodeBinaryFrame(input: IpcBinaryFrameInput): Buffer {
+  if (typeof input.streamId !== 'string' || input.streamId.length === 0 || input.streamId.length > 128) {
+    throw frameError('ipc_frame_invalid', '二进制流帧缺少合法 streamId');
+  }
+  if (!Number.isSafeInteger(input.seq) || input.seq < 0) {
+    throw frameError('ipc_frame_invalid', '二进制流帧 seq 不是非负整数');
+  }
+  if (!Buffer.isBuffer(input.payload) && !(input.payload instanceof Uint8Array)) {
+    throw frameError('ipc_frame_invalid', '二进制流帧缺少 payload');
+  }
+  if (input.meta !== undefined && !isPlainRecord(input.meta)) {
+    throw frameError('ipc_frame_invalid', '二进制流帧 meta 不是对象');
+  }
+  let headerText: string;
+  try {
+    headerText = JSON.stringify({
+      streamId: input.streamId,
+      seq: input.seq,
+      ...(input.meta ? { meta: input.meta } : {}),
+    });
+  } catch {
+    throw frameError('ipc_frame_invalid', '二进制流帧头无法序列化');
+  }
+  const header = Buffer.from(headerText, 'utf8');
+  if (header.length > IPC_MAX_BINARY_HEADER_BYTES) {
+    throw frameError('ipc_frame_too_large', '二进制流帧头超出大小上限');
+  }
+  const payload = Buffer.isBuffer(input.payload) ? input.payload : Buffer.from(input.payload);
+  const bodyLength = 4 + header.length + payload.length;
+  if (bodyLength > IPC_MAX_FRAME_BYTES) {
+    throw frameError('ipc_frame_too_large', '二进制流帧超出大小上限');
+  }
+  const frame = Buffer.allocUnsafe(4 + bodyLength);
+  frame.writeUInt32BE((IPC_BINARY_FRAME_FLAG | bodyLength) >>> 0, 0);
+  frame.writeUInt32BE(header.length, 4);
+  header.copy(frame, 8);
+  payload.copy(frame, 8 + header.length);
+  return frame;
+}
+
 export class FrameDecoder {
   private buffer: Buffer = Buffer.alloc(0);
 
+  /**
+   * Backward-compatible API: JSON frames are returned as their decoded raw
+   * message; binary frames are returned as `IpcBinaryFrame` objects.
+   */
   push(chunk: Buffer): unknown[] {
+    return this.pull(chunk).map((frame) => (frame.frameKind === 'json' ? frame.message : frame));
+  }
+
+  /** Decode frames with an explicit `frameKind: 'json' | 'binary'` discriminator. */
+  pull(chunk: Buffer): IpcFrame[] {
     if (chunk.length === 0) return [];
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
-    const messages: unknown[] = [];
+    const frames: IpcFrame[] = [];
     while (this.buffer.length >= 4) {
-      const length = this.buffer.readUInt32BE(0);
+      const word = this.buffer.readUInt32BE(0);
+      const binary = (word & IPC_BINARY_FRAME_FLAG) !== 0;
+      const length = word & IPC_LENGTH_MASK;
       if (length === 0 || length > IPC_MAX_FRAME_BYTES) {
         this.buffer = Buffer.alloc(0);
         throw frameError('ipc_frame_too_large', '内部消息帧长度无效');
@@ -96,15 +185,54 @@ export class FrameDecoder {
       if (this.buffer.length < 4 + length) break;
       const body = this.buffer.subarray(4, 4 + length);
       this.buffer = this.buffer.subarray(4 + length);
+      if (binary) {
+        if (body.length < 4) {
+          this.buffer = Buffer.alloc(0);
+          throw frameError('ipc_frame_invalid', '二进制流帧头长度缺失');
+        }
+        const headerLength = body.readUInt32BE(0);
+        if (headerLength === 0 || headerLength > IPC_MAX_BINARY_HEADER_BYTES || 4 + headerLength > body.length) {
+          this.buffer = Buffer.alloc(0);
+          throw frameError('ipc_frame_invalid', '二进制流帧头长度无效');
+        }
+        let header: unknown;
+        try {
+          header = JSON.parse(body.subarray(4, 4 + headerLength).toString('utf8'));
+        } catch {
+          this.buffer = Buffer.alloc(0);
+          throw frameError('ipc_frame_invalid', '二进制流帧头不是有效 JSON');
+        }
+        if (
+          !isPlainRecord(header) ||
+          typeof header.streamId !== 'string' ||
+          header.streamId.length === 0 ||
+          header.streamId.length > 128 ||
+          !Number.isSafeInteger(header.seq) ||
+          (header.seq as number) < 0 ||
+          (header.meta !== undefined && !isPlainRecord(header.meta))
+        ) {
+          this.buffer = Buffer.alloc(0);
+          throw frameError('ipc_frame_invalid', '二进制流帧头字段无效');
+        }
+        frames.push({
+          frameKind: 'binary',
+          streamId: header.streamId,
+          seq: header.seq as number,
+          meta: (header.meta as Record<string, unknown> | undefined) ?? {},
+          payload: Buffer.from(body.subarray(4 + headerLength)),
+        });
+        continue;
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(body.toString('utf8'));
       } catch {
+        this.buffer = Buffer.alloc(0);
         throw frameError('ipc_frame_invalid', '内部消息不是有效 JSON');
       }
-      messages.push(parsed);
+      frames.push({ frameKind: 'json', message: parsed });
     }
-    return messages;
+    return frames;
   }
 
   reset(): void {
@@ -164,6 +292,22 @@ export class IpcConnection {
     } catch {
       return false;
     }
+    return this.enqueueFrame(frame);
+  }
+
+  /** Queue a binary stream frame on the same connection. */
+  sendBinary(input: IpcBinaryFrameInput): boolean {
+    if (this.closed || this.socket.destroyed) return false;
+    let frame: Buffer;
+    try {
+      frame = encodeBinaryFrame(input);
+    } catch {
+      return false;
+    }
+    return this.enqueueFrame(frame);
+  }
+
+  private enqueueFrame(frame: Buffer): boolean {
     if (!this.writeBlocked && this.outbound.length === 0) {
       if (this.socket.write(frame)) return true;
       // The frame was handed to the socket and is buffered there; enqueueing it

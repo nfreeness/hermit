@@ -6,7 +6,7 @@
  * bindings. Kept dependency-free so entry dispatchers can set the role before
  * loading heavier modules.
  */
-export type ProcessLogRole = 'legacy' | 'supervisor' | 'api';
+export type ProcessLogRole = 'legacy' | 'supervisor' | 'api' | 'runner';
 
 let role: ProcessLogRole = 'legacy';
 

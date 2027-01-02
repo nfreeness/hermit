@@ -43,6 +43,8 @@ export interface IpcHello {
   capabilities?: string[];
   apiSocketPath?: string;
   apiMode?: 'active' | 'trial';
+  /** Runner role only: actual bound runner socket path (must follow bind-before-hello). */
+  socketPath?: string;
 }
 
 function keyError(code: string, message: string): NodeJS.ErrnoException {
@@ -176,6 +178,21 @@ export function parseHello(raw: unknown): IpcHello | null {
   }
   if (raw.apiSocketPath !== undefined && !isNonEmptyString(raw.apiSocketPath, 256)) return null;
   if (raw.apiMode !== undefined && raw.apiMode !== 'active' && raw.apiMode !== 'trial') return null;
+  if (raw.socketPath !== undefined && !isNonEmptyString(raw.socketPath, 256)) return null;
+  // Runner hello is sent only after the runner socket is bound, so generation,
+  // capabilities and the actual bound socketPath must all be present. Missing
+  // fields are a malformed hello (`bad_hello`), never a later ready frame.
+  if (raw.role === 'runner') {
+    if (
+      typeof raw.generation !== 'number' ||
+      !Number.isSafeInteger(raw.generation) ||
+      raw.generation <= 0 ||
+      raw.capabilities === undefined ||
+      raw.socketPath === undefined
+    ) {
+      return null;
+    }
+  }
   return {
     type: 'hello',
     role: raw.role,
@@ -190,6 +207,7 @@ export function parseHello(raw: unknown): IpcHello | null {
     ...(Array.isArray(raw.capabilities) ? { capabilities: raw.capabilities as string[] } : {}),
     ...(typeof raw.apiSocketPath === 'string' ? { apiSocketPath: raw.apiSocketPath } : {}),
     ...(raw.apiMode === 'active' || raw.apiMode === 'trial' ? { apiMode: raw.apiMode } : {}),
+    ...(typeof raw.socketPath === 'string' ? { socketPath: raw.socketPath } : {}),
   };
 }
 

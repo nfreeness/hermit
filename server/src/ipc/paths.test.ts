@@ -143,6 +143,68 @@ test('recorded socket paths resolve relative to state dir, absolute or pipe stay
   assert.equal(selected.recorded, 'run/api-x.sock');
 });
 
+test('runner spec binds under run/ with a recorded relative path, falls back on long paths and keeps pipe naming deterministic', async () => {
+  const bootId = 'boot-runner-1';
+  const spec = { kind: 'runner' as const, bootId, generation: 4 };
+  const name = `runner-4-${sha(`${bootId}:runner:4`, 8)}.sock`;
+  const base = makeTempDir();
+  const stateDir = path.join(base, 'st');
+  fs.mkdirSync(stateDir);
+  const server = net.createServer();
+  const bound = await listenWithIpcFallback(server, spec, { stateDir });
+  try {
+    assert.equal(bound.level, 'state');
+    assert.equal(bound.recorded, `run/${name}`);
+    assert.equal(resolveRecordedIpcSocketPath(stateDir, bound.recorded), bound.actual);
+    assert.equal(fs.statSync(bound.actual).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.join(stateDir, 'run')).mode & 0o777, 0o700);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  // A state dir path that exceeds the sun_path budget records the absolute fallback address.
+  const longState = `/tmp/${'s'.repeat(90)}`;
+  const fallbackServer = net.createServer();
+  const fallback = await listenWithIpcFallback(fallbackServer, spec, { stateDir: longState, tmpdir: '/tmp' });
+  try {
+    assert.notEqual(fallback.level, 'state');
+    assert.equal(fallback.recorded, fallback.actual);
+    assert.equal(path.isAbsolute(fallback.recorded), true);
+    assert.equal(path.basename(fallback.actual), name);
+  } finally {
+    await new Promise<void>((resolve) => fallbackServer.close(() => resolve()));
+    fs.rmSync(fallback.actual, { force: true });
+  }
+
+  // A regular file at STATE_DIR/run forces the next candidate and keeps it recorded as absolute.
+  const blockedBase = makeTempDir();
+  const blockedState = path.join(blockedBase, 'st');
+  const tmpBase = path.join(blockedBase, 'tmpbase');
+  fs.mkdirSync(blockedState);
+  fs.mkdirSync(tmpBase);
+  fs.writeFileSync(path.join(blockedState, 'run'), 'not a directory');
+  const blockedServer = net.createServer();
+  const blocked = await listenWithIpcFallback(blockedServer, spec, { stateDir: blockedState, tmpdir: tmpBase });
+  try {
+    assert.equal(blocked.level, 'tmp');
+    assert.equal(blocked.recorded, blocked.actual);
+    assert.equal(path.basename(blocked.actual), name);
+  } finally {
+    await new Promise<void>((resolve) => blockedServer.close(() => resolve()));
+    fs.rmSync(blocked.actual, { force: true });
+  }
+
+  const pipe = `\\\\.\\pipe\\hermit-${sha(`c:/state/hermit:runner-4-${sha(`${bootId}:runner:4`, 8)}`, 16)}`;
+  assert.equal(windowsPipeName('C:\\State\\Hermit\\', spec), pipe);
+  assert.equal(windowsPipeName('c:/state/hermit', spec), pipe);
+  assert.notEqual(windowsPipeName('c:/state/hermit', { ...spec, generation: 5 }), pipe);
+  const pipeCandidates = ipcSocketCandidates(spec, { stateDir: 'C:\\State\\Hermit', platform: 'win32' });
+  assert.equal(pipeCandidates.length, 1);
+  assert.equal(pipeCandidates[0]?.level, 'pipe');
+  assert.equal(pipeCandidates[0]?.actual, pipe);
+  assert.equal(pipeCandidates[0]?.recorded, pipe);
+});
+
 test('Windows named pipe naming is deterministic from normalized state dir and identifier', () => {
   const bootId = 'boot-1';
   const spec = { kind: 'ipc' as const, bootId };

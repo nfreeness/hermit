@@ -134,11 +134,10 @@ export type RolePathClass = 'supervisor' | 'api' | 'web' | 'runner' | 'api+runne
 /**
  * `server/src` role membership is derived from the real runtime import
  * closures: Supervisor = `index.ts` (supervisor dispatch branch) closure, API =
- * `roles/api-main.ts` closure, Runner = `roles/runner-main.ts` closure (until
- * P2c the runner domain + entry are reserved by path rule), and modules loaded
- * by both Supervisor and API are `shared` (they also feed the reserved runner
- * key). Modules under `server/src/cli`, tests and modules no role process
- * imports are `unused` and only affect the release-level key.
+ * `roles/api-main.ts` closure, Runner = `roles/runner-main.ts` closure, and
+ * modules loaded by both Supervisor and API are `shared` (they also feed the
+ * runner key). Modules under `server/src/cli`, tests and modules no role
+ * process imports are `unused` and only affect the release-level key.
  *
  * The tables below are the checked-in snapshot of that closure; the guard test
  * in `tests/unit/runtimeKeys.test.ts` rebuilds the import graph from the real
@@ -161,7 +160,8 @@ export const SERVER_SRC_ROLE_DIRS: Readonly<Record<string, RolePathClass>> = Obj
   'read-model': 'api',
   remote: 'shared',
   roles: 'api',
-  runner: 'api+runner',
+  runner: 'api',
+  'runner-rpc': 'unused',
   search: 'api',
   security: 'shared',
   state: 'api',
@@ -206,7 +206,7 @@ const SERVER_SRC_ROLE_OVERRIDES: Readonly<Record<string, RolePathClass>> = Objec
   'http/errors.ts': 'shared',
   'http/file-image-url.ts': 'shared',
   'http/remote.ts': 'shared',
-  'ipc/client.ts': 'api',
+  'ipc/client.ts': 'api+runner',
   'ipc/server.ts': 'supervisor',
   'logging/client-log.ts': 'api',
   'logging/connection-log.ts': 'api',
@@ -218,7 +218,11 @@ const SERVER_SRC_ROLE_OVERRIDES: Readonly<Record<string, RolePathClass>> = Objec
   'process/registry.ts': 'api',
   'read-model/bench/budget.ts': 'unused',
   'read-model/bench/fixture.ts': 'unused',
-  'runner/export-legacy.ts': 'runner',
+  'roles/supervised-runner.ts': 'runner',
+  'runner/export-legacy.ts': 'unused',
+  'runner/flag.ts': 'api+runner',
+  'runner/generation.ts': 'api+runner',
+  'runner/paths.ts': 'api+runner',
   'state/attachments.ts': 'shared',
   'state/audit.ts': 'shared',
   'state/devices.ts': 'shared',
@@ -230,6 +234,8 @@ const SERVER_SRC_ROLE_OVERRIDES: Readonly<Record<string, RolePathClass>> = Objec
   'supervisor/api-lifecycle.ts': 'shared',
   'supervisor/flag.ts': 'shared',
   'supervisor/role-keys.ts': 'shared',
+  'supervisor/runner-spawn.ts': 'runner',
+  'supervisor/runners.ts': 'unused',
   'supervisor/schema.ts': 'shared',
   'supervisor/state.ts': 'shared',
   'supervisor/write-lease.ts': 'shared',

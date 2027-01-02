@@ -94,6 +94,11 @@ function manifestRoleDir(anchorDir: string, relative: string): string {
   return path.join(path.dirname(path.resolve(anchorDir)), ...relative.split('/'));
 }
 
+/** Runner role directory from the manifest; null when the release has no runner role. */
+function runnerDirFromManifest(anchorDir: string, manifest: ReleaseManifest): string | null {
+  return manifest.dirs.runner ? manifestRoleDir(anchorDir, manifest.dirs.runner) : null;
+}
+
 export interface ResolveActiveReleaseInput {
   anchorDir: string;
   version: string;
@@ -116,6 +121,8 @@ export interface ResolvedActiveRelease {
   activeReleasePath: 'a' | 'b_release' | 'b_legacy';
   layout: 'role' | 'legacy';
   roleKeys: ReleaseRoleKeys | null;
+  /** Resolved runner role directory (`runtime/runner/<dir>`); null for legacy/runnerless releases. */
+  runnerDir: string | null;
   supervisorBuildKey: string;
   releaseManifest: ReleaseManifest | null;
   reason: 'recorded' | 'anchor' | 'recorded_unusable';
@@ -151,6 +158,7 @@ export async function resolveActiveRelease(input: ResolveActiveReleaseInput): Pr
           activeReleasePath: 'b_release',
           layout: 'role',
           roleKeys: roleKeysFromManifest(manifest),
+          runnerDir: runnerDirFromManifest(input.anchorDir, manifest),
           supervisorBuildKey: manifest.supervisorBuildKey,
           releaseManifest: manifest,
           reason,
@@ -168,6 +176,7 @@ export async function resolveActiveRelease(input: ResolveActiveReleaseInput): Pr
       activeReleasePath: 'b_legacy',
       layout: 'legacy',
       roleKeys: null,
+      runnerDir: null,
       supervisorBuildKey: legacySupervisorBuildKey,
       releaseManifest: null,
       reason,
@@ -194,6 +203,7 @@ export async function resolveActiveRelease(input: ResolveActiveReleaseInput): Pr
             activeReleasePath: 'a',
             layout: 'role',
             roleKeys: roleKeysFromManifest(manifest),
+            runnerDir: runnerDirFromManifest(recorded.releaseAnchor, manifest),
             supervisorBuildKey: manifest.supervisorBuildKey,
             releaseManifest: manifest,
             reason: 'recorded',
@@ -206,6 +216,7 @@ export async function resolveActiveRelease(input: ResolveActiveReleaseInput): Pr
         activeReleasePath: 'a',
         layout: 'legacy',
         roleKeys: null,
+        runnerDir: null,
         supervisorBuildKey: legacySupervisorBuildKey,
         releaseManifest: null,
         reason: 'recorded',
