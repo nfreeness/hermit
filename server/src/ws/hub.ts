@@ -1430,6 +1430,7 @@ export class Hub {
     ws: WebSocket,
     reason: ConnectionCloseReason = 'client',
     close: { code?: number; text?: string } = {},
+    extra: { idleMs?: number; limitMs?: number } = {},
   ): void {
     const state = this.clients.get(ws);
     if (!state) return;
@@ -1459,6 +1460,8 @@ export class Hub {
       ...(close.code !== undefined ? { closeCode: close.code } : {}),
       ...(close.text ? { closeReason: close.text } : {}),
       ...(viewingSessionId ? { viewingSessionId } : {}),
+      ...(extra.idleMs !== undefined ? { idleMs: extra.idleMs } : {}),
+      ...(extra.limitMs !== undefined ? { limitMs: extra.limitMs } : {}),
     });
     closeConnection(state.record);
     this.cancelViewingIfAlone(viewingSessionId);
@@ -2646,7 +2649,7 @@ export class Hub {
       const idleMs = now - state.lastSeen;
       if (idleMs > limitMs) {
         this.wsLog(client).info('ws_timeout', { visible, idleMs, limitMs });
-        this.dropClient(client, 'timeout');
+        this.dropClient(client, 'timeout', {}, { idleMs, limitMs });
         try {
           client.terminate();
         } catch {

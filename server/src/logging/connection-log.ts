@@ -49,7 +49,7 @@ export function connectionOrigin(record: ConnectionRecord): ConnectionOrigin {
 }
 
 export function connectionLog(log: Logger, record: ConnectionRecord): Logger {
-  return log.child({ ...connectionOrigin(record) });
+  return log.child({ ...connectionOrigin(record), sourceKind: record.kind });
 }
 
 /**
@@ -80,6 +80,8 @@ export interface ConnectionClosedLogOptions {
   closeCode?: number;
   closeReason?: string;
   viewingSessionId?: string | null;
+  idleMs?: number;
+  limitMs?: number;
 }
 
 export function logConnectionClosed(
@@ -95,6 +97,8 @@ export function logConnectionClosed(
     ...(details.closeCode !== undefined ? { closeCode: details.closeCode } : {}),
     ...(details.closeReason ? { closeReason: details.closeReason.slice(0, 200) } : {}),
     ...(details.viewingSessionId ? { viewingSessionId: details.viewingSessionId } : {}),
+    ...(details.idleMs !== undefined ? { idleMs: details.idleMs } : {}),
+    ...(details.limitMs !== undefined ? { limitMs: details.limitMs } : {}),
   });
 }
 
@@ -254,6 +258,8 @@ export function recordConnectionEvent(
           ...(options.closeCode !== undefined ? { closeCode: options.closeCode } : {}),
           ...(options.closeReason ? { closeReason: options.closeReason } : {}),
           ...(options.viewingSessionId ? { viewingSessionId: options.viewingSessionId } : {}),
+          ...(options.idleMs !== undefined ? { idleMs: options.idleMs } : {}),
+          ...(options.limitMs !== undefined ? { limitMs: options.limitMs } : {}),
         },
       );
     }

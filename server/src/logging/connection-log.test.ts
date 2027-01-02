@@ -67,7 +67,12 @@ test('identity bindings come from the connection record', async () => {
     userAgent: 'agent',
   });
   recordConnectionEvent(log, throttle, record, 'connected');
-  recordConnectionEvent(log, throttle, record, 'closed', { reason: 'client', durationMs: 42 });
+  recordConnectionEvent(log, throttle, record, 'closed', {
+    reason: 'client',
+    durationMs: 42,
+    idleMs: 90_000,
+    limitMs: 70_000,
+  });
   await log.flush();
 
   const lines = readLines(file);
@@ -77,6 +82,7 @@ test('identity bindings come from the connection record', async () => {
   );
   for (const line of lines) {
     assert.equal(line.bindings.connectionId, record.id);
+    assert.equal(line.bindings.sourceKind, 'chat');
     assert.equal(line.bindings.deviceId, 'dev-identity');
     assert.equal(line.bindings.clientId, 'tab-1');
     assert.equal(line.bindings.app, 'desktop');
@@ -86,6 +92,8 @@ test('identity bindings come from the connection record', async () => {
   assert.deepEqual(lines[0]?.data, { kind: 'chat', local: true, address: '127.0.0.1', userAgent: 'agent' });
   assert.equal(lines[1]?.data?.reason, 'client');
   assert.equal(lines[1]?.data?.durationMs, 42);
+  assert.equal(lines[1]?.data?.idleMs, 90_000);
+  assert.equal(lines[1]?.data?.limitMs, 70_000);
 });
 
 test('reconnect flutter keeps one connected, one closed and one frozen flutter line', async () => {
