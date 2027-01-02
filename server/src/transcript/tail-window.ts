@@ -89,20 +89,21 @@ function isVisibleItem(item: Item | undefined): boolean {
   return item !== undefined && item.kind !== 'internal';
 }
 
-function isVisibleUser(item: Item | undefined): boolean {
-  return item !== undefined && item.kind === 'user';
+function isVisibleTurnOpener(item: Item | undefined): boolean {
+  return item !== undefined && (item.kind === 'user' || item.kind === 'agent_message');
 }
 
 /**
  * A turn unit can carry leading internal rows (queue enqueue/dequeue and
  * similar parser bookkeeping) before its opening prompt. The first visible
- * row decides whether the newest unit still opens at a user prompt.
+ * row decides whether the newest unit still opens at a user prompt or peer
+ * message.
  */
 function startsWithVisibleUser(items: Item[], unit: TurnUnit): boolean {
   for (let i = unit.start; i < unit.end; i += 1) {
     const item = items[i];
     if (!isVisibleItem(item)) continue;
-    return isVisibleUser(item);
+    return isVisibleTurnOpener(item);
   }
   return false;
 }
@@ -111,7 +112,7 @@ function fallbackUnits(items: Item[]): TurnUnit[] {
   const units: TurnUnit[] = [];
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]!;
-    if (isVisibleUser(item)) {
+    if (isVisibleTurnOpener(item)) {
       units.push({ start: i, end: i + 1 });
     } else if (units.length > 0) {
       units[units.length - 1]!.end = i + 1;

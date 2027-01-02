@@ -74,7 +74,7 @@ export function isTailVisibleItem(item: Item): boolean {
 
 function recordDropped(ring: TailRingState, item: Item): void {
   if (typeof item.turnId === 'string' && item.turnId) ring.droppedTurnIds.add(item.turnId);
-  if (item.kind === 'user') {
+  if (item.kind === 'user' || item.kind === 'agent_message') {
     ring.droppedVisibleUser = true;
     if (typeof item.turnId !== 'string' || !item.turnId) ring.droppedUntaggedVisibleUser = true;
   }

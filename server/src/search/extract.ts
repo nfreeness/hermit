@@ -86,6 +86,17 @@ function visitItemUnits(item: Item, visit: (fields: UnitFields) => void): void {
       timestamp: item.timestamp,
       raw: item.text,
     });
+    return;
+  }
+  if (item.kind === 'agent_message') {
+    visit({
+      id: `agent:${item.id}`,
+      itemId: item.id,
+      turnId: item.turnId,
+      role: 'agent',
+      timestamp: item.timestamp,
+      raw: item.text,
+    });
   }
 }
 
@@ -351,6 +362,8 @@ export function collectUnits(items: Item[]): CollectedUnits {
       }
     } else if (item.kind === 'recap') {
       collector.replaceRecap(item.id, item.id, item.turnId, item.timestamp, item.text);
+    } else if (item.kind === 'agent_message') {
+      collector.add(`agent:${item.id}`, item.id, item.turnId, 'agent', item.timestamp, item.text);
     }
   }
   return collector.result();

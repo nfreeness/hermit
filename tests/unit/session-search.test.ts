@@ -89,6 +89,31 @@ test('one Chinese character matches body text', () => {
   );
 });
 
+test('agent message units keep their role on search hits', () => {
+  const result = searchDocs(
+    [
+      doc({
+        sessionId: 'a',
+        title: '无关标题',
+        units: [
+          {
+            id: 'agent:m1',
+            itemId: 'm1',
+            turnId: 't1',
+            role: 'agent',
+            timestamp: null,
+            text: '来自其他会话的进度汇报',
+          },
+        ],
+      }),
+    ],
+    '进度',
+  );
+  assert.equal(result.totalGroups, 1);
+  assert.equal(result.groups[0]?.hits[0]?.role, 'agent');
+  assert.equal(result.groups[0]?.hits[0]?.itemId, 'm1');
+});
+
 test('search is case-insensitive and every term must appear', () => {
   const docs = [
     doc({

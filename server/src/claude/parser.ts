@@ -180,6 +180,7 @@ import {
   truncate,
   type UsageLike,
 } from './parser-context.js';
+import { isPeerRow, readPeerUserRow, readQueuedPeerMessage } from './peer-message.js';
 
 // The patterns are anchored to the start of the result: a `cat` of another
 // transcript, or any output that happens to contain this boilerplate, must not
@@ -918,11 +919,14 @@ export function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
   const message = row.message as Record<string, unknown> | undefined;
   const isQueued = attachmentType === 'queued_command';
   const queuedText = isQueued ? previewSourceText(attachment?.prompt) : '';
-  const previewText = isQueued
-    ? queuedText
-    : type === 'user'
-      ? previewSourceText(message?.content)
-      : contentToText(message?.content).trim();
+  const peer = isQueued ? readQueuedPeerMessage(attachment!) : type === 'user' ? readPeerUserRow(row) : null;
+  const previewText = peer
+    ? peer.text
+    : isQueued
+      ? queuedText
+      : type === 'user'
+        ? previewSourceText(message?.content)
+        : contentToText(message?.content).trim();
   const preview = truncate(sessionReferencePlainText(previewText), 200);
 
   graph.rows.set(uuid, {
@@ -934,9 +938,11 @@ export function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
     entrypoint: typeof row.entrypoint === 'string' ? row.entrypoint : null,
     isSidechain: row.isSidechain === true,
     line: entry.line,
-    isPrompt: isQueued
-      ? Boolean(queuedText) && !looksLikeInjectedContext(queuedText)
-      : type === 'user' && isPromptRow(row),
+    isPrompt: peer
+      ? false
+      : isQueued
+        ? Boolean(queuedText) && !looksLikeInjectedContext(queuedText)
+        : type === 'user' && isPromptRow(row),
     isAssistant: type === 'assistant',
     ...(type === 'assistant' && typeof message?.id === 'string' && message.id ? { messageId: message.id } : {}),
     preview,
@@ -1397,6 +1403,11 @@ function storeUnitItem(state: ParseState, item: Item): void {
   if (item.kind === 'recap') {
     collector?.replaceRecap(item.id, item.id, item.turnId, item.timestamp, item.text);
     state.unitTail = { kind: 'recap' };
+    return;
+  }
+  if (item.kind === 'agent_message') {
+    collector?.add(`agent:${item.id}`, item.id, item.turnId, 'agent', item.timestamp, item.text);
+    state.unitTail = { kind: 'agent_message' };
     return;
   }
   if (item.kind === 'internal') {
@@ -1989,6 +2000,49 @@ function liveTaskPulse(state: ParseState): LiveTaskPulse[] {
   return live;
 }
 
+/**
+ * A `peer_message_hold` system row: Claude Code parked or expired an inbound
+ * cross-session message. Only states with a reader-facing outcome become a
+ * notice; a plain queued hold (waiting for room) stays invisible.
+ */
+function consumePeerHold(state: ParseState, row: Record<string, unknown>, timestamp: string | null): void {
+  const holdId = typeof row.hold_id === 'string' && row.hold_id ? row.hold_id : String(row.uuid ?? state.index);
+  const stateValue = typeof row.state === 'string' ? row.state : '';
+  const cause = typeof row.cause === 'string' ? row.cause : undefined;
+  const outcome = typeof row.outcome === 'string' ? row.outcome : undefined;
+  const sender =
+    (typeof row.from_name === 'string' && row.from_name.trim()) ||
+    (typeof row.from === 'string' && row.from.trim()) ||
+    '';
+  let code: NoticeCode | null = null;
+  let text = '';
+  const from = sender ? `来自 ${sender} 的消息` : '其他会话的消息';
+  if (stateValue === 'dropped' && outcome === 'expired') {
+    code = 'peer_message_expired';
+    text = `${from}已过期，未送达`;
+  } else if (stateValue === 'held' && cause !== undefined) {
+    if (cause === 'mode-mismatch') {
+      code = 'peer_message_held_mode';
+      text = `${from}因权限模式不同被暂存，尚未送达`;
+    } else if (cause === 'no-mode-asserted') {
+      code = 'peer_message_held_no_mode';
+      text = `${from}因发送方未声明权限模式被暂存，尚未送达`;
+    } else if (cause === 'explicit-setting' || cause === 'invalid-setting') {
+      code = 'peer_message_held_setting';
+      text = `${from}因跨会话消息设置被暂存，尚未送达`;
+    } else {
+      code = 'peer_message_held';
+      text = `${from}已被暂存，尚未送达`;
+    }
+  }
+  if (!code) return;
+  pushNotice(state, text, 'warning', timestamp, `peer-hold-${holdId}`, {
+    code,
+    ...(sender ? { detail: sender } : {}),
+  });
+  state.index++;
+}
+
 /** Feed one transcript row into the running parse. */
 function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): void {
   consumeEntryInner(state, entry, view);
@@ -2071,6 +2125,16 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
     // open; its `source_uuid` is the uuid the client minted for the send,
     // which is why the live bubble and the transcript row share an id.
     if (attachment.type === 'queued_command' && active) {
+      const peer = readQueuedPeerMessage(attachment);
+      if (peer) {
+        const sourceUuid = typeof attachment.source_uuid === 'string' ? attachment.source_uuid : null;
+        if (state.collectItems) {
+          const id = sourceUuid ?? `peer-${String(row.uuid ?? state.index)}`;
+          pushItem(state, { kind: 'agent_message', id, timestamp, ...peer });
+          state.index++;
+        }
+        return;
+      }
       const hadEnvelope = hasSessionReferenceContext(attachment.prompt);
       const prompt = stripPromptContent(attachment.prompt);
       const text = contentToText(prompt).trim();
@@ -2267,6 +2331,8 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
         // `info` is transcript-only in the CLI; it stays in the internal lane.
         pushInternal(state, row, String(row.uuid ?? 'system'), entry.line);
       }
+    } else if (subtype === 'peer_message_hold') {
+      consumePeerHold(state, row, timestamp);
     } else if (subtype === 'stop_hook_summary') {
       // The CLI stamps this once its stop hooks finish, after the last
       // assistant row. A turn that owns live background work is still open.
@@ -2285,6 +2351,22 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
   }
   if (!active) return;
   if (row.isSidechain === true && !state.includeSidechain) return;
+  if (type === 'user') {
+    const peer = readPeerUserRow(row);
+    if (peer) {
+      resetTurnPulse(state, timestamp);
+      if (state.collectItems) {
+        const id = String(row.uuid ?? `peer-${state.index}`);
+        // A peer message opens a model turn like a prompt does, but it is not
+        // user input: it leaves message counts, title and last-prompt alone.
+        flushPendingCompact(state, false);
+        enterUserTurn(state, row, id, timestamp);
+        pushItem(state, { kind: 'agent_message', id, timestamp, ...peer });
+      }
+      state.index++;
+      return;
+    }
+  }
   if (row.isMeta === true) return;
 
   // Every prompt row carries the permission mode in force for its turn. A
@@ -5076,6 +5158,7 @@ export function findSessionFile(id: string): string | null {
 export function isPromptRow(row: Record<string, unknown>): boolean {
   if (row.type !== 'user') return false;
   if (row.isMeta === true || row.isCompactSummary === true) return false;
+  if (isPeerRow(row)) return false;
   const message = row.message as Record<string, unknown> | undefined;
   const content = message?.content;
   if (typeof content === 'string') {

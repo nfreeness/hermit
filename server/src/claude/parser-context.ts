@@ -317,6 +317,27 @@ export function parseLocalCommandOutput(raw: string): { text: string; level: 'in
   return null;
 }
 
+const PEER_ENVELOPE_START = /^<(cross-session-message|agent-message|teammate-message)(?=\s|>)/;
+const PEER_PROSE_START = /^Another Claude session sent a message(?: while you were working)?:\s*/;
+
+/**
+ * Whether a prompt starts with a peer-message envelope, either raw or after
+ * the CLI's prose prefix (and optionally a leading system-reminder wrapper).
+ * The marker has to start the row; a user prompt that merely quotes one later
+ * on stays a user prompt.
+ */
+export function looksLikePeerMessage(text: string): boolean {
+  let rest = text.trimStart();
+  if (!rest.startsWith('<') && !rest.startsWith('Another Claude session sent a message')) return false;
+  if (rest.startsWith('<system-reminder>')) rest = rest.slice('<system-reminder>'.length).trimStart();
+  if (rest.startsWith('Another Claude session sent a message')) {
+    const prefix = PEER_PROSE_START.exec(rest);
+    if (!prefix) return false;
+    rest = rest.slice(prefix[0].length);
+  }
+  return PEER_ENVELOPE_START.test(rest);
+}
+
 export function looksLikeInjectedContext(text: string): boolean {
   const trimmed = text.trimStart();
   if (!trimmed) return true;
@@ -331,5 +352,8 @@ export function looksLikeInjectedContext(text: string): boolean {
   // marker has to start the row: a real prompt that merely pastes a transcript
   // containing one is still the reader's message.
   if (trimmed.startsWith('<task-notification>')) return true;
+  // Peer messages have their own item kind; the generic injected-context path
+  // must not drop them as a plain system reminder.
+  if (looksLikePeerMessage(trimmed)) return true;
   return false;
 }

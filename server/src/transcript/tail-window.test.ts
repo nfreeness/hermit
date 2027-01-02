@@ -37,6 +37,18 @@ function user(id: string, text = id, turnId?: string): Item {
   return { id, kind: 'user', text, timestamp: null, ...(turnId ? { turnId } : {}) };
 }
 
+function agent(id: string, turnId?: string, text = id): Item {
+  return {
+    id,
+    kind: 'agent_message',
+    text,
+    fromName: 'peer',
+    source: 'session',
+    timestamp: null,
+    ...(turnId ? { turnId } : {}),
+  };
+}
+
 function assistant(id: string, turnId?: string, text = id): Item {
   return {
     id,
@@ -134,6 +146,29 @@ test('groupTurnUnits falls back to visible user units when no item carries a tur
     { start: 4, end: 6 },
   ]);
   assert.deepEqual(latestTurnUnit(items), { start: 4, end: 6 });
+});
+
+test('a peer message counts as a visible turn opener in both grouping modes', () => {
+  const fallback: Item[] = [internal('i0'), agent('peer0'), assistant('a0'), agent('peer1'), assistant('a1')];
+  assert.deepEqual(groupTurnUnits(fallback), [
+    { start: 1, end: 3 },
+    { start: 3, end: 5 },
+  ]);
+  assert.deepEqual(latestTurnUnit(fallback), { start: 3, end: 5 });
+
+  const tagged: Item[] = [agent('peer0', 't1'), assistant('a0', 't1')];
+  const certified = certifyTailRing(cert(tagged, { ringTruncated: true, droppedTurnIds: new Set(['t0']) }));
+  assert.equal(certified.ok, true);
+  if (certified.ok) assert.equal(certified.latest?.turnId, 't1');
+
+  const cut = certifyTailRing(
+    cert([agent('peer0', 't1'), assistant('a0', 't1')], { ringTruncated: true, droppedTurnIds: new Set(['t1']) }),
+  );
+  assert.equal(cut.ok, false);
+  if (!cut.ok) assert.equal(cut.detail, 'latest-turn-cut');
+
+  const assistantOnly = certifyTailRing(cert([assistant('a0', 't1')], { ringTruncated: true }));
+  assert.equal(assistantOnly.ok, false);
 });
 
 test('certification checks untracked truncation before ringTruncated', () => {
@@ -489,6 +524,15 @@ test('ring trimming by rows and push eviction record untagged visible users', ()
   assert.equal(ring.droppedVisibleUser, true);
   assert.equal(ring.droppedUntaggedVisibleUser, true);
   assert.ok(ring.droppedTurnIds.size > 0);
+
+  const peerRing = createRingState();
+  const peerItems: Item[] = [agent('peer0', 't-peer')];
+  for (let i = 0; i < TAIL_RING_MAX_ROWS + 20; i += 1) {
+    pushTailRingItem(peerRing, peerItems, assistant(`a${i}`, `t-${i}`));
+  }
+  assert.equal(peerRing.droppedVisibleUser, true);
+  assert.equal(peerRing.droppedUntaggedVisibleUser, false);
+  assert.ok(peerRing.droppedTurnIds.has('t-peer'));
 });
 
 test('ring trimming without a callback still records evidence', () => {

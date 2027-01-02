@@ -105,7 +105,8 @@ function pageStart(source: PageSource, end: number, limit: number): number {
       index -= 1;
       if (!isVisibleKind(source.kindAt(index))) continue;
       seen += 1;
-      if (source.kindAt(index) === 'user') {
+      const kind = source.kindAt(index);
+      if (kind === 'user' || kind === 'agent_message') {
         start = index;
         break;
       }

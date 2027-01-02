@@ -29,6 +29,18 @@ function recap(id: string, text: string, extra: Partial<Extract<Item, { kind: 'r
   return { kind: 'recap', id, text, timestamp: '2026-01-01T00:00:02.000Z', ...extra };
 }
 
+function agentMessage(id: string, text: string, extra: Partial<Extract<Item, { kind: 'agent_message' }>> = {}): Item {
+  return {
+    kind: 'agent_message',
+    id,
+    text,
+    fromName: 'peer',
+    source: 'session',
+    timestamp: '2026-01-01T00:00:03.000Z',
+    ...extra,
+  };
+}
+
 function totalChars(units: SearchUnit[]): number {
   return units.reduce((sum, unit) => sum + unit.text.length, 0);
 }
@@ -57,6 +69,27 @@ test('under both caps the collector matches extractUnits', () => {
   const expected = extractUnits(items);
   assert.deepEqual(collectUnits(items).units, expected);
   assert.equal(collectUnits(items).truncated, false);
+});
+
+test('peer messages become agent-role search units at their turn position', () => {
+  const items: Item[] = [
+    user('u1', 'hello', { turnId: 't1' }),
+    agentMessage('m1', 'please check the tests', { turnId: 't1' }),
+    assistant('a1', ['done'], { turnId: 't1' }),
+    agentMessage('m2', '   '),
+    agentMessage('m3', 'second note', { turnId: 't2', source: 'subagent', fromName: 'scout' }),
+  ];
+  const units = extractUnits(items);
+  assert.deepEqual(
+    units.map((unit) => [unit.id, unit.itemId, unit.turnId, unit.role, unit.text]),
+    [
+      ['user:u1', 'u1', 't1', 'user', 'hello'],
+      ['agent:m1', 'm1', 't1', 'agent', 'please check the tests'],
+      ['a1:0', 'a1', 't1', 'assistant', 'done'],
+      ['agent:m3', 'm3', 't2', 'agent', 'second note'],
+    ],
+  );
+  assert.deepEqual(collectUnits(items).units, units);
 });
 
 test('a newer recap replaces the retained one at its stream position', () => {

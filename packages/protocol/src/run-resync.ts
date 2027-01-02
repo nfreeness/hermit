@@ -71,6 +71,9 @@ export function itemWeight(item: Item): number {
     return total;
   }
   if (item.kind === 'user') return 128 + item.text.length * 2;
+  if (item.kind === 'agent_message') {
+    return 192 + item.text.length * 2 + item.fromName.length * 2;
+  }
   return 160;
 }
 

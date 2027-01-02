@@ -54,7 +54,14 @@ export type NoticeLevel = 'info' | 'success' | 'warning' | 'error';
  * translates from this code at render time so a notice still on screen follows
  * a language switch.
  */
-export type NoticeCode = 'goal_met' | 'goal_failed';
+export type NoticeCode =
+  | 'goal_met'
+  | 'goal_failed'
+  | 'peer_message_expired'
+  | 'peer_message_held'
+  | 'peer_message_held_mode'
+  | 'peer_message_held_no_mode'
+  | 'peer_message_held_setting';
 
 export type ImageMediaType = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
 
@@ -853,6 +860,26 @@ export type Item =
       /** The runtime's own label for this message, when it has one. */
       phase?: AssistantPhase;
     }
+  /**
+   * A message another agent session or subagent delivered into this
+   * conversation. It renders as a message bubble but is not user input: it
+   * never counts as a prompt, a title source or list activity, and cannot be
+   * edited or resent.
+   */
+  | {
+      kind: 'agent_message';
+      id: string;
+      timestamp: string | null;
+      text: string;
+      /** Sender display name; empty when the runtime reported none. */
+      fromName: string;
+      source: 'session' | 'subagent';
+      /** Raw peer address, for the sender tooltip. */
+      fromAddress?: string;
+      /** Sender's asserted permission class, when present. */
+      fromMode?: string;
+      turnId?: string;
+    }
   | {
       kind: 'notice';
       id: string;
@@ -1193,7 +1220,7 @@ export interface SessionSearchHit {
   itemId: string;
   /** The opening prompt of the turn; the palette prefers it as the jump target. */
   turnId?: string;
-  role: 'user' | 'assistant' | 'recap';
+  role: 'user' | 'assistant' | 'recap' | 'agent';
   timestamp: string | null;
   snippet: string;
   /** Offsets into `snippet`. */

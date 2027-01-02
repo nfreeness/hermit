@@ -799,6 +799,51 @@ test('mergeTailWindow uses the last user row when summary.lastTurnId is absent',
   assert.equal(mergeTailWindowResult(current, incoming).kind, 'merged');
 });
 
+test('mergeTailWindow treats a peer message opener as the last turn', () => {
+  const current: SessionDetail = {
+    summary: summary('s1'),
+    items: [
+      { id: 'u1', kind: 'user', text: 'one', timestamp: null } as Item,
+      {
+        id: 'p1',
+        kind: 'agent_message',
+        turnId: 'p1',
+        text: '来自其他会话',
+        fromName: 'peer',
+        source: 'session',
+        timestamp: null,
+      } as Item,
+    ],
+    hasMoreBefore: true,
+    before: 'u1',
+  };
+  const incoming: SessionDetail = {
+    summary: summary('s1'),
+    items: [
+      {
+        id: 'p1',
+        kind: 'agent_message',
+        turnId: 'p1',
+        text: '来自其他会话',
+        fromName: 'peer',
+        source: 'session',
+        timestamp: null,
+      } as Item,
+      {
+        id: 'a1',
+        kind: 'assistant',
+        turnId: 'p1',
+        blocks: [{ kind: 'text', text: '收到' }],
+        timestamp: null,
+      } as Item,
+    ],
+    turns: [{ id: 'p1' } as NonNullable<SessionDetail['turns']>[number]],
+    hasMoreBefore: true,
+    before: 'p1',
+  };
+  assert.equal(mergeTailWindowResult(current, incoming).kind, 'merged');
+});
+
 test('a newer versioned HTTP detail observed on the tail runtime rejects stale tail frames', () => {
   const runtime = connected();
   runtime.acceptFrame(frame('s1', order(10), 'm1'));
