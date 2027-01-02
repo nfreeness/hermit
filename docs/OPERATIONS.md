@@ -727,11 +727,11 @@ required status checks 等第一次 CI 跑出结果后再补。建议的顺序�
 7. 首次推送后，确认 `required`、`pr-title` 和各 job 都至少跑过一次，再回到 ruleset
    勾选 required checks。
 
-macOS 托管 job 的 runner 走仓库变量 `MACOS_RUNNER`：未设置时默认 Namespace 的
-`namespace-profile-macos`，Ubuntu 走 GitHub 托管。试用结束搬回 GitHub 托管时在
-Settings → Secrets and variables → Actions → Variables 设置 `MACOS_RUNNER=macos-latest`
-即可，job id 与 `required` 检查名不变。性能门禁（`perf-gate` / `desktop-gate` / `soak`）
-不在 PR 必需检查里，由每日/月度定时与发版前检查兜底。
+macOS 托管 job 的 runner 默认走 GitHub 托管的 `macos-latest`（3 核 M1 / 7GB，
+Free 计划账号级最多 5 个并发 macOS job），Ubuntu 也走 GitHub 托管。仓库变量
+`MACOS_RUNNER` 可覆盖 macOS runner（例如临时切到 Namespace 的
+`namespace-profile-macos`），job id 与 `required` 检查名不变。性能门禁（`perf-gate` /
+`desktop-gate` / `soak`）不在 PR 必需检查里，由每日/月度定时与发版前检查兜底。
 
 检查名必须与 `.github/workflows/ci.yml` 里的 job `name` 一致。改 job 名等于改门禁名，
 需要同步更新 ruleset 和本节。

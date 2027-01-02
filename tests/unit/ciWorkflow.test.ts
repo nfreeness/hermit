@@ -63,7 +63,7 @@ test('静态检查、构建各只跑一次；平台测试矩阵 fail-fast 且覆
 
   const tests = jobBlock(ci, 'tests');
   assert.match(tests, /fail-fast: true/);
-  assert.match(tests, /vars\.MACOS_RUNNER \|\| 'namespace-profile-macos'/);
+  assert.match(tests, /vars\.MACOS_RUNNER \|\| 'macos-latest'/);
   assert.match(tests, /node: '26\.15\.0'/);
   assert.match(
     tests,
@@ -117,12 +117,12 @@ test('required 是唯一汇总门禁，总是评估且按范围核对每个 job 
   );
 });
 
-test('concurrency 不取消定时任务，runner 供应商统一走仓库变量', () => {
+test('concurrency 不取消定时任务，macOS runner 默认 GitHub 托管并可由变量覆盖', () => {
   assert.match(ci, /cancel-in-progress: \$\{\{ github\.event_name != 'schedule' \}\}/);
-  assert.doesNotMatch(ci, /runs-on: namespace-profile-macos/);
-  for (const match of ci.matchAll(/namespace-profile-macos/g)) {
-    const lineStart = ci.lastIndexOf('\n', match.index ?? 0) + 1;
-    const line = ci.slice(lineStart, ci.indexOf('\n', match.index ?? 0));
-    assert.match(line, /vars\.MACOS_RUNNER \|\| 'namespace-profile-macos'/, line);
+  assert.doesNotMatch(ci, /runs-on: (?:namespace-profile-macos|macos-latest)\s*$/m);
+  const macosRunsOn = ci.split('\n').filter((line) => /^\s*runs-on:/.test(line) && /macos|MACOS_RUNNER/.test(line));
+  assert.ok(macosRunsOn.length >= 4, `macOS runs-on 行数不足：${macosRunsOn.length}`);
+  for (const line of macosRunsOn) {
+    assert.match(line, /vars\.MACOS_RUNNER \|\| 'macos-latest'/, line);
   }
 });

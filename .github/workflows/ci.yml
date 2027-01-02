@@ -130,13 +130,14 @@ jobs:
         run: pnpm typecheck
 
   # 平台相关测试：macOS 覆盖桌面语义、Ubuntu 覆盖 Linux 与 node-pty 编译路径，
-  # 另在 Ubuntu 上验证当前 Node 26 兼容。macOS runner 走仓库变量 MACOS_RUNNER，
-  # 换供应商只改变量，不改 job id / 名称。
+  # 另在 Ubuntu 上验证当前 Node 26 兼容。macOS runner 默认 GitHub 托管的 macos-latest，
+  # 仓库变量 MACOS_RUNNER 可覆盖为其他供应商（如 Namespace）；改供应商只改变量，
+  # 不改 job id / 名称。
   tests:
     name: tests (${{ matrix.os }}${{ matrix.node && format(' · node {0}', matrix.node) || '' }})
     needs: changes
     if: ${{ github.event_name != 'schedule' && (needs.changes.outputs.run_unit == 'true' || needs.changes.outputs.run_server_tests == 'true') && !(github.event_name == 'workflow_dispatch' && (inputs.spec || inputs.perf)) }}
-    runs-on: ${{ matrix.os == 'macos-latest' && (vars.MACOS_RUNNER || 'namespace-profile-macos') || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && (vars.MACOS_RUNNER || 'macos-latest') || matrix.os }}
     timeout-minutes: 25
     strategy:
       # 任一平台失败会取消同矩阵其余平台；e2e 也要等测试通过后再启动。
@@ -235,7 +236,7 @@ jobs:
         needs.build.result != 'failure' &&
         needs.build.result != 'cancelled'
       }}
-    runs-on: ${{ vars.MACOS_RUNNER || 'namespace-profile-macos' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 45
     strategy:
       # 分片并行跑完收集全部失败，不因一片失败取消其余分片；早停由 merge:ci 负责。
@@ -289,7 +290,7 @@ jobs:
   e2e-single:
     name: e2e (single spec)
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.spec }}
-    runs-on: ${{ vars.MACOS_RUNNER || 'namespace-profile-macos' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -469,7 +470,7 @@ jobs:
   main-full:
     name: main-full
     if: ${{ github.event_name == 'schedule' }}
-    runs-on: ${{ vars.MACOS_RUNNER || 'namespace-profile-macos' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -596,7 +597,7 @@ jobs:
   flake-watch:
     name: flake-watch
     if: ${{ github.event_name == 'schedule' || inputs.flake }}
-    runs-on: ${{ vars.MACOS_RUNNER || 'namespace-profile-macos' }}
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
