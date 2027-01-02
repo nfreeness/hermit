@@ -89,6 +89,15 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 - **默认值检查点**：当前 F4a 默认保持关，P2b 不改默认值与环境变量。将来把默认改为开之前，必须同时具备：真实 0.2.4 探针（F4a 新布局 7 场景，含 S5 活锁、残余窗口记录与已附着旧壳/无旧壳在线停止边界）、便携场景 1–8 的 F4a 开/关回归、`perf:gate` 与桌面启动/内存检查点（完整 nightly，不以短跑代替）、`pnpm verify` 全绿证据，并在同次变更同步更新 [OPERATIONS.md](OPERATIONS.md#1-环境变量)、[DESKTOP-REMOTE.md](DESKTOP-REMOTE.md)、[DESKTOP-UPDATE.md](DESKTOP-UPDATE.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 的默认值与兼容说明；F2a 默认开前置（见 [P2a 默认值检查点](#p2a-角色入口与-f2a-开关)与 [VERIFY.md](VERIFY.md#p2a-监督模式supervisor-写权-旧壳过渡) 第 12 项）不因 P2b 放宽。验收项见 [VERIFY.md](VERIFY.md#p2a-监督模式supervisor-写权-旧壳过渡) 第 16–17 项。
 
 
+### P2c Runner 进程开关（F2b）
+
+- **开关与依赖**：`HERMIT_RUNNER_PROCESS`（不是用户设置项，默认关）：`1`/`true` 开，`0`/`false`/空/未设关，解析规则同 F1；非法值按关并在 server 入口记一次 `feature_flag_invalid`。显式开要求 F2a 解析为 Supervisor、F4a 开、F1 开，任一不满足以 `feature_flags_invalid` 拒绝启动且不写状态（`runner_process_requires_supervisor`/`runner_process_requires_role_layout`/`runner_process_requires_runner_storage`，`flags` 为 `HERMIT_RUNNER_PROCESS` 与缺失依赖）；连接顺序按 F2a→F4a→F2b，前级组合错误优先。
+- **心跳窗口**：`HERMIT_RUNNER_UNRESPONSIVE_MS`（默认 3000）、`HERMIT_RUNNER_KILL_MS`（默认 10000），正安全整数，非法/缺失回退默认并记一次 `feature_flag_invalid`，不阻止启动。
+- **B1 已落地范围**：开关解析与入口链式校验；`supervisor.json` 的 `runners[]`/`nextGeneration`/`outboxPendingReplay`/顶层 `activeExports`·`activeExportsVersion`·`activeExportsUnknown` schema 与旧文件默认值；F4a 角色布局 GC 的 `outboxDrained`/已清扫记录/顶层 `activeExports`/`activeExportsUnknown` 判据；`roles/runner-main.ts` 入口校验与启动顺序骨架（owner.json → 先 bind → hello → 拒绝骨架 `runner_not_implemented`，bind 失败退出码 71）；`runner-spawn.ts` 启动规格与环境（不传 `PORT`/`HOST`）；`activeRelease.runnerDir`；IPC hello 的 Runner 字段校验与二进制帧协议类型；`supervisor/runners.ts` 纯状态机；`runner-rpc/` 方法常量、错误码/类型、写权 fencing 与幂等表；`logging` 角色 `runner` 与诊断导出发现 `runner-*`；`TermErrorCode` 追加 `terminal_unavailable`。B1 不接 Supervisor 调度，不实现 Runner 执行域、API↔Runner RPC、outbox 运行时与终端迁移。
+- **隔离验证**：`HERMIT_SUPERVISOR=1 HERMIT_RUNNER_STORAGE=1 HERMIT_ROLE_LAYOUT=1 HERMIT_RUNNER_PROCESS=1` 下检查入口拒绝与启动顺序时使用临时 `HERMIT_STATE_DIR`/`HERMIT_DATA_DIR`、空端口，不写 `~/.hermit-ai`/`~/.claude`/`~/.codex`，不跑真实模型回合；`--role=runner` 单跑需 `HERMIT_SUPERVISED=1`、正整数 `HERMIT_RUNNER_GENERATION` 与 `HERMIT_SUPERVISOR_BOOT_ID`。
+- **测试布局（B1 新增）**：`server/src/feature-flags.test.ts`（F2b 解析/依赖链/非法值）、`roles/entry-dispatch.test.ts` 与 `roles/runner-main.test.ts`（入口拒绝矩阵/启动顺序/bind 失败日志与 71/无第二帧）、`supervisor/schema-p2c.test.ts`（新字段往返/旧文件/非法记录）、`supervisor/active-release-runner.test.ts`（`runnerDir`）、`supervisor/runner-spawn.test.ts`（启动命令/env/角色键/失败分类）、`supervisor/runners.test.ts`（代际/状态机/裁剪）、`runner-rpc/runner-rpc.test.ts`（fencing 矩阵/幂等表/常量集合）、`ipc/auth.test.ts` 与 `ipc/protocol.test.ts`（hello 必填字段/二进制帧）、`ipc/paths.test.ts`（runner socket 绑定与回退/管道命名）、`logging/diagnostics-export-role.test.ts`（`runner-*` 导出）、`tests/unit/runtimeGcP2c.test.ts`（GC 新判据与崩溃点/真实产物形状）。
+- **默认值检查点（前置）**：当前 F2b 默认保持关。将来启用默认开前，须完成 B2–B4 执行域/outbox/RPC/终端迁移与 G1 停止边界、G2 回退矩阵、便携场景 9、真实 0.2.4 探针、多副本多轮自测与 `perf:gate`/桌面启动内存检查点、`pnpm verify` 全绿，并在同次变更同步文档默认值；F2a/F4a 默认开前置不因 P2c 放宽。
+
 
 ## 3. 测试
 
