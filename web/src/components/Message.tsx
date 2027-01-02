@@ -1,4 +1,16 @@
-import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type {
   AgentBackend,
   AgentBackendInfo,
@@ -155,6 +167,54 @@ function runningLayerClass(extra = ''): string {
 }
 
 /**
+ * Hydrates one bounded/truncated item by fetching its full content in slices
+ * and replacing it in the active transcript. Provided by the app shell so
+ * message rows stay presentational.
+ */
+export type LoadFullItem = (item: Item) => Promise<void>;
+export const LoadFullItemContext = createContext<LoadFullItem | null>(null);
+
+/**
+ * Inline notice for an item the bounded detail projection middle-truncated.
+ * The item remains readable with its omission marker; this button fetches the
+ * authoritative full item once, per item, on demand.
+ */
+function TruncatedItemNote({ item }: { item: Item }) {
+  useLocale();
+  const loadFullItem = useContext(LoadFullItemContext);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (item.truncated !== true || !loadFullItem) return null;
+  return (
+    <div className="truncation-note" data-truncated-item={item.id}>
+      <span>{t`内容较长，已截断显示`}</span>
+      <button
+        type="button"
+        className="truncation-load"
+        disabled={loading}
+        onClick={() => {
+          if (loading) return;
+          setLoading(true);
+          setError(null);
+          void loadFullItem(item)
+            .catch((caught: unknown) => {
+              setError(caught instanceof Error && caught.message ? caught.message : t`加载失败，请重试`);
+            })
+            .finally(() => setLoading(false));
+        }}
+      >
+        {loading ? t`加载中…` : t`加载完整内容`}
+      </button>
+      {error && (
+        <span className="truncation-error" role="alert">
+          {error}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/**
  * Rows are pure: the transcript item and the preview/edit callbacks are stable
  * across unrelated renders, so a row that did not change does not re-render
  * while the user types or a toast appears.
@@ -304,6 +364,7 @@ export const MessageItem = memo(function MessageItem({
         data-message-id={hideMeta ? undefined : item.id}
       >
         <div className="user-stack">
+          <TruncatedItemNote item={item} />
           {item.images && item.images.length > 0 && (
             <div className="user-images">
               {item.images.map((image, index) => {
@@ -403,7 +464,10 @@ export const MessageItem = memo(function MessageItem({
     // conversations can reuse the same subtree. Key by the row's identity so a
     // fetched raw copy never crosses into another session.
     return (
-      <InternalItem key={`${sessionId ?? ''}:${item.id}:${item.line ?? 'raw'}`} item={item} sessionId={sessionId} />
+      <>
+        <TruncatedItemNote item={item} />
+        <InternalItem key={`${sessionId ?? ''}:${item.id}:${item.line ?? 'raw'}`} item={item} sessionId={sessionId} />
+      </>
     );
   }
 
@@ -414,6 +478,7 @@ export const MessageItem = memo(function MessageItem({
       data-message-id={hideMeta ? undefined : item.id}
     >
       <div className="assistant-body">
+        <TruncatedItemNote item={item} />
         {item.blocks.map((block, index) => (
           <AssistantBlock
             key={block.kind === 'tool' ? block.id + index : index}
@@ -1374,6 +1439,24 @@ function TurnViewImpl({
   const { i18n } = useLingui();
   useServerClock();
   const items = useMemo(() => parts.flatMap((part) => (part.kind === 'items' ? part.items : [])), [parts]);
+  const truncatedItems = useMemo(() => {
+    const out: Item[] = [];
+    const seen = new Set<string>();
+    const push = (item: Item) => {
+      if ((item as Item & { truncated?: true }).truncated !== true || seen.has(item.id)) return;
+      // User prompts and internal rows are dividers that render the note
+      // inline beside the item itself; only assistant items need the turn-level
+      // list because their content is split into timeline rows.
+      if (item.kind === 'user' || item.kind === 'internal') return;
+      seen.add(item.id);
+      out.push(item);
+    };
+    for (const part of parts) {
+      if (part.kind === 'divider') push(part.item);
+      else for (const item of part.items) push(item);
+    }
+    return out;
+  }, [parts]);
   const nodes = useMemo(
     () => buildTimeline(parts, activities, pendingQuestionId),
     [parts, activities, pendingQuestionId],
@@ -2091,6 +2174,13 @@ function TurnViewImpl({
         {hasTimeline && (
           <TurnViewContext.Provider value={viewStore}>
             <div className="turn-timeline">
+              {truncatedItems.length > 0 && (
+                <div className="turn-truncations">
+                  {truncatedItems.map((item) => (
+                    <TruncatedItemNote key={item.id} item={item} />
+                  ))}
+                </div>
+              )}
               {timelineContent.map((run) =>
                 run.foldable && !open ? null : <Fragment key={run.key}>{run.content}</Fragment>,
               )}

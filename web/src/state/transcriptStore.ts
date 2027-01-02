@@ -345,6 +345,28 @@ export class TranscriptStore {
   }
 
   /**
+   * Replace one already-present item in place (e.g. hydrating a bounded
+   * truncated item with its full content). Unknown ids are ignored and the
+   * row order never changes.
+   */
+  updateItem(item: Item): boolean {
+    if (this.disposed || !this.meta || !this.table.get(item.id)) return false;
+    this.structureDirty = false;
+    let changed = false;
+    this.table.beginDeferNotifications();
+    try {
+      const result = this.table.upsertMany([item], { appendUnknown: false });
+      changed = result.changedIds.length > 0;
+      if (changed) this.invalidateDetail();
+    } finally {
+      this.table.endDeferNotifications();
+    }
+    if (this.structureDirty) this.bumpStructure();
+    if (changed) this.emitDetail();
+    return changed;
+  }
+
+  /**
    * Replace only the summary snapshot (local edit / activity frame): no item
    * table work, no order copy.
    */

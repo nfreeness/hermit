@@ -1944,6 +1944,10 @@ msgid "会话被分叉或移动后，子代理的对话记录不会跟着复制�
 msgstr "When a session is forked or moved, subagent conversations aren't copied. Only its start record and end state can be shown here."
 
 #: src/i18n/server-errors.ts
+msgid "会话详情暂时不可用，请稍后重试。"
+msgstr "Session details are temporarily unavailable. Please try again later."
+
+#: src/i18n/server-errors.ts
 msgid "会话读取失败"
 msgstr "Failed to read session"
 
@@ -2650,6 +2654,10 @@ msgstr "Other devices can open it"
 msgid "其他设备暂时无法访问"
 msgstr "Other devices can't reach it right now"
 
+#: src/components/Message.tsx
+msgid "内容较长，已截断显示"
+msgstr "Content is long and has been truncated"
+
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "内容过大，只显示前 1 MB"
 msgstr "Too large to show in full. Showing the first 1 MB."
@@ -3003,6 +3011,7 @@ msgid "剩余 Token 预算"
 msgstr "Remaining Token budget"
 
 #: src/components/FsPicker.tsx
+#: src/components/Message.tsx
 #: src/components/preview/FilePreviewOverlay.tsx
 #: src/components/remote/NetworkPanel.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
@@ -3036,6 +3045,11 @@ msgstr "Loading verb"
 msgid "加载失败"
 msgstr "Load failed"
 
+#: src/App.tsx
+#: src/components/Message.tsx
+msgid "加载失败，请重试"
+msgstr "Failed to load. Please try again."
+
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "加载子代理…"
 msgstr "Loading subagent…"
@@ -3047,6 +3061,10 @@ msgstr "Couldn't load subagent"
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "加载子代理详情失败"
 msgstr "Couldn't load subagent details"
+
+#: src/components/Message.tsx
+msgid "加载完整内容"
+msgstr "Load full content"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "加载提示"
@@ -9599,6 +9617,10 @@ msgstr "This is the default prompt; choose another default first."
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "这条 MCP 服务器定义会从 Codex 用户配置中移除。"
 msgstr "This MCP server definition will be removed from Codex's user config."
+
+#: src/i18n/server-errors.ts
+msgid "这条内容过大，无法完整加载。"
+msgstr "This content is too large to load in full."
 
 #: src/i18n/server-errors.ts
 msgid "这条排队消息已失效"

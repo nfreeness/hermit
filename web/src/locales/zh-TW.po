@@ -1944,6 +1944,10 @@ msgid "会话被分叉或移动后，子代理的对话记录不会跟着复制�
 msgstr "工作階段被分岔或移動後，子代理的對話記錄不會跟著複製。這裡只能顯示它的啟動記錄和結束狀態。"
 
 #: src/i18n/server-errors.ts
+msgid "会话详情暂时不可用，请稍后重试。"
+msgstr "工作階段詳情暫時無法使用，請稍後再試。"
+
+#: src/i18n/server-errors.ts
 msgid "会话读取失败"
 msgstr "讀取工作階段失敗"
 
@@ -2650,6 +2654,10 @@ msgstr "其他裝置可以開啟"
 msgid "其他设备暂时无法访问"
 msgstr "其他裝置暫時無法存取"
 
+#: src/components/Message.tsx
+msgid "内容较长，已截断显示"
+msgstr "內容較長，已截斷顯示"
+
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "内容过大，只显示前 1 MB"
 msgstr "內容過大，只顯示前 1 MB"
@@ -3003,6 +3011,7 @@ msgid "剩余 Token 预算"
 msgstr "剩餘 Token 預算"
 
 #: src/components/FsPicker.tsx
+#: src/components/Message.tsx
 #: src/components/preview/FilePreviewOverlay.tsx
 #: src/components/remote/NetworkPanel.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
@@ -3036,6 +3045,11 @@ msgstr "載入動詞"
 msgid "加载失败"
 msgstr "載入失敗"
 
+#: src/App.tsx
+#: src/components/Message.tsx
+msgid "加载失败，请重试"
+msgstr "載入失敗，請重試"
+
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "加载子代理…"
 msgstr "載入子代理…"
@@ -3047,6 +3061,10 @@ msgstr "載入子代理失敗"
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "加载子代理详情失败"
 msgstr "載入子代理詳細資料失敗"
+
+#: src/components/Message.tsx
+msgid "加载完整内容"
+msgstr "載入完整內容"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "加载提示"
@@ -9599,6 +9617,10 @@ msgstr "這是預設提示詞，請先更換預設值。"
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "这条 MCP 服务器定义会从 Codex 用户配置中移除。"
 msgstr "這條 MCP 伺服器定義會從 Codex 使用者設定中移除。"
+
+#: src/i18n/server-errors.ts
+msgid "这条内容过大，无法完整加载。"
+msgstr "這則內容過大，無法完整載入。"
 
 #: src/i18n/server-errors.ts
 msgid "这条排队消息已失效"

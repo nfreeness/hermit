@@ -14,6 +14,7 @@ import type {
   SessionOutlinePage,
   SessionSummary,
   ContentOrder,
+  BoundedDetail,
 } from '@hermit/protocol';
 import { compareOrder } from '@hermit/protocol';
 import { api, ApiError, RequestTimeoutError, UnauthorizedError } from '../api';
@@ -479,17 +480,29 @@ interface SessionsData {
   /** Server tail capability/connection state for the current hello. */
   tailConnection: { epoch: string | null; supported: boolean; online: boolean };
   /** Advertise connection capability/epoch from hello; disconnect sets online=false. */
-  setTailConnection: (next: { epoch?: string | null; supported: boolean; online: boolean; connGen?: number }) => void;
+  setTailConnection: (next: {
+    epoch?: string | null;
+    supported: boolean;
+    online: boolean;
+    connGen?: number;
+    boundedDetail?: boolean;
+  }) => void;
   /** Run the generation-bound reconcile for a recovery reason. */
   reconcile: (reason: ReconcileReason) => Promise<void>;
   /** True while any reconcile scope is running; data errors stay suppressed. */
   reconciling: boolean;
   reconcileVersion: number;
   dataErrorScopes: ReconcileScope[];
+  /** A bounded fallback / skip retry exhausted: show the single data notice. */
+  tailDataError: boolean;
+  /** Bumped when a transient skip schedules a watch retry. */
+  tailRetryVersion: number;
   applyTailAck: (message: TailAckMessage) => void;
   applyTailFrame: (message: TailFrameMessage) => void;
   applyTailSkip: (message: TailSkipMessage) => void;
   applyTailState: (message: TailStateMessage) => void;
+  /** Replace one item in the active transcript window (full content hydration). */
+  replaceActiveItem: (item: Item) => boolean;
   /** Ids + known versions for the next `session_watch` request. */
   buildTailWatch: (activeId: string | null) => {
     ids: string[];
@@ -631,6 +644,7 @@ export function useSessionsData(
   const detailRef = useRef<TranscriptMeta | null>(null);
   const openRetryTimerRef = useRef<number | null>(null);
   const openRetryAttemptsRef = useRef(0);
+  const openTransportLogRef = useRef('');
   const reloadDetailRef = useRef<((id?: string | null, force?: boolean) => Promise<unknown>) | null>(null);
   const [outlineState, setOutlineState] = useState<OutlineClientState>(() => emptyOutlineState(activeSessionId));
   const outlineStateRef = useRef(outlineState);
@@ -790,13 +804,14 @@ export function useSessionsData(
             });
           }
         } else {
-          dispatchOpen({ type: 'offline', sessionId: id });
-          const next = openStateRef.current;
-          if (
-            next.sessionId === id &&
-            next.phase === 'offline' &&
-            (previous.phase !== 'offline' || previous.sessionId !== id)
-          ) {
+          // A transport failure while no content has painted is owned by the
+          // connection status and recovery flow: keep waiting (neutral loader)
+          // instead of flashing a terminal error panel before the connection
+          // notice appears, and let the next hello/online reconcile reload.
+          dispatchOpen({ type: 'retry', sessionId: id });
+          const logKey = `${connectionRef.current.connGen}:${id}`;
+          if (openTransportLogRef.current !== logKey) {
+            openTransportLogRef.current = logKey;
             logClientEvent('warn', 'session_open_failed', {
               source: 'http',
               classification: 'transport',
@@ -880,6 +895,11 @@ export function useSessionsData(
     [abortOutlineFlight, clearOpenRetry, dispatchOpen, handleOpen404],
   );
   const [tailStateVersion, setTailStateVersion] = useState(0);
+  const [tailDataError, setTailDataError] = useState(false);
+  const [tailRetryVersion, setTailRetryVersion] = useState(0);
+  const boundedFlightsRef = useRef(new Map<string, Promise<void>>());
+  const boundedRetryTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const boundedTransientAttemptsRef = useRef(new Map<string, number>());
   const queueRef = useRef<OptimisticSessionQueue | null>(null);
   const mutationErrorRef = useRef(mutationError);
   mutationErrorRef.current = mutationError;
@@ -2326,11 +2346,33 @@ export function useSessionsData(
           const budget = pageBudget();
           const tailBudget = tailWindowBudget();
           const runtime = tailRuntimeRef.current;
+          let boundedGate: Promise<void> | null = null;
+          let releaseBounded: (() => void) | null = null;
+          const releaseBoundedGate = () => {
+            releaseBounded?.();
+            releaseBounded = null;
+            if (boundedGate && boundedFlightsRef.current.get(target) === boundedGate) {
+              boundedFlightsRef.current.delete(target);
+            }
+          };
           dispatchOpen({ type: 'request-start', sessionId: target });
           try {
             current.markStarted(seq);
-            const page =
-              runtime?.active && runtime.epoch
+            const boundedCapable = Boolean(runtime?.active && runtime.epoch && runtime.boundedDetailSupported);
+            if (boundedCapable) {
+              boundedGate = new Promise<void>((resolve) => {
+                releaseBounded = resolve;
+              });
+              boundedFlightsRef.current.set(target, boundedGate);
+            }
+            const page = boundedCapable
+              ? await api.sessionBounded(target, {
+                  acceptMetadataPartial: true,
+                  limit: tailBudget.limit,
+                  maxBytes: tailBudget.maxBytes,
+                  signal: controller.signal,
+                })
+              : runtime?.active && runtime.epoch
                 ? await api.sessionTail(target, {
                     acceptMetadataPartial: true,
                     limit: tailBudget.limit,
@@ -2346,16 +2388,32 @@ export function useSessionsData(
               return { value: null, rerunAllowed: false };
             }
             const metaBefore = transcript.getMeta();
+            if (!('items' in page)) {
+              // Current/hidden: the window already on screen is authoritative.
+              return { value: metaBefore ?? detailRef.current, rerunAllowed: false };
+            }
             const activeRuntime = runtime?.active && runtime.epoch ? runtime : null;
             const versioned = Boolean(page.metaVersion && page.contentOrder);
             if (activeRuntime && versioned) {
-              const plan = planVersionedReload(activeRuntime, target, page, metaBefore);
+              const plan = planVersionedReload(activeRuntime, target, page, metaBefore, {
+                requireBounded: boundedCapable,
+              });
               if (plan.kind === 'conflict') {
                 // Keep the newer window, but still run the catch-up round a
                 // join asked for: the response may predate that broadcast.
                 return { value: metaBefore, rerunAllowed: true };
               }
               if (plan.kind === 'reject') {
+                if (boundedCapable) {
+                  const verdict = activeRuntime.noteBoundedUnverified(target);
+                  logClientEvent('warn', 'session_bounded_unverified', {
+                    sessionId: target,
+                    status: 200,
+                    attempt: verdict.attempt,
+                  });
+                  if (verdict.retry) void boundedFallbackRef.current?.(target, 'unbounded', verdict.attempt + 1);
+                  else if (verdict.notify) setTailDataError(true);
+                }
                 return { value: metaBefore ?? detailRef.current, rerunAllowed: false };
               }
               const record = plan.record;
@@ -2408,6 +2466,58 @@ export function useSessionsData(
           } catch (error) {
             if (isPageHidden()) return { value: null, rerunAllowed: false };
             if (
+              runtime?.active &&
+              runtime.epoch &&
+              runtime.boundedDetailSupported &&
+              error instanceof ApiError &&
+              (error.status === 503 || error.status === 422)
+            ) {
+              const bounded = (error.body?.bounded ?? {}) as Partial<BoundedDetail>;
+              releaseBoundedGate();
+              if (error.status === 503 || bounded.outcome === 'transient') {
+                if (seq === detailReq.current && activeRef.current === target) {
+                  const key = `${runtime.connGen}:${target}`;
+                  const tried = boundedTransientAttemptsRef.current.get(key) ?? 0;
+                  const reason = String(bounded.reason ?? 'transient');
+                  const retryAfter = Math.max(50, bounded.retryAfterMs ?? error.retryAfterMs ?? 250);
+                  logClientEvent('warn', 'session_tail_skip', {
+                    sessionId: target,
+                    reason,
+                    scope: 'transient',
+                    action: tried + 1 >= 2 ? 'notice' : 'refresh',
+                    attempt: tried + 1,
+                  });
+                  if (tried + 1 >= 2) {
+                    boundedTransientAttemptsRef.current.set(key, tried + 1);
+                    setTailDataError(true);
+                  } else {
+                    boundedTransientAttemptsRef.current.set(key, tried + 1);
+                    const timerKey = `bounded:${target}`;
+                    const previousTimer = boundedRetryTimersRef.current.get(timerKey);
+                    if (previousTimer !== undefined) clearTimeout(previousTimer);
+                    const timer = setTimeout(() => {
+                      boundedRetryTimersRef.current.delete(timerKey);
+                      void boundedFallbackRef.current?.(target, reason, 2);
+                    }, retryAfter);
+                    boundedRetryTimersRef.current.set(timerKey, timer);
+                  }
+                }
+                return { value: transcript.getMeta() ?? detailRef.current, rerunAllowed: false };
+              }
+              runtime.invalidateConfirmation(target);
+              if (seq === detailReq.current && activeRef.current === target) {
+                logClientEvent('warn', 'session_tail_skip', {
+                  sessionId: target,
+                  reason: String(bounded.reason ?? 'unavailable'),
+                  scope: 'session',
+                  action: 'notice',
+                  attempt: 1,
+                });
+                reportOpenFailure(target, error);
+              }
+              return { value: transcript.getMeta() ?? detailRef.current, rerunAllowed: false };
+            }
+            if (
               seq === detailReq.current &&
               activeRef.current === target &&
               error instanceof ApiError &&
@@ -2426,6 +2536,7 @@ export function useSessionsData(
             }
             return { value: null, rerunAllowed: true };
           } finally {
+            releaseBoundedGate();
             if (seq === detailReq.current && activeRef.current === target) setLoadingDetail(false);
           }
         },
@@ -3525,6 +3636,160 @@ export function useSessionsData(
   );
   tailRequestMetadataRef.current = requestTailMetadata;
 
+  const clearRetryTimer = useCallback((key: string) => {
+    const timer = boundedRetryTimersRef.current.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      boundedRetryTimersRef.current.delete(key);
+    }
+  }, []);
+
+  const scheduleRetry = useCallback(
+    (key: string, delayMs: number, run: () => void) => {
+      clearRetryTimer(key);
+      const timer = setTimeout(
+        () => {
+          boundedRetryTimersRef.current.delete(key);
+          run();
+        },
+        Math.max(50, delayMs),
+      );
+      boundedRetryTimersRef.current.set(key, timer);
+    },
+    [clearRetryTimer],
+  );
+
+  const applyBoundedDetail = useCallback(
+    (id: string, detail: SessionDetail, attempt: number) => {
+      const runtime = tailRuntimeRef.current;
+      if (!runtime?.active || !runtime.epoch) return;
+      const bounded = detail.bounded;
+      if (!bounded) {
+        const verdict = runtime.noteBoundedUnverified(id);
+        logClientEvent('warn', 'session_bounded_unverified', {
+          sessionId: id,
+          status: 200,
+          attempt: verdict.attempt,
+        });
+        if (verdict.retry) {
+          scheduleRetry(`bounded:${id}`, 250, () => void boundedFallbackRef.current?.(id, 'unbounded', attempt + 1));
+        } else if (verdict.notify) {
+          setTailDataError(true);
+        }
+        return;
+      }
+      if (bounded.outcome !== 'bounded') return;
+      const accepted = runtime.acceptDetail(detail, runtime.epoch, { requireBounded: true });
+      if (!accepted.accepted || !accepted.record) {
+        if (accepted.reason === 'unbounded') {
+          const verdict = runtime.noteBoundedUnverified(id);
+          logClientEvent('warn', 'session_bounded_unverified', {
+            sessionId: id,
+            status: 200,
+            attempt: verdict.attempt,
+          });
+          if (verdict.retry) {
+            scheduleRetry(`bounded:${id}`, 250, () => void boundedFallbackRef.current?.(id, 'unbounded', attempt + 1));
+          } else if (verdict.notify) {
+            setTailDataError(true);
+          }
+        }
+        return;
+      }
+      runtime.clearBoundedUnverified(id);
+      clearRetryTimer(`bounded:${id}`);
+      boundedTransientAttemptsRef.current.delete(`${runtime.connGen}:${id}`);
+      setTailDataError(false);
+      setUnreadGateVersion((value) => value + 1);
+      setTailStateVersion((value) => value + 1);
+      const record = accepted.record;
+      scheduleCachedTailSegment(id, recordToInput(record), record.currentEpoch);
+      if (id === activeRef.current) {
+        clearTailWait(id);
+        applyTailRecordToActive(record);
+      }
+    },
+    [applyTailRecordToActive, clearRetryTimer, clearTailWait, scheduleRetry],
+  );
+
+  const boundedFallback = useCallback(
+    async (id: string, reason: string, attempt = 1): Promise<void> => {
+      if (id !== activeRef.current) return;
+      const runtime = tailRuntimeRef.current;
+      if (!runtime?.active || !runtime.epoch) return;
+      if (!runtime.boundedDetailSupported) {
+        handleTailUnavailableRef.current?.(id, `skip:${reason}:bounded-unsupported`);
+        return;
+      }
+      const inflight = boundedFlightsRef.current.get(id);
+      if (inflight) return inflight;
+      const gen = runtime.connGen;
+      const epoch = runtime.epoch;
+      const run = (async () => {
+        try {
+          const response = await api.sessionBounded(id, { limit: 160 });
+          if (!runtime.active || runtime.connGen !== gen || runtime.epoch !== epoch) return;
+          if ('unchanged' in response && response.unchanged === true) {
+            const bounded = response.bounded;
+            if (bounded?.outcome === 'hidden') return;
+            // current: keep the confirmed window; no overwrite or confirmation.
+            return;
+          }
+          applyBoundedDetail(id, response as SessionDetail, attempt);
+        } catch (error) {
+          if (!runtime.active || runtime.connGen !== gen || runtime.epoch !== epoch) return;
+          if (!(error instanceof ApiError)) {
+            // Transport/network failure: no data notice; the connection state
+            // and reconnect/reconcile own the retry.
+            return;
+          }
+          const bounded = (error.body?.bounded ?? {}) as Partial<BoundedDetail>;
+          if (error.status === 503 || bounded.outcome === 'transient') {
+            const key = `${gen}:${id}`;
+            const tried = boundedTransientAttemptsRef.current.get(key) ?? 0;
+            const retryAfter = bounded.retryAfterMs ?? error.retryAfterMs ?? 250;
+            logClientEvent('warn', 'session_tail_skip', {
+              sessionId: id,
+              reason: bounded.reason ?? reason,
+              scope: 'transient',
+              action: tried + 1 >= 2 ? 'notice' : 'refresh',
+              attempt: tried + 1,
+            });
+            if (tried + 1 >= 2) {
+              boundedTransientAttemptsRef.current.set(key, tried + 1);
+              setTailDataError(true);
+              return;
+            }
+            boundedTransientAttemptsRef.current.set(key, tried + 1);
+            scheduleRetry(`bounded:${id}`, retryAfter, () => {
+              void boundedFallbackRef.current?.(id, String(bounded.reason ?? reason), attempt + 1);
+            });
+            return;
+          }
+          if (error.status === 422 || bounded.outcome === 'unavailable') {
+            runtime.invalidateConfirmation(id);
+            setTailDataError(true);
+            logClientEvent('warn', 'session_tail_skip', {
+              sessionId: id,
+              reason: bounded.reason ?? reason,
+              scope: 'session',
+              action: 'notice',
+              attempt,
+            });
+          }
+        }
+      })().finally(() => {
+        if (boundedFlightsRef.current.get(id) === run) boundedFlightsRef.current.delete(id);
+      });
+      boundedFlightsRef.current.set(id, run);
+      return run;
+    },
+    [applyBoundedDetail, scheduleRetry],
+  );
+  const boundedFallbackRef = useRef<typeof boundedFallback | null>(null);
+  boundedFallbackRef.current = boundedFallback;
+  const handleTailUnavailableRef = useRef<((id: string, reason: string) => void) | null>(null);
+
   const triggerTailFallback = useCallback(
     (id: string, reason: string) => {
       if (id !== activeRef.current) return;
@@ -3578,6 +3843,7 @@ export function useSessionsData(
     },
     [clearTailWait, refreshDetail, triggerTailFallback],
   );
+  handleTailUnavailableRef.current = handleTailUnavailable;
 
   /**
    * A switch-back whose memory copy was evicted paints the newest window
@@ -3626,7 +3892,13 @@ export function useSessionsData(
   );
 
   const setTailConnection = useCallback(
-    (next: { epoch?: string | null; supported: boolean; online: boolean; connGen?: number }) => {
+    (next: {
+      epoch?: string | null;
+      supported: boolean;
+      online: boolean;
+      connGen?: number;
+      boundedDetail?: boolean;
+    }) => {
       const runtime = tailRuntimeRef.current;
       if (!runtime) return;
       const { changed, epochChanged, connGenChanged } = runtime.setConnection({
@@ -3634,11 +3906,15 @@ export function useSessionsData(
         supported: next.supported,
         online: next.online,
         ...(next.connGen !== undefined ? { connGen: next.connGen } : {}),
+        ...(next.boundedDetail !== undefined ? { boundedDetail: next.boundedDetail } : {}),
       });
       const coordinator = coordinatorRef.current;
       if (!next.online) {
         coordinator?.noteOffline();
         setDataErrorScopes([]);
+        setTailDataError(false);
+        for (const key of [...boundedRetryTimersRef.current.keys()]) clearRetryTimer(key);
+        boundedTransientAttemptsRef.current.clear();
       } else if (coordinator) {
         coordinator.setConnection({ status: 'online', connGen: runtime.connGen, epoch: runtime.epoch });
       }
@@ -3679,6 +3955,22 @@ export function useSessionsData(
         activeContent: async () => {
           const id = activeRef.current;
           if (!id) return;
+          const tail = tailRuntimeRef.current;
+          if (tail?.active && tail.epoch && !tail.isFallbackSession(id)) {
+            // Tail watch owns the active content pull. `hello` and session
+            // switches resend it through the watch effect; recovery reasons
+            // below have no membership change of their own, so resend once.
+            if (
+              reason === 'online' ||
+              reason === 'visible' ||
+              reason === 'resume' ||
+              reason === 'focus' ||
+              reason === 'manual'
+            ) {
+              setTailRetryVersion((value) => value + 1);
+            }
+            return;
+          }
           await refreshDetail(id, true);
           const state = openStateRef.current;
           if (state.sessionId === id && (state.phase === 'failed' || state.phase === 'offline' || state.degraded)) {
@@ -3737,16 +4029,29 @@ export function useSessionsData(
         const record = runtime.getRecord(id);
         if (!record) continue;
         clearTailWait(id);
-        if (id === activeRef.current && runtime.isConfirmed(id)) {
-          applyTailRecordToActive(record);
-          if (!record.metadataComplete) requestTailMetadata(record);
+        clearRetryTimer(`bounded:${id}`);
+        boundedTransientAttemptsRef.current.delete(`${runtime.connGen}:${id}`);
+        if (id === activeRef.current) {
+          setTailDataError(false);
+          if (runtime.isConfirmed(id)) {
+            applyTailRecordToActive(record);
+            if (!record.metadataComplete) requestTailMetadata(record);
+          }
         }
       }
       for (const id of result.skipped) {
-        if (id === activeRef.current) handleTailUnavailable(id, 'ack-skipped');
+        if (id !== activeRef.current) continue;
+        if (runtime.boundedDetailSupported) {
+          // The paired `session_tail_skip` frame carries the skip scope and
+          // drives the bounded HTTP fallback; only mark the tail lane
+          // unavailable here so a legacy reload cannot race that response.
+          runtime.noteTailUnavailable(id);
+        } else {
+          handleTailUnavailable(id, 'ack-skipped');
+        }
       }
     },
-    [applyTailRecordToActive, clearTailWait, handleTailUnavailable, requestTailMetadata],
+    [applyTailRecordToActive, clearRetryTimer, clearTailWait, handleTailUnavailable, requestTailMetadata],
   );
 
   const applyTailFrame = useCallback(
@@ -3762,6 +4067,9 @@ export function useSessionsData(
       scheduleCachedTailSegment(record.sessionId, recordToInput(record), record.currentEpoch);
       if (record.sessionId === activeRef.current) {
         clearTailWait(record.sessionId);
+        clearRetryTimer(`bounded:${record.sessionId}`);
+        boundedTransientAttemptsRef.current.delete(`${runtime.connGen}:${record.sessionId}`);
+        setTailDataError(false);
         applyTailRecordToActive(record);
         if (!record.metadataComplete) requestTailMetadata(record);
         if (!record.updatedItemsComplete && runtime.claimFallback(record.sessionId, `updated:${record.metaVersion}`)) {
@@ -3769,7 +4077,7 @@ export function useSessionsData(
         }
       }
     },
-    [applyTailRecordToActive, clearTailWait, refreshDetail, requestTailMetadata, store],
+    [applyTailRecordToActive, clearRetryTimer, clearTailWait, refreshDetail, requestTailMetadata, store],
   );
 
   const applyTailSkip = useCallback(
@@ -3778,16 +4086,55 @@ export function useSessionsData(
       if (!runtime) return;
       const result = runtime.acceptSkip(message);
       if (result.epochMismatch) return;
+      const scope = result.scope ?? 'capability';
+      const action = result.action ?? 'ignore';
       setUnreadGateVersion((value) => value + 1);
       setTailStateVersion((value) => value + 1);
-      if (message.sessionId === activeRef.current) {
-        const orderKey = result.releaseOrder
-          ? `${result.releaseOrder.epoch}:${result.releaseOrder.ms}:${result.releaseOrder.seq}`
-          : '';
-        handleTailUnavailable(message.sessionId, `skip:${message.reason}:${orderKey}`);
+      if (action !== 'dedup' && message.reason !== 'hidden') {
+        logClientEvent('warn', 'session_tail_skip', {
+          sessionId: message.sessionId,
+          reason: message.reason,
+          scope,
+          action,
+          ...(result.attempt !== undefined ? { attempt: result.attempt } : {}),
+          ...(message.detail ? { detail: message.detail } : {}),
+        });
       }
+      if (action === 'notice') {
+        if (message.sessionId === activeRef.current) setTailDataError(true);
+        return;
+      }
+      if (action !== 'refresh') return;
+      if (scope === 'transient') {
+        // Keep the confirmed window; resend watch/state after the server's
+        // retry hint so a transient budget/timeout never drops content.
+        const delay = message.retryAfterMs ?? 500;
+        scheduleRetry(`skip:${message.sessionId}`, delay, () => {
+          if (!tailRuntimeRef.current?.active) return;
+          setTailRetryVersion((value) => value + 1);
+        });
+        return;
+      }
+      if (scope === 'capability') {
+        if (message.sessionId === activeRef.current) {
+          handleTailUnavailable(message.sessionId, `skip:${message.reason}:capability`);
+        }
+        return;
+      }
+      // Session-scoped skip: only the active/visible session refreshes via the
+      // bounded HTTP fallback; inactive sessions update state and revalidate
+      // when opened.
+      if (message.sessionId !== activeRef.current) return;
+      if (runtime.boundedDetailSupported) {
+        void boundedFallback(message.sessionId, message.reason, result.attempt ?? 1);
+        return;
+      }
+      const orderKey = result.releaseOrder
+        ? `${result.releaseOrder.epoch}:${result.releaseOrder.ms}:${result.releaseOrder.seq}`
+        : '';
+      handleTailUnavailable(message.sessionId, `skip:${message.reason}:${orderKey}`);
     },
-    [handleTailUnavailable],
+    [boundedFallback, handleTailUnavailable, scheduleRetry],
   );
 
   const applyTailState = useCallback((message: TailStateMessage) => {
@@ -3795,6 +4142,17 @@ export function useSessionsData(
     if (!runtime) return;
     if (runtime.acceptState(message)) setTailStateVersion((value) => value + 1);
   }, []);
+
+  const replaceActiveItem = useCallback(
+    (item: Item): boolean => {
+      if (!activeRef.current) return false;
+      const meta = transcript.getMeta();
+      if (!meta || meta.summary.id !== activeRef.current) return false;
+      if (!transcript.getItem(item.id)) return false;
+      return transcript.updateItem(item);
+    },
+    [transcript],
+  );
 
   const buildTailWatch = useCallback(
     (activeId: string | null) => {
@@ -4358,10 +4716,13 @@ export function useSessionsData(
     reconciling,
     reconcileVersion,
     dataErrorScopes,
+    tailDataError,
+    tailRetryVersion,
     applyTailAck,
     applyTailFrame,
     applyTailSkip,
     applyTailState,
+    replaceActiveItem,
     buildTailWatch,
     openState: effectiveOpenState,
     markLiveContent,

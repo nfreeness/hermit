@@ -1,11 +1,13 @@
 /**
  * Server capability contract read from `GET /api/meta`.
  *
- * `SERVER_CAPABILITIES` is the single list shared with the server and the
- * WebSocket `hello` handshake. New UI that depends on a server feature checks
- * `serverSupports(name)` instead of comparing version strings; an old server
- * omits the field, which means the empty baseline list. Unknown names are
- * ignored so a newer server stays usable with this client.
+ * `serverAdvertisedCapabilities(PROTOCOL_EPOCH)` is the single list shared
+ * with the server and the WebSocket `hello` handshake, including additive
+ * optional capabilities advertised at the current epoch. New UI that depends
+ * on a server feature checks `serverSupports(name)` instead of comparing
+ * version strings; an old server omits the field, which means the empty
+ * baseline list. Unknown names are ignored so a newer server stays usable
+ * with this client.
  *
  * WebSocket connection capabilities remain authoritative for connection-level
  * negotiation (`hello.capabilities` and `client_state.capabilities`); this
@@ -13,7 +15,8 @@
  */
 import { t } from '@lingui/core/macro';
 import {
-  SERVER_CAPABILITIES,
+  PROTOCOL_EPOCH,
+  serverAdvertisedCapabilities,
   type ServerCapability,
   type ClientLogDataValue,
   type ClientLogMsg,
@@ -31,7 +34,7 @@ export interface MetaCapabilitiesResult {
   invalidReason: 'invalid_meta' | 'invalid_capabilities' | null;
 }
 
-const KNOWN = new Set<string>(SERVER_CAPABILITIES);
+const KNOWN = new Set<string>(serverAdvertisedCapabilities(PROTOCOL_EPOCH));
 
 /** Pure parser for `/api/meta`; missing `capabilities` is the old-server baseline []. */
 export function readMetaCapabilities(meta: unknown): MetaCapabilitiesResult {

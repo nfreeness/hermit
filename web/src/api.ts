@@ -44,6 +44,8 @@ import type {
   SessionOutlinePage,
   ContentOrder,
   StateOrder,
+  Order,
+  BoundedDetail,
   BackgroundTaskInfo,
   Branch,
   TurnInfo,
@@ -257,6 +259,17 @@ async function withRequestDeadline<T>(
 export type RelocateSessionResult =
   | { ok: true; status: 'relocated'; sessionId: string; projectPath: string; projectId: string }
   | { ok: false; status: 'needs_trust'; directory: string; trustRoot?: string };
+
+/** 200 body for `bounded=1` when the client is current or hidden (no items). */
+export interface BoundedUnchangedDetail {
+  sessionId: string;
+  epoch: string;
+  stateOrder: Order;
+  contentOrder?: ContentOrder;
+  metaVersion?: string;
+  unchanged: true;
+  bounded: BoundedDetail;
+}
 
 export class ApiError extends Error {
   status: number;
@@ -578,6 +591,55 @@ export const api = {
     }),
   session: (id: string, etag: string | null = null, signal?: AbortSignal, timeoutMs = DETAIL_REQUEST_TIMEOUT_MS) =>
     requestCached<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, etag, signal, timeoutMs),
+  /**
+   * Bounded tail-first detail (`bounded=1`, gated by the negotiated
+   * `session_bounded_detail` capability). Always answers a deterministic
+   * shape: a bounded detail/window, or an unchanged `current`/`hidden`
+   * marker; 503/422 carry `bounded` inside the ApiError body.
+   */
+  sessionBounded: (
+    id: string,
+    options: {
+      limit?: number;
+      maxBytes?: number;
+      acceptMetadataPartial?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    } = {},
+  ) => {
+    const params = new URLSearchParams({
+      tail: '1',
+      acceptMetadataPartial: options.acceptMetadataPartial === false ? '0' : '1',
+      limit: String(options.limit ?? 160),
+      bounded: '1',
+    });
+    if (options.maxBytes) params.set('maxBytes', String(options.maxBytes));
+    return request<SessionDetail | BoundedUnchangedDetail>(
+      `/api/sessions/${encodeURIComponent(id)}?${params.toString()}`,
+      { signal: options.signal },
+      options.timeoutMs ?? DETAIL_REQUEST_TIMEOUT_MS,
+    );
+  },
+  /** Bounded slice of one item's serialized JSON for "load full content". */
+  sessionItemSlice: (
+    id: string,
+    itemId: string,
+    offset = 0,
+    options: { maxBytes?: number; signal?: AbortSignal } = {},
+  ) => {
+    const params = new URLSearchParams({ slice: String(offset) });
+    if (options.maxBytes) params.set('maxBytes', String(options.maxBytes));
+    return request<{
+      itemId: string;
+      offset: number;
+      nextOffset: number;
+      totalChars: number;
+      done: boolean;
+      chunk: string;
+    }>(`/api/sessions/${encodeURIComponent(id)}/items/${encodeURIComponent(itemId)}?${params.toString()}`, {
+      signal: options.signal,
+    });
+  },
   /**
    * The runtime's own goal, read back when a conversation opens. A goal
    * outlives its run but not the window that saw its events; the transcript

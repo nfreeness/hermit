@@ -112,6 +112,8 @@ export interface CachedTailRecord {
   hasMoreBefore?: boolean;
   before?: string | null;
   historyTruncated?: boolean;
+  /** Bounded detail only served a suffix of the newest turn. */
+  partialTurn?: boolean;
   updatedItems?: Item[];
   savedAt: number;
   bytes: number;

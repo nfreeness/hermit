@@ -8,13 +8,16 @@ import type {
   SessionSummary,
   SessionTailAckEntry,
   SessionTailData,
+  SessionTailSkipClass,
   SessionTailSkipReason,
   TurnInfo,
 } from '@hermit/protocol';
 import {
   CLIENT_CAPABILITIES,
+  SESSION_BOUNDED_DETAIL_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
+  clientCapabilitiesForServer,
   compareOrder,
   orderEquals,
 } from '@hermit/protocol';
@@ -33,6 +36,7 @@ export const TAIL_WATCH_MAX_IDS = 60;
 const PRE_NEGOTIATION_ONLY_CAPABILITIES: ReadonlySet<string> = new Set([
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
+  SESSION_BOUNDED_DETAIL_CAPABILITY,
 ]);
 export const BASE_CLIENT_CAPABILITIES: (typeof CLIENT_CAPABILITIES)[number][] = CLIENT_CAPABILITIES.filter(
   (capability) => !PRE_NEGOTIATION_ONLY_CAPABILITIES.has(capability),
@@ -48,8 +52,7 @@ export function negotiatedClientCapabilities(
   serverCapabilities: readonly string[] | undefined,
 ): (typeof CLIENT_CAPABILITIES)[number][] {
   if (!Array.isArray(serverCapabilities)) return [];
-  const supported = new Set(serverCapabilities);
-  return CLIENT_CAPABILITIES.filter((capability) => supported.has(capability));
+  return clientCapabilitiesForServer(serverCapabilities);
 }
 
 /**
@@ -72,6 +75,7 @@ export interface TailFrameMessage {
   metadataComplete: boolean;
   metadataPartial?: boolean;
   metadataOmitted?: { turns?: number; branches?: number; tasks?: number };
+  partialTurn?: boolean;
   updatedItemsComplete: boolean;
   tail: SessionTailData;
 }
@@ -88,7 +92,77 @@ export interface TailSkipMessage {
   releaseOrder: Order;
   metaVersion?: string;
   contentOrder?: ContentOrder;
+  stateOrder?: Order;
+  scope?: SessionTailSkipClass;
+  retryAfterMs?: number;
+  detail?: string;
 }
+
+/** Map a skip to its client class; old servers omit `scope`, so map reason. */
+export function skipClassForMessage(message: {
+  reason: SessionTailSkipReason;
+  scope?: SessionTailSkipClass;
+  detail?: string;
+}): SessionTailSkipClass {
+  if (message.scope === 'capability' || message.scope === 'transient' || message.scope === 'session') {
+    return message.scope;
+  }
+  switch (message.reason) {
+    case 'hidden':
+    case 'budget':
+    case 'timeout':
+      return 'transient';
+    case 'oversized':
+    case 'incomplete':
+    case 'uncertified':
+    case 'parse-failed':
+      return 'session';
+    case 'none':
+    default:
+      return 'capability';
+  }
+}
+
+/**
+ * Content-identity fingerprint for skip dedup/terminal notice. `stateOrder` and
+ * `releaseOrder` are excluded: under the global HLC every skip gets a fresh
+ * order, so keying on it would never dedup and would loop.
+ */
+export function skipFingerprint(message: {
+  sessionId: string;
+  reason: SessionTailSkipReason;
+  detail?: string;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+}): string {
+  const identity = `${message.reason}|${message.detail ?? ''}`;
+  if (message.metaVersion || message.contentOrder) {
+    const co = message.contentOrder
+      ? `${message.contentOrder.epoch}:${message.contentOrder.ms}:${message.contentOrder.seq}`
+      : '';
+    return `${identity}|${message.metaVersion ?? ''}|${co}`;
+  }
+  return `${identity}|${message.sessionId}`;
+}
+
+export interface TailSkipResult {
+  epochMismatch: boolean;
+  releaseOrder?: Order;
+  scope?: SessionTailSkipClass;
+  action?: 'refresh' | 'capability' | 'ignore' | 'dedup' | 'notice';
+  attempt?: number;
+  retryAfterMs?: number;
+  fingerprint?: string;
+}
+
+export interface BoundedUnverifiedResult {
+  retry: boolean;
+  attempt: number;
+  notify: boolean;
+}
+
+export const BOUNDED_FALLBACK_MAX_ATTEMPTS = 2;
+export const TRANSIENT_SKIP_MAX_ATTEMPTS = 2;
 
 export interface TailConfirmResult {
   /** Sessions whose confirmation state became current. */
@@ -132,7 +206,7 @@ export type AcceptDetailResult =
   | { accepted: true; reason: 'ok'; record: CachedTailRecord }
   | {
       accepted: false;
-      reason: 'epoch' | 'order' | 'partial' | 'missing-version';
+      reason: 'epoch' | 'order' | 'partial' | 'missing-version' | 'unbounded';
       record: CachedTailRecord | null;
     };
 
@@ -261,6 +335,19 @@ export function tailRecordToDetail(record: CachedTailRecord): SessionDetail {
     ...(record.hasMoreBefore ? { hasMoreBefore: true } : {}),
     before: record.before ?? null,
     ...(record.historyTruncated ? { historyTruncated: true } : {}),
+    ...(record.partialTurn
+      ? {
+          bounded: {
+            outcome: 'bounded' as const,
+            reason: 'none' as const,
+            partialTurn: true,
+            hasMoreBefore: record.hasMoreBefore === true,
+            before: record.before ?? null,
+            stateOrder: record.contentOrder,
+            epoch: record.contentOrder.epoch,
+          },
+        }
+      : {}),
     metaVersion: record.metaVersion,
     contentOrder: record.contentOrder,
     metadataComplete: record.metadataComplete,
@@ -304,8 +391,25 @@ export class SessionTailRuntime {
   private fallbackSessions = new Set<string>();
   /** Highest content version observed from any current-epoch response/HTTP body. */
   private readonly versionFloors = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
+  /** Negotiated capabilities on this connection's hello. */
+  boundedDetailSupported = false;
+  private readonly sessionSkips = new Map<
+    string,
+    { fingerprint: string; attempts: number; lastEventKey?: string; notified: boolean }
+  >();
+  private readonly transientSkips = new Map<
+    string,
+    { fingerprint: string; attempts: number; retryAt: number; notified: boolean; lastEventKey?: string }
+  >();
+  private readonly boundedUnverified = new Map<string, { attempts: number; notified: boolean }>();
 
-  setConnection(next: { epoch?: string | null; supported: boolean; online: boolean; connGen?: number }): {
+  setConnection(next: {
+    epoch?: string | null;
+    supported: boolean;
+    online: boolean;
+    connGen?: number;
+    boundedDetail?: boolean;
+  }): {
     changed: boolean;
     epochChanged: boolean;
     connGenChanged: boolean;
@@ -313,7 +417,10 @@ export class SessionTailRuntime {
     const epochChanged = next.epoch !== undefined && next.epoch !== this.epoch;
     const nextConnGen = next.connGen ?? this.connGen;
     const connGenChanged = nextConnGen !== this.connGen;
-    const changed = epochChanged || connGenChanged || next.supported !== this.supported || next.online !== this.online;
+    const nextBounded = next.online && next.supported ? next.boundedDetail === true : false;
+    const capChanged = nextBounded !== this.boundedDetailSupported;
+    const changed =
+      epochChanged || connGenChanged || capChanged || next.supported !== this.supported || next.online !== this.online;
     if (!next.online) {
       // Confirmations/releases are per connection: after a drop the client
       // must get a fresh ack/frame/skip before gating or painting a tail again.
@@ -322,6 +429,7 @@ export class SessionTailRuntime {
       this.fallbackAttempts.clear();
       this.fallbackSessions.clear();
       this.observations.clear();
+      this.clearSkipBookkeeping();
     }
     if (epochChanged || connGenChanged) {
       if (epochChanged) this.epoch = next.epoch ?? null;
@@ -335,13 +443,27 @@ export class SessionTailRuntime {
       this.gateSeen.clear();
       this.versionFloors.clear();
       this.observations.clear();
+      this.clearSkipBookkeeping();
     } else if (next.epoch === null && this.epoch !== null) {
       this.epoch = null;
     }
     this.supported = next.supported;
     this.online = next.online;
+    this.boundedDetailSupported = nextBounded;
     if (next.online) this.helloSeen = true;
     return { changed, epochChanged, connGenChanged };
+  }
+
+  private clearSkipBookkeeping(): void {
+    this.sessionSkips.clear();
+    this.transientSkips.clear();
+    this.boundedUnverified.clear();
+  }
+
+  private clearSkipState(id: string): void {
+    this.sessionSkips.delete(id);
+    this.transientSkips.delete(id);
+    this.boundedUnverified.delete(id);
   }
 
   get active(): boolean {
@@ -357,9 +479,11 @@ export class SessionTailRuntime {
     this.fallbackSessions.clear();
     this.versionFloors.clear();
     this.observations.clear();
+    this.clearSkipBookkeeping();
     this.epoch = null;
     this.supported = false;
     this.online = false;
+    this.boundedDetailSupported = false;
     this.helloSeen = false;
   }
 
@@ -373,6 +497,7 @@ export class SessionTailRuntime {
     this.observations.delete(id);
     this.fallbackSessions.delete(id);
     this.clearFallback(id);
+    this.clearSkipState(id);
   }
 
   /** Load a persisted record for offline/history paint; runtimes keep the newest. */
@@ -447,6 +572,11 @@ export class SessionTailRuntime {
     this.fallbackSessions.add(id);
   }
 
+  /** Whether this session already fell back to HTTP content on this connection. */
+  isFallbackSession(id: string): boolean {
+    return this.active && this.fallbackSessions.has(id);
+  }
+
   knownEntries(ids: readonly string[]): Array<{ id: string; metaVersion?: string; contentOrder?: ContentOrder }> {
     if (!this.active) return [];
     const known: Array<{ id: string; metaVersion?: string; contentOrder?: ContentOrder }> = [];
@@ -485,6 +615,7 @@ export class SessionTailRuntime {
           this.noteRelease(entry.id, entry.releaseOrder);
           this.fallbackAttempts.delete(entry.id);
           this.fallbackSessions.delete(entry.id);
+          this.clearSkipState(entry.id);
           result.confirmed.push(entry.id);
         }
       }
@@ -537,6 +668,7 @@ export class SessionTailRuntime {
       ...(message.tail.hasMoreBefore ? { hasMoreBefore: true } : {}),
       ...(message.tail.before !== undefined ? { before: message.tail.before } : {}),
       ...(message.tail.historyTruncated ? { historyTruncated: true } : {}),
+      ...(message.partialTurn ? { partialTurn: true } : {}),
       ...(message.tail.updatedItems ? { updatedItems: message.tail.updatedItems } : {}),
       savedAt: Date.now(),
       bytes: 0,
@@ -566,6 +698,7 @@ export class SessionTailRuntime {
           this.noteRelease(message.sessionId, record.contentOrder);
           this.fallbackAttempts.delete(message.sessionId);
           this.fallbackSessions.delete(message.sessionId);
+          this.clearSkipState(message.sessionId);
           return { accepted: true, record };
         }
         completeUpgrade = !existing.metadataComplete && candidate.metadataComplete;
@@ -587,17 +720,169 @@ export class SessionTailRuntime {
     this.noteRelease(message.sessionId, candidate.contentOrder);
     this.fallbackAttempts.delete(message.sessionId);
     this.fallbackSessions.delete(message.sessionId);
+    this.clearSkipState(message.sessionId);
     return { accepted: true, record: candidate, ...(completeUpgrade ? { completeUpgrade: true } : {}) };
   }
 
-  acceptSkip(message: TailSkipMessage): { releaseOrder?: Order; epochMismatch: boolean } {
+  acceptSkip(message: TailSkipMessage, now = Date.now()): TailSkipResult {
     if (!this.epoch || message.epoch !== this.epoch) return { epochMismatch: true };
     if (message.releaseOrder.epoch !== this.epoch) return { epochMismatch: true };
-    // A skip is for the current state; never leave a prior confirmation
-    // pretending the local window is still current.
-    this.confirmations.delete(message.sessionId);
-    this.noteRelease(message.sessionId, message.releaseOrder);
-    return { releaseOrder: message.releaseOrder, epochMismatch: false };
+    const id = message.sessionId;
+    const scope = skipClassForMessage(message);
+    const fingerprint = skipFingerprint(message);
+    const eventKey = message.stateOrder
+      ? `${fingerprint}|${message.stateOrder.epoch}:${message.stateOrder.ms}:${message.stateOrder.seq}`
+      : undefined;
+    this.noteRelease(id, message.releaseOrder);
+    if (scope === 'transient') {
+      // Transient skips (hidden/budget/timeout) never invalidate a confirmed
+      // window; they only schedule a bounded retry of the watch/state path.
+      if (message.reason === 'hidden') {
+        return { epochMismatch: false, releaseOrder: message.releaseOrder, scope, action: 'ignore', fingerprint };
+      }
+      const existing = this.transientSkips.get(id);
+      if (existing && existing.fingerprint !== fingerprint) this.transientSkips.delete(id);
+      const entry = this.transientSkips.get(id) ?? {
+        fingerprint,
+        attempts: 0,
+        retryAt: 0,
+        notified: false,
+        ...(eventKey ? { lastEventKey: eventKey } : {}),
+      };
+      const mutable = { ...entry };
+      if (mutable.attempts > 0 && now < mutable.retryAt && mutable.lastEventKey === eventKey) {
+        return { epochMismatch: false, releaseOrder: message.releaseOrder, scope, action: 'dedup', fingerprint };
+      }
+      if (mutable.attempts >= TRANSIENT_SKIP_MAX_ATTEMPTS) {
+        if (!mutable.notified) {
+          mutable.notified = true;
+          if (eventKey) mutable.lastEventKey = eventKey;
+          this.transientSkips.set(id, mutable);
+          return {
+            epochMismatch: false,
+            releaseOrder: message.releaseOrder,
+            scope,
+            action: 'notice',
+            attempt: mutable.attempts,
+            retryAfterMs: message.retryAfterMs,
+            fingerprint,
+          };
+        }
+        return { epochMismatch: false, releaseOrder: message.releaseOrder, scope, action: 'ignore', fingerprint };
+      }
+      mutable.attempts += 1;
+      mutable.retryAt = now + (message.retryAfterMs ?? 500);
+      if (eventKey) mutable.lastEventKey = eventKey;
+      this.transientSkips.set(id, mutable);
+      return {
+        epochMismatch: false,
+        releaseOrder: message.releaseOrder,
+        scope,
+        action: 'refresh',
+        attempt: mutable.attempts,
+        ...(message.retryAfterMs !== undefined ? { retryAfterMs: message.retryAfterMs } : {}),
+        fingerprint,
+      };
+    }
+    if (scope === 'capability') {
+      // Server/mode says tail is unavailable for this session: drop the
+      // confirmation, keep the window readable and mark the HTTP path for
+      // this connection/epoch. No forced HTTP refresh unless unconfirmed.
+      this.confirmations.delete(id);
+      this.fallbackSessions.add(id);
+      this.clearSkipState(id);
+      return { epochMismatch: false, releaseOrder: message.releaseOrder, scope, action: 'capability', fingerprint };
+    }
+    // Session-scoped skip: the local window is unconfirmed and the active
+    // view needs an authoritative bounded HTTP refresh (bounded per gen/id).
+    this.confirmations.delete(id);
+    const existing = this.sessionSkips.get(id);
+    const entry =
+      existing && existing.fingerprint === fingerprint
+        ? existing
+        : {
+            fingerprint,
+            attempts: existing?.attempts ?? 0,
+            lastEventKey: existing?.lastEventKey,
+            notified: existing?.notified ?? false,
+          };
+    if (eventKey && entry.lastEventKey === eventKey && entry.attempts > 0) {
+      return {
+        epochMismatch: false,
+        releaseOrder: message.releaseOrder,
+        scope,
+        action: 'dedup',
+        attempt: entry.attempts,
+        fingerprint,
+      };
+    }
+    if (entry.attempts >= BOUNDED_FALLBACK_MAX_ATTEMPTS) {
+      if (!entry.notified) {
+        entry.notified = true;
+        entry.lastEventKey = eventKey;
+        this.sessionSkips.set(id, entry);
+        return {
+          epochMismatch: false,
+          releaseOrder: message.releaseOrder,
+          scope,
+          action: 'notice',
+          attempt: entry.attempts,
+          fingerprint,
+        };
+      }
+      entry.lastEventKey = eventKey;
+      this.sessionSkips.set(id, entry);
+      return {
+        epochMismatch: false,
+        releaseOrder: message.releaseOrder,
+        scope,
+        action: 'ignore',
+        attempt: entry.attempts,
+        fingerprint,
+      };
+    }
+    entry.attempts += 1;
+    entry.lastEventKey = eventKey;
+    entry.notified = false;
+    this.sessionSkips.set(id, entry);
+    return {
+      epochMismatch: false,
+      releaseOrder: message.releaseOrder,
+      scope,
+      action: 'refresh',
+      attempt: entry.attempts,
+      fingerprint,
+    };
+  }
+
+  skipAttempts(id: string): number {
+    return this.sessionSkips.get(id)?.attempts ?? 0;
+  }
+
+  transientSkipAttempts(id: string): number {
+    return this.transientSkips.get(id)?.attempts ?? 0;
+  }
+
+  /**
+   * A bounded HTTP response without the `bounded` marker must not confirm or
+   * overwrite a window (old server / generic fallback page). Allow one auto
+   * retry, then one notice; further repeats stay silent.
+   */
+  noteBoundedUnverified(id: string): BoundedUnverifiedResult {
+    const existing = this.boundedUnverified.get(id) ?? { attempts: 0, notified: false };
+    existing.attempts += 1;
+    if (existing.attempts === 1) {
+      this.boundedUnverified.set(id, existing);
+      return { retry: true, attempt: existing.attempts, notify: false };
+    }
+    const notify = !existing.notified;
+    existing.notified = true;
+    this.boundedUnverified.set(id, existing);
+    return { retry: false, attempt: existing.attempts, notify };
+  }
+
+  clearBoundedUnverified(id: string): void {
+    this.boundedUnverified.delete(id);
   }
 
   /**
@@ -614,6 +899,7 @@ export class SessionTailRuntime {
       if (cmp !== null && cmp >= 0) return false;
     }
     this.versionFloors.set(id, { metaVersion, contentOrder });
+    this.clearSkipState(id);
     return true;
   }
 
@@ -652,7 +938,11 @@ export class SessionTailRuntime {
   acceptDetail(
     detail: SessionDetail,
     epoch: string | null,
-    metadata: { metadataPartial?: boolean; metadataOmitted?: CachedTailRecord['metadataOmitted'] } = {},
+    metadata: {
+      metadataPartial?: boolean;
+      metadataOmitted?: CachedTailRecord['metadataOmitted'];
+      requireBounded?: boolean;
+    } = {},
   ): AcceptDetailResult {
     if (!detail.metaVersion || !detail.contentOrder || !epoch) {
       return { accepted: false, reason: 'missing-version', record: null };
@@ -664,6 +954,11 @@ export class SessionTailRuntime {
     }
     if (!detail.summary) {
       return { accepted: false, reason: 'order', record: existing };
+    }
+    if (metadata.requireBounded === true && !detail.bounded) {
+      // Never confirm or overwrite a window from an unbounded/generic page
+      // (old server fallback) that happens to carry a newer version.
+      return { accepted: false, reason: 'unbounded', record: existing };
     }
     const metadataPartial = metadata.metadataPartial || detail.metadataPartial;
     const metadataOmitted = metadata.metadataOmitted ?? detail.metadataOmitted;
@@ -682,6 +977,7 @@ export class SessionTailRuntime {
         metadataComplete,
         ...(metadataPartial ? { metadataPartial: true } : {}),
         ...(metadataOmitted ? { metadataOmitted } : {}),
+        ...(detail.bounded?.partialTurn ? { partialTurn: true } : {}),
         updatedItemsComplete: detail.updatedItemsComplete === true,
         tail: {
           summary: detail.summary,
@@ -693,6 +989,7 @@ export class SessionTailRuntime {
           ...(detail.hasMoreBefore ? { hasMoreBefore: true } : {}),
           before: detail.before ?? null,
           ...(detail.historyTruncated ? { historyTruncated: true } : {}),
+          ...(detail.bounded?.partialTurn ? { partialTurn: true } : {}),
           ...(detail.updatedItems ? { updatedItems: detail.updatedItems } : {}),
         },
       },

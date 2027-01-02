@@ -359,6 +359,49 @@
   margin-top: 12px;
 }
 
+/* Bounded detail keeps the newest turn readable with middle-truncated items;
+   each truncated item offers one on-demand full-content hydration. */
+.turn-truncations {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.truncation-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.truncation-load {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-chip);
+  color: var(--muted);
+  font: inherit;
+}
+
+.truncation-load:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text-primary);
+}
+
+.truncation-load:disabled {
+  opacity: 0.6;
+}
+
+.truncation-error {
+  color: var(--danger);
+}
+
 .turn-timeline > :not(.turn-text) + .turn-text,
 .turn-timeline > .turn-text + :not(.turn-text),
 .turn-fold-run > :not(.turn-text) + .turn-text,

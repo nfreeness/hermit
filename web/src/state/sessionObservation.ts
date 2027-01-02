@@ -172,6 +172,7 @@ export function planVersionedReload(
   target: string,
   page: SessionDetail,
   metaBefore: TranscriptMeta | null,
+  options: { requireBounded?: boolean } = {},
 ): VersionedDetailPlan {
   const knownOrder =
     metaBefore?.contentOrder ??
@@ -185,7 +186,11 @@ export function planVersionedReload(
       page.metaVersion !== metaBefore.metaVersion;
     if ((cmp !== null && cmp > 0) || sameVersionConflict) return { kind: 'conflict' };
   }
-  const accepted = runtime.acceptDetail(page, runtime.epoch);
+  const accepted = runtime.acceptDetail(
+    page,
+    runtime.epoch,
+    options.requireBounded === true ? { requireBounded: true } : {},
+  );
   if (!accepted.accepted || !accepted.record) return { kind: 'reject' };
   return { kind: 'apply', record: accepted.record };
 }
