@@ -1,4 +1,4 @@
-import { runRuntimeGc, runtimeGcGraceMs, type RuntimeGcSummary } from '@hermit/runtime/gc';
+import { runRuntimeGc, runtimeGcGraceMs, runtimeGcRoleLayoutOn, type RuntimeGcSummary } from '@hermit/runtime/gc';
 import type { CliContext, CliOutcome } from './context.js';
 import { CLI_EXIT, CliError } from './errors.js';
 
@@ -9,6 +9,10 @@ const KIND_LABEL: Record<string, string> = {
   tmp: '临时目录',
   lock: '陈旧锁',
   other: '未知条目',
+  role: '角色目录',
+  roleDeps: '角色依赖',
+  roleNode: '角色 Node',
+  generation: 'Runner 代际',
 };
 
 const REASON_LABEL: Record<string, string> = {
@@ -25,6 +29,21 @@ const REASON_LABEL: Record<string, string> = {
   process_reference: '被运行中的进程引用',
   runtime_instance_running: 'server.json 记录运行中实例使用的构建',
   runtime_instance_unverified: '运行中实例记录无法核验',
+  supervisor_active_release: 'Supervisor 当前发布',
+  rollback_target: 'Supervisor 回滚目标',
+  anchor_retained: '发布锚点仍保留',
+  runner_trial: 'Runner 代际试用中',
+  runner_active: 'Runner 代际活跃',
+  runner_draining: 'Runner 代际排空中',
+  runner_unresponsive: 'Runner 代际无响应',
+  runner_generation: 'Runner 代际仍保留',
+  runner_outbox_pending: 'Runner 出站队列未清空',
+  runner_interrupted_unacked: 'Runner 中断记录未确认',
+  runner_interrupted_unreadable: 'Runner 中断记录无法读取',
+  runner_export_ref: 'Runner 导出仍被引用',
+  runner_active_exports_unknown: 'Runner 导出集合无法核验',
+  runner_unregistered: '未登记的 Runner 代际',
+  missing: '条目已不存在',
   unverified: '校验失败',
   referenced: '仍被其他运行时包引用',
   recent: '最近创建',
@@ -54,6 +73,7 @@ function summaryData(summary: RuntimeGcSummary): Record<string, unknown> {
     entries: summary.entries,
     durationMs: summary.durationMs,
     decisionMs: summary.decisionMs,
+    roleLayout: summary.roleLayout,
   };
 }
 
@@ -77,17 +97,26 @@ function cleanupLogFields(summary: RuntimeGcSummary): {
   };
 }
 
-function describeCounts(summary: RuntimeGcSummary): string {
-  const c = summary.counts;
-  return `运行时包 ${c.removedBuilds}、依赖 ${c.removedDeps}、Node ${c.removedNodes}、临时目录 ${c.removedTemps}、陈旧锁 ${c.removedLocks}，释放 ${summary.freedBytes} 字节`;
+function roleSummaryText(roles: RuntimeGcSummary['counts']['roles']['removed']): string {
+  return `角色目录 API ${roles.api}、Web ${roles.web}、Runner ${roles.runner}、角色依赖 ${roles.deps}、角色 Node ${roles.node}、Runner 代际 ${roles.generations}`;
 }
 
-function planCounts(plan: RuntimeGcSummary['plan']): string {
-  return `运行时包 ${plan.builds.length}、依赖 ${plan.deps.length}、Node ${plan.nodes.length}、临时目录 ${plan.temps.length}、陈旧锁 ${plan.locks.length}`;
+function describeCounts(summary: RuntimeGcSummary): string {
+  const c = summary.counts;
+  const roleText = summary.roleLayout ? `；${roleSummaryText(c.roles.removed)}` : '';
+  return `运行时包 ${c.removedBuilds}、依赖 ${c.removedDeps}、Node ${c.removedNodes}、临时目录 ${c.removedTemps}、陈旧锁 ${c.removedLocks}${roleText}，释放 ${summary.freedBytes} 字节`;
+}
+
+function planCounts(plan: RuntimeGcSummary['plan'], roleLayout: boolean): string {
+  const roleText = roleLayout
+    ? `、角色目录 API ${plan.roles.api.length}、Web ${plan.roles.web.length}、Runner ${plan.roles.runner.length}、角色依赖 ${plan.roles.deps.length}、角色 Node ${plan.roles.node.length}、Runner 代际 ${plan.roles.generations.length}`
+    : '';
+  return `运行时包 ${plan.builds.length}、依赖 ${plan.deps.length}、Node ${plan.nodes.length}、临时目录 ${plan.temps.length}、陈旧锁 ${plan.locks.length}${roleText}`;
 }
 
 export async function runCleanup(ctx: CliContext): Promise<CliOutcome> {
   const dryRun = ctx.args.dryRun === true;
+  const roleLayout = runtimeGcRoleLayoutOn(ctx.io.env);
   let summary: RuntimeGcSummary;
   try {
     summary = await runRuntimeGc({
@@ -95,6 +124,7 @@ export async function runCleanup(ctx: CliContext): Promise<CliOutcome> {
       host: ctx.host,
       trigger: 'cli',
       dryRun,
+      roleLayout,
       graceMs: runtimeGcGraceMs(ctx.io.env),
       now: ctx.io.now,
       log: ctx.log,
@@ -132,7 +162,7 @@ export async function runCleanup(ctx: CliContext): Promise<CliOutcome> {
         lines.push(`[跳过] ${label} ${entry.name}（${entry.reasons.map(reasonText).join('、')}）`);
       }
     }
-    lines.push(`计划删除：${planCounts(summary.plan)}`);
+    lines.push(`计划删除：${planCounts(summary.plan, summary.roleLayout)}`);
     return { ok: true, exitCode: CLI_EXIT.OK, lines, data, logFields: cleanupLogFields(summary) };
   }
 

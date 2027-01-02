@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { processIdentityOf } from '@hermit/platform/identity';
-import { runRuntimeGc, runtimeGcGraceMs } from '@hermit/runtime/gc';
+import { runRuntimeGc, runtimeGcGraceMs, runtimeGcRoleLayoutOn } from '@hermit/runtime/gc';
 import {
   alignRuntimeLinks,
   descriptorFromLayout,
@@ -260,6 +260,7 @@ async function runUpgradeCleanup(ctx: CliContext): Promise<void> {
       paths: ctx.paths,
       host: ctx.host,
       trigger: 'upgrade',
+      roleLayout: runtimeGcRoleLayoutOn(ctx.io.env),
       graceMs: runtimeGcGraceMs(ctx.io.env),
       now: ctx.io.now,
       log: (msg, data) => ctx.log(msg, data),
