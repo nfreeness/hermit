@@ -343,7 +343,7 @@ export function parseUpgradeLock(raw: unknown): UpgradeLockV1 | null {
   if (
     typeof raw.previous.pid !== 'number' ||
     !Number.isInteger(raw.previous.pid) ||
-    raw.previous.pid <= 0 ||
+    raw.previous.pid < 0 ||
     (raw.previous.exitMethod !== 'api' && raw.previous.exitMethod !== 'signal')
   ) {
     return null;

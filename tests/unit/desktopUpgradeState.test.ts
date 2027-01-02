@@ -245,6 +245,18 @@ test('upgrade.lock is exclusive 0600, schema-checked, released only by its owner
   assert.equal(clearStaleUpgradeLockFile(file, unverifiableLookup).removed, false);
   assert.equal(releaseUpgradeLock(file, live.owner), true);
 
+  // Offline CLI upgrade while the server is stopped has no previous pid (0);
+  // the lock still parses and can be released by its owner.
+  const offline = sampleLock({
+    previous: { pid: 0, buildId: 'desktop@0.2.2', exitMethod: 'api' },
+  });
+  assert.equal(acquireUpgradeLock(file, offline), true);
+  const offlineRead = readUpgradeLock(home);
+  assert.equal(offlineRead.status, 'present');
+  if (offlineRead.status === 'present') assert.deepEqual(offlineRead.lock, offline);
+  assert.equal(releaseUpgradeLock(file, offline.owner), true);
+  assert.equal(existsSync(file), false);
+
   // Corrupt and invalid locks read as invalid and can be cleared.
   writeFileSync(file, '{broken');
   assert.deepEqual(readUpgradeLockFile(file), { status: 'invalid', reason: 'corrupt_json' });
