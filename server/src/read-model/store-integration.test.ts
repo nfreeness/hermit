@@ -127,7 +127,7 @@ function session(
     backend: 'claude-code',
     file,
     key: '1:1',
-    parserVersion: options.parserVersion ?? 4,
+    parserVersion: options.parserVersion ?? 5,
     summary: summary(id, options.title ?? id),
     substantive: true,
     ...(options.text !== undefined ? { units: [unit(id, options.text)] } : {}),
@@ -260,7 +260,7 @@ test('legacy v11 JSON imports losslessly once without reparsing and warm restart
   const seeded = session('legacy-1', file, {
     title: 'legacy title stays',
     text: 'legacy searchable text',
-    parserVersion: 4,
+    parserVersion: 5,
   });
   seeded.key = `${stat.mtimeMs}:${stat.size}`;
   const payload = buildPersisted({
@@ -280,7 +280,7 @@ test('legacy v11 JSON imports losslessly once without reparsing and warm restart
   assert.equal(loaded.summary.title, 'legacy title stays');
   assert.equal(loaded.units?.[0]?.text, 'legacy searchable text');
   assert.equal(fs.existsSync(READ_MODEL_FILE), false, 'legacy JSON removed after import');
-  assert.equal(loadStoredReadModelSync()?.sessions.get('legacy-1')?.parserVersion, 4);
+  assert.equal(loadStoredReadModelSync()?.sessions.get('legacy-1')?.parserVersion, 5);
 
   await shutdownReadModel();
   __resetReadModelForTests();
@@ -342,7 +342,7 @@ test('incremental writes only dirty sessions, keep changes made during commit an
   await shutdownReadModel();
   const stored = loadStoredReadModelSync();
   assert.equal(stored?.units.get('big')?.[0]?.text.length, 50_000);
-  assert.equal(stored?.sessions.get('big')?.parserVersion, 4);
+  assert.equal(stored?.sessions.get('big')?.parserVersion, 5);
   assert.equal(stored?.sessions.get('small')?.summary.title, 'retry-title');
   assert.equal(stored?.sessions.size, 2);
 });

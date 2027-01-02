@@ -16,7 +16,7 @@ import { CompactViewRows } from './view-rows.js';
 import {
   appendViewRow,
   invalidateSession as invalidateParserSession,
-  isPromptRow,
+  isTurnOpeningRow,
   parseSessionFile,
   readGoalIncremental,
   type SessionPulse,
@@ -165,7 +165,7 @@ export function resolveForkPoint(sessionId: string, atUuid: string, fileOverride
       }
       const uuid = row.uuid;
       if (typeof uuid !== 'string' || !view.history.has(uuid)) return;
-      if (isPromptRow(row)) {
+      if (isTurnOpeningRow(row)) {
         stop = true;
         return;
       }

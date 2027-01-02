@@ -346,6 +346,74 @@ function forkTranscript(id: string): string {
   return file;
 }
 
+test('resolveForkPoint stops before an idle peer message that opens its own turn', () => {
+  const id = 'fork-peer';
+  const rows = [
+    {
+      type: 'user',
+      sessionId: id,
+      cwd: '/tmp/paths',
+      uuid: 'u1',
+      parentUuid: null,
+      promptId: 'u1',
+      message: { role: 'user', content: 'first' },
+    },
+    {
+      type: 'assistant',
+      sessionId: id,
+      cwd: '/tmp/paths',
+      uuid: 'a1',
+      parentUuid: 'u1',
+      message: { id: 'm1', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'answer one' }] },
+    },
+    {
+      type: 'user',
+      sessionId: id,
+      cwd: '/tmp/paths',
+      uuid: 'p1',
+      parentUuid: 'a1',
+      isMeta: true,
+      turnOrigin: 'peer',
+      promptId: 'p1',
+      origin: { kind: 'peer', from: 'uds:/tmp/other.sock', name: 'other', body: 'run tests' },
+      message: {
+        role: 'user',
+        content: '<cross-session-message from="other">run tests</cross-session-message>',
+      },
+    },
+    {
+      type: 'assistant',
+      sessionId: id,
+      cwd: '/tmp/paths',
+      uuid: 'a2',
+      parentUuid: 'p1',
+      message: { id: 'm2', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'peer answer' }] },
+    },
+    {
+      type: 'user',
+      sessionId: id,
+      cwd: '/tmp/paths',
+      uuid: 'u2',
+      parentUuid: 'a2',
+      promptId: 'u2',
+      message: { role: 'user', content: 'second' },
+    },
+    {
+      type: 'assistant',
+      sessionId: id,
+      cwd: '/tmp/paths',
+      uuid: 'a3',
+      parentUuid: 'u2',
+      message: { id: 'm3', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'answer three' }] },
+    },
+    { type: 'last-prompt', sessionId: id, leafUuid: 'a3' },
+  ];
+  writeTranscript(id, rows);
+  assert.equal(resolveForkPoint(id, 'a1'), 'a1');
+  assert.equal(resolveForkPoint(id, 'a2'), 'a2');
+  assert.equal(resolveForkPoint(id, 'a3'), 'a3');
+});
+
 test('resolveForkPoint accepts an append and maps rewrite, truncation and errors to undefined', () => {
   const id = 'fork-paths';
   const file = forkTranscript(id);

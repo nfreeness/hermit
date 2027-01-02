@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { AgentBackend, SessionSummary } from '@hermit/protocol';
 import { STATE_DIR } from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
+import { isSearchRole } from '../search/session-search.js';
 import type { ReadModelSession, ReadModelSnapshot } from './model.js';
 import { READ_MODEL_VERSION } from './store-schema.js';
 
@@ -115,7 +116,7 @@ export function isUnit(value: unknown): value is SearchUnit {
     typeof unit.text === 'string' &&
     (unit.timestamp === null || typeof unit.timestamp === 'string') &&
     (unit.turnId === undefined || typeof unit.turnId === 'string') &&
-    (unit.role === 'user' || unit.role === 'assistant' || unit.role === 'recap')
+    isSearchRole(unit.role)
   );
 }
 

@@ -16,7 +16,11 @@ export { mergeRanges, rangesForTerms, tokenizeQuery };
  * the index module stays responsible for parsing and persistence.
  */
 
-type SearchRole = 'user' | 'assistant' | 'recap' | 'agent';
+export type SearchRole = 'user' | 'assistant' | 'recap' | 'agent';
+
+export function isSearchRole(value: unknown): value is SearchRole {
+  return value === 'user' || value === 'assistant' || value === 'recap' || value === 'agent';
+}
 
 export interface SearchUnit {
   /** Stable within a session: item id plus a block ordinal for assistant text. */

@@ -132,6 +132,102 @@ test('a bounded Claude tail read matches the full parse window for a >4 MiB tran
   assert.equal(boundedProjected.tail.hasMoreBefore, fullProjected.tail.hasMoreBefore);
 });
 
+test('a bounded Claude suffix starting at an idle peer message keeps the peer turn', () => {
+  const id = 'claude-bounded';
+  const row = (value: Record<string, unknown>) =>
+    JSON.stringify({ sessionId: id, cwd: CWD, isSidechain: false, ...value });
+  const rows = [
+    row({
+      type: 'user',
+      isMeta: false,
+      uuid: 'u0',
+      promptId: 'u0',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      message: { role: 'user', content: 'old question' },
+    }),
+    row({
+      type: 'assistant',
+      isMeta: false,
+      uuid: 'a0',
+      parentUuid: 'u0',
+      timestamp: '2026-01-01T00:00:01.000Z',
+      message: {
+        id: 'm0',
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'text', text: 'old answer' }],
+      },
+    }),
+    row({
+      type: 'user',
+      isMeta: true,
+      uuid: 'p1',
+      parentUuid: 'a0',
+      promptId: 'p1',
+      turnOrigin: 'peer',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      origin: { kind: 'peer', from: 'uds:/tmp/other.sock', name: 'other', body: 'run tests' },
+      message: {
+        role: 'user',
+        content: '<cross-session-message from="other">run tests</cross-session-message>',
+      },
+    }),
+    row({
+      type: 'assistant',
+      isMeta: false,
+      uuid: 'a1',
+      parentUuid: 'p1',
+      timestamp: '2026-01-01T00:00:03.000Z',
+      message: {
+        id: 'm1',
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'text', text: 'peer answer' }],
+      },
+    }),
+    row({
+      type: 'user',
+      isMeta: false,
+      uuid: 'u2',
+      parentUuid: 'a1',
+      promptId: 'u2',
+      timestamp: '2026-01-01T00:00:04.000Z',
+      message: { role: 'user', content: 'newer question' },
+    }),
+    row({
+      type: 'assistant',
+      isMeta: false,
+      uuid: 'a2',
+      parentUuid: 'u2',
+      timestamp: '2026-01-01T00:00:05.000Z',
+      message: {
+        id: 'm2',
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'text', text: 'newer answer' }],
+      },
+    }),
+    row({ type: 'last-prompt', isMeta: false, lastPrompt: 'x', leafUuid: 'a2' }),
+  ];
+  const content = `${rows.join('\n')}\n`;
+  const file = write('claude-peer-start.jsonl', content);
+  const peerStart = content.indexOf(`${rows[2]}\n`);
+  assert.ok(peerStart > 0);
+  const maxBytes = Buffer.byteLength(content.slice(peerStart)) + 10;
+  const bounded = parseClaudeBoundedTail(file, id, maxBytes);
+  assert.equal(bounded.ok, true);
+  if (!bounded.ok) return;
+  assert.equal(bounded.truncated, true);
+  const items = bounded.tail.items;
+  assert.equal(items[0]?.kind, 'agent_message');
+  assert.equal(items[0]?.id, 'p1');
+  assert.equal(items[0]?.kind === 'agent_message' ? items[0].text : '', 'run tests');
+  assert.deepEqual(
+    items.map((item) => item.kind),
+    ['agent_message', 'assistant', 'user', 'assistant'],
+  );
+});
+
 test('a bounded Claude suffix certifies legacy promptId openings and rejects a steered opening', () => {
   for (const mode of ['none', 'empty'] as const) {
     const file = write(`claude-prompt-${mode}.jsonl`, claudeLines(600, { promptIdMode: mode }));

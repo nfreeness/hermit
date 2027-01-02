@@ -99,7 +99,7 @@ test('an oversized file is abandoned without disabling the pool', async () => {
   assert.equal(getSnapshot().sessions.has('too-big'), false);
   const normal = getSnapshot().sessions.get('normal');
   assert.ok(normal);
-  assert.equal(normal.parserVersion, 4);
+  assert.equal(normal.parserVersion, 5);
   assert.ok(normal.units?.some((unit) => unit.text.includes('normal searchable words')));
   assert.equal(readModelStatus().degraded, true);
   assert.equal(poolDisabled(), false);

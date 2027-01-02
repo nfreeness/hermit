@@ -8,7 +8,14 @@ import test from 'node:test';
 import type { SessionSummary } from '@hermit/protocol';
 import type { SearchUnit } from '../search/session-search.js';
 import type { ReadModelSession, ReadModelSnapshot } from './model.js';
-import { READ_MODEL_VERSION, buildPersisted, parsePersistedText, type PersistedIgnored } from './persist.js';
+import {
+  READ_MODEL_VERSION,
+  buildPersisted,
+  isUnit,
+  parsePersistedPayload,
+  parsePersistedText,
+  type PersistedIgnored,
+} from './persist.js';
 import {
   READ_MODEL_DB_FILE,
   STORE_CACHE_SIZE_KIB,
@@ -206,6 +213,43 @@ test('batches round-trip sessions, units, flags, ignored rows and strip live act
   assert.equal(afterDelete.ignored.has('child'), false);
   assert.equal(afterDelete.sessions.has('empty-units'), true);
   assert.deepEqual([...afterDelete.discoveredPaths], ['/tmp/proj-a']);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('agent-role search units survive SQLite and legacy JSON validation', () => {
+  const root = tmpDir();
+  const dbPath = path.join(root, 'read-model.sqlite');
+  const units: SearchUnit[] = [
+    unit('u1', 'reader prompt'),
+    {
+      id: 'agent:p1',
+      itemId: 'p1',
+      turnId: 'p1',
+      role: 'agent',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      text: 'peer report',
+    },
+  ];
+  assert.equal(isUnit(units[1]), true);
+  const record = session('s1', { parserVersion: 5, units });
+  const store = new ReadModelSqliteStore(dbPath);
+  store.open();
+  store.applyBatch({
+    sessions: [{ id: 's1', record }],
+    discoveredPaths: ['/tmp/proj-a'],
+    builtAt: '2026-03-01T00:00:00.000Z',
+  });
+  store.close();
+  const loaded = loadStoredReadModelSync(dbPath);
+  assert.deepEqual(loaded?.units.get('s1'), units);
+
+  const payload = buildPersisted({
+    sessions: new Map([['s1', record]]),
+    discoveredPaths: new Set(['/tmp/proj-a']),
+    builtAt: null,
+  });
+  const parsed = parsePersistedPayload(JSON.parse(JSON.stringify(payload)));
+  assert.deepEqual(parsed?.units.get('s1'), units);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -492,7 +536,7 @@ test('WAL converges via truncating checkpoint and incremental vacuum reclaims de
   const reopened = new ReadModelSqliteStore(dbPath);
   assert.equal(reopened.open().status, 'existing');
   const batches: number[] = [];
-  let loaded: Awaited<ReturnType<ReadModelSqliteStore['loadFromStore']>> | null = null;
+  const loaded: Awaited<ReturnType<ReadModelSqliteStore['loadFromStore']>> | null = null;
   // loadFromStore is async; use the sync helper for the persisted shape here.
   const sync = loadStoredReadModelSync(dbPath);
   assert.ok(sync);

@@ -120,6 +120,29 @@ function launchToolRow(uuid: string, parent: string | null, toolUseId: string, r
   ];
 }
 
+test('an idle peer message opens its own fork segment like a prompt', async () => {
+  const peer = user('p1', 'a1', '<cross-session-message from="other">run tests</cross-session-message>', {
+    isMeta: true,
+    turnOrigin: 'peer',
+    promptId: 'p1',
+    origin: { kind: 'peer', from: 'uds:/tmp/other.sock', name: 'other', body: 'run tests' },
+  });
+  const rows = [
+    prompt('u1', null, 'start', 'u1'),
+    assistant('a1', 'u1', [{ type: 'text', text: 'done' }], { message: { stop_reason: 'end_turn' } }),
+    peer,
+    assistant('a2', 'p1', [{ type: 'text', text: 'peer reply' }], { message: { stop_reason: 'end_turn' } }),
+  ];
+  const file = writeTranscript('peer-segment', rows);
+  const result = await analysis(file, 'fork-analysis');
+  assert.equal(result.segments.length, 2);
+  const peerSegment = result.segments[1]!;
+  assert.equal(peerSegment.turnId, 'p1');
+  assert.equal(peerSegment.startsAfterWake, false);
+  assert.equal(peerSegment.terminal, true);
+  assert.equal(peerSegment.visible, true);
+});
+
 test('a completed native turn produces one closed visible segment with its last assistant row', async () => {
   const rows = [
     prompt('u1', null, 'start', 'p1'),

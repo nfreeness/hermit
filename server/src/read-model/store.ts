@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { STATE_DIR } from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
+import { isSearchRole } from '../search/session-search.js';
 import type { ContentOrder } from '@hermit/protocol';
 import {
   TAIL_METADATA_MAX_BYTES,
@@ -619,7 +620,7 @@ interface DecodedUnitRow {
 
 function decodeUnitRow(row: DecodedUnitRow): SearchUnit | null {
   if (typeof row.id !== 'string' || typeof row.item_id !== 'string' || typeof row.text !== 'string') return null;
-  if (row.role !== 'user' && row.role !== 'assistant' && row.role !== 'recap') return null;
+  if (!isSearchRole(row.role)) return null;
   if (row.timestamp !== null && typeof row.timestamp !== 'string') return null;
   if (row.turn_id !== undefined && row.turn_id !== null && typeof row.turn_id !== 'string') return null;
   return {
@@ -977,7 +978,6 @@ export class ReadModelSqliteStore {
           this.deleteTailStmt!.run(write.id);
           this.deleteTailMetaStmt!.run(write.id);
           bytes += bytesOf(write.id);
-          continue;
         }
       }
       for (const item of encoded) {
@@ -1520,7 +1520,7 @@ export class ReadModelSqliteStore {
     const batchSize = Math.max(1, Math.floor(options.batchSize ?? DEFAULT_LOAD_BATCH_SIZE));
     const entries = [...payload.sessions.values()];
     let writesBytes = 0;
-    let droppedUnits = 0;
+    const droppedUnits = 0;
     db.exec('BEGIN IMMEDIATE');
     try {
       if (options.replaceExisting) {

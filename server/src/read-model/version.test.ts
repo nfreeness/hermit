@@ -254,7 +254,7 @@ test('v7 and v9 projections rebuild every row and replace old units', async () =
     await waitFor(() => {
       const visible = getSnapshot().sessions.get(visibleId);
       const hidden = getSnapshot().sessions.get(hiddenId);
-      return visible?.parserVersion === 4 && hidden?.parserVersion === 4;
+      return visible?.parserVersion === 5 && hidden?.parserVersion === 5;
     });
 
     const visible = getSnapshot().sessions.get(visibleId);
@@ -283,7 +283,7 @@ test('v11 invalidates only the backend whose parser version changed', async () =
   const codexFile = codexTranscript(codexId, 'codex fresh words');
   const snapshot = {
     sessions: new Map([
-      [claudeId, seededSession(claudeId, 'claude-code', claudeFile, projectA, 4, 'FRESH claude units')],
+      [claudeId, seededSession(claudeId, 'claude-code', claudeFile, projectA, 5, 'FRESH claude units')],
       // Codex is on parser version 4 now; a row written by version 2 is stale.
       [codexId, seededSession(codexId, 'codex', codexFile, codexProject, 2, 'STALE codex units')],
     ]),
@@ -343,7 +343,7 @@ test('a v10 projection loads as stale entries and rebuilds both backends once', 
     const claude = getSnapshot().sessions.get(claudeId);
     const codex = getSnapshot().sessions.get(codexId);
     return (
-      claude?.parserVersion === 4 &&
+      claude?.parserVersion === 5 &&
       claude.summary.title === 'v10 claude fresh' &&
       codex?.parserVersion === 4 &&
       codex.summary.title === 'v10 codex fresh'
@@ -374,6 +374,6 @@ test('an unknown projection version triggers a full rebuild', async () => {
     const codex = getSnapshot().sessions.get(codexId);
     return claude?.summary.title === 'rebuilt claude words' && codex?.summary.title === 'rebuilt codex words';
   });
-  assert.equal(getSnapshot().sessions.get(claudeId)?.parserVersion, 4);
+  assert.equal(getSnapshot().sessions.get(claudeId)?.parserVersion, 5);
   assert.equal(getSnapshot().sessions.get(codexId)?.parserVersion, 4);
 });

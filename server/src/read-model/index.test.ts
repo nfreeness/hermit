@@ -107,7 +107,7 @@ function seed(file: string, id: string, title: string): void {
     {
       id,
       backend: 'claude-code',
-      parserVersion: 4,
+      parserVersion: 5,
       file,
       key,
       summary: summary(id, title),
@@ -162,7 +162,7 @@ test('pruning drops text requests that are already satisfied', () => {
     {
       id: 'satisfied',
       backend: 'claude-code',
-      parserVersion: 4,
+      parserVersion: 5,
       file: satisfied,
       key,
       summary: summary('satisfied', 'satisfied'),
@@ -180,7 +180,7 @@ test('pruning drops text requests that are already satisfied', () => {
     {
       id: 'waiting',
       backend: 'claude-code',
-      parserVersion: 4,
+      parserVersion: 5,
       file: waiting,
       key,
       summary: summary('waiting', 'waiting'),

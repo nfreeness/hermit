@@ -100,7 +100,7 @@ function visitItemUnits(item: Item, visit: (fields: UnitFields) => void): void {
   }
 }
 
-/** User prompts, assistant text blocks and recaps become searchable units. */
+/** User prompts, assistant text blocks, peer messages and recaps become searchable units. */
 export function extractUnits(items: Item[]): SearchUnit[] {
   const units: SearchUnit[] = [];
   for (const item of items) {

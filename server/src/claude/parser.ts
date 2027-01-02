@@ -1925,10 +1925,10 @@ function consumeForkRow(state: ParseState, entry: RowEntry, _view: ResolvedView,
       (raw) => Boolean(raw) && typeof raw === 'object' && (raw as Record<string, unknown>).type === 'tool_result',
     );
   const interrupt = !hasToolResult && isInterruptMarker(text);
+  const opening = !hasToolResult && !interrupt && isTurnOpeningRow(row);
   const injected = !hasToolResult && text.length > 0 && looksLikeInjectedContext(text);
-  const prompt = !hasToolResult && !interrupt && !injected && isPromptRow(row);
   let segment: MutableForkSegment;
-  if (prompt) {
+  if (opening) {
     const promptId = typeof row.promptId === 'string' && row.promptId ? row.promptId : null;
     const turnId = promptId ?? (typeof row.uuid === 'string' && row.uuid ? row.uuid : forkNextSyntheticTurn(fork));
     segment = forkSegmentForTurn(fork, turnId, false, timestamp, promptId);
@@ -2040,7 +2040,6 @@ function consumePeerHold(state: ParseState, row: Record<string, unknown>, timest
     code,
     ...(sender ? { detail: sender } : {}),
   });
-  state.index++;
 }
 
 /** Feed one transcript row into the running parse. */
@@ -4982,7 +4981,7 @@ export function parseClaudeBoundedTail(file: string, id: string, maxBytes = TAIL
   let startIndex = -1;
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i]!.row;
-    if (!isPromptRow(row) || row.isSidechain === true) continue;
+    if (!isTurnOpeningRow(row) || row.isSidechain === true) continue;
     const uuid = typeof row.uuid === 'string' ? row.uuid : null;
     if (!uuid || (!view.chain.has(uuid) && !view.history.has(uuid))) continue;
     startIndex = i;
@@ -5152,6 +5151,17 @@ export function findSessionFile(id: string): string | null {
   if (indexed) return indexed.file;
   if (id) void requestSessionProbe(id, 'claude-code', { reason: 'find-session-file', throttle: true });
   return null;
+}
+
+/**
+ * A user row that opens a turn: a reader prompt or an idle peer message.
+ * Queued peer messages ride in the attachment lane and never reach here.
+ */
+export function isTurnOpeningRow(row: Record<string, unknown>): boolean {
+  if (row.type !== 'user' || row.isCompactSummary === true) return false;
+  if (isPromptRow(row)) return true;
+  if (row.isSidechain === true) return false;
+  return readPeerUserRow(row) !== null;
 }
 
 /** A real prompt starts a new turn; tool results and metadata rows do not. */
