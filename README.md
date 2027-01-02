@@ -49,7 +49,7 @@ pnpm dev            # server :8788 + Vite :5173 + 桌面窗口
 
 **3 · 新建会话，选运行时。** 选 Claude Code 或 Codex，开始第一轮。每个运行时的权限、计划、编译、slash 命令按它自己的语义工作。
 
-环境：Node.js 24.24+（与 Electron 内置 Node 对齐）、pnpm、至少一个已接入的运行时（Claude Code CLI 或 Codex），并在终端里能直接使用。生产构建用 `pnpm start`（默认 http://localhost:8787，令牌在 `~/.hermit-ai/token`）。
+环境：Node.js 24.24（仅 24.x，与 Electron 内置 Node 对齐；版本见 `.node-version`）、pnpm、至少一个已接入的运行时（Claude Code CLI 或 Codex），并在终端里能直接使用。生产构建用 `pnpm start`（默认 http://localhost:8787，令牌在 `~/.hermit-ai/token`）。
 
 原生手机壳：`pnpm app:android:install`（Android）、`pnpm app:ios`（iOS）；它们加载 server 的 Web UI，只补扫码、令牌、返回、系统栏等浏览器做不了的部分。实现与桥契约见 [手机 App](docs/MOBILE-APP.md)。
 
@@ -144,7 +144,7 @@ Hermit 不实现自己的 agent 运行时：执行、会话和权限语义以对
 
 ## 贡献
 
-欢迎 issue 和 PR。开始之前读 [贡献指南](CONTRIBUTING.md)：环境、验证命令（`pnpm verify`）、代码约定和提交规范都在里面。CI 按改动范围并行跑静态检查（格式、文档链接、CSS 未引用、死代码、类型）、平台测试、web 构建与分片 e2e（沙箱自带确定性语料），同时校验 i18n catalog 与 PR 标题格式；PR 只跑受影响 e2e，合并门禁与 nightly 跑全量。
+欢迎 issue 和 PR。开始之前读 [贡献指南](CONTRIBUTING.md)：环境、验证命令（`pnpm verify`）、代码约定和提交规范都在里面。CI 按改动范围并行跑静态检查（格式、文档链接、CSS 未引用、死代码、类型）、平台测试、web 构建与分片 e2e（沙箱自带确定性语料），同时校验 i18n catalog 与 PR 标题格式；PR 与合并门禁按路由只跑受影响 e2e（共享层/未知路径回退全量），nightly 跑全量兜底。
 
 安全漏洞不要开公开 issue，按 [安全策略](SECURITY.md) 的私密渠道报告。
 

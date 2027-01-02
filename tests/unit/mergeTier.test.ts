@@ -198,3 +198,42 @@ test('a tests-only branch still runs the full local gate, not docs-only', () => 
     fs.rmSync(repo.root, { recursive: true, force: true });
   }
 });
+
+test('merge:ci passes local main SHA as CI base and follows e2e routing instead of forcing full', () => {
+  const repo = tempRepo({ 'web/src/components/costs/CostsView.tsx': 'export {};\n' }, 'feat: costs view');
+  try {
+    const mainSha = git(repo.main, ['rev-parse', 'main']);
+    const result = spawnSync(process.execPath, [mergeScript, '--ci', '--dry-run'], {
+      cwd: repo.work,
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, new RegExp(`-f base=${mainSha}`));
+    assert.match(result.stdout, /e2e=受影响 spec/);
+    assert.doesNotMatch(result.stdout, /e2e=full|e2e full|全量分片/);
+  } finally {
+    fs.rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
+test('merge gate refuses a branch that is behind the latest local main', () => {
+  const repo = tempRepo({ 'web/src/components/costs/CostsView.tsx': 'export {};\n' }, 'feat: costs view');
+  try {
+    fs.writeFileSync(path.join(repo.main, 'README.md'), '# demo\n\nmoved\n');
+    git(repo.main, ['add', 'README.md']);
+    git(repo.main, ['commit', '-m', 'docs: advance main']);
+    for (const args of [
+      ['--local', '--dry-run'],
+      ['--ci', '--dry-run'],
+    ]) {
+      const result = spawnSync(process.execPath, [mergeScript, ...args], {
+        cwd: repo.work,
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+      assert.match(result.stderr, /落后 main/);
+    }
+  } finally {
+    fs.rmSync(repo.root, { recursive: true, force: true });
+  }
+});

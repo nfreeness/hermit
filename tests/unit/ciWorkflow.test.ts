@@ -52,6 +52,25 @@ test('changes 步骤保留重命名的旧路径，并输出 e2e 路由与矩阵'
   assert.match(changes, /--e2e/);
 });
 
+test('合并门禁可传 base SHA 作比对基线，并校验它是 HEAD 的祖先', () => {
+  const changes = jobBlock(ci, 'changes');
+  assert.match(ci, /^ {6}base:\n {8}description:.*\n {8}required: false\n {8}type: string/m);
+  assert.match(changes, /BASE_SHA: \$\{\{ inputs\.base \}\}/);
+  assert.match(changes, /git cat-file -e "\$\{BASE_SHA\}\^\{commit\}"/);
+  assert.match(changes, /git merge-base --is-ancestor "\$BASE_SHA" HEAD/);
+  assert.match(changes, /diff_base="\$BASE_SHA"/);
+  assert.match(changes, /git diff --name-only --no-renames "\$diff_base"\.\.\.HEAD/);
+});
+
+test('macOS e2e 相关 job 缓存 Playwright 浏览器', () => {
+  for (const name of ['e2e', 'e2e-single', 'main-full', 'flake-watch']) {
+    const block = jobBlock(ci, name);
+    assert.match(block, /actions\/cache@v6/, name);
+    assert.match(block, /path: ~\/Library\/Caches\/ms-playwright/, name);
+    assert.match(block, /key: playwright-\$\{\{ runner\.os \}\}-\$\{\{ hashFiles\('pnpm-lock\.yaml'\) \}\}/, name);
+  }
+});
+
 test('静态检查、构建各只跑一次；平台测试矩阵 fail-fast 且只跑 Node 24', () => {
   const staticBlock = jobBlock(ci, 'static');
   assert.match(staticBlock, /runs-on: ubuntu-latest/);

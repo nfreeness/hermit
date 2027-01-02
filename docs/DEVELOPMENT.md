@@ -2,7 +2,7 @@
 
 ## 1. 环境
 
-- Node.js 24.24+（与 Electron 内置 Node 对齐）
+- Node.js 24.24（仅 24.x，与 Electron 内置 Node 对齐；版本见 `.node-version`）
 - pnpm
 - 至少一个已接入的运行时已安装并登录（Claude Code CLI 或 Codex，终端里能直接运行）
 - macOS / Linux；Windows 的 PTY 支持未验证
@@ -106,7 +106,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 改动按风险分三档，不再为每个改动串行走方案审查、实现、独立验证、代码审查：
 
 - **快车道（默认）**：改动面限于文档与展示层，或单包内不触及其他档位高风险面的局部修复；不按文件数或行数设门槛，不新增依赖，不改协议、schema、配置格式、权限或状态语义。典型是只改 web 展示、文案、样式且不碰共享状态、协议或服务端契约的改动（含随源重新生成的 `packages/export/src/generated/styles.ts`）。单会话完成：按 [AGENTS.md](../AGENTS.md#工作流) 的问题定性修根因，再补最低层回归测试；跑受影响检查并实际操作受影响界面，提交后用 `pnpm merge:local` 合并本地 main。不另开方案审查、独立验证或代码审查。
-- **标准档**：新功能、其余 web 行为改动、跨包或共享包改动、需要新增接口/状态但语义明确的改动。实现前在同一会话写 5–15 行方案（范围、不做、验收），实现后补受影响测试和真实运行证据；把任务分支推到远端，用 `pnpm merge:ci` 等托管 CI（静态/测试/构建 + 全量 e2e）全绿后合并本地 main。默认不另开独立审查；范围或风险判断不清时升级。
+- **标准档**：新功能、其余 web 行为改动、跨包或共享包改动、需要新增接口/状态但语义明确的改动。实现前在同一会话写 5–15 行方案（范围、不做、验收），实现后补受影响测试和真实运行证据；把任务分支推到远端，用 `pnpm merge:ci` 等托管 CI（按改动范围路由的静态/测试/构建 + e2e）全绿后合并本地 main。默认不另开独立审查；范围或风险判断不清时升级。
 - **高风险档**：触及 `packages/protocol/**`、服务端运行/会话/权限/鉴权、transcript/jsonl 解析、读模型与持久化写路径、原生桥、跨模块不变量，或验证基础设施（门禁、CI、hooks、合并脚本、构建与测试配置，以及会跳过 / 放宽已有断言、降低门槛的测试改动）。普通测试的新增或修改跟随被测代码分档，不因 `tests/**` 或 `*.test.*` 路径本身升级。写方案与实现后按 [REVIEW.md](REVIEW.md) 做独立方案审查与代码审查；CI 仍需通过，重型验证按下文分配。
 - 快车道中一旦排查发现同类问题涉及共享层或改动超出上述改动面，立即升级到标准/高风险档；不要为了快把跨层问题塞进单文件修复。脚本只拦机器可判定的边界（`merge:local` 用 `scripts/ci-scope.mjs` 拒绝跨包与验证基础设施的 `full`/`mixed`）；「不碰共享状态、协议」等语义判断仍由实现会话自审。
 - 同一次修复要补能抓住这一类问题的最低层回归测试；修不好测就写明原因。同类问题第二次出现时，把规则落成脚本、CI 检查或测试，不只补文档。
@@ -114,7 +114,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 单台 Mac 与单个 GitHub 账号下的验证分工：
 
 - **本地**：受影响包的检查、真实运行证据；`merge:local` 跑格式、文档、CSS、deadcode、类型、单测、受影响 server 测试 / web 构建、i18n 与发布剥离检查，不跑性能与 e2e。
-- **托管 CI**（GitHub 托管的 Ubuntu 与 macOS runner）：PR 与 `merge:ci` / `merge:main` 按改动范围跑静态检查、平台测试、web 构建与 e2e，是标准/高风险档的合并门禁。PR 的 e2e 只跑受影响 spec（`scripts/e2e-scope.mjs` 显式映射的叶子功能区，其余共享层/未知路径回退全量）；合并门禁显式传 `e2e=full` 跑全量分片，nightly 再兜底一次。
+- **托管 CI**（GitHub 托管的 Ubuntu 与 macOS runner）：PR 与 `merge:ci` / `merge:main` 按改动范围跑静态检查、平台测试、web 构建与 e2e，是标准/高风险档的合并门禁。PR 与合并门禁用同一套路由：e2e 只跑受影响 spec（`scripts/e2e-scope.mjs` 显式映射的叶子功能区），共享层/未知路径回退全量；nightly `main-full` 再全量兜底一次。
 - **自托管 Mac**：只跑定时或手动重型任务（`perf-gate`、`perf-desktop`、`soak`）；PR、普通 dispatch 与合并 CI 不触发自托管，避免排队和抢本机资源。
 - 夜间 `main-full` / `flake-watch` 兜底全量与 flake；nightly 变红或超过一个月的 soak 未通过时，发版前必须补跑并修复。
 
@@ -122,15 +122,15 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 CI 按行为契约拆成 DAG 并汇总到单一必需检查 `required`（`scripts/ci-required.mjs` 按 `changes` 的范围核对每个 job 的结果，应跑的必须成功、跳过的允许 skipped）：
 
-- `changes`：运行 `scripts/ci-scope.mjs`，输出 `run_typecheck` / `run_unit` / `run_server_tests` / `run_web_build` / `run_e2e` 与 e2e 路由（`e2e-scope.mjs`：`full` 4 片、`affected` 1 片、`none`）。
+- `changes`：运行 `scripts/ci-scope.mjs`，输出 `run_typecheck` / `run_unit` / `run_server_tests` / `run_web_build` / `run_e2e` 与 e2e 路由（`e2e-scope.mjs`：`full` 2 片、`affected` 1 片、`none`）；`workflow_dispatch` 可传 `base` 指定比对基线（合并门禁传本地 main SHA）。
 - `static`：只在 Ubuntu 跑一次 `pnpm check`、`pnpm check:docs`，以及按范围的 `check:css`、`deadcode`、`typecheck`。
 - `tests`：`test:unit`、`test:server` 在 Ubuntu、macOS 两个平台跑（都使用 `.node-version` 的 Node 24）；任一平台失败会取消同矩阵其余平台。
 - `build`：只在 Ubuntu 跑一次 `lingui extract --clean` catalog 校验、`pnpm -C web run build` 与发布构建剥离检查。
-- `e2e`：在 macOS 上等前三个 job 通过后启动；全量按 4 片并行（`playwright test --shard k/4`），PR 只跑受影响 spec，`--grep-invert @quarantine`，失败分片各自上传 `e2e-test-results-<k>`。单 spec 调试走独立的 `e2e (single spec)` job，不参与 `required`。
+- `e2e`：在 macOS 上等前三个 job 通过后启动；全量按 2 片并行（`playwright test --shard k/2`，给账号级 macOS 并发下的并行分支留余量），PR 与合并门禁按同一套路由只跑受影响 spec，`--grep-invert @quarantine`，失败分片各自上传 `e2e-test-results-<k>`。Playwright 浏览器按 lockfile 缓存。单 spec 调试走独立的 `e2e (single spec)` job，不参与 `required`。
 - `pr-title`：PR 标题前缀校验。
-- `required`：唯一稳定必需检查；`merge:ci` / `merge:main` 的显式 dispatch 固定传 `e2e=full`，轮询时一旦发现已完成的失败 job，会立即取消该 run 并报失败退出。
+- `required`：唯一稳定必需检查；`merge:ci` / `merge:main` 的显式 dispatch 传本地 main SHA 作为 `base`、按同一套路由决定范围，轮询时一旦发现已完成的失败 job，会立即取消该 run 并报失败退出。
 
-`packages/export` 显式归共享运行时包（服务端导出与 web 都消费），不再落入 unknown；纯 CI 配置、根目录验证脚本与 `.claude/` 归 `ci` 契约（PR 上不跑服务端测试、web 构建与 e2e；`merge:ci` 仍传 `e2e=full` 跑全量分片兜底，且始终拒绝 `merge:local`）。macOS runner 默认走 GitHub 托管的 `macos-latest`（仓库变量 `MACOS_RUNNER` 可覆盖为其他供应商，如 Namespace），job id 与必需检查名不变。性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）只在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑：每日定时用 nightly 档，`workflow_dispatch` 显式传 `perf=true` 时用 CI 档；PR 与普通合并 dispatch 都不触发。交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定（受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)）；零容忍计数与采集/结构/校验错误不触发配对、直接阻断。每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时或手动触发，在自托管 macOS runner 上运行，PR 不打标签触发。
+`packages/export` 显式归共享运行时包（服务端导出与 web 都消费），不再落入 unknown；纯 CI 配置、根目录验证脚本与 `.claude/` 归 `ci` 契约（PR 与合并门禁都不跑服务端测试、web 构建与 e2e，且始终拒绝 `merge:local`；nightly `main-full` 兜底）。macOS runner 默认走 GitHub 托管的 `macos-latest`（仓库变量 `MACOS_RUNNER` 可覆盖为其他供应商，如 Namespace），job id 与必需检查名不变。性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）只在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑：每日定时用 nightly 档，`workflow_dispatch` 显式传 `perf=true` 时用 CI 档；PR 与普通合并 dispatch 都不触发。交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定（受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)）；零容忍计数与采集/结构/校验错误不触发配对、直接阻断。每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时或手动触发，在自托管 macOS runner 上运行，PR 不打标签触发。
 
 ```bash
 pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）
@@ -190,7 +190,7 @@ pnpm merge:ci        # 推任务分支跑托管 CI，绿了只合并本地 main�
 pnpm merge:main      # 同上并推送 main；仅在明确要求同步远端/发版时用
 ```
 
-两者都把分支推上去，对分支 `workflow_dispatch` 跑 CI（静态/平台测试/构建 + 全量分片 e2e，固定传 `e2e=full`，不含性能门禁），绿了才 ff 合并本地 main；`merge:main` 额外推送 main。`--skip-ci` 只用于同一 commit 已在远端跑过 `e2e=full` 全量门禁（例如上一次 `merge:ci` 或 nightly `main-full`）的情况；PR 上只跑受影响 e2e 不算。main 不在每次 push 时重复跑 CI：合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量（`main-full` 与 `flake-watch`），自托管 `perf-gate` 每日跑夜间性能门禁；兜住分层漏检、绕过门禁的直接推送和长期性能回退。
+两者都把分支推上去，对分支 `workflow_dispatch` 跑 CI（静态/平台测试/构建 + 按路由的 e2e，不含性能门禁），把当时本地 main 的 SHA 作为 `base` 传入以计算改动范围，绿了才 ff 合并本地 main；`merge:main` 额外推送 main。门禁开始前要求分支已基于最新 main；CI 通过后若 main 已前进，合并会被拒绝并提示先在分支上 rebase main 再重跑。`--skip-ci` 只用于同一 commit 已在远端跑过通过的门禁（例如上一次 `merge:ci` 或 nightly `main-full`）的情况。`merge:local`、`merge:ci`、`merge:main` 共用主工作区 git common dir 下的 `hermit-merge-gate.lock`：同一仓库同时只允许一个门禁推进 main，后到者排队等待；持有进程已退出或超过 2 小时的陈旧锁自动清理。main 不在每次 push 时重复跑 CI：合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量（`main-full` 与 `flake-watch`），自托管 `perf-gate` 每日跑夜间性能门禁；兜住分层漏检、绕过门禁的直接推送和长期性能回退。
 
 不直接推 main：本地 main 只由三个合并入口 ff 推进，合并前都会检查线性历史与提交信息格式；需要同步远端时用 `pnpm merge:main`。
 

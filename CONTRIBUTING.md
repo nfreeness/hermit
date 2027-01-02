@@ -18,7 +18,7 @@ Hermit 是本地优先的 AI 工作台：任务是主线，执行交给可插拔
 
 ## 环境
 
-- Node.js 24.24+（仓库根目录的 `.node-version` 是 CI 使用的版本，与 Electron 内置 Node 对齐）
+- Node.js 24.24（仅 24.x；仓库根目录的 `.node-version` 是 CI 使用的版本，与 Electron 内置 Node 对齐）
 - pnpm 10（`packageManager` 字段固定了版本，Corepack 会自动选择）
 - 至少安装并登录一个已接入的运行时（Claude Code CLI 或 Codex），终端里能直接运行
 - macOS 或 Linux；Windows 的 PTY 支持尚未验证

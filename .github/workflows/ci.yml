@@ -28,10 +28,14 @@ on:
         options: [auto, docs, ci, server, web, desktop, full]
         default: auto
       e2e:
-        description: 调试用；auto 按路由，full 强制全量分片，skip 跳过 e2e（合并门禁固定 full）
+        description: 调试用；auto 按路由（合并门禁同样 auto），full 强制全量分片，skip 跳过 e2e
         type: choice
         options: [auto, full, skip]
         default: auto
+      base:
+        description: 比对基线 commit（合并门禁传本地 main SHA）；留空按 PR base 或 origin/main
+        required: false
+        type: string
   # 每天对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送；
   # 每月 1 号另跑一次 8h soak（由 soak job 的 schedule 条件挑选）。
   schedule:
@@ -77,6 +81,7 @@ jobs:
         id: route
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
+          BASE_SHA: ${{ inputs.base }}
         run: |
           forced="${{ inputs.scope }}"
           e2e_arg="${{ inputs.e2e }}"
@@ -88,8 +93,21 @@ jobs:
           if [ -n "$forced" ] && [ "$forced" != "auto" ]; then
             node scripts/ci-scope.mjs --force "$forced" "${e2e_flag[@]}" >> "$GITHUB_OUTPUT"
           else
-            git fetch --no-tags origin "$BASE_REF"
-            git diff --name-only --no-renames "origin/$BASE_REF"...HEAD | node scripts/ci-scope.mjs "${e2e_flag[@]}" >> "$GITHUB_OUTPUT"
+            if [ -n "$BASE_SHA" ]; then
+              if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+                echo "::error::base commit ${BASE_SHA} 不在分支历史中；先 rebase 最新 main 并推送"
+                exit 1
+              fi
+              if ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+                echo "::error::分支未包含 base ${BASE_SHA}；先在分支上 rebase 最新 main 并推送"
+                exit 1
+              fi
+              diff_base="$BASE_SHA"
+            else
+              git fetch --no-tags origin "$BASE_REF"
+              diff_base="origin/$BASE_REF"
+            fi
+            git diff --name-only --no-renames "$diff_base"...HEAD | node scripts/ci-scope.mjs "${e2e_flag[@]}" >> "$GITHUB_OUTPUT"
           fi
 
   # 静态检查与平台无关，只在 Ubuntu 跑一次；此前在三个矩阵平台各跑一遍是纯重复。
@@ -204,8 +222,9 @@ jobs:
         run: pnpm perf:check-release
 
   # e2e 在 macOS 上跑：套件自带语料与沙箱，编码 macOS 交互语义并断言渲染几何。
-  # 全量按 4 片并行；PR 只跑受影响 spec（映射见 scripts/e2e-scope.mjs）；
-  # 合并门禁与 nightly 始终全量。任一静态/平台测试/构建失败都跳过 e2e。
+  # 全量按 2 片并行；PR 与合并门禁按路由只跑受影响 spec（映射见
+  # scripts/e2e-scope.mjs），共享层/未知路径回退全量；nightly main-full 始终
+  # 全量兜底。任一静态/平台测试/构建失败都跳过 e2e。
   e2e:
     name: e2e (${{ matrix.shard }}/${{ matrix.total }})
     needs: [changes, static, tests, build]
@@ -240,6 +259,13 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
 
       - name: 安装依赖与浏览器
         run: |
@@ -290,6 +316,13 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
 
       - name: 安装依赖与浏览器
         run: |
@@ -471,6 +504,13 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
 
+      - uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
+
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
 
@@ -597,6 +637,13 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            playwright-${{ runner.os }}-
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec playwright install chromium

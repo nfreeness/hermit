@@ -23,7 +23,7 @@
  *   node scripts/ci-scope.mjs --e2e full|skip
  *
  * `--force` 只给 workflow_dispatch 调试用，正常门禁不传；`--e2e full`
- * 给合并门禁强制全量 e2e，`--e2e skip` 显式跳过 e2e。
+ * 强制全量 e2e（调试或显式覆盖路由），`--e2e skip` 显式跳过 e2e。
  */
 
 import { readFileSync } from 'node:fs';

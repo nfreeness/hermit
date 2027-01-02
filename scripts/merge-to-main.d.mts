@@ -23,3 +23,17 @@ export interface CiJob {
 }
 
 export function findFailedJob(jobs: CiJob[]): CiJob | null;
+
+export interface MergeLockOwner {
+  branch: string;
+  mode: string;
+}
+
+export interface MergeLockOptions {
+  pollMs?: number;
+  staleMs?: number;
+  maxWaitMs?: number;
+  log?: (message: string) => void;
+}
+
+export function acquireMergeLock(lockPath: string, owner: MergeLockOwner, options?: MergeLockOptions): () => void;

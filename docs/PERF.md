@@ -128,7 +128,7 @@ W5/W6 的新指标全部走 `ci`/`nightly`/`soak` 三档 `absolute`（不加入 
 ### 本地门禁、Node/Electron 升级与基线维护
 
 - **本地跑同一组性能门禁**：`pnpm perf:gate` 依次运行观察构建、渲染器泄漏、账本、workload/export、mobile、multi-window 与交互延迟/回填（受信任 `--check --trusted-base`；负载敏感绝对阈值超限时进入同机同轮配对）的 CI 档检查，用于本地排查与发版前复核，不是 PR 合并门禁；`perf:workload` 要求干净的已提交 checkout（脏工作区必然 provenance 校验失败），交互门禁同样校验 provenance，所以改完先提交再跑。`scripts/verify-gate.mjs` 的 Stop 检查在改动 `web/`、`server/`、`packages/protocol/` 或 `desktop/` 且未见成功 `pnpm perf:*` 命令时只提醒、不阻断；PR 模板要求性能敏感改动说明是否已本地验证或留给 nightly。桌面真实壳本地用 `pnpm perf:desktop-run --mode nightly`，或手动 `gh workflow run "Perf desktop"` 触发自托管 runner。
-- **Node/Electron 升级**：`.node-version`、`perf-budgets.json` 的 `environment.node` 与冻结基线必须一致；升级 Node 时在同一个改动里更新 `.node-version`，按新版本重新采集并 `pnpm perf:freeze` 重冻全部四份基线（ledger/renderer/workload/export），再跑全套 `perf:gate`；`scripts/perf-node-version.mjs` 在门禁启动前 fail-closed 拒绝其它 Node 版本。Node 26 兼容任务只跑功能验证，不跑性能门禁。Electron 升级后执行 `pnpm perf:desktop-run --mode nightly` 并检查桌面启动/内存门禁，必要时按实测更新桌面绝对阈值。
+- **Node/Electron 升级**：`.node-version`、`perf-budgets.json` 的 `environment.node` 与冻结基线必须一致；升级 Node 时在同一个改动里更新 `.node-version`，按新版本重新采集并 `pnpm perf:freeze` 重冻全部四份基线（ledger/renderer/workload/export），再跑全套 `perf:gate`；`scripts/perf-node-version.mjs` 在门禁启动前 fail-closed 拒绝其它 Node 版本。Electron 升级后执行 `pnpm perf:desktop-run --mode nightly` 并检查桌面启动/内存门禁，必要时按实测更新桌面绝对阈值。
 - **月度基线复核**：每月 1 号的 8h soak 与每日 `main-full` 全绿后，在干净 `main` 检出上按同一 Node 重采 ledger/renderer/workload/export 四份报告并用 `pnpm perf:freeze` 冻结，人工审 `perf-budgets.json` 与 `tests/perf/perf-baseline-*.json` 的数值变化再提交；禁止手改基线数字，也不在 nightly 变红时重冻掩盖回退。发版前确认最近一次月度 soak、`desktop-gate` 与每日 `perf-gate` nightly 通过（见 [OPERATIONS.md §5](OPERATIONS.md#5-版本与发版)）。
 
 ## 4. 四张清单的基线校验

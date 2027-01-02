@@ -5,9 +5,9 @@
  *
  * 原则：默认全量。只有整批改动都落在显式映射的叶子功能区（且没有触碰
  * 共享层、配置、服务端或 e2e 工具链）时，才缩小到该区域的 spec 加一组
- * 横切基础 spec；其余一律返回 `full`。合并门禁（`pnpm merge:ci`）显式
- * 传 `--e2e full`，nightly `main-full` 始终全量，所以 PR 上的映射漏检
- * 最迟在合并前被抓住。
+ * 横切基础 spec；其余一律返回 `full`。PR 与合并门禁（`pnpm merge:ci`）用
+ * 同一套路由，nightly `main-full` 始终全量兜底；`--e2e full` 只用于调试或
+ * 显式强制全量。
  *
  * 输出 `e2e_mode=full|affected|none`、`e2e_specs=...`（affected 时的空格
  * 分隔 spec 列表）和 `e2e_matrix=<json>`（GitHub Actions 矩阵）。
@@ -21,8 +21,11 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-/** 全量分片数：与本地 `pnpm test:e2e:sharded` 默认值一致，按 macOS 并发额度取 4。 */
-export const E2E_SHARDS = 4;
+/**
+ * 全量分片数：GitHub 托管 macOS runner 的并发按账号共享（最多 5 台），
+ * 取 2 片给并行开发的分支留出余量；本地 `pnpm test:e2e:sharded` 默认仍为 4 片。
+ */
+export const E2E_SHARDS = 2;
 
 /**
  * 每次受影响运行都带上的横切 spec：壳与基础布局、主要交互集合、侧栏导航、
@@ -78,7 +81,7 @@ const SPEC_FILE = /^tests\/e2e\/[^/]+\.spec\.ts$/;
 
 /**
  * 纯分类：文件列表 → e2e 运行模式。
- * `force`：`auto` 按文件列表；`full` 强制全量（合并门禁用）；`skip` 强制跳过。
+ * `force`：`auto` 按文件列表；`full` 强制全量（调试/显式强制）；`skip` 强制跳过。
  */
 export function classifyE2e(files, { runE2e = true, force = 'auto' } = {}) {
   if (force === 'skip') return e2eResult('none');

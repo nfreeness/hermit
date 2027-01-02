@@ -10,7 +10,7 @@ import test from 'node:test';
 
 const script = path.join(process.cwd(), 'scripts/ci-scope.mjs');
 const FULL_MATRIX = JSON.stringify({
-  include: [1, 2, 3, 4].map((shard) => ({ shard, total: 4 })),
+  include: [1, 2].map((shard) => ({ shard, total: 2 })),
 });
 const ONE_MATRIX = JSON.stringify({ include: [{ shard: 1, total: 1 }] });
 

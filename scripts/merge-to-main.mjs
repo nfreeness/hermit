@@ -4,14 +4,21 @@
  *   --local：不碰远端。在当前分支按 `git diff main...HEAD` 分类本地跑非性能、
  *            非 e2e 检查，全绿才 ff 合并进本地 main（快车道）。跨包、协议、
  *            构建/测试配置与检查脚本（full/mixed）会被直接拒绝，提示走 merge:ci。
- *   --ci：推任务分支到远端，跑托管 CI（静态/平台测试/构建 + 全量分片 e2e，
- *         不含性能），绿了只 ff 合并进本地 main，不推 main（标准/高风险档）。
+ *   --ci：推任务分支到远端，跑托管 CI（静态/平台测试/构建 + 按改动范围路由的
+ *         e2e，不含性能），绿了只 ff 合并进本地 main，不推 main（标准/高风险档）。
  *   默认：同 --ci，但合并后还会推送 main（同步远端/发版，仅在明确要求时用）。
  *
- * 不发 PR 也能用：`workflow_dispatch` 对任意 ref 生效；合并门禁显式传
- * `e2e=full`，始终跑全量分片 e2e（PR 只跑受影响 spec），兜住路由映射漏检。
- * 性能门禁、桌面门禁与 8h soak 只在自托管 Mac 定时或手动触发，见
- * docs/DEVELOPMENT.md#合并与验证分档。
+ * 不走 PR 也能用：`workflow_dispatch` 对任意 ref 生效，与 PR 共用同一套改动
+ * 范围路由（`scripts/ci-scope.mjs`、`scripts/e2e-scope.mjs`）：只跑受影响
+ * e2e，共享层/未知路径回退全量；nightly `main-full` 始终全量兜底。门禁
+ * dispatch 把当时本地 main 的 SHA 作为 `base` 传入，远端按该基线计算 diff；
+ * 通过后若 main 已推进则拒绝合并，要求先 rebase 再重跑。
+ *
+ * 同一仓库的多个 worktree / 会话共用一把合并锁（主工作区 git common dir 下的
+ * `hermit-merge-gate.lock`）：`merge:local`、`merge:ci`、`merge:main` 同时只允许
+ * 一个门禁推进 main，后到者排队等待；持有进程已退出或锁超过 2 小时的陈旧锁
+ * 会被自动清理。性能门禁、桌面门禁与 8h soak 只在自托管 Mac 定时或手动触发，
+ * 见 docs/DEVELOPMENT.md#合并与验证分档。
  *
  * 用法：
  *   pnpm merge:local                              # 本地门禁后合并当前分支到本地 main
@@ -19,18 +26,28 @@
  *   node scripts/merge-to-main.mjs                # 远端 CI 门禁，合并并推 main
  *   node scripts/merge-to-main.mjs feat/foo       # 合并指定分支（远端门禁）
  *   node scripts/merge-to-main.mjs --dry-run      # 只打印会执行的写操作
- *   node scripts/merge-to-main.mjs --skip-ci      # 同一 commit 已跑过 e2e=full 全量门禁，跳过远端
+ *   node scripts/merge-to-main.mjs --skip-ci      # 同一 commit 已跑过远端 CI 门禁，跳过远端
  *
- * 前置条件：分支已提交、工作区干净、当前分支不是 main、gh 已登录（远端模式）。
- * 合并前会确认主工作区在 main 且干净；不做 rebase，落后时提示先 rebase。
+ * 前置条件：分支已提交、工作区干净、当前分支不是 main、已基于最新 main、gh 已
+ * 登录（远端模式）。合并前会确认主工作区在 main 且干净；不做 rebase，落后时
+ * 提示先 rebase。门禁期间 main 若被外部推进，合并前会拒绝并提示 rebase 重跑。
  */
 
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyChanges, localMergeBlockReason } from './ci-scope.mjs';
 
 const CI_TIMEOUT_MS = 100 * 60 * 1000;
 const POLL_MS = 20 * 1000;
+const LOCK_POLL_MS = 5 * 1000;
+/** 超过最长 CI 等待（100 分钟）仍存在的锁视为陈旧，防止进程被强杀后永久阻塞。 */
+const LOCK_STALE_MS = 2 * 60 * 60 * 1000;
+/** 锁内容损坏/不可解析的宽限；锁内容原子发布，超过宽限仍损坏才当作陈旧。 */
+const INVALID_LOCK_GRACE_MS = 10 * 1000;
+/** `.clean` 清理互斥目录残留超过此时间视为清理者已崩溃。 */
+const CLEAN_LOCK_STALE_MS = 30 * 1000;
 const FAILED_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled']);
 
 const args = process.argv.slice(2);
@@ -59,12 +76,16 @@ function main() {
 
   const mainWorktree = findMainWorktree();
   if (!mainWorktree) fail('找不到 main 的工作区；无法 ff 合并。');
+
+  const mode = local ? 'local' : skipCi ? 'skip-ci' : ciLocal ? 'ci' : 'main';
+  if (!dryRun) acquireMainLock(mainWorktree, branch, mode);
+  const baseSha = gitAt(mainWorktree, ['rev-parse', 'main']);
   if (!isAncestor(mainWorktree, 'main', branch)) {
     fail(`${branch} 落后 main；先在分支上 rebase main，再跑合并门禁。`);
   }
 
   if (local) {
-    mergeLocal(branch, mainWorktree);
+    mergeLocal(branch, mainWorktree, baseSha);
     return;
   }
 
@@ -75,13 +96,13 @@ function main() {
     step(`推送分支 ${branch}`);
     write(['git', 'push', '-u', 'origin', branch]);
 
-    step('对分支跑全量 CI');
+    step('对分支跑托管 CI（按改动范围路由）');
     if (dryRun) {
-      console.log(`  gh workflow run CI --ref ${branch} -f e2e=full`);
-      console.log('  gh run list --workflow CI --branch …（等待全量 CI 完成）');
+      console.log(`  gh workflow run CI --ref ${branch} -f base=${baseSha}`);
+      console.log('  gh run list --workflow CI --branch …（等待 CI 完成）');
     } else {
       const known = new Set(listRuns(branch).map((entry) => entry.databaseId));
-      run(['gh', 'workflow', 'run', 'CI', '--ref', branch, '-f', 'e2e=full']);
+      run(['gh', 'workflow', 'run', 'CI', '--ref', branch, '-f', `base=${baseSha}`]);
       const result = waitForCi(branch, known);
       if (result.conclusion !== 'success') {
         const detail = result.failedJob
@@ -96,6 +117,7 @@ function main() {
   }
 
   confirmMainWorktree(mainWorktree);
+  assertMainUnchanged(mainWorktree, baseSha, branch);
 
   step(`ff 合并 ${branch} → main`);
   write(['git', '-C', mainWorktree, 'merge', '--ff-only', branch]);
@@ -112,7 +134,7 @@ function main() {
 }
 
 /** 本地门禁：按分支 diff 分类，跑非性能、非 e2e 检查，全绿才 ff 合并进本地 main。 */
-function mergeLocal(branch, mainWorktree) {
+function mergeLocal(branch, mainWorktree, baseSha) {
   const files = git(['diff', '--name-only', '--no-renames', `main...${branch}`])
     .split('\n')
     .filter(Boolean);
@@ -140,6 +162,7 @@ function mergeLocal(branch, mainWorktree) {
   }
 
   confirmMainWorktree(mainWorktree);
+  assertMainUnchanged(mainWorktree, baseSha, branch);
 
   step(`ff 合并 ${branch} → main（仅本地，不推送）`);
   write(['git', '-C', mainWorktree, 'merge', '--ff-only', branch]);
@@ -228,6 +251,211 @@ function confirmMainWorktree(mainWorktree) {
   }
 }
 
+/** 门禁开始后 main 若被外部推进（绕过合并锁的手工操作），分支基线已过期。 */
+function assertMainUnchanged(mainWorktree, baseSha, branch) {
+  const current = gitAt(mainWorktree, ['rev-parse', 'main']);
+  if (current === baseSha) return;
+  fail(
+    `main 在门禁期间从 ${baseSha.slice(0, 8)} 推进到 ${current.slice(0, 8)}；先在 ${branch} 上 rebase main 再重跑合并门禁。`,
+  );
+}
+
+/**
+ * 仓库级合并锁：所有 worktree 共用主工作区的 git common dir，同一时刻只允许
+ * 一个门禁推进 main。锁内容通过临时文件硬链接原子发布，读者不会看到半截
+ * 内容；清理陈旧锁和释放都先在 `.clean` 原子互斥目录内重读确认，不会误删
+ * 其他等待者刚拿到的锁。后到者轮询排队；持有 pid 已退出、锁内容损坏超过
+ * 宽限或超过 staleMs 的陈旧锁会被清掉。返回释放函数（同时挂在进程退出与
+ * SIGINT/SIGTERM）。
+ */
+export function acquireMergeLock(lockPath, owner, options = {}) {
+  const { pollMs = LOCK_POLL_MS, staleMs = LOCK_STALE_MS, maxWaitMs = Infinity, log = console.log } = options;
+  const waitStarted = Date.now();
+  let announced = false;
+  for (;;) {
+    const startedAt = new Date().toISOString();
+    if (createLockFile(lockPath, { ...owner, pid: process.pid, startedAt })) {
+      if (announced) log(`\n  已获得合并锁（等待 ${Math.round((Date.now() - waitStarted) / 1000)}s）`);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        try {
+          removeOwnLock(lockPath, process.pid, startedAt);
+        } catch {
+          // 锁已被清理或不可写，无需处理。
+        }
+      };
+      process.once('exit', release);
+      process.once('SIGINT', () => {
+        release();
+        process.exit(130);
+      });
+      process.once('SIGTERM', () => {
+        release();
+        process.exit(143);
+      });
+      return release;
+    }
+
+    const current = readLock(lockPath);
+    if (current === null) {
+      // 锁刚被释放；重试创建，避免无意义空转。
+      sleep(pollMs);
+      continue;
+    }
+    if (isStaleLock(lockPath, current, staleMs)) {
+      if (!tryCleanupStale(lockPath, staleMs)) sleep(pollMs);
+      continue;
+    }
+    if (Date.now() - waitStarted >= maxWaitMs) {
+      throw new Error(
+        `等待合并锁超时：${current.branch ?? '未知分支'}（${current.mode ?? '未知模式'}，pid ${current.pid ?? '?'}）仍持有 ${lockPath}`,
+      );
+    }
+    if (!announced) {
+      announced = true;
+      log(
+        `\n  另一个合并门禁正在运行（${current.branch ?? '?'} · ${current.mode ?? '?'} · pid ${current.pid ?? '?'}），排队等待…`,
+      );
+    }
+    sleep(pollMs);
+  }
+}
+
+/** 先写临时文件再硬链接到锁路径：链接成功时内容已完整可见，目标已存在则 EEXIST。 */
+function createLockFile(lockPath, owner) {
+  const tmpPath = `${lockPath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(owner));
+  try {
+    fs.linkSync(tmpPath, lockPath);
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // 临时文件已不存在或无权清理。
+    }
+  }
+}
+
+function readLock(lockPath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(lockPath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    return { invalid: true };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : { invalid: true };
+  } catch {
+    return { invalid: true };
+  }
+}
+
+function isStaleLock(lockPath, owner, staleMs) {
+  const started = Date.parse(owner?.startedAt ?? '');
+  const validOwner = !owner?.invalid && Number.isInteger(owner?.pid) && owner.pid > 0 && Number.isFinite(started);
+  if (!validOwner) {
+    try {
+      return Date.now() - fs.statSync(lockPath).mtimeMs > INVALID_LOCK_GRACE_MS;
+    } catch {
+      return true;
+    }
+  }
+  if (Date.now() - started > staleMs) return true;
+  try {
+    process.kill(owner.pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+}
+
+/** 原子进入 `.clean` 清理互斥目录；拿不到返回 null，残留过久则回收。 */
+function enterCleanMutex(lockPath) {
+  const cleanPath = `${lockPath}.clean`;
+  try {
+    fs.mkdirSync(cleanPath);
+    return cleanPath;
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    try {
+      if (Date.now() - fs.statSync(cleanPath).mtimeMs > CLEAN_LOCK_STALE_MS) fs.rmdirSync(cleanPath);
+    } catch {
+      // 清理互斥刚被释放或仍由其他清理者持有。
+    }
+    return null;
+  }
+}
+
+function leaveCleanMutex(cleanPath) {
+  try {
+    fs.rmdirSync(cleanPath);
+  } catch {
+    // 其他进程已接手回收。
+  }
+}
+
+/** 在清理互斥内重读并删除陈旧锁，避免误删其他等待者刚创建的新锁。 */
+function tryCleanupStale(lockPath, staleMs) {
+  const cleanPath = enterCleanMutex(lockPath);
+  if (!cleanPath) return false;
+  try {
+    const current = readLock(lockPath);
+    if (current !== null && !isStaleLock(lockPath, current, staleMs)) return false;
+    if (current !== null) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+    return true;
+  } finally {
+    leaveCleanMutex(cleanPath);
+  }
+}
+
+/** 释放时在清理互斥内确认仍是自己的锁才删除，避免超时被夺锁后删掉新持有者。 */
+function removeOwnLock(lockPath, pid, startedAt) {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const cleanPath = enterCleanMutex(lockPath);
+    if (!cleanPath) {
+      sleep(2);
+      continue;
+    }
+    try {
+      const current = readLock(lockPath);
+      if (current?.pid === pid && current?.startedAt === startedAt) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+      }
+      return;
+    } finally {
+      leaveCleanMutex(cleanPath);
+    }
+  }
+}
+
+function acquireMainLock(mainWorktree, branch, mode) {
+  const commonDir = path.resolve(mainWorktree, gitAt(mainWorktree, ['rev-parse', '--git-common-dir']));
+  const lockPath = path.join(commonDir, 'hermit-merge-gate.lock');
+  try {
+    return acquireMergeLock(lockPath, { branch, mode });
+  } catch (error) {
+    fail(error.message);
+  }
+}
+
 function printCleanup(branch, mainWorktree) {
   step('收尾建议：');
   console.log(`  git -C ${mainWorktree} worktree remove ${git(['rev-parse', '--show-toplevel'])}`);
@@ -260,18 +488,16 @@ function checkHistory(branch) {
   }
 }
 
-/** 只作提示；CI 会按 origin/main 的实际 diff 重新计算。 */
+/** 只作提示；CI 会按传入 base 的实际 diff 用同一套路由重新计算。 */
 function printScope(branch) {
   try {
     const files = git(['diff', '--name-only', '--no-renames', `main...${branch}`])
       .split('\n')
       .filter(Boolean);
-    const scope = classifyChanges(files, null, { e2eForce: 'full' });
+    const scope = classifyChanges(files);
     const e2eLabel = { full: '全量分片', affected: '受影响 spec', none: '跳过' }[scope.e2e_mode] ?? scope.e2e_mode;
     step(`改动范围：${scope.scope}`);
-    console.log(
-      `  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}  e2e=${e2eLabel}（合并门禁传 e2e=full）`,
-    );
+    console.log(`  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}  e2e=${e2eLabel}`);
   } catch {
     // 分类只用于提示，失败不阻塞合并。
   }

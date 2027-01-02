@@ -96,12 +96,12 @@ test('skip, no e2e, force full and empty diffs behave as documented', () => {
   assert.equal(classifyE2e(['web/src/components/costs/CostsView.tsx'], { force: 'skip' }).e2e_mode, 'none');
   const full = classifyE2e(['web/src/components/costs/CostsView.tsx'], { force: 'full' });
   assert.equal(full.e2e_mode, 'full');
-  assert.match(full.e2e_matrix, /"total":4/);
-  // 合并门禁的 --e2e full 不能被执行范围短路，否则 ci/server/desktop 改动会静默跳过 e2e。
+  assert.match(full.e2e_matrix, /"total":2/);
+  // 显式 --e2e full（调试或强制全量）不能被执行范围短路，否则 docs/ci/server 改动会静默跳过 e2e。
   for (const files of [['server/src/agent/run.ts'], ['scripts/ci-scope.mjs'], ['docs/DEVELOPMENT.md']]) {
     const forced = classifyE2e(files, { runE2e: false, force: 'full' });
     assert.equal(forced.e2e_mode, 'full', files.join(','));
-    assert.match(forced.e2e_matrix, /"total":4/, files.join(','));
+    assert.match(forced.e2e_matrix, /"total":2/, files.join(','));
   }
   assert.equal(
     classifyE2e(['web/src/components/costs/CostsView.tsx'], { force: 'skip', runE2e: true }).e2e_mode,
