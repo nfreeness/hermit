@@ -186,14 +186,16 @@ test('merge:local --dry-run accepts docs-only and prints without merging', () =>
   }
 });
 
-test('a tests-only branch still runs the full local gate, not docs-only', () => {
+test('a tests-only branch runs the ci local gate, not docs-only or full', () => {
   const repo = tempRepo({ 'tests/unit/example.test.ts': 'export {};\n' }, 'test: add example');
   try {
     const result = runLocalDry(repo.work);
     assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, /改动范围：full/);
+    assert.match(result.stdout, /改动范围：ci/);
+    assert.match(result.stdout, /pnpm typecheck/);
     assert.match(result.stdout, /pnpm test:unit/);
-    assert.match(result.stdout, /pnpm test:server/);
+    assert.doesNotMatch(result.stdout, /pnpm test:server/);
+    assert.doesNotMatch(result.stdout, /Web 构建/);
   } finally {
     fs.rmSync(repo.root, { recursive: true, force: true });
   }

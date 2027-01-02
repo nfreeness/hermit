@@ -12,9 +12,11 @@
  *
  * 契约：
  * - docs：只改文档，跑格式与文档链接。
- * - ci：CI 配置、根目录验证脚本与 `.claude/`，跑格式、文档链接、类型与单测，
- *   不跑服务端测试、web 构建与 e2e（合并门禁仍拒绝本地合并）。
+ * - ci：CI 配置、根目录验证/开发脚本、`.claude/` 与普通单测，跑格式、文档
+ *   链接、类型与单测，不跑服务端测试、web 构建与 e2e（合并门禁仍拒绝本地合并）。
  * - server / web / desktop：对应包；`packages/export` 显式归共享包全量。
+ * - mixed：跨包，或 `packages/runtime` / `packages/platform` / `packages/web-shell`
+ *   这类只被服务端与桌面消费的共享包（跑服务端测试，不跑 web 构建与 e2e）。
  * - full：协议、根配置/锁文件、被引用的门禁脚本、共享包或认不出的路径。
  *
  * 用法：
@@ -50,19 +52,26 @@ const INFRA = [
   /^tests\/perf\//,
 ];
 /**
- * CI 契约：workflow、`.claude/` 与根目录验证脚本。根 `scripts/` 里只有
- * 开发服务器、依赖安装与 e2e 工具链会影响运行/端到端，其余是检查脚本。
+ * CI 契约：workflow、`.claude/` 与根目录脚本。根 `scripts/` 里只有 e2e
+ * 工具链会改变端到端运行，其余（检查、合并、开发服务器与依赖安装）都是
+ * 静态/单测范围。
  */
 const CI_PATHS = [/^\.github\//, /^\.claude\//, /^scripts\//];
-const RUNTIME_SCRIPTS = [/^scripts\/(?:dev-server|ensure-deps|e2e-(?:server|sharded))/];
+const RUNTIME_SCRIPTS = [/^scripts\/e2e-(?:server|sharded)\.mjs$/];
 const PROTOCOL = [/^packages\/protocol\//];
 /** 共享导出包：服务端渲染与 web 客户端都消费，按全量运行时处理。 */
 const EXPORT_PACKAGE = [/^packages\/export\//];
+/** 仅服务端/桌面消费的共享包：web 不引用，不跑 web 构建与 e2e。 */
+const SHARED_SERVER_PACKAGES = [/^packages\/(?:runtime|platform|web-shell)\//];
 const WEB = [/^web\//, /^packages\/export\/src\/generated\/styles\.ts$/];
 const SERVER = [/^server\//];
 const DESKTOP = [/^desktop\//, /^app\//];
-/** 普通测试源码：本地合并门槛忽略它们，但门禁步骤仍按完整 diff 选检查。 */
+/**
+ * 普通测试源码：本地合并门槛忽略它们；`tests/unit` 等非 e2e 测试只按 `ci`
+ * 跑类型与单测，内联在包内的测试跟随所在包。
+ */
 const TEST_SOURCE = [/^tests\//, /\.(?:test|spec)\.[cm]?[jt]sx?$/];
+const UNIT_TEST_ONLY = [/^tests\/(?!e2e\/)/];
 
 /**
  * 纯分类：文件列表 → 运行项。`force` 只接受 --force 的取值。
@@ -79,6 +88,7 @@ export function classifyChanges(files, force = null, { e2eForce = 'auto' } = {})
   let infra = false;
   let protocol = false;
   let exportPackage = false;
+  let sharedServerPackage = false;
   let web = false;
   let server = false;
   let desktop = false;
@@ -91,15 +101,27 @@ export function classifyChanges(files, force = null, { e2eForce = 'auto' } = {})
     else if (matches(PROTOCOL, file)) protocol = true;
     else if (matches(WEB, file)) web = true;
     else if (matches(EXPORT_PACKAGE, file)) exportPackage = true;
+    else if (matches(SHARED_SERVER_PACKAGES, file)) sharedServerPackage = true;
     else if (matches(SERVER, file)) server = true;
     else if (matches(DESKTOP, file)) desktop = true;
     else if (matches(DOCS, file)) docs = true;
+    else if (matches(UNIT_TEST_ONLY, file)) ci = true;
     else unknown = true;
   }
 
-  const docsOnly = docs && !ci && !infra && !protocol && !exportPackage && !web && !server && !desktop && !unknown;
+  const docsOnly =
+    docs &&
+    !ci &&
+    !infra &&
+    !protocol &&
+    !exportPackage &&
+    !sharedServerPackage &&
+    !web &&
+    !server &&
+    !desktop &&
+    !unknown;
   return withE2e(
-    flags({ docsOnly, ci, infra, protocol, exportPackage, web, server, desktop, unknown }),
+    flags({ docsOnly, ci, infra, protocol, exportPackage, sharedServerPackage, web, server, desktop, unknown }),
     list,
     e2eForce,
   );
@@ -117,6 +139,7 @@ function flags({
   infra = false,
   protocol = false,
   exportPackage = false,
+  sharedServerPackage = false,
   web = false,
   server = false,
   desktop = false,
@@ -137,14 +160,14 @@ function flags({
   // 协议、根配置/检查脚本、共享包和认不出的路径都会影响运行时，按全量验证。
   const runtime = infra || protocol || exportPackage || unknown;
   const areas = [web, server, desktop].filter(Boolean).length;
-  const ciOnly = ci && !web && !server && !desktop;
+  const ciOnly = ci && !web && !server && !desktop && !sharedServerPackage;
   const scope = docsOnly
     ? 'docs'
     : runtime
       ? 'full'
       : ciOnly
         ? 'ci'
-        : areas > 1
+        : areas > 1 || sharedServerPackage
           ? 'mixed'
           : web
             ? 'web'
@@ -159,7 +182,7 @@ function flags({
     run_check: true,
     run_typecheck: !docsOnly,
     run_unit: !docsOnly,
-    run_server_tests: !docsOnly && (server || runtime),
+    run_server_tests: !docsOnly && (server || runtime || sharedServerPackage),
     run_web_build: !docsOnly && (web || runtime),
     run_e2e: !docsOnly && (web || runtime),
   };
@@ -187,7 +210,7 @@ export function localMergeBlockReason(files) {
     return '改动触及 CI 配置或验证脚本（验证基础设施）';
   }
   if (scope === 'mixed') {
-    return '改动跨多个包';
+    return '改动跨多个包或共享包';
   }
   return null;
 }

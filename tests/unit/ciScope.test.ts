@@ -87,8 +87,8 @@ test('CI workflow and verification scripts are a ci contract without server, bui
   }
 });
 
-test('runtime-affecting scripts still fall back to full', () => {
-  for (const file of ['scripts/e2e-server.mjs', 'scripts/dev-server.mjs', 'scripts/ensure-deps.mjs']) {
+test('e2e tooling scripts still fall back to full', () => {
+  for (const file of ['scripts/e2e-server.mjs', 'scripts/e2e-sharded.mjs']) {
     expectScope(classify([file]), {
       scope: 'full',
       typecheck: true,
@@ -99,6 +99,78 @@ test('runtime-affecting scripts still fall back to full', () => {
       mode: 'full',
     });
   }
+});
+
+test('dev and check scripts are a ci contract without server tests, build or e2e', () => {
+  for (const file of [
+    'scripts/dev-server.mjs',
+    'scripts/dev-server-lib.mjs',
+    'scripts/ensure-deps.mjs',
+    'scripts/merge-to-main.mjs',
+  ]) {
+    expectScope(classify([file]), {
+      scope: 'ci',
+      typecheck: true,
+      unit: true,
+      server: false,
+      build: false,
+      e2e: false,
+      mode: 'none',
+    });
+  }
+});
+
+test('unit-test-only changes run typecheck and unit tests without build or e2e', () => {
+  for (const file of ['tests/unit/desktopLifecycle.test.ts', 'tests/unit/ciScope.test.ts']) {
+    expectScope(classify([file]), {
+      scope: 'ci',
+      typecheck: true,
+      unit: true,
+      server: false,
+      build: false,
+      e2e: false,
+      mode: 'none',
+    });
+  }
+});
+
+test('server/desktop-only shared packages are mixed without web build or e2e', () => {
+  for (const file of [
+    'packages/runtime/src/localeCore.ts',
+    'packages/platform/src/identity.ts',
+    'packages/web-shell/src/index.ts',
+  ]) {
+    expectScope(classify([file]), {
+      scope: 'mixed',
+      typecheck: true,
+      unit: true,
+      server: true,
+      build: false,
+      e2e: false,
+      mode: 'none',
+    });
+  }
+});
+
+test('native shell changes with runtime package and dev script skip web build and e2e', () => {
+  const files = [
+    'desktop/electron/main.ts',
+    'desktop/electron/shellPolicy.ts',
+    'docs/DESKTOP-REMOTE.md',
+    'docs/DEVELOPMENT.md',
+    'packages/runtime/src/localeCore.ts',
+    'scripts/dev-server.mjs',
+    'tests/unit/desktopLifecycle.test.ts',
+  ];
+  expectScope(classify(files), {
+    scope: 'mixed',
+    typecheck: true,
+    unit: true,
+    server: true,
+    build: false,
+    e2e: false,
+    mode: 'none',
+  });
 });
 
 test('server-only changes skip the web build and e2e', () => {
@@ -178,12 +250,20 @@ test('packages/export is an explicit shared runtime package, not unknown', () =>
 });
 
 test('root configuration is treated as full', () => {
-  for (const file of ['package.json', 'pnpm-lock.yaml', 'playwright.config.ts', 'biome.json']) {
+  for (const file of ['package.json', 'pnpm-lock.yaml', 'playwright.config.ts']) {
     const result = classify([file]);
     assert.equal(result.scope, 'full', file);
     assert.equal(result.run_e2e, 'true', file);
     assert.equal(result.run_server_tests, 'true', file);
   }
+});
+
+test('lint-only config keeps full scope but skips e2e', () => {
+  const result = classify(['biome.json']);
+  assert.equal(result.scope, 'full');
+  assert.equal(result.run_server_tests, 'true');
+  assert.equal(result.run_e2e, 'false');
+  assert.equal(result.e2e_mode, 'none');
 });
 
 test('desktop-only changes typecheck without running e2e', () => {

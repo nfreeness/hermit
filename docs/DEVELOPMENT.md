@@ -114,7 +114,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 单台 Mac 与单个 GitHub 账号下的验证分工：
 
 - **本地**：受影响包的检查、真实运行证据；`merge:local` 跑格式、文档、CSS、deadcode、类型、单测、受影响 server 测试 / web 构建、i18n 与发布剥离检查，不跑性能与 e2e。
-- **托管 CI**（GitHub 托管的 Ubuntu 与 macOS runner）：PR 与 `merge:ci` / `merge:main` 按改动范围跑静态检查、平台测试、web 构建与 e2e，是标准/高风险档的合并门禁。PR 与合并门禁用同一套路由：e2e 只跑受影响 spec（`scripts/e2e-scope.mjs` 显式映射的叶子功能区），共享层/未知路径回退全量；nightly `main-full` 再全量兜底一次。
+- **托管 CI**（GitHub 托管的 Ubuntu 与 macOS runner）：PR 与 `merge:ci` / `merge:main` 按改动范围跑静态检查、平台测试、web 构建与 e2e，是标准/高风险档的合并门禁。PR 与合并门禁用同一套路由：e2e 只跑受影响 spec（`scripts/e2e-scope.mjs` 显式映射的叶子功能区），共享层/未知路径回退全量；桌面壳、原生 App、仅服务端/桌面消费的共享包、文档、普通单测与非 e2e 的脚本/工具配置不触发 e2e（`none`）；nightly `main-full` 再全量兜底一次。
 - **自托管 Mac**：只跑定时或手动重型任务（`perf-gate`、`perf-desktop`、`soak`）；PR、普通 dispatch 与合并 CI 不触发自托管，避免排队和抢本机资源。
 - 夜间 `main-full` / `flake-watch` 兜底全量与 flake；nightly 变红或超过一个月的 soak 未通过时，发版前必须补跑并修复。
 
@@ -130,7 +130,7 @@ CI 按行为契约拆成 DAG 并汇总到单一必需检查 `required`（`script
 - `pr-title`：PR 标题前缀校验。
 - `required`：唯一稳定必需检查；`merge:ci` / `merge:main` 的显式 dispatch 传本地 main SHA 作为 `base`、按同一套路由决定范围，轮询时一旦发现已完成的失败 job，会立即取消该 run 并报失败退出。
 
-`packages/export` 显式归共享运行时包（服务端导出与 web 都消费），不再落入 unknown；纯 CI 配置、根目录验证脚本与 `.claude/` 归 `ci` 契约（PR 与合并门禁都不跑服务端测试、web 构建与 e2e，且始终拒绝 `merge:local`；nightly `main-full` 兜底）。macOS runner 默认走 GitHub 托管的 `macos-latest`（仓库变量 `MACOS_RUNNER` 可覆盖为其他供应商，如 Namespace），job id 与必需检查名不变。性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）只在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑：每日定时用 nightly 档，`workflow_dispatch` 显式传 `perf=true` 时用 CI 档；PR 与普通合并 dispatch 都不触发。交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定（受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)）；零容忍计数与采集/结构/校验错误不触发配对、直接阻断。每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时或手动触发，在自托管 macOS runner 上运行，PR 不打标签触发。
+`packages/export` 显式归共享运行时包（服务端导出与 web 都消费），不再落入 unknown；`packages/runtime`、`packages/platform`、`packages/web-shell` 是仅服务端/桌面消费的共享包，归 `mixed`（跑服务端测试，不跑 web 构建与 e2e）；纯 CI 配置、根目录脚本（含 dev 启动与检查脚本，e2e 工具链除外）与 `.claude/`、以及 `tests/unit` 这类非 e2e 单测归 `ci` 契约（PR 与合并门禁都不跑服务端测试、web 构建与 e2e，且始终拒绝 `merge:local`；nightly `main-full` 兜底）。`scripts/e2e-server.mjs` / `scripts/e2e-sharded.mjs` 仍归 `full`（改 e2e 工具链要跑全量）。macOS runner 默认走 GitHub 托管的 `macos-latest`（仓库变量 `MACOS_RUNNER` 可覆盖为其他供应商，如 Namespace），job id 与必需检查名不变。性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）只在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑：每日定时用 nightly 档，`workflow_dispatch` 显式传 `perf=true` 时用 CI 档；PR 与普通合并 dispatch 都不触发。交互延迟门禁仅墙钟绝对阈值超限时进入同机同轮配对判定（受信任 base 检出与候选各跑 6 个 trial，见 [PERF.md §3](PERF.md#3-分项账本与预算)）；零容忍计数与采集/结构/校验错误不触发配对、直接阻断。每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时或手动触发，在自托管 macOS runner 上运行，PR 不打标签触发。
 
 ```bash
 pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）
@@ -172,14 +172,14 @@ e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，�
 pnpm merge:local
 ```
 
-前置：当前 checkout 在该分支、工作区干净、分支已 rebase 到 main（main 是分支祖先）、提交信息符合 `type(scope): 描述` 且不含 merge commit。守卫 `localMergeBlockReason` 先分类 `git diff --no-renames main...HEAD`（重命名展开成旧/新两条路径，避免移动协议或检查脚本后只剩新路径）：忽略文档与普通测试源码（`*.test.*` / `*.spec.*`，`tests/**` 中除门禁基线/配置外），任意层的构建/测试配置与被引用的门禁脚本（`package.json`、`tsconfig*.json`、`vite.config.*`、`lingui.config.*`、`playwright.config.*`、子包 `scripts/`）、`tests/perf/**`、协议、未知/共享包归 `full`；`.github/**`、根目录验证 `scripts/**` 与 `.claude/**` 归 `ci`；跨包归 `mixed`；`full`/`ci`/`mixed` 直接拒绝并提示改用 `merge:ci`。通过后门禁按完整 diff 用 `scripts/ci-scope.mjs` 分类，在本机依次跑：
+前置：当前 checkout 在该分支、工作区干净、分支已 rebase 到 main（main 是分支祖先）、提交信息符合 `type(scope): 描述` 且不含 merge commit。守卫 `localMergeBlockReason` 先分类 `git diff --no-renames main...HEAD`（重命名展开成旧/新两条路径，避免移动协议或检查脚本后只剩新路径）：忽略文档与普通测试源码（`*.test.*` / `*.spec.*`，`tests/**` 中除门禁基线/配置外），任意层的构建/测试配置与被引用的门禁脚本（`package.json`、`tsconfig*.json`、`vite.config.*`、`lingui.config.*`、`playwright.config.*`、子包 `scripts/`）、`tests/perf/**`、协议、未知/共享包归 `full`；仅服务端/桌面消费的共享包（`packages/runtime` / `packages/platform` / `packages/web-shell`）与跨包归 `mixed`；`.github/**`、根目录 `scripts/**`、`tests/unit/**` 与 `.claude/**` 归 `ci`；`full`/`ci`/`mixed` 直接拒绝并提示改用 `merge:ci`。通过后门禁按完整 diff 用 `scripts/ci-scope.mjs` 分类，在本机依次跑：
 
 - 只有 `docs/**`、`*.md`：`pnpm check` 与 `pnpm check:docs`
 - 改到 `server/**`：加 `check:css`、`deadcode`、`typecheck`、单测与 server 测试
 - 改到 `web/**`（含 `packages/export/src/generated/styles.ts`）：加 i18n catalog 校验、web 构建与发布构建剥离检查
-- 只改普通测试文件：按 `full` 跑本地全部非性能、非 e2e 项，不降级成 docs 检查
+- 只改普通测试文件：`tests/unit` 归 `ci`（格式、文档、类型与单测，不跑 server 测试/web 构建/e2e）；包内联测试跟随所在包
 - 协议、根/子包配置与检查脚本、锁文件、`tests/perf/**`、共享包与认不出的路径：归 `full`，`merge:local` 在第一步就拒绝，改走 `merge:ci`
-- `.github/**`、根目录验证 `scripts/**` 与 `.claude/**`（即使和某个包源码一起改）：归 `ci`/被守卫拦截，`merge:local` 同样拒绝，改走 `merge:ci`
+- `.github/**`、根目录 `scripts/**`、`tests/unit/**` 与 `.claude/**`（即使和某个包源码一起改）：归 `ci`/被守卫拦截，`merge:local` 同样拒绝，改走 `merge:ci`
 
 默认全量，只有能明确归类的改动才缩小范围；`--force docs|ci|server|web|desktop|full` 只给远端 dispatch 调试用。本地门禁不跑性能与 e2e；需要它们时用标准/高风险档的托管 CI，或按 [PERF.md](PERF.md) 手动运行。全绿后才 ff 合并进本地 main，不推送远端；通常几十秒到几分钟。`--dry-run` 只打印将执行的检查与写操作（仍会执行守卫与前置检查）。合并前会检查线性历史与提交信息格式，不符合直接拒绝。
 

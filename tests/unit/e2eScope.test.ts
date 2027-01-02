@@ -6,7 +6,8 @@ import test from 'node:test';
 import { E2E_AREAS, E2E_BASE_SPECS, classifyE2e } from '../../scripts/e2e-scope.mjs';
 
 /**
- * PR 的 e2e 路由必须保守：只有显式映射的叶子区域才缩小范围，其余一律全量。
+ * PR 的 e2e 路由只覆盖能影响浏览器端到端的行为：显式映射的叶子区域缩小
+ * 到受影响 spec，共享层/未知路径回退全量，与 e2e 无关的路径直接跳过。
  * 映射里的 spec 必须真实存在，避免改名后静默漏跑。
  */
 
@@ -58,9 +59,54 @@ test('shared web paths, server, config and e2e helpers fall back to full', () =>
     'packages/export/src/generated/styles.ts',
     'packages/export/src/generated/locales.ts',
     'scripts/e2e-server.mjs',
+    'scripts/e2e-sharded.mjs',
   ]) {
     assert.equal(classifyE2e([file]).e2e_mode, 'full', file);
   }
+});
+
+test('changes that cannot affect browser e2e are skipped instead of forcing full', () => {
+  for (const file of [
+    'desktop/electron/main.ts',
+    'desktop/electron/shellPolicy.ts',
+    'app/ios/HermitApp.swift',
+    'packages/runtime/src/localeCore.ts',
+    'packages/platform/src/identity.ts',
+    'packages/web-shell/src/index.ts',
+    'docs/DEVELOPMENT.md',
+    'README.md',
+    'biome.json',
+    'web/tsconfig.json',
+    '.github/workflows/ci.yml',
+    '.claude/settings.json',
+    'scripts/dev-server.mjs',
+    'scripts/dev-server-lib.mjs',
+    'scripts/ensure-deps.mjs',
+    'scripts/ci-scope.mjs',
+    'web/scripts/check-i18n.mjs',
+    'tests/unit/desktopLifecycle.test.ts',
+    'tests/perf/perf-budgets.json',
+    'web/src/components/costs/CostsView.test.tsx',
+    'server/src/agent/run.test.ts',
+  ]) {
+    assert.equal(classifyE2e([file]).e2e_mode, 'none', file);
+  }
+});
+
+test('irrelevant files do not widen a leaf area or hide a shared web change', () => {
+  const leaf = classifyE2e([
+    'desktop/electron/main.ts',
+    'packages/runtime/src/localeCore.ts',
+    'scripts/dev-server.mjs',
+    'docs/DEVELOPMENT.md',
+    'tests/unit/desktopLifecycle.test.ts',
+    'web/src/components/costs/CostsView.tsx',
+  ]);
+  assert.equal(leaf.e2e_mode, 'affected');
+  assert.ok(leaf.e2e_specs.split(' ').includes('tests/e2e/costs-view.spec.ts'));
+
+  const shared = classifyE2e(['desktop/electron/main.ts', 'web/src/components/Sidebar.tsx']);
+  assert.equal(shared.e2e_mode, 'full');
 });
 
 test('mapped leaf areas run their specs plus the cross-cutting base set on one shard', () => {

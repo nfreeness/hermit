@@ -3,11 +3,12 @@
  * 决定 CI 跑哪些 e2e spec。输入与 `scripts/ci-scope.mjs` 相同：`git diff
  * --name-only --no-renames` 的文件列表（stdin，一行一个）。
  *
- * 原则：默认全量。只有整批改动都落在显式映射的叶子功能区（且没有触碰
- * 共享层、配置、服务端或 e2e 工具链）时，才缩小到该区域的 spec 加一组
- * 横切基础 spec；其余一律返回 `full`。PR 与合并门禁（`pnpm merge:ci`）用
- * 同一套路由，nightly `main-full` 始终全量兜底；`--e2e full` 只用于调试或
- * 显式强制全量。
+ * 原则：只按能影响浏览器端到端的行为路由。桌面壳、原生 App、仅服务端/桌面
+ * 共享的包、文档、普通单测与非 e2e 脚本/工具配置不会触发 e2e（返回 `none`）；
+ * 整批改动都落在显式映射的叶子功能区（且没有触碰共享层、配置、服务端或
+ * e2e 工具链）时缩小到该区域的 spec 加一组横切基础 spec；其余一律返回
+ * `full`。PR 与合并门禁（`pnpm merge:ci`）用同一套路由，nightly `main-full`
+ * 始终全量兜底；`--e2e full` 只用于调试或显式强制全量。
  *
  * 输出 `e2e_mode=full|affected|none`、`e2e_specs=...`（affected 时的空格
  * 分隔 spec 列表）和 `e2e_matrix=<json>`（GitHub Actions 矩阵）。
@@ -91,6 +92,31 @@ const AREAS = [
 
 const SPEC_FILE = /^tests\/e2e\/[^/]+\.spec\.ts$/;
 
+/** e2e 工具链：改它会改变所有 spec 的运行方式，按全量处理。 */
+const E2E_TOOLING = [/^scripts\/e2e-(?:server|sharded)\.mjs$/];
+
+/**
+ * 与浏览器 e2e 无关的路径：桌面壳 / 原生 App 不参与 Playwright；服务端与桌面
+ * 共享的运行时包不被 web 引用；文档、普通单测、根目录/子包检查脚本与工具配置
+ * 不改变 web 渲染与 e2e 运行环境。命中这些路径不回退全量，只忽略。
+ */
+const E2E_IGNORED = [
+  /^desktop\//,
+  /^app\//,
+  /^packages\/(?:runtime|platform|web-shell)\//,
+  /^docs\//,
+  /^LICEN[CS]E(?:\.md)?$/i,
+  /\.md$/i,
+  /^\.github\//,
+  /^\.claude\//,
+  /^biome\.jsonc?$/,
+  /(?:^|\/)tsconfig[^/]*\.json$/,
+  /^scripts\//,
+  /^web\/scripts\//,
+  /^tests\/(?!e2e\/)/,
+  /\.(?:test|spec)\.[cm]?[jt]sx?$/,
+];
+
 /**
  * 纯分类：文件列表 → e2e 运行模式。
  * `force`：`auto` 按文件列表；`full` 强制全量（调试/显式强制）；`skip` 强制跳过。
@@ -111,12 +137,14 @@ export function classifyE2e(files, { runE2e = true, force = 'auto' } = {}) {
       matchedAny = true;
       continue;
     }
+    if (matches(E2E_TOOLING, file)) return e2eResult('full');
+    if (matches(E2E_IGNORED, file)) continue;
     const area = AREAS.find((candidate) => matches(candidate.paths, file));
     if (!area) return e2eResult('full');
     for (const spec of area.specs) specs.add(spec);
     matchedAny = true;
   }
-  if (!matchedAny) return e2eResult('full');
+  if (!matchedAny) return e2eResult('none');
   return e2eResult('affected', [...specs].sort());
 }
 
