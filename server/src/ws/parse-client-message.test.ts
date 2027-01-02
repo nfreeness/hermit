@@ -194,7 +194,7 @@ test('client_state validates capabilities against the whitelist and length cap',
     type: 'client_state',
     visible: true,
     viewingOnly: true,
-    capabilities: ['resync', 'session_bounded_detail'],
+    capabilities: ['resync', 'session_bounded_detail', 'session_state_watch'],
   };
   assert.deepEqual(parseClientMessage(JSON.stringify(additive)), additive);
   const fragmented: ClientMsg = {

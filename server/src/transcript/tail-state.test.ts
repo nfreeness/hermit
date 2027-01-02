@@ -342,3 +342,22 @@ test('stateFrameMessage carries the bound order, summary and task completeness',
   assert.equal(message.tasks?.[0]?.taskId, 't1');
   assert.equal(JSON.stringify(message).includes('"summary"'), true);
 });
+
+test('legacy tail-watch state frames never carry state-plane-only fields', () => {
+  const built = buildStateFrameFrom(
+    view('s12', { metadataComplete: true, tasks: [] }),
+    captured(
+      snapshot({
+        turnState: { turnId: 't1', phase: 'completed', workedMs: 2_000, updatedAt: 1_700_000_000_000 },
+      }),
+      43,
+    ),
+    null,
+  );
+  assert.equal(built.kind, 'state');
+  if (built.kind !== 'state') return;
+  const message = stateFrameMessage('s12', built.frame);
+  assert.equal('turnState' in message, false);
+  assert.equal('stateGap' in message, false);
+  assert.equal('stateStale' in message, false);
+});

@@ -32,6 +32,7 @@ import type {
 import {
   AGENT_BACKENDS,
   BASELINE_PROTOCOL_EPOCH,
+  compareOrder,
   isOrder,
   isEffortLevel,
   isKnownEffortLevel,
@@ -226,7 +227,13 @@ import {
 import { resolveCodexTitleForSession } from '../codex/rollout/display-title.js';
 import { refreshCodexNames } from '../codex/rollout/names.js';
 import { projectGroupPathsAsync } from '../read-model/model.js';
-import { currentDetailEpoch, fetchSessionTail, skipScopeFor, retryAfterMsFor } from '../transcript/tail-service.js';
+import {
+  currentDetailEpoch,
+  fetchSessionTail,
+  buildIndependentStateFrame,
+  skipScopeFor,
+  retryAfterMsFor,
+} from '../transcript/tail-service.js';
 import { normalizeTailWindowRequest } from '../transcript/tail-window.js';
 import {
   boundSelectedItem,
@@ -234,6 +241,7 @@ import {
   selectBoundedItems,
   type BoundedSelection,
 } from '../transcript/bounded-detail.js';
+import { consumeStateGap } from '../transcript/state-gaps.js';
 import {
   buildDetailResponse,
   transformDetailItem,
@@ -500,6 +508,9 @@ function mergeSummary(
   liveActivity: SessionActivity | null = null,
   controls?: SessionControlService,
 ): SessionSummary {
+  // Fence the row's dynamic snapshot with the order allocated before reading
+  // live state, so any later state push necessarily carries a newer order.
+  const stateOrder = getDetailVersions().nextStateOrder();
   const externalRow = externalSessions().get(summary.id) ?? null;
   const external = externalRow
     ? {
@@ -535,7 +546,8 @@ function mergeSummary(
     control,
     backgroundOwned: control?.holder === 'background',
   };
-  return mergeSummaryFromSnapshot(summary, snapshot, snapshot.backgroundOwned === true);
+  const merged = mergeSummaryFromSnapshot(summary, snapshot, snapshot.backgroundOwned === true);
+  return { ...merged, stateOrder };
 }
 
 /**
@@ -3913,6 +3925,106 @@ export function apiRouter(deps: ApiDeps): Router {
       await sendJson(req, res, payload);
     })();
   });
+
+  /**
+   * Independent session state snapshot (`GET /api/sessions/:id/state?since=`).
+   * Built from the dynamic snapshot + list/persisted summary base + task
+   * inventory, never from the content tail projection. Same-epoch `since` at
+   * or after the current order returns `unchanged: true` without a big frame.
+   */
+  router.get(
+    '/sessions/:id/state',
+    asyncRoute(async (req, res) => {
+      const id = req.params.id;
+      await refreshTurnDurations();
+      const state = getSessionState(id);
+      const listed = listedTranscript(id);
+      const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+      const baseSummary = listed ?? origin;
+      const file = deps.transcript.transcriptFile?.(id) ?? null;
+      if (!baseSummary && !file) {
+        return sendError(res, 404, 'session_missing', 'session not found');
+      }
+      const captured = captureDynamicSnapshotWithOrder(
+        id,
+        deps.runManager,
+        prompts,
+        listed !== null,
+        { state },
+        deps.controls,
+      );
+      const epoch = captured.stateOrder.epoch;
+      const sinceRaw = typeof req.query.since === 'string' ? req.query.since : null;
+      let since: unknown = null;
+      if (sinceRaw) {
+        try {
+          since = JSON.parse(sinceRaw);
+        } catch {
+          const parts = sinceRaw.split(':');
+          if (parts.length === 3) {
+            const ms = Number(parts[1]);
+            const seq = Number(parts[2]);
+            since = { epoch: parts[0], ms, seq };
+          }
+        }
+      }
+      const gap = consumeStateGap(id);
+      if (isOrder(since) && since.epoch === epoch && compareOrder(since, captured.stateOrder)! >= 0) {
+        diagnosticsLog.info('session_state_refetch', {
+          sessionId: id,
+          reason: 'http',
+          stateOrderBefore: `${since.epoch}:${since.ms}:${since.seq}`,
+          stateOrderAfter: `${epoch}:${captured.stateOrder.ms}:${captured.stateOrder.seq}`,
+          result: 'unchanged',
+        });
+        return sendJson(req, res, {
+          sessionId: id,
+          epoch,
+          stateOrder: captured.stateOrder,
+          unchanged: true,
+          tasksComplete: false,
+          ...(gap ? { stateGap: true } : {}),
+        });
+      }
+      const built = buildIndependentStateFrame({
+        sessionId: id,
+        captured,
+        baseSummary,
+        stateGap: gap,
+      });
+      if (built.kind === 'base-oversized') {
+        diagnosticsLog.warn('session_state_refetch', {
+          sessionId: id,
+          reason: 'http',
+          result: 'base-oversized',
+          bytes: built.bytes,
+        });
+        return sendError(res, 503, 'session_state_unavailable', 'session state snapshot unavailable');
+      }
+      const snapshot = {
+        sessionId: id,
+        epoch: built.frame.epoch,
+        stateOrder: built.frame.stateOrder,
+        ...(built.frame.summary ? { summary: built.frame.summary } : {}),
+        ...(built.frame.tasks !== undefined ? { tasks: built.frame.tasks } : {}),
+        ...(built.frame.tasksStale ? { tasksStale: true } : {}),
+        tasksComplete: built.frame.tasksComplete,
+        ...(built.frame.turnState ? { turnState: built.frame.turnState } : {}),
+        ...(built.frame.stateGap ? { stateGap: true } : {}),
+        ...(built.frame.stateStale ? { stateStale: true } : {}),
+        ...(built.frame.metaVersion ? { metaVersion: built.frame.metaVersion } : {}),
+        ...(built.frame.contentOrder ? { contentOrder: built.frame.contentOrder } : {}),
+      };
+      diagnosticsLog.info('session_state_refetch', {
+        sessionId: id,
+        reason: 'http',
+        stateOrderBefore: isOrder(since) ? `${since.epoch}:${since.ms}:${since.seq}` : null,
+        stateOrderAfter: `${epoch}:${built.frame.stateOrder.ms}:${built.frame.stateOrder.seq}`,
+        result: built.frame.stateStale ? 'stale' : 'snapshot',
+      });
+      await sendJson(req, res, snapshot);
+    }),
+  );
 
   /**
    * Bounded slice reader for one item's full content (used by the truncated

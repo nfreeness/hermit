@@ -240,6 +240,12 @@ function isResyncCursor(value: unknown): boolean {
 
 const WATCH_IDS_MAX = 60;
 
+function isStateWatchKnown(ctx: ValidateContext, value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || value.length > WATCH_IDS_MAX) return false;
+  return value.every((entry) => isObj(entry) && isId(ctx, entry.id) && isOrder(entry.stateOrder));
+}
+
 function isWatchKnown(ctx: ValidateContext, value: unknown): boolean {
   if (value === undefined) return true;
   if (!Array.isArray(value) || value.length > WATCH_IDS_MAX) return false;
@@ -401,6 +407,15 @@ function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
             Number.isInteger(message.maxBytes) &&
             message.maxBytes > 0 &&
             message.maxBytes <= 4 * 1024 * 1024))
+      );
+    case 'session_state_watch':
+      return (
+        Array.isArray(message.ids) &&
+        message.ids.length <= WATCH_IDS_MAX &&
+        message.ids.every((id) => isId(ctx, id)) &&
+        isStateWatchKnown(ctx, message.known) &&
+        (message.max === undefined ||
+          (isNum(message.max) && Number.isInteger(message.max) && message.max > 0 && message.max <= WATCH_IDS_MAX))
       );
     case 'ping':
     case 'pong':

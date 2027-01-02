@@ -203,6 +203,58 @@ test('a hard stop is what closes the process', () => {
   assert.deepEqual(calls, ['abort']);
 });
 
+test('turnState reports live working/waiting phases and the settled ended value', () => {
+  const { manager, entry } = seededRun();
+  // seededRun builds the minimal run entry the manager routes to; the clock
+  // and task fields read by turnState are added here as on a live run.
+  const active = entry as unknown as {
+    paused: boolean;
+    endedAt?: string;
+    durationMs?: number;
+    aborted?: boolean;
+    permissions: Map<string, unknown>;
+    handle: { tasks: { liveCount: () => number } };
+  };
+  assert.equal(manager.turnState('missing'), null);
+  const working = manager.turnState('session-1');
+  assert.ok(working);
+  assert.equal(working.turnId, 'turn-1');
+  assert.equal(working.phase, 'working');
+  assert.equal(working.backgroundRunning, false);
+  assert.ok(working.workedMs >= 0);
+
+  active.paused = true;
+  active.handle.tasks.liveCount = () => 2;
+  const waitingBackground = manager.turnState('session-1');
+  assert.equal(waitingBackground?.phase, 'waiting');
+  assert.equal(waitingBackground?.backgroundRunning, true);
+  assert.equal(waitingBackground?.backgroundComplete, undefined);
+
+  active.handle.tasks.liveCount = () => 0;
+  const waitingComplete = manager.turnState('session-1');
+  assert.equal(waitingComplete?.phase, 'waiting');
+  assert.equal(waitingComplete?.backgroundRunning, false);
+  assert.equal(waitingComplete?.backgroundComplete, true);
+
+  active.paused = false;
+  active.permissions.set('permission-1', {} as never);
+  assert.equal(manager.turnState('session-1')?.phase, 'waiting');
+
+  const endedAt = Date.now() + 5_000;
+  active.endedAt = new Date(endedAt).toISOString();
+  active.durationMs = 42;
+  const completed = manager.turnState('session-1');
+  assert.deepEqual(completed, {
+    turnId: 'turn-1',
+    phase: 'completed',
+    workedMs: 42,
+    updatedAt: endedAt,
+  });
+
+  active.aborted = true;
+  assert.equal(manager.turnState('session-1')?.phase, 'failed');
+});
+
 test('start refuses a session a side question is resuming', () => {
   const broadcasts: Array<Record<string, unknown>> = [];
   const manager = new RunManager(

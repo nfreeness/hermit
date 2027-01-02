@@ -130,6 +130,13 @@ export async function captureDetailEtagSnapshotAsync(input: DetailEtagInput): Pr
   };
 }
 
+/** State-plane fields live outside the detail body and never move its ETag. */
+function etagBodySnapshot(snapshot: TranscriptDynamicSnapshot | undefined): TranscriptDynamicSnapshot | null {
+  if (!snapshot) return null;
+  const { turnState: _turnState, runtimeState: _runtimeState, ...body } = snapshot;
+  return body;
+}
+
 /** Compute an ETag bound to a previously captured evidence snapshot. */
 export function detailEtagFromSnapshot(input: DetailEtagInput, snapshot: DetailEtagSnapshot): string {
   const fingerprint = JSON.stringify([
@@ -138,7 +145,7 @@ export function detailEtagFromSnapshot(input: DetailEtagInput, snapshot: DetailE
     snapshot.fileVersion,
     input.backend ?? null,
     input.query ?? null,
-    input.snapshot ?? null,
+    etagBodySnapshot(input.snapshot),
     input.emptyBase ?? null,
     input.includeSubagents === true,
     snapshot.subagentsVersion,

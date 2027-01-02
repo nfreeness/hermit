@@ -613,6 +613,12 @@ export interface SessionSummary {
   unreadEpoch?: string;
   goal?: GoalState | null;
   context?: ContextUsage | null;
+  /**
+   * Per-row dynamic state order captured in the same snapshot that merged
+   * this row's live fields. Clients use it only as a CAS guard: a list row
+   * updates a state observation only when this order is newer.
+   */
+  stateOrder?: StateOrder;
 }
 
 export interface QuestionOption {
@@ -1180,23 +1186,66 @@ export interface SessionTailData {
   updatedItems?: Item[];
 }
 
+export type SessionTurnPhase = 'working' | 'waiting' | 'completed' | 'failed';
+
+export interface SessionTurnState {
+  turnId: string;
+  phase: SessionTurnPhase;
+  /** Actual worked milliseconds (background/waiting time excluded). */
+  workedMs: number;
+  /** Server time (ms) when `workedMs` was captured. */
+  updatedAt: number;
+  backgroundRunning?: boolean;
+  backgroundComplete?: boolean;
+  /** Reserved extension point for runtime-owned state (P2c). */
+  runtimeState?: Record<string, unknown>;
+}
+
 /**
  * Dynamic tail state for an already-negotiated session watch. It carries the
  * authoritative merged summary/tasks without transcript items or ack/skip
- * control semantics; older clients never receive it.
+ * control semantics; older clients never receive it. With the
+ * `session_state_watch` capability, content versions are optional (latest
+ * known) and `turnState`/`stateGap`/`stateStale` may be present; a stale
+ * minimal shape may omit summary/tasks.
  */
 export interface SessionTailStateMessage {
   type: 'session_tail_state';
   sessionId: string;
   epoch: string;
-  metaVersion: string;
-  contentOrder: ContentOrder;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
   stateOrder: StateOrder;
-  summary: SessionSummary;
+  summary?: SessionSummary;
   tasks?: BackgroundTaskInfo[];
   tasksStale?: boolean;
   tasksComplete: boolean;
+  turnState?: SessionTurnState;
+  stateGap?: true;
+  stateStale?: true;
+  /** Reserved extension point for runtime-owned state (P2c). */
+  runtimeState?: Record<string, unknown>;
 }
+
+export interface SessionStateSnapshot {
+  sessionId: string;
+  epoch: string;
+  stateOrder: StateOrder;
+  summary?: SessionSummary;
+  tasks?: BackgroundTaskInfo[];
+  tasksStale?: boolean;
+  tasksComplete: boolean;
+  turnState?: SessionTurnState;
+  stateGap?: true;
+  stateStale?: true;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+  unchanged?: true;
+  runtimeState?: Record<string, unknown>;
+}
+
+/** Shared server/client cap on one `session_state_watch` subscription. */
+export const SESSION_STATE_WATCH_MAX = 60;
 
 export type SessionTailSkipReason =
   | 'none'
@@ -2809,6 +2858,19 @@ export type ClientMsg =
       limit?: number;
       maxBytes?: number;
     }
+  /**
+   * Subscribe the connection to the independent session state plane. Sent
+   * only after the server advertises `session_state_watch`; the server answers
+   * with `session_state_watch_ack` (capped at SESSION_STATE_WATCH_MAX) and
+   * `session_tail_state` frames. `known` carries the client's latest stateOrder
+   * per session for ordering only.
+   */
+  | {
+      type: 'session_state_watch';
+      ids: string[];
+      known?: Array<{ id: string; stateOrder: StateOrder }>;
+      max?: number;
+    }
   | RunResyncRequestMsg
   | RunResyncCancelMsg
   | { type: 'ping'; t?: number }
@@ -2892,6 +2954,7 @@ export type ServerMsg =
       /** Suggested retry delay for transient skips. */
       retryAfterMs?: number;
     }
+  | { type: 'session_state_watch_ack'; subscribed: string[]; truncated: string[] }
   | RunResyncStartMsg
   | RunResyncChunkMsg
   | RunResyncCommitMsg
@@ -3350,6 +3413,7 @@ export type ServerErrorCode =
   | 'transcript_read_failed'
   | 'session_detail_unavailable'
   | 'session_item_too_large'
+  | 'session_state_unavailable'
   | 'export_format_invalid'
   | 'export_failed'
   | 'session_title_required'

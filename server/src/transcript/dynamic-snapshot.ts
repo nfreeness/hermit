@@ -1,10 +1,11 @@
-import type { AgentBackend, SessionActivity, SessionControl } from '@hermit/protocol';
+import type { AgentBackend, SessionActivity, SessionControl, SessionTurnState } from '@hermit/protocol';
 import type { RunManager } from '../agent/run-manager.js';
 import type { PromptStore } from '../agent/system-prompts.js';
 import { sessionOriginSummary } from '../agent/session-records.js';
 import { externalSessions } from '../claude/session-registry.js';
 import { getSessionState } from '../state/app-state.js';
 import { readTaskInventory } from '../state/task-inventory.js';
+import { readTurnDurations } from '../state/turn-durations.js';
 import { getDetailVersions } from './detail-version.js';
 import { snapshotOwnerStartedAt, type TranscriptDynamicSnapshot } from './detail-merge.js';
 
@@ -58,6 +59,8 @@ export function captureDynamicSnapshot(
   // fall back to the backend their summary carries.
   const binding = prompts.bindingForSummary(id, state.backend ?? options.backendHint ?? undefined) ?? null;
   const control = controls?.current(id) ?? null;
+  const liveTurnState = runManager.turnState?.(id) ?? null;
+  const turnState = liveTurnState ?? recordedTurnState(id, state.updatedAt);
   return {
     state,
     external,
@@ -78,6 +81,27 @@ export function captureDynamicSnapshot(
     recordedBackend: state.backend ?? null,
     control,
     backgroundOwned: control?.holder === 'background',
+    turnState,
+  };
+}
+
+/**
+ * Latest completed turn's recorded worked time when no live run owns the
+ * session. Turn durations keep insertion recency order, so the last key is the
+ * most recently recorded turn.
+ */
+function recordedTurnState(sessionId: string, stateUpdatedAt: string | undefined): SessionTurnState | null {
+  const recorded = readTurnDurations(sessionId);
+  const keys = Object.keys(recorded);
+  const turnId = keys[keys.length - 1];
+  if (!turnId) return null;
+  const workedMs = recorded[turnId]!;
+  const parsed = stateUpdatedAt ? Date.parse(stateUpdatedAt) : Number.NaN;
+  return {
+    turnId,
+    phase: 'completed',
+    workedMs: Math.max(0, Math.round(workedMs)),
+    updatedAt: Number.isFinite(parsed) ? parsed : Date.now(),
   };
 }
 

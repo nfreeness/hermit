@@ -25,6 +25,8 @@ import {
   FRAME_CHUNKS_CAPABILITY,
   PROTOCOL_EPOCH,
   RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION,
+  SESSION_STATE_WATCH_CAPABILITY,
+  SESSION_STATE_WATCH_MAX,
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
   clientNegotiableCapabilitiesAtEpoch,
@@ -43,6 +45,7 @@ import { getCapabilities, allModelCaches } from '../agent/capabilities.js';
 import type { InteractivePool } from '../transcript/interactive-pool.js';
 import { getDetailClock, hasDetailClock } from '../transcript/detail-clock.js';
 import {
+  buildIndependentStateFrame,
   buildStateFrameFrom,
   currentDetailEpoch,
   fetchSessionTail,
@@ -55,6 +58,7 @@ import {
   type TailFetchResult,
   type TailFrameOptions,
 } from '../transcript/tail-service.js';
+import { consumeStateGap, hasStateGap, markStateGap } from '../transcript/state-gaps.js';
 import { captureDynamicSnapshotWithOrder } from '../transcript/dynamic-snapshot.js';
 import {
   TAIL_CONN_DATA_LIMIT_BYTES,
@@ -82,6 +86,7 @@ import { sessionResumeTimesAsync } from '../claude/subagents.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
 import { getSessionState, setSessionModel } from '../state/app-state.js';
+import { sessionOriginSummary } from '../agent/session-records.js';
 import { noteSessionTailDelivered } from '../state/unread-tail.js';
 import { attachmentByIdAsync } from '../state/attachments.js';
 import { getTelemetry } from '../state/telemetry.js';
@@ -177,6 +182,8 @@ interface ClientState {
   pendingClose?: { reason: ConnectionCloseReason; code?: number; text?: string };
   /** Bounded tail watch subscription for this connection. */
   watch?: WatchState;
+  /** Independent state-plane subscription (`session_state_watch`). */
+  stateWatch?: StateWatchState;
   /** Per-connection bounded control queue for tail acks/skips. */
   tailControl?: TailControlQueue;
   /** Highest version actually delivered to this visible viewer while it was viewing. */
@@ -259,12 +266,35 @@ interface WatchState {
   sentStates: Map<string, SentStateRef>;
   /** Dynamic state references waiting for the connection's data byte budget. */
   pendingStates: Map<string, PendingStateRef>;
+  /** Explicit dirty-gap markers for state-watch targets. */
+  stateGaps?: Set<string>;
   /** Per-id single-flight watch reads; at most one active slot and two bg slots. */
   inflight: Map<string, WatchInflight>;
   nextToken: number;
   activeSlot: { id: string; token: number } | null;
   bgSlots: Set<number>;
   bgQueue: Array<{ id: string; reason: WatchFetchReason }>;
+}
+
+interface StateWatchState {
+  ids: string[];
+  generation: number;
+  sentStates: Map<string, SentStateRef>;
+  pendingStates: Map<string, PendingStateRef>;
+  flushTimer: NodeJS.Timeout | null;
+  flushing?: boolean;
+  /** Sessions whose pending state was dropped/merged and must carry stateGap. */
+  stateGaps: Set<string>;
+}
+
+/** Dynamic state delivery target shared by tail watches and state watches. */
+interface StatePushTarget {
+  generation: number;
+  sentStates: Map<string, SentStateRef>;
+  pendingStates: Map<string, PendingStateRef>;
+  flushTimer: NodeJS.Timeout | null;
+  flushing?: boolean;
+  stateGaps?: Set<string>;
 }
 
 const TAIL_PENDING_MAX_AGE_MS = 5_000;
@@ -294,8 +324,8 @@ interface PendingStateRef {
   updatedAt: number;
   fingerprint: string;
   stateOrder: StateOrder;
-  metaVersion: string;
-  contentOrder: ContentOrder;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
   lastBytes: number;
 }
 
@@ -325,6 +355,9 @@ function stateFrameFingerprint(frame: BuiltStateFrame): string {
     ...(frame.tasks !== undefined ? { tasks: frame.tasks } : {}),
     ...(frame.tasksStale ? { tasksStale: true } : {}),
     tasksComplete: frame.tasksComplete,
+    ...(frame.turnState ? { turnState: frame.turnState } : {}),
+    ...(frame.stateGap ? { stateGap: true } : {}),
+    ...(frame.stateStale ? { stateStale: true } : {}),
   });
 }
 
@@ -1178,12 +1211,12 @@ export class Hub {
     if (!all && pending.size === 0) return;
     for (const [ws, state] of [...this.clients]) {
       if (ws.readyState !== WebSocket.OPEN) continue;
-      const watch = this.activeWatch(state);
-      if (!watch) continue;
-      const targets = all ? watch.ids : watch.ids.filter((id) => pending.has(id));
-      if (targets.length === 0) continue;
-      const generation = watch.generation;
-      void Promise.all(targets.map((id) => this.pushSessionState(ws, state, watch, id, generation)));
+      for (const { target, ids, scope } of this.statePushTargets(state)) {
+        const targets = all ? ids : ids.filter((id) => pending.has(id));
+        if (targets.length === 0) continue;
+        const generation = target.generation;
+        void Promise.all(targets.map((id) => this.pushSessionState(ws, state, target, id, generation, scope)));
+      }
     }
   }
 
@@ -1455,6 +1488,14 @@ export class Hub {
       state.watch.pendingStates.clear();
       state.watch.sentStates.clear();
     }
+    if (state.stateWatch) {
+      if (state.stateWatch.flushTimer) clearTimeout(state.stateWatch.flushTimer);
+      state.stateWatch.flushTimer = null;
+      state.stateWatch.generation += 1;
+      state.stateWatch.pendingStates.clear();
+      state.stateWatch.sentStates.clear();
+      state.stateWatch.stateGaps.clear();
+    }
     this.cancelClientResyncs(state);
     state.outbound?.close();
     this.clients.delete(ws);
@@ -1560,6 +1601,71 @@ export class Hub {
     }
     this.drainWatchQueue(ws, state, watch);
     if (ids.length > 0) this.notifySessionStateChanged(ids);
+  }
+
+  private negotiatesStateWatch(state: ClientState): boolean {
+    return state.capabilities?.has(SESSION_STATE_WATCH_CAPABILITY) === true;
+  }
+
+  /**
+   * Independent state-plane subscription. Capped at SESSION_STATE_WATCH_MAX
+   * ids in request order; overflow ids are reported back in `truncated` so
+   * the client can fall back to list summaries instead of dropping them.
+   */
+  private handleSessionStateWatch(ws: WebSocket, message: Extract<ClientMsg, { type: 'session_state_watch' }>): void {
+    const state = this.clients.get(ws);
+    if (!state) return;
+    if (!this.negotiatesStateWatch(state)) return;
+    if (!currentDetailEpoch()) return;
+    const requested = [
+      ...new Set(message.ids.filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 200)),
+    ];
+    const requestedMax =
+      typeof message.max === 'number' && Number.isFinite(message.max)
+        ? Math.min(SESSION_STATE_WATCH_MAX, Math.max(1, Math.floor(message.max)))
+        : SESSION_STATE_WATCH_MAX;
+    const subscribed = requested.slice(0, requestedMax);
+    const truncated = requested.slice(requestedMax);
+    const previous = state.stateWatch;
+    if (previous) {
+      if (previous.flushTimer) {
+        clearTimeout(previous.flushTimer);
+        previous.flushTimer = null;
+      }
+      previous.generation += 1;
+    }
+    state.stateWatch = {
+      ids: subscribed,
+      generation: (previous?.generation ?? 0) + 1,
+      sentStates: new Map(),
+      pendingStates: new Map(),
+      flushTimer: null,
+      stateGaps: new Set(),
+    };
+    this.send(ws, { type: 'session_state_watch_ack', subscribed, truncated });
+    if (truncated.length > 0) {
+      this.wsLog(ws).info('session_state_watch_truncated', {
+        connectionId: state.record.id,
+        requested: requested.length,
+        subscribed: subscribed.length,
+        truncated: truncated.length,
+      });
+    }
+    if (subscribed.length > 0) this.notifySessionStateChanged(subscribed);
+  }
+
+  private statePushTargets(
+    state: ClientState,
+  ): Array<{ target: StatePushTarget; ids: string[]; scope: 'state_watch' | 'tail' }> {
+    if (!state.record.visible) return [];
+    if (this.negotiatesStateWatch(state) && state.stateWatch) {
+      return [{ target: state.stateWatch, ids: state.stateWatch.ids, scope: 'state_watch' }];
+    }
+    if (this.negotiatesTail(state) && state.watch) {
+      this.ensureWatchState(state.watch);
+      return [{ target: state.watch, ids: state.watch.ids, scope: 'tail' }];
+    }
+    return [];
   }
 
   private ensureWatchState(watch: WatchState): void {
@@ -2252,11 +2358,20 @@ export class Hub {
     }
   }
 
-  private logStatePush(ws: WebSocket, sessionId: string, reason: string, bytes: number, stateOrder?: Order): void {
+  private logStatePush(
+    ws: WebSocket,
+    sessionId: string,
+    reason: string,
+    bytes: number,
+    stateOrder?: Order,
+    scope: 'tail' | 'state_watch' | 'http' = 'tail',
+  ): void {
     try {
       this.wsLog(ws).debug('session_tail_state', {
         sessionId,
         reason,
+        result: reason,
+        scope,
         bytes,
         ...(stateOrder ? { stateOrder: `${stateOrder.epoch}:${stateOrder.ms}:${stateOrder.seq}` } : {}),
       });
@@ -2312,113 +2427,233 @@ export class Hub {
     return { kind: 'state', frame: built.frame, view };
   }
 
+  /**
+   * Independent state-frame assembly for `session_state_watch`: dynamic
+   * snapshot + list/persisted summary base + task inventory. Never reads the
+   * content tail projection; a missing base degrades to the stale minimal
+   * frame instead of dropping the state update.
+   */
+  private async resolveIndependentStateFrame(
+    sessionId: string,
+    stillValid: () => boolean,
+    target: StatePushTarget,
+  ): Promise<
+    | {
+        kind: 'state';
+        frame: BuiltStateFrame;
+        metaVersion?: string;
+        contentOrder?: ContentOrder;
+        stateGap: boolean;
+      }
+    | { kind: 'oversized'; bytes: number }
+    | { kind: 'invalid' }
+  > {
+    const captured = captureDynamicSnapshotWithOrder(
+      sessionId,
+      this.runManager,
+      this.prompts,
+      isTailListable(sessionId),
+      {},
+      this.controls ?? undefined,
+    );
+    if (!stillValid()) return { kind: 'invalid' };
+    const originState = getSessionState(sessionId);
+    const origin = originState.origin === 'run' ? sessionOriginSummary(sessionId, originState) : null;
+    const listed =
+      this.transcript.listedSummary?.(sessionId) ??
+      this.transcript.listSessions?.().find((session) => session.id === sessionId) ??
+      null;
+    const baseSummary = listed ?? origin;
+    const resumedAt = await sessionResumeTimesAsync(sessionId);
+    if (!stillValid()) return { kind: 'invalid' };
+    const stateGap = target.stateGaps?.has(sessionId) === true || hasStateGap(sessionId);
+    const built = buildIndependentStateFrame({
+      sessionId,
+      captured,
+      baseSummary,
+      stateGap,
+      stateStale: baseSummary === null,
+      resumedAt,
+      ...(captured.snapshot.turnState !== undefined ? { turnState: captured.snapshot.turnState } : {}),
+    });
+    if (built.kind === 'base-oversized') return { kind: 'oversized', bytes: built.bytes };
+    return {
+      kind: 'state',
+      frame: built.frame,
+      ...(built.frame.metaVersion ? { metaVersion: built.frame.metaVersion } : {}),
+      ...(built.frame.contentOrder ? { contentOrder: built.frame.contentOrder } : {}),
+      stateGap,
+    };
+  }
+
+  private markTargetStateGap(
+    ws: WebSocket,
+    target: StatePushTarget,
+    sessionId: string,
+    reason: string,
+    bytes: number,
+    stateOrder?: Order,
+    scope: 'tail' | 'state_watch' = 'state_watch',
+  ): void {
+    if (scope !== 'state_watch' || !target.stateGaps) return;
+    if (target.stateGaps.has(sessionId)) return;
+    target.stateGaps.add(sessionId);
+    markStateGap(sessionId);
+    this.logStatePush(ws, sessionId, reason, bytes, stateOrder, scope);
+  }
+
   private parkPendingState(
     ws: WebSocket,
-    watch: WatchState,
+    target: StatePushTarget,
     sessionId: string,
-    view: ReadModelTailView,
     frame: BuiltStateFrame,
     fingerprint: string,
     bytes: number,
     existing: PendingStateRef | undefined,
+    scope: 'tail' | 'state_watch',
   ): void {
     const now = Date.now();
     if (existing) {
       existing.updatedAt = now;
       existing.fingerprint = fingerprint;
       existing.stateOrder = frame.stateOrder;
-      existing.metaVersion = view.metaVersion;
-      existing.contentOrder = view.contentOrder;
+      if (frame.metaVersion) existing.metaVersion = frame.metaVersion;
+      else delete existing.metaVersion;
+      if (frame.contentOrder) existing.contentOrder = frame.contentOrder;
+      else delete existing.contentOrder;
       existing.lastBytes = bytes;
+      this.markTargetStateGap(ws, target, sessionId, 'state-gap', bytes, frame.stateOrder, scope);
     } else {
-      watch.pendingStates.set(sessionId, {
+      target.pendingStates.set(sessionId, {
         sessionId,
         createdAt: now,
         updatedAt: now,
         fingerprint,
         stateOrder: frame.stateOrder,
-        metaVersion: view.metaVersion,
-        contentOrder: view.contentOrder,
+        ...(frame.metaVersion ? { metaVersion: frame.metaVersion } : {}),
+        ...(frame.contentOrder ? { contentOrder: frame.contentOrder } : {}),
         lastBytes: bytes,
       });
-      while (watch.pendingStates.size > TAIL_PENDING_MAX) {
+      while (target.pendingStates.size > TAIL_PENDING_MAX) {
         let oldest: PendingStateRef | null = null;
-        for (const ref of watch.pendingStates.values()) {
+        for (const ref of target.pendingStates.values()) {
           if (ref.sessionId === sessionId) continue;
           if (!oldest || ref.createdAt < oldest.createdAt) oldest = ref;
         }
         if (!oldest) break;
-        watch.pendingStates.delete(oldest.sessionId);
+        target.pendingStates.delete(oldest.sessionId);
         this.tailStats_.statePendingDropped += 1;
-        this.logStatePush(ws, oldest.sessionId, 'pending-budget', oldest.lastBytes, oldest.stateOrder);
+        this.logStatePush(ws, oldest.sessionId, 'pending-budget', oldest.lastBytes, oldest.stateOrder, scope);
+        this.markTargetStateGap(ws, target, oldest.sessionId, 'state-gap', oldest.lastBytes, oldest.stateOrder, scope);
       }
     }
-    this.logStatePush(ws, sessionId, 'pending-parked', bytes, frame.stateOrder);
-    this.schedulePendingFlush(ws, watch);
+    this.logStatePush(ws, sessionId, 'pending-parked', bytes, frame.stateOrder, scope);
+    this.schedulePendingFlush(ws, target);
   }
 
   private async pushSessionState(
     ws: WebSocket,
     state: ClientState,
-    watch: WatchState,
+    target: StatePushTarget,
     sessionId: string,
     generation: number,
+    scope: 'tail' | 'state_watch',
   ): Promise<void> {
     const stillValid = (): boolean =>
       this.clients.get(ws) === state &&
-      state.watch === watch &&
-      watch.generation === generation &&
+      target.generation === generation &&
       ws.readyState === WebSocket.OPEN &&
       state.record.visible &&
-      this.negotiatesTail(state);
+      (scope === 'state_watch' ? this.negotiatesStateWatch(state) : this.negotiatesTail(state));
     if (!stillValid()) return;
+    if (scope === 'state_watch') {
+      const built = await this.resolveIndependentStateFrame(sessionId, stillValid, target);
+      if (!stillValid()) return;
+      if (built.kind === 'invalid') return;
+      if (built.kind === 'oversized') {
+        target.pendingStates.delete(sessionId);
+        this.tailStats_.statePendingSkipped += 1;
+        this.logStatePush(ws, sessionId, 'base-oversized', built.bytes, undefined, scope);
+        this.markTargetStateGap(ws, target, sessionId, 'state-gap', built.bytes, undefined, scope);
+        return;
+      }
+      const { frame, stateGap } = built;
+      const message = stateFrameMessage(sessionId, frame);
+      const fingerprint = stateFrameFingerprint(frame);
+      const existingPending = target.pendingStates.get(sessionId);
+      if (existingPending && !orderAfter(frame.stateOrder, existingPending.stateOrder)) return;
+      const sent = target.sentStates.get(sessionId);
+      if (sent && sent.fingerprint === fingerprint) {
+        if (stateGap) {
+          target.stateGaps?.delete(sessionId);
+          consumeStateGap(sessionId);
+        }
+        return;
+      }
+      if (sent && !orderAfter(frame.stateOrder, sent.lastStateOrder)) return;
+      const bytes = Buffer.byteLength(JSON.stringify(message));
+      const used = this.tailDataUsed(ws, state.outbound);
+      if (used + bytes <= TAIL_CONN_DATA_LIMIT_BYTES) {
+        if (!this.enqueueMessage(ws, message)) return;
+        target.sentStates.set(sessionId, { fingerprint, lastStateOrder: frame.stateOrder });
+        const pending = target.pendingStates.get(sessionId);
+        if (pending && !orderAfter(pending.stateOrder, frame.stateOrder)) target.pendingStates.delete(sessionId);
+        target.stateGaps?.delete(sessionId);
+        consumeStateGap(sessionId);
+        this.tailStats_.stateFramesSent += 1;
+        this.tailStats_.stateFrameBytes += bytes;
+        return;
+      }
+      this.parkPendingState(ws, target, sessionId, frame, fingerprint, bytes, existingPending, scope);
+      return;
+    }
     const built = await this.resolveStateFrame(sessionId, stillValid);
     if (!stillValid()) return;
     if (built.kind === 'invalid') return;
     if (built.kind === 'missing') {
-      watch.pendingStates.delete(sessionId);
+      target.pendingStates.delete(sessionId);
       return;
     }
     if (built.kind === 'stale') {
-      watch.pendingStates.delete(sessionId);
-      this.logStatePush(ws, sessionId, 'version-changed', 0);
+      target.pendingStates.delete(sessionId);
+      this.logStatePush(ws, sessionId, 'version-changed', 0, undefined, scope);
       return;
     }
     if (built.kind === 'oversized') {
-      watch.pendingStates.delete(sessionId);
+      target.pendingStates.delete(sessionId);
       this.tailStats_.statePendingSkipped += 1;
-      this.logStatePush(ws, sessionId, 'base-oversized', built.bytes);
+      this.logStatePush(ws, sessionId, 'base-oversized', built.bytes, undefined, scope);
       return;
     }
-    const { frame, view } = built;
+    const { frame } = built;
     const message = stateFrameMessage(sessionId, frame);
     const fingerprint = stateFrameFingerprint(frame);
-    const existingPending = watch.pendingStates.get(sessionId);
+    const existingPending = target.pendingStates.get(sessionId);
     if (existingPending && !orderAfter(frame.stateOrder, existingPending.stateOrder)) return;
-    const sent = watch.sentStates.get(sessionId);
+    const sent = target.sentStates.get(sessionId);
     if (sent && (sent.fingerprint === fingerprint || !orderAfter(frame.stateOrder, sent.lastStateOrder))) return;
     const bytes = Buffer.byteLength(JSON.stringify(message));
     const used = this.tailDataUsed(ws, state.outbound);
     if (used + bytes <= TAIL_CONN_DATA_LIMIT_BYTES) {
       if (!this.enqueueMessage(ws, message)) return;
-      watch.sentStates.set(sessionId, { fingerprint, lastStateOrder: frame.stateOrder });
-      const pending = watch.pendingStates.get(sessionId);
-      if (pending && !orderAfter(pending.stateOrder, frame.stateOrder)) watch.pendingStates.delete(sessionId);
+      target.sentStates.set(sessionId, { fingerprint, lastStateOrder: frame.stateOrder });
+      const pending = target.pendingStates.get(sessionId);
+      if (pending && !orderAfter(pending.stateOrder, frame.stateOrder)) target.pendingStates.delete(sessionId);
       this.tailStats_.stateFramesSent += 1;
       this.tailStats_.stateFrameBytes += bytes;
       return;
     }
-    this.parkPendingState(ws, watch, sessionId, view, frame, fingerprint, bytes, existingPending);
+    this.parkPendingState(ws, target, sessionId, frame, fingerprint, bytes, existingPending, scope);
   }
 
-  private schedulePendingFlush(ws: WebSocket, watch: WatchState): void {
-    if (watch.flushTimer) return;
+  private schedulePendingFlush(ws: WebSocket, target: StatePushTarget): void {
+    if (target.flushTimer) return;
     const timer = setTimeout(() => {
-      watch.flushTimer = null;
-      void this.flushPendingTails(ws);
+      target.flushTimer = null;
+      void this.flushPendingTails(ws, target);
     }, 150);
     timer.unref?.();
-    watch.flushTimer = timer;
+    target.flushTimer = timer;
   }
 
   /**
@@ -2501,75 +2736,83 @@ export class Hub {
     return true;
   }
 
-  private async flushPendingTails(ws: WebSocket): Promise<void> {
+  private async flushPendingTails(ws: WebSocket, requested?: StatePushTarget): Promise<void> {
     const state = this.clients.get(ws);
-    const watch = state?.watch;
-    if (!state || !watch || watch.flushing || !state.record.visible) return;
-    watch.flushing = true;
+    if (!state) return;
+    const target = requested ?? state.watch;
+    if (!target || target.flushing || !state.record.visible) return;
+    const scope: 'tail' | 'state_watch' = target === state.stateWatch ? 'state_watch' : 'tail';
+    const watch = scope === 'tail' ? (target as WatchState) : null;
+    const targetCurrent = (): boolean =>
+      this.clients.get(ws) === state && (scope === 'state_watch' ? state.stateWatch === target : state.watch === watch);
+    target.flushing = true;
     try {
-      // Tail frames keep priority over dynamic state while their pending refs exist.
-      while (ws.readyState === WebSocket.OPEN) {
-        if (!state.record.visible) return;
-        const entries = [...watch.pending.values()].sort((a, b) => a.createdAt - b.createdAt);
-        let progressed = false;
-        for (const ref of entries) {
-          if (this.clients.get(ws) !== state || state.watch !== watch) return;
-          if (ws.readyState !== WebSocket.OPEN || !state.record.visible) return;
-          if (!watch.pending.has(ref.sessionId) || watch.pending.get(ref.sessionId) !== ref) continue;
-          if (Date.now() - ref.createdAt > TAIL_PENDING_MAX_AGE_MS) {
-            this.removePendingTail(watch, ref.sessionId);
-            const skip = this.pendingSkipMessage(ref.sessionId, 'pending-age');
-            watch.sent.set(ref.sessionId, this.tailKey(skip));
-            this.enqueueTailControl(state, ws, skip);
-            progressed = true;
-            continue;
-          }
-          const used = this.tailDataUsed(ws, state.outbound);
-          if (used >= TAIL_CONN_DATA_LIMIT_BYTES) break;
-          const raw = await fetchSessionTail(ref.sessionId, {
-            ...this.tailOptionsFor(ref.sessionId, watch),
-            acceptMetadataPartial: ref.acceptMetadataPartial,
-          });
-          const result = raw.kind === 'busy' ? busyTailSkip() : raw;
-          if (this.clients.get(ws) !== state || state.watch !== watch || ws.readyState !== WebSocket.OPEN) return;
+      if (watch) {
+        // Tail frames keep priority over dynamic state while their pending refs exist.
+        while (ws.readyState === WebSocket.OPEN) {
           if (!state.record.visible) return;
-          if (watch.pending.get(ref.sessionId) !== ref) continue;
-          if (result.kind === 'skip') {
+          const entries = [...watch.pending.values()].sort((a, b) => a.createdAt - b.createdAt);
+          let progressed = false;
+          for (const ref of entries) {
+            if (!targetCurrent()) return;
+            if (ws.readyState !== WebSocket.OPEN || !state.record.visible) return;
+            if (!watch.pending.has(ref.sessionId) || watch.pending.get(ref.sessionId) !== ref) continue;
+            if (Date.now() - ref.createdAt > TAIL_PENDING_MAX_AGE_MS) {
+              this.removePendingTail(watch, ref.sessionId);
+              const skip = this.pendingSkipMessage(ref.sessionId, 'pending-age');
+              watch.sent.set(ref.sessionId, this.tailKey(skip));
+              this.enqueueTailControl(state, ws, skip);
+              progressed = true;
+              continue;
+            }
+            const used = this.tailDataUsed(ws, state.outbound);
+            if (used >= TAIL_CONN_DATA_LIMIT_BYTES) break;
+            const raw = await fetchSessionTail(ref.sessionId, {
+              ...this.tailOptionsFor(ref.sessionId, watch),
+              acceptMetadataPartial: ref.acceptMetadataPartial,
+            });
+            const result = raw.kind === 'busy' ? busyTailSkip() : raw;
+            if (!targetCurrent() || ws.readyState !== WebSocket.OPEN) return;
+            if (!state.record.visible) return;
+            if (watch.pending.get(ref.sessionId) !== ref) continue;
+            if (result.kind === 'skip') {
+              this.removePendingTail(watch, ref.sessionId);
+              const message = tailSkipMessage(ref.sessionId, result);
+              watch.sent.set(ref.sessionId, this.tailKey(message));
+              this.enqueueTailControl(state, ws, message);
+              progressed = true;
+              continue;
+            }
+            if (result.kind !== 'tail') {
+              this.removePendingTail(watch, ref.sessionId);
+              progressed = true;
+              continue;
+            }
+            const message = tailFrameMessage(ref.sessionId, result.frame);
+            const bytes = Buffer.byteLength(JSON.stringify(message));
+            if (this.tailDataUsed(ws, state.outbound) + bytes > TAIL_CONN_DATA_LIMIT_BYTES) break;
+            if (!this.enqueueMessage(ws, message)) return;
             this.removePendingTail(watch, ref.sessionId);
-            const message = tailSkipMessage(ref.sessionId, result);
             watch.sent.set(ref.sessionId, this.tailKey(message));
-            this.enqueueTailControl(state, ws, message);
+            this.tailStats_.framesSent += 1;
+            this.tailStats_.frameBytes += bytes;
+            this.recordTailCoverage(ws, state, ref.sessionId, result.frame.contentOrder);
             progressed = true;
-            continue;
           }
-          if (result.kind !== 'tail') {
-            this.removePendingTail(watch, ref.sessionId);
-            progressed = true;
-            continue;
-          }
-          const message = tailFrameMessage(ref.sessionId, result.frame);
-          const bytes = Buffer.byteLength(JSON.stringify(message));
-          if (this.tailDataUsed(ws, state.outbound) + bytes > TAIL_CONN_DATA_LIMIT_BYTES) break;
-          if (!this.enqueueMessage(ws, message)) return;
-          this.removePendingTail(watch, ref.sessionId);
-          watch.sent.set(ref.sessionId, this.tailKey(message));
-          this.tailStats_.framesSent += 1;
-          this.tailStats_.frameBytes += bytes;
-          this.recordTailCoverage(ws, state, ref.sessionId, result.frame.contentOrder);
-          progressed = true;
+          if (!progressed || watch.pending.size === 0) break;
         }
-        if (!progressed || watch.pending.size === 0) break;
       }
-      if (watch.pending.size === 0) {
-        const stateEntries = [...watch.pendingStates.values()].sort((a, b) => a.createdAt - b.createdAt);
+      if (scope === 'state_watch' || (watch && watch.pending.size === 0)) {
+        const stateEntries = [...target.pendingStates.values()].sort((a, b) => a.createdAt - b.createdAt);
         for (const ref of stateEntries) {
-          if (this.clients.get(ws) !== state || state.watch !== watch) return;
+          if (!targetCurrent()) return;
           if (ws.readyState !== WebSocket.OPEN || !state.record.visible) return;
-          if (watch.pendingStates.get(ref.sessionId) !== ref) continue;
+          if (target.pendingStates.get(ref.sessionId) !== ref) continue;
           if (Date.now() - ref.createdAt > TAIL_PENDING_MAX_AGE_MS) {
-            watch.pendingStates.delete(ref.sessionId);
+            target.pendingStates.delete(ref.sessionId);
             this.tailStats_.statePendingExpired += 1;
-            this.logStatePush(ws, ref.sessionId, 'pending-aged', ref.lastBytes, ref.stateOrder);
+            this.logStatePush(ws, ref.sessionId, 'pending-aged', ref.lastBytes, ref.stateOrder, scope);
+            this.markTargetStateGap(ws, target, ref.sessionId, 'state-gap', ref.lastBytes, ref.stateOrder, scope);
             continue;
           }
           const used = this.tailDataUsed(ws, state.outbound);
@@ -2579,31 +2822,80 @@ export class Hub {
             break;
           }
           const stillValid = (): boolean =>
-            this.clients.get(ws) === state &&
-            state.watch === watch &&
+            targetCurrent() &&
             ws.readyState === WebSocket.OPEN &&
             state.record.visible &&
-            this.negotiatesTail(state);
+            (scope === 'state_watch' ? this.negotiatesStateWatch(state) : this.negotiatesTail(state));
+          if (scope === 'state_watch') {
+            const built = await this.resolveIndependentStateFrame(ref.sessionId, stillValid, target);
+            if (!stillValid()) return;
+            if (target.pendingStates.get(ref.sessionId) !== ref) continue;
+            if (built.kind === 'invalid') return;
+            if (built.kind === 'oversized') {
+              target.pendingStates.delete(ref.sessionId);
+              this.tailStats_.statePendingSkipped += 1;
+              this.logStatePush(ws, ref.sessionId, 'base-oversized', built.bytes, undefined, scope);
+              this.markTargetStateGap(ws, target, ref.sessionId, 'state-gap', built.bytes, undefined, scope);
+              continue;
+            }
+            const { frame } = built;
+            const message = stateFrameMessage(ref.sessionId, frame);
+            const fingerprint = stateFrameFingerprint(frame);
+            const sent = target.sentStates.get(ref.sessionId);
+            if (sent && sent.fingerprint === fingerprint) {
+              target.pendingStates.delete(ref.sessionId);
+              if (built.stateGap) {
+                target.stateGaps?.delete(ref.sessionId);
+                consumeStateGap(ref.sessionId);
+              }
+              continue;
+            }
+            if (sent && !orderAfter(frame.stateOrder, sent.lastStateOrder)) {
+              target.pendingStates.delete(ref.sessionId);
+              continue;
+            }
+            const bytes = Buffer.byteLength(JSON.stringify(message));
+            const nowUsed = this.tailDataUsed(ws, state.outbound);
+            if (nowUsed + bytes > TAIL_CONN_DATA_LIMIT_BYTES) {
+              ref.updatedAt = Date.now();
+              ref.fingerprint = fingerprint;
+              ref.stateOrder = frame.stateOrder;
+              if (frame.metaVersion) ref.metaVersion = frame.metaVersion;
+              else delete ref.metaVersion;
+              if (frame.contentOrder) ref.contentOrder = frame.contentOrder;
+              else delete ref.contentOrder;
+              ref.lastBytes = bytes;
+              break;
+            }
+            if (!this.enqueueMessage(ws, message)) return;
+            target.pendingStates.delete(ref.sessionId);
+            target.sentStates.set(ref.sessionId, { fingerprint, lastStateOrder: frame.stateOrder });
+            target.stateGaps?.delete(ref.sessionId);
+            consumeStateGap(ref.sessionId);
+            this.tailStats_.stateFramesSent += 1;
+            this.tailStats_.stateFrameBytes += bytes;
+            continue;
+          }
           const built = await this.resolveStateFrame(ref.sessionId, stillValid);
           if (!stillValid()) return;
-          if (watch.pendingStates.get(ref.sessionId) !== ref) continue;
+          if (target.pendingStates.get(ref.sessionId) !== ref) continue;
           if (built.kind === 'invalid') return;
           if (built.kind === 'missing' || built.kind === 'stale') {
-            watch.pendingStates.delete(ref.sessionId);
+            target.pendingStates.delete(ref.sessionId);
             continue;
           }
           if (built.kind === 'oversized') {
-            watch.pendingStates.delete(ref.sessionId);
+            target.pendingStates.delete(ref.sessionId);
             this.tailStats_.statePendingSkipped += 1;
-            this.logStatePush(ws, ref.sessionId, 'base-oversized', built.bytes);
+            this.logStatePush(ws, ref.sessionId, 'base-oversized', built.bytes, undefined, scope);
             continue;
           }
           const { frame, view } = built;
           const message = stateFrameMessage(ref.sessionId, frame);
           const fingerprint = stateFrameFingerprint(frame);
-          const sent = watch.sentStates.get(ref.sessionId);
+          const sent = target.sentStates.get(ref.sessionId);
           if (sent && (sent.fingerprint === fingerprint || !orderAfter(frame.stateOrder, sent.lastStateOrder))) {
-            watch.pendingStates.delete(ref.sessionId);
+            target.pendingStates.delete(ref.sessionId);
             continue;
           }
           const bytes = Buffer.byteLength(JSON.stringify(message));
@@ -2618,21 +2910,21 @@ export class Hub {
             break;
           }
           if (!this.enqueueMessage(ws, message)) return;
-          watch.pendingStates.delete(ref.sessionId);
-          watch.sentStates.set(ref.sessionId, { fingerprint, lastStateOrder: frame.stateOrder });
+          target.pendingStates.delete(ref.sessionId);
+          target.sentStates.set(ref.sessionId, { fingerprint, lastStateOrder: frame.stateOrder });
           this.tailStats_.stateFramesSent += 1;
           this.tailStats_.stateFrameBytes += bytes;
         }
       }
     } finally {
-      watch.flushing = false;
+      target.flushing = false;
     }
     if (
-      (watch.pending.size > 0 || watch.pendingStates.size > 0) &&
+      (target.pendingStates.size > 0 || (watch ? watch.pending.size > 0 : false)) &&
       ws.readyState === WebSocket.OPEN &&
       state.record.visible
     ) {
-      this.schedulePendingFlush(ws, watch);
+      this.schedulePendingFlush(ws, target);
     }
   }
 
@@ -2816,6 +3108,7 @@ export class Hub {
       message.type === 'pong' ||
       message.type === 'client_state' ||
       message.type === 'session_watch' ||
+      message.type === 'session_state_watch' ||
       message.type === 'run_resync' ||
       message.type === 'run_resync_cancel';
     if (!readOnly) {
@@ -2935,12 +3228,26 @@ export class Hub {
             watch.sentStates.clear();
             this.reportIdleWatchers(watch.ids);
           }
+          if (state.stateWatch) {
+            const stateWatch = state.stateWatch;
+            if (stateWatch.flushTimer) {
+              clearTimeout(stateWatch.flushTimer);
+              stateWatch.flushTimer = null;
+            }
+            stateWatch.generation += 1;
+            stateWatch.pendingStates.clear();
+            stateWatch.sentStates.clear();
+          }
         }
         // Re-confirm with a fresh ack + current tail when a hidden page comes
         // back; the visibilitychange ordering may deliver session_watch first.
         if (becameVisible && state.watch) {
           this.confirmVisibleWatch(ws, state, state.watch);
-        } else if (viewingChanged && state.record.visible && state.watch && typeof viewing === 'string') {
+        }
+        if (becameVisible && state.stateWatch && state.stateWatch.ids.length > 0) {
+          this.notifySessionStateChanged(state.stateWatch.ids);
+        }
+        if (viewingChanged && state.record.visible && state.watch && typeof viewing === 'string') {
           const watch = state.watch;
           this.ensureWatchState(watch);
           if (watch.ids.includes(viewing)) this.scheduleWatchFetch(ws, state, watch, viewing, 'active', true);
@@ -2949,6 +3256,9 @@ export class Hub {
       }
       case 'session_watch':
         this.handleSessionWatch(ws, message);
+        return;
+      case 'session_state_watch':
+        this.handleSessionStateWatch(ws, message);
         return;
       case 'run':
         await this.startRun(ws, message).catch((error: unknown) => {

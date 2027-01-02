@@ -28,6 +28,7 @@ export const VIEW_SUBSCRIPTION_CAPABILITY = 'view_subscription';
 export const SESSION_ORIGIN_RUN_CAPABILITY = 'session_origin_run';
 export const SERVER_STOP_CAPABILITY = 'server_stop';
 export const SESSION_BOUNDED_DETAIL_CAPABILITY = 'session_bounded_detail';
+export const SESSION_STATE_WATCH_CAPABILITY = 'session_state_watch';
 
 export const PROTOCOL_EPOCH_CAPABILITY = 'protocol_epoch';
 export const CAPABILITY_TABLE_V2_CAPABILITY = 'capability_table_v2';
@@ -148,6 +149,14 @@ export const CAPABILITY_TABLE = [
     sinceEpoch: 1,
     additive: true,
     description: 'Explicit bounded detail contract (bounded=1): latest-first projection, truncation and skip scope.',
+  },
+  {
+    name: SESSION_STATE_WATCH_CAPABILITY,
+    directions: ['client', 'server'],
+    sinceEpoch: 1,
+    additive: true,
+    description:
+      'Independent session state plane: state watch ack, turnState/stateGap/stateStale and optional content versions.',
   },
 ] as const satisfies readonly CapabilityDefinition[];
 

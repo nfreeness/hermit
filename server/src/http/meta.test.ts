@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
-import { SERVER_CAPABILITIES, SESSION_BOUNDED_DETAIL_CAPABILITY, serverAdvertisedCapabilities } from '@hermit/protocol';
+import {
+  SERVER_CAPABILITIES,
+  SESSION_BOUNDED_DETAIL_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
+  serverAdvertisedCapabilities,
+} from '@hermit/protocol';
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-meta-route-test-'));
 process.env.HERMIT_STATE_DIR = stateDir;
@@ -43,7 +48,11 @@ test('/meta advertises the protocol capability list alongside the legacy fields'
   const meta = (await first.json()) as Record<string, unknown>;
   const advertised = [...serverAdvertisedCapabilities(1)];
   assert.deepEqual(meta.capabilities, advertised);
-  assert.deepEqual(advertised, [...SERVER_CAPABILITIES, SESSION_BOUNDED_DETAIL_CAPABILITY]);
+  assert.deepEqual(advertised, [
+    ...SERVER_CAPABILITIES,
+    SESSION_BOUNDED_DETAIL_CAPABILITY,
+    SESSION_STATE_WATCH_CAPABILITY,
+  ]);
   assert.equal(new Set(meta.capabilities as string[]).size, advertised.length);
   assert.equal(meta.tokenRequired, true);
   assert.equal(meta.version, '9.9.9');

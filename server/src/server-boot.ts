@@ -2270,7 +2270,10 @@ function startRuntimeWorkers(): void {
     },
   });
   scheduleCodexNamesRefresh();
-  setTurnDurationListener((id) => notifyReadModel([id], { reparse: true }));
+  setTurnDurationListener((id) => {
+    notifyReadModel([id], { reparse: true });
+    hub?.notifySessionStateChanged([id]);
+  });
 
   // The outbox consumer writes state.json/config.json/ack and replays the
   // previous boot's events; start it only after the instance guard, state

@@ -7,8 +7,9 @@ import test from 'node:test';
 import express from 'express';
 
 /**
- * Bounded detail HTTP contract (`bounded=1`) and item slice reader, exercised
- * against the real read model and router in an isolated state directory.
+ * Bounded detail HTTP contract (`bounded=1`), item slice reader and the
+ * independent state snapshot route, exercised against the real read model and
+ * router in an isolated state directory.
  */
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-session-convergence-api-'));
 const projectsDir = path.join(root, 'claude', 'projects');
@@ -40,6 +41,7 @@ const OVERSIZED = 'conv-oversized-row';
 const UNAVAILABLE = 'conv-unavailable-row';
 const HIDDEN = 'conv-hidden';
 const MANY = 'conv-many-turns';
+const MALFORMED = 'conv-malformed';
 const BIG_ITEM = 'a-oversized';
 const BIG_TEXT = 'x'.repeat(800 * 1024);
 
@@ -174,6 +176,11 @@ fs.writeFileSync(
   hiddenFile,
   `${JSON.stringify({ type: 'last-prompt', sessionId: HIDDEN, lastPrompt: 'x', leafUuid: 'none' })}\n`,
 );
+{
+  const dir = path.join(projectsDir, '-tmp-a');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${MALFORMED}.jsonl`), '{"type":"user","sessionId":"' + MALFORMED + '"\nnot-json\n');
+}
 
 const readModel = await import('../read-model/index.js');
 await import('../claude/backend.js');
@@ -181,6 +188,7 @@ const model = await import('../read-model/model.js');
 const { apiRouter } = await import('./api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const { projectIdFor } = await import('../claude/project-id.js');
+const { markStateGap } = await import('../transcript/state-gaps.js');
 
 const runManager = {
   isWorking: () => false,
@@ -188,6 +196,7 @@ const runManager = {
   sessionActivity: () => null,
   taskSnapshot: () => null,
   runStartedAt: () => null,
+  turnState: () => null,
   refreshTasks: async () => null,
 };
 
@@ -195,7 +204,7 @@ const transcript = {
   listSessions: () => model.listSessions(),
   listedSummary: (id: string) => model.listedSessionSummary(id),
   getSession: () => {
-    throw new Error('main-thread parse must not run on bounded paths');
+    throw new Error('main-thread parse must not run on bounded/state paths');
   },
   hasSession: (id: string) => model.hasSession(id),
   transcriptFile: (id: string) => (id === HIDDEN ? hiddenFile : model.sessionFilePath(id)),
@@ -458,4 +467,68 @@ test('item slice reader reports missing items and out-of-range offsets with stab
   assert.equal(tooFar.status, 400);
   const tooFarBody = (await tooFar.json()) as { code?: string };
   assert.equal(tooFarBody.code, 'request_malformed');
+});
+
+test('state snapshot route is independent of content metadata and supports since unchanged', async () => {
+  const res = await fetch(`${base}/sessions/${OVERSIZED}/state`);
+  assert.equal(res.status, 200);
+  const snapshot = (await res.json()) as Record<string, unknown>;
+  assert.equal(snapshot.sessionId, OVERSIZED);
+  assert.equal(typeof snapshot.epoch, 'string');
+  assert.equal(typeof snapshot.stateOrder, 'object');
+  assert.equal((snapshot.summary as { id?: string }).id, OVERSIZED);
+  assert.equal(typeof snapshot.tasksComplete, 'boolean');
+  assert.equal('unchanged' in snapshot, false);
+
+  const since = JSON.stringify({ epoch: snapshot.epoch, ms: 9_999_999_999_999, seq: 9_999_999 });
+  const unchangedRes = await fetch(`${base}/sessions/${OVERSIZED}/state?since=${encodeURIComponent(since)}`);
+  assert.equal(unchangedRes.status, 200);
+  const unchanged = (await unchangedRes.json()) as Record<string, unknown>;
+  assert.equal(unchanged.unchanged, true);
+  assert.equal(unchanged.sessionId, OVERSIZED);
+  assert.equal('summary' in unchanged, false);
+
+  const staleSince = JSON.stringify({ epoch: snapshot.epoch, ms: 0, seq: 0 });
+  const freshRes = await fetch(`${base}/sessions/${OVERSIZED}/state?since=${encodeURIComponent(staleSince)}`);
+  assert.equal(freshRes.status, 200);
+  const fresh = (await freshRes.json()) as Record<string, unknown>;
+  assert.equal('unchanged' in fresh, false);
+  assert.equal((fresh.summary as { id?: string }).id, OVERSIZED);
+});
+
+test('state snapshot for an unknown session fails with session_missing', async () => {
+  const res = await fetch(`${base}/sessions/does-not-exist/state`);
+  assert.equal(res.status, 404);
+  const body = (await res.json()) as { code?: string };
+  assert.equal(body.code, 'session_missing');
+});
+
+test('session list carries a per-row stateOrder and compact keeps it', async () => {
+  const res = await fetch(`${base}/sessions?compact=1`);
+  assert.equal(res.status, 200);
+  const rows = (await res.json()) as Array<{ id: string; stateOrder?: { epoch?: string; ms?: number; seq?: number } }>;
+  const normal = rows.find((row) => row.id === NORMAL);
+  assert.ok(normal);
+  assert.equal(typeof normal.stateOrder?.epoch, 'string');
+  assert.equal(typeof normal.stateOrder?.ms, 'number');
+  assert.equal(typeof normal.stateOrder?.seq, 'number');
+});
+
+test('state snapshot delivers an explicit stateGap once and clears it', async () => {
+  markStateGap(NORMAL);
+  const first = await fetch(`${base}/sessions/${NORMAL}/state`);
+  assert.equal(first.status, 200);
+  const firstBody = (await first.json()) as { stateGap?: boolean };
+  assert.equal(firstBody.stateGap, true);
+  const second = await fetch(`${base}/sessions/${NORMAL}/state`);
+  assert.equal(second.status, 200);
+  const secondBody = (await second.json()) as { stateGap?: boolean };
+  assert.equal(secondBody.stateGap, undefined);
+});
+
+test('malformed transcript does not block the independent state snapshot when state metadata exists', async () => {
+  // No state record/listing for this malformed file: the route must still
+  // answer cleanly instead of reading the content projection on the request path.
+  const res = await fetch(`${base}/sessions/${MALFORMED}/state`);
+  assert.ok(res.status === 200 || res.status === 404);
 });

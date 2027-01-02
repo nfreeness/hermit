@@ -13,6 +13,7 @@ import type {
   SessionTailData,
   SessionTailSkipClass,
   SessionTailSkipReason,
+  SessionTurnState,
   StateOrder,
 } from '@hermit/protocol';
 import { orderEquals } from '@hermit/protocol';
@@ -142,13 +143,16 @@ export const TAIL_ACTIVE_META_GRACE_MS = 150;
 
 export interface BuiltStateFrame {
   epoch: string;
-  metaVersion: string;
-  contentOrder: ContentOrder;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
   stateOrder: StateOrder;
-  summary: SessionSummary;
+  summary?: SessionSummary;
   tasks?: BackgroundTaskInfo[];
   tasksStale?: boolean;
   tasksComplete: boolean;
+  turnState?: SessionTurnState;
+  stateGap?: true;
+  stateStale?: true;
   bytes: number;
 }
 
@@ -281,43 +285,89 @@ export function projectionTasksSource(view: ReadModelTailView): {
   return { sourceTasks: view.tail.tasks, sourceComplete: false };
 }
 
-/**
- * Build the dynamic state frame from a captured snapshot, full metadata (when
- * available) or the complete projection, applying the deterministic task trim.
- */
-export function buildStateFrameFrom(
-  view: ReadModelTailView,
-  captured: TailCapture,
-  fullMeta: TailMetaData | null,
-  resumedAt?: ReadonlyMap<string, string>,
-): StateFrameBuildResult {
-  const snapshot = captured.snapshot;
-  const baseSummary = stripStateDerivedFields(view.tail.summary);
-  const summary = mergeSummaryFromSnapshot(baseSummary, snapshot, snapshot.backgroundOwned === true);
+interface StateFrameCoreInput {
+  sessionId: string;
+  captured: TailCapture;
+  baseSummary: SessionSummary | null;
+  sourceTasks: BackgroundTaskInfo[] | undefined;
+  sourceComplete: boolean;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+  resumedAt?: ReadonlyMap<string, string>;
+  turnState?: SessionTurnState | null;
+  stateGap?: boolean;
+  stateStale?: boolean;
+}
 
-  let sourceTasks: BackgroundTaskInfo[] | undefined;
-  let sourceComplete: boolean;
-  if (fullMeta) {
-    sourceTasks = Array.isArray(fullMeta.tasks) ? (fullMeta.tasks as BackgroundTaskInfo[]) : [];
-    sourceComplete = true;
-  } else {
-    const source = projectionTasksSource(view);
-    sourceTasks = source.sourceTasks;
-    sourceComplete = source.sourceComplete;
+function resolveTurnState(
+  snapshot: TranscriptDynamicSnapshot,
+  turnState: SessionTurnState | null | undefined,
+): SessionTurnState | undefined {
+  if (turnState !== undefined) return turnState ?? undefined;
+  return snapshot.turnState ?? undefined;
+}
+
+/**
+ * Assemble a dynamic state frame from a captured snapshot and an optional
+ * base summary/task source. Independent of any content projection: a missing
+ * base degrades to the stale minimal frame instead of dropping the state.
+ */
+function buildStateFrameCore(input: StateFrameCoreInput): StateFrameBuildResult {
+  const { sessionId, captured } = input;
+  const snapshot = captured.snapshot;
+  const turnState = resolveTurnState(snapshot, input.turnState);
+  const stateStale = input.stateStale === true || input.baseSummary === null;
+  const stateGap = input.stateGap === true;
+  const versionFields = {
+    ...(input.metaVersion ? { metaVersion: input.metaVersion } : {}),
+    ...(input.contentOrder ? { contentOrder: input.contentOrder } : {}),
+  };
+  const extraFields = {
+    ...(turnState ? { turnState } : {}),
+    ...(stateGap ? { stateGap: true as const } : {}),
+    ...(stateStale ? { stateStale: true as const } : {}),
+  };
+
+  if (!input.baseSummary) {
+    const baseFields = {
+      type: 'session_tail_state' as const,
+      sessionId,
+      epoch: captured.stateOrder.epoch,
+      ...versionFields,
+      stateOrder: captured.stateOrder,
+      ...extraFields,
+    };
+    const bytes = Buffer.byteLength(JSON.stringify({ ...baseFields, tasksComplete: false }));
+    if (bytes > TAIL_FRAME_MAX_BYTES) return { kind: 'base-oversized', bytes };
+    return {
+      kind: 'state',
+      frame: {
+        epoch: baseFields.epoch,
+        ...versionFields,
+        stateOrder: captured.stateOrder,
+        ...extraFields,
+        tasksComplete: false,
+        bytes,
+      },
+    };
   }
-  const settled = settleSnapshotTasks(sourceTasks, snapshot, resumedAt);
+
+  const baseSummary = stripStateDerivedFields(input.baseSummary);
+  const summary = mergeSummaryFromSnapshot(baseSummary, snapshot, snapshot.backgroundOwned === true);
+  const sourceComplete = input.sourceComplete;
+  const settled = settleSnapshotTasks(input.sourceTasks, snapshot, input.resumedAt);
   const taskView = sessionTaskViewFromSnapshot(settled, snapshot);
   const merged = sourceComplete ? (taskView.tasks ?? []) : taskView.tasks;
   const tasksStale = taskView.tasksStale;
 
   const baseFields = {
     type: 'session_tail_state' as const,
-    sessionId: view.id,
-    epoch: view.contentOrder.epoch,
-    metaVersion: view.metaVersion,
-    contentOrder: view.contentOrder,
+    sessionId,
+    epoch: captured.stateOrder.epoch,
+    ...versionFields,
     stateOrder: captured.stateOrder,
     summary,
+    ...extraFields,
   };
   const baseBytes = Buffer.byteLength(JSON.stringify({ ...baseFields, tasksComplete: sourceComplete }));
   if (baseBytes > TAIL_FRAME_MAX_BYTES) return { kind: 'base-oversized', bytes: baseBytes };
@@ -338,13 +388,13 @@ export function buildStateFrameFrom(
       kind: 'state',
       frame: {
         epoch: baseFields.epoch,
-        metaVersion: baseFields.metaVersion,
-        contentOrder: baseFields.contentOrder,
-        stateOrder: baseFields.stateOrder,
+        ...versionFields,
+        stateOrder: captured.stateOrder,
         summary,
         ...(initialTasks !== undefined ? { tasks: initialTasks } : {}),
         ...(tasksStale ? { tasksStale: true } : {}),
         tasksComplete: sourceComplete,
+        ...extraFields,
         bytes: measure(initialTasks, sourceComplete),
       },
     };
@@ -365,16 +415,89 @@ export function buildStateFrameFrom(
     kind: 'state',
     frame: {
       epoch: baseFields.epoch,
-      metaVersion: baseFields.metaVersion,
-      contentOrder: baseFields.contentOrder,
-      stateOrder: baseFields.stateOrder,
+      ...versionFields,
+      stateOrder: captured.stateOrder,
       summary,
       tasks: kept,
       ...(tasksStale ? { tasksStale: true } : {}),
       tasksComplete: false,
+      ...extraFields,
       bytes,
     },
   };
+}
+
+/**
+ * Build the legacy tail-watch dynamic state frame from a captured snapshot
+ * plus full metadata (when available) or the projection, applying the
+ * deterministic task trim. Legacy clients never receive state-plane fields
+ * (`turnState`/`stateGap`/`stateStale`); those belong to `session_state_watch`.
+ */
+export function buildStateFrameFrom(
+  view: ReadModelTailView,
+  captured: TailCapture,
+  fullMeta: TailMetaData | null,
+  resumedAt?: ReadonlyMap<string, string>,
+): StateFrameBuildResult {
+  let sourceTasks: BackgroundTaskInfo[] | undefined;
+  let sourceComplete: boolean;
+  if (fullMeta) {
+    sourceTasks = Array.isArray(fullMeta.tasks) ? (fullMeta.tasks as BackgroundTaskInfo[]) : [];
+    sourceComplete = true;
+  } else {
+    const source = projectionTasksSource(view);
+    sourceTasks = source.sourceTasks;
+    sourceComplete = source.sourceComplete;
+  }
+  return buildStateFrameCore({
+    sessionId: view.id,
+    captured,
+    baseSummary: view.tail.summary,
+    sourceTasks,
+    sourceComplete,
+    metaVersion: view.metaVersion,
+    contentOrder: view.contentOrder,
+    resumedAt,
+    turnState: null,
+  });
+}
+
+export interface IndependentStateInput {
+  sessionId: string;
+  captured: TailCapture;
+  baseSummary: SessionSummary | null;
+  /** Transcript-derived task list when a projection was available (fallback only). */
+  transcriptTasks?: BackgroundTaskInfo[];
+  resumedAt?: ReadonlyMap<string, string>;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+  stateGap?: boolean;
+  stateStale?: boolean;
+  turnState?: SessionTurnState | null;
+  /** Whether the task source is authoritative; defaults to a stored inventory. */
+  tasksComplete?: boolean;
+}
+
+/**
+ * Build a state frame without reading or depending on the content tail
+ * projection: live run/activity/turnState + list/persisted summary base +
+ * task inventory. A missing base still emits the stale minimal frame.
+ */
+export function buildIndependentStateFrame(input: IndependentStateInput): StateFrameBuildResult {
+  const sourceComplete = input.tasksComplete ?? input.captured.snapshot.taskInventory !== null;
+  return buildStateFrameCore({
+    sessionId: input.sessionId,
+    captured: input.captured,
+    baseSummary: input.baseSummary,
+    sourceTasks: input.transcriptTasks,
+    sourceComplete,
+    ...(input.metaVersion ? { metaVersion: input.metaVersion } : {}),
+    ...(input.contentOrder ? { contentOrder: input.contentOrder } : {}),
+    resumedAt: input.resumedAt,
+    turnState: input.turnState,
+    stateGap: input.stateGap,
+    stateStale: input.stateStale,
+  });
 }
 
 export function stateFrameMessage(
@@ -385,13 +508,16 @@ export function stateFrameMessage(
     type: 'session_tail_state',
     sessionId,
     epoch: frame.epoch,
-    metaVersion: frame.metaVersion,
-    contentOrder: frame.contentOrder,
+    ...(frame.metaVersion ? { metaVersion: frame.metaVersion } : {}),
+    ...(frame.contentOrder ? { contentOrder: frame.contentOrder } : {}),
     stateOrder: frame.stateOrder,
-    summary: frame.summary,
+    ...(frame.summary ? { summary: frame.summary } : {}),
     ...(frame.tasks !== undefined ? { tasks: frame.tasks } : {}),
     ...(frame.tasksStale ? { tasksStale: true } : {}),
     tasksComplete: frame.tasksComplete,
+    ...(frame.turnState ? { turnState: frame.turnState } : {}),
+    ...(frame.stateGap ? { stateGap: true as const } : {}),
+    ...(frame.stateStale ? { stateStale: true as const } : {}),
   };
 }
 

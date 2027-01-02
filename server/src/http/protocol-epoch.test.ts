@@ -5,7 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import express from 'express';
-import { PROTOCOL_EPOCH, SESSION_BOUNDED_DETAIL_CAPABILITY, serverAdvertisedCapabilities } from '@hermit/protocol';
+import {
+  PROTOCOL_EPOCH,
+  SESSION_BOUNDED_DETAIL_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
+  serverAdvertisedCapabilities,
+} from '@hermit/protocol';
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-protocol-epoch-route-'));
 process.env.HERMIT_STATE_DIR = stateDir;
@@ -47,6 +52,7 @@ test('default off: /api/meta and /api/health omit protocolEpoch and keep 0.2.4 o
   assert.equal('protocolEpoch' in meta, false);
   assert.deepEqual(meta.capabilities, [...serverAdvertisedCapabilities(1)]);
   assert.ok((meta.capabilities as string[]).includes(SESSION_BOUNDED_DETAIL_CAPABILITY));
+  assert.ok((meta.capabilities as string[]).includes(SESSION_STATE_WATCH_CAPABILITY));
   assert.equal((meta.capabilities as string[]).includes('capability_table_v2'), false);
 
   const health = (await (await fetch(`${base}/health`)).json()) as Record<string, unknown>;

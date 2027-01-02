@@ -21,6 +21,7 @@ import type {
   ServerMsg,
   SessionActivity,
   SessionControl,
+  SessionTurnState,
   TaskOutput,
 } from '@hermit/protocol';
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
@@ -3336,6 +3337,40 @@ export class RunManager {
     const entry = runId ? this.runs.get(runId) : undefined;
     if (!entry || entry.endedAt) return null;
     return this.currentActivity(entry);
+  }
+
+  /**
+   * Authoritative turn working time/phase for the independent state plane.
+   * `working` includes the open activity segment; `waiting` freezes the banked
+   * working time (background/approval/user wait is not counted). A just-ended
+   * run reports its final settled value until the entry is released.
+   */
+  turnState(sessionId: string): SessionTurnState | null {
+    const runId = this.runBySession.get(sessionId);
+    const entry = runId ? this.runs.get(runId) : undefined;
+    if (!entry) return null;
+    if (entry.endedAt) {
+      const endedMs = Date.parse(entry.endedAt);
+      const workedMs = entry.durationMs ?? activeMsAt(entry.clock, Number.isFinite(endedMs) ? endedMs : Date.now());
+      return {
+        turnId: entry.turnUuid,
+        phase: entry.error || entry.aborted ? 'failed' : 'completed',
+        workedMs: Math.max(0, Math.round(workedMs)),
+        updatedAt: Number.isFinite(endedMs) ? endedMs : Date.now(),
+      };
+    }
+    const now = Date.now();
+    const backgroundRunning = this.liveTaskCount(entry) > 0;
+    const waitingForUser = entry.permissions.size > 0 || entry.questions.size > 0 || entry.approvals.size > 0;
+    const phase: SessionTurnState['phase'] = entry.paused || waitingForUser ? 'waiting' : 'working';
+    return {
+      turnId: entry.turnUuid,
+      phase,
+      workedMs: Math.max(0, Math.round(activeMsAt(entry.clock, now))),
+      updatedAt: now,
+      backgroundRunning,
+      ...(entry.paused && !backgroundRunning ? { backgroundComplete: true } : {}),
+    };
   }
 
   private applyLiveRunEvent(entry: RunEntry, message: ServerMsg): void {

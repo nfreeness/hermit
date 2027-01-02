@@ -11,6 +11,7 @@ import type { ServerMsg } from '@hermit/protocol';
 import {
   PROTOCOL_EPOCH,
   SESSION_BOUNDED_DETAIL_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
   clientCapabilitiesAtEpoch,
   clientCapabilitiesForServer,
   serverAdvertisedCapabilities,
@@ -231,6 +232,7 @@ test('protocol v2 hello advertises epoch capabilities; default off advertises ba
     assert.ok(hello.capabilities?.includes('protocol_epoch'));
     assert.ok(hello.capabilities?.includes('run_cursor_v2'));
     assert.ok(hello.capabilities?.includes(SESSION_BOUNDED_DETAIL_CAPABILITY));
+    assert.ok(hello.capabilities?.includes(SESSION_STATE_WATCH_CAPABILITY));
     assert.equal(
       hello.capabilities?.includes('api_rollout'),
       false,
@@ -248,11 +250,16 @@ test('protocol v2 hello advertises epoch capabilities; default off advertises ba
     assert.equal('protocolEpoch' in hello, false);
     assert.deepEqual(hello.capabilities, [...serverAdvertisedCapabilities(1)]);
     assert.ok(hello.capabilities?.includes(SESSION_BOUNDED_DETAIL_CAPABILITY));
+    assert.ok(hello.capabilities?.includes(SESSION_STATE_WATCH_CAPABILITY));
     assert.equal(hello.capabilities?.includes('capability_table_v2'), false);
     // After hello advertises additive names, the client may declare them on the
     // legacy path; pre-hello frames remain limited to the baseline.
     const negotiated = clientCapabilitiesForServer(hello.capabilities);
-    assert.deepEqual(negotiated, [...clientCapabilitiesAtEpoch(1), SESSION_BOUNDED_DETAIL_CAPABILITY]);
+    assert.deepEqual(negotiated, [
+      ...clientCapabilitiesAtEpoch(1),
+      SESSION_BOUNDED_DETAIL_CAPABILITY,
+      SESSION_STATE_WATCH_CAPABILITY,
+    ]);
     client.send({ type: 'client_state', visible: true, viewingOnly: false, capabilities: negotiated });
     const subscribed = await waitForLine(
       logFile,

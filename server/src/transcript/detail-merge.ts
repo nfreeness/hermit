@@ -7,6 +7,7 @@ import type {
   SessionControl,
   SessionPromptSummary,
   SessionSummary,
+  SessionTurnState,
   ContentOrder,
 } from '@hermit/protocol';
 import { settleStaleTasks, writerStartedAt } from '../http/stale-tasks.js';
@@ -115,6 +116,10 @@ export interface TranscriptDynamicSnapshot {
   backgroundOwned?: boolean;
   /** Unified session occupancy control, captured on the main thread. */
   control?: SessionControl | null;
+  /** Authoritative live/completed turn working time for the state plane. */
+  turnState?: SessionTurnState | null;
+  /** Reserved runtime-owned state source (P2c). */
+  runtimeState?: Record<string, unknown> | null;
 }
 
 const PERMISSION_MODES = new Set(['default', 'plan', 'acceptEdits', 'bypassPermissions', 'dontAsk', 'auto']);

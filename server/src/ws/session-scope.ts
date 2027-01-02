@@ -77,6 +77,7 @@ const FRAME_SCOPE: Record<ServerMsg['type'], FrameScopeKind> = {
   session_tail: 'global',
   session_tail_state: 'global',
   session_tail_skip: 'global',
+  session_state_watch_ack: 'global',
   ping: 'global',
   pong: 'global',
 };
