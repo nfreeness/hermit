@@ -82,9 +82,11 @@ component   --composer-bg / --sidebar-item-active …         （尽量少）
 颜色 token 的单一事实源是 DTCG：
 
 - `web/tokens/color.light.json` / `color.dark.json`：基础色板（无 family 属性时的 fallback）
-- `web/tokens/family.<id>.light.json` / `family.<id>.dark.json`：家族覆盖
-- `web/tokens/family.graphite.*.json`、`family.clay.*.json` 的色值融合了多套
-  客户端方案，只映射语义角色，不复制其样式或资源
+- `web/tokens/family.<id>.light.json` / `family.<id>.dark.json`：家族覆盖；内置
+  `graphite`、`clay` 与 29 套预设家族，预设只映射语义角色，不复制其样式或资源
+- 只有一个模式的预设：完整色板写在 `family.<id>.light.json`，`family.<id>.dark.json`
+  为空对象 `{}`，浅深两种模式共用同一色板；`term-ansi-*`、`chart-*` 也属于家族角色表，
+  随该色板一起输出
 
 `web/tokens/build.mjs`（Style Dictionary）生成：
 
@@ -96,8 +98,39 @@ component   --composer-bg / --sidebar-item-active …         （尽量少）
 | 全部四个 | `styles/tokens.<id>.dark.css` → `:root[data-theme-family='<id>'][data-theme='dark']` |
 
 家族文件是**完整覆盖**：构建时先合并基础浅/深色，再叠加家族浅/深色，所以
-家族之间不会互相漏色。家族深色选择器特异度 0,3,0，压过基础深色 0,2,0，
-因此 `index.css` 里家族文件必须排在 `tokens.dark.css` 之后。
+家族之间不会互相漏色。家族列表由 `tokens/family.*.light.json` 派生（每个
+`.light.json` 必须有同名 `.dark.json`），无需在构建脚本里登记。家族选择器
+特异度 0,3,0，压过基础深色 0,2,0。
+
+家族 CSS 不进入口样式表：`index.css` 只静态引入基础色板与结构 token；
+`web/src/theme/familyCss.ts` 用 `import.meta.glob` 按需动态导入
+`tokens.<id>.css` / `tokens.<id>.dark.css`，每个文件自带 `@layer tokens` 包装以
+留在同一层。`main.tsx` 在第一帧渲染前等待当前 family 的 CSS，加载失败时继续用基础色板渲染；
+`applyAppearance` 切换 family 时异步加载，加载完成后按计算后的 `--surface` 更新 theme-color、
+`data-theme-tone` 与 `color-scheme`，并再次派发 `hermit:appearance`，让移动端状态栏、终端与
+桌面标题栏等读取计算样式的消费方在家族规则就位后重读。
+`web/index.html` 的预水合脚本内嵌全部家族的浅/深 `surface` 表（兼作白名单），
+单元测试会对照 token 文件校验这张表与 `THEME_FAMILIES`。
+
+每套家族还定义 5 个设置页预览 token：`preview-light-bg`、`preview-dark-bg`、
+`preview-accent`、`preview-ink-light`、`preview-ink-dark`。设置页的 `Aa` 主题预览
+消费当前家族的值，主题风格本身用下拉选择（`SettingPicker`），明暗三档用分段控件
+（`SegmentedTabs`，带日/月/电脑图标）。`build.mjs` 同时
+由这些 token 生成静态的 `styles/theme-previews.css`（按 `data-family` 与 light/dark
+给出 `--theme-preview-bg/ink/accent`），下拉选项与触发器里的 `Aa` 小预览不依赖
+该家族的懒加载 CSS 是否已加载。
+
+品牌字标跟随主题的配对正文色：主侧栏 `.brand` 用 `text-primary`，不用 accent。
+`brand-fg` 已移除；dev 标识统一用 `dev-accent`（基础色板固定 `#d97a45`，家族文件
+不覆盖），只在开发环境替换侧栏底部升级按钮位置显示 `DEV`，字标本身与正式版一致。
+Logo 明暗色版按实际表面明度（`data-theme-tone`）切换，不按 `data-theme` 模式：
+`index.html` 预水合按 `surface` 表计算，`applyAppearance` 在家族 CSS 加载后按计算后的
+`--surface` 更新；同一基调也驱动 `color-scheme` 与移动端状态栏图标；只有深色或只有浅色色板的
+家族因此也能得到与背景一致的 Logo、原生控件和状态栏。
+`Graphite` / `Clay` 与预设名一样是英文专名，不进入 i18n 文案。
+
+独立 HTML 导出只内嵌基础色板与所选家族的规则（`EXPORT_BASE_TOKEN_CSS` +
+`EXPORT_FAMILY_TOKEN_CSS[id]`），不把全部家族写进每个导出文件。
 
 `styles/tokens.css` 只保留 shape / type / motion / layout，不得出现颜色值；唯一的例外是
 `--shadow-*`，它们按 light/dark 定义，但不随家族变化。它同时给出**组件形状与阅读区排版的
@@ -166,7 +199,8 @@ pnpm -C web tokens
 
 主题 = **family × mode**：
 
-- family：`graphite`、`clay`；新增家族见本节末尾
+- family：内置 `graphite`、`clay` 与 29 套预设（清单以 `packages/protocol` 的
+  `THEME_FAMILIES` 为准）；新增家族见本节末尾
 - mode：`light`、`dark`、`system`（system 解析为 light/dark）
 
 DOM 约定：
@@ -185,8 +219,10 @@ CSS 约定：
 ```
 
 基础色板直接画在 `:root` 上，保证任何设备在属性写入前就有完整色板；它不对应
-可选家族，只作为 family 属性缺失时的 fallback。新增家族只需加一对
-`family.<id>.*.json` 并在 `build.mjs` 的 `FAMILIES` 里登记。
+可选家族，只作为 family 属性缺失时的 fallback。新增家族需要加一对
+`family.<id>.light.json` / `family.<id>.dark.json`（含 5 个预览 token）、把 id
+加入 `THEME_FAMILIES`，并运行 `pnpm -C web tokens`；单元测试会校验 token 文件与
+协议清单一致。
 新增颜色 token 时先给基础色板补值；家族默认继承基础色板，只有确实需要家族差异时
 才在 `family.<id>.*.json` 里覆盖（例如终端表面与墨色）。`color.light.json` 是完整集合，
 深色文件只写差异。
@@ -204,30 +240,43 @@ CSS 约定：
 
 表面与强调色的职责：
 
-- `surface` 是页面底；`surface-card` 是页内卡片与内联块（clay 浅色用暖纸色，石墨继承
-  `surface-elevated`）；`surface-elevated` 只给浮层、对话框、菜单、输入框与 select 触发器等
-  浮起控件；`surface-elevated-soft` 给气泡、代码块等次级内联底。新内联卡片用 `surface-card`，
-  不要用 `surface-elevated`。
-- 主侧栏、折叠浮出的侧栏与设置导航统一用 `sidebar-bg`。
+- 表面按角色分开：`surface` 是页面底；`surface-card` 是页内卡片与内联块；
+  `surface-elevated` 只给浮层、对话框、菜单等浮起控件；`surface-elevated-soft` 给气泡、
+  代码块等次级内联底；`surface-card-ivory` 给表单字段与 select 触发器；`chat-input-bg`
+  给输入卡片，`composer-pill-bg` 给输入区胶囊；`segmented-track-bg` / `segmented-active-bg`
+  给分段控件；`sidebar-bg` 统一主侧栏、折叠浮出的侧栏与设置导航。新内联卡片用
+  `surface-card`，不要用 `surface-elevated`。预设家族按各自主题纸色分别派生这些角色：
+  浅色向主题纸色提亮而不向纯白洗色，深色用主题墨色逐级抬升，卡片与浮层不再共用一个值。
+- `tooltip-bg` / `tooltip-fg` 是明确的反色对：所有家族与明暗模式都是深底浅字，
+  前景对底色保持 AA，不拿中灰 `ink` 当底再按亮度猜黑字或白字。
 - `accent-cta-bg` 是有色填充（按钮底），`accent-text` 是强调色文字与图标；填充色不直接当
-  文字色用，两者在 clay 下取不同深浅以满足对比度。
+  文字色用。预设家族的实心按钮前景按原始 accent 的 OKLCH 明度选（浅色/粉彩用深墨色，其余
+  用白色）；选浅色前景但原 accent 对比不足时，只把 `accent-cta-bg` / `send-btn-bg` 压深到
+  AA，`accent-text`、focus ring 与预览仍保留原始 accent。
+- 预设家族的 `success` / `danger` / `warning` 优先取原始主题的 error / warning 等语义色，
+  缺失时再由 diff / 语法色派生；软底由状态色与主题纸色混合；文本角色要在所有承载表面上
+  达到 AA。`chart-1` 是主序列色，跟主题强调色走（与 focus ring 同源）；`chart-2..6` 分类色
+  优先取原始 `charts.*`，否则取主题 ANSI / 语法 / 中性色。六个图表色彼此保持可区分的色差，
+  并在卡片表面上保持至少 3:1；用量页的趋势、工具条与热力图都消费 `chart-1`，换主题时
+  跟着主题色相走。
 
-终端配色和语法高亮都属于主题的一部分，但两者的分层不同：
+终端配色和语法高亮都属于主题的一部分：
 
 - `term-bg` / `term-fg` / `term-cursor` 是终端窗格的表面与墨色，按 family × mode
   定义：家族换了背景（例如 clay 的纸色），终端必须跟着换，否则像贴了一块异物。
-- `term-ansi-*`（16 个）只在基础色板 `color.light.json` / `color.dark.json` 里按
-  mode 定义，家族不覆盖。ANSI 是程序输出语义（`git status`、`ls` 选 31/32/34），
-  换 UI 家族不该改变它们的含义。取值按常见 CLI 终端的映射：普通色与亮色同值，
-  black / white 由前景色派生，其余用 mode 固定的 accent；cyan 与 blue 同值，
-  因此目录蓝和符号链接青在终端里不可区分，这是有意为之。
-- `syntax-*`（comment / keyword / string / number / function / type）仍按
-  family × mode 定义，代码高亮属于家族视觉的一部分。
+- `term-ansi-*`（16 个）也按 family × mode 定义：预设家族优先直取原始主题的 terminal
+  ANSI；原始主题没有提供时，从该主题的状态 / 强调 / 语法色派生（缺失某个角色时按 mode
+  回落基础色板）；内置 `graphite` / `clay` 沿用基础色板。ANSI 表达的程序输出语义不变，
+  变的是这套主题下的配色。
+- `syntax-*`（comment / keyword / string / number / function / type）按
+  family × mode 定义，代码高亮属于家族视觉的一部分；取值在代码块表面上保持 AA。
 - `terminalTheme.ts` 只从计算样式读取 `--term-*`，TS 顶部的常量仅作为首帧回退；
-  切换家族或深浅时 xterm 会重新套用主题。
+  选区底色按 `--term-bg` 的实际表面基调选择（不是模式），切换家族或深浅时 xterm 会
+  重新套用主题。
 - `xtermPool.ts` 开 `minimumContrastRatio: 4.5`（WCAG AA）。提示符主题会用 ANSI
-  `black` 当 powerline 色块的前景色，而这里的 black 是中灰，不修正会掉到 1.15:1；
-  xterm 按单元格自身背景调深前景，比改调色板更准，也不改变 ANSI 的语义。
+  `black` 当 powerline 色块的前景色，主题派生的 ANSI black 可能是中灰或接近终端底色，
+  不修正会掉到不可读；xterm 按单元格自身背景调深前景，比改调色板更准，也不改变 ANSI
+  的语义。
 - `.hljs-*` 规则只消费 `--syntax-*`，不再写 `[data-theme='dark']` 覆盖块。
 
 ## 4. 偏好存储
@@ -298,7 +347,7 @@ CSS 约定：
 - 视觉契约在 `styles/controls.css`：`.hm-segmented` + `.hm-segmented-item` / `.hm-segmented-indicator`。
   外框带描边，选中药丸是唯一的滑动元素，切换靠 transform 动画而不是每个格子自己换底色。
 - React 封装 `components/ui/SegmentedTabs.tsx`，支持 `small`、逐项 `disabled` 与 `tip`；
-  扩展、费用、Claude Code 设置范围和工作步骤展示都走这一套，页面不再自建标签栏。
+  扩展、费用、Claude Code 设置范围、工作步骤展示和外观明暗都走这一套，页面不再自建标签栏。
 
 加载占位现状：
 
@@ -463,7 +512,7 @@ CSS 约定：
 - `node scripts/check-css-hardcoded.mjs --strict`：发现硬编码即失败，可用于门禁。
 - `pnpm -C web check:cursor`：`web/src` 里出现手型光标（`cursor: pointer` 或内联 `cursor: 'pointer'`）即失败；`build` 会跑。点击性靠 hover 颜色表达，见 `styles/reset.css`。
 - mask 渐变里的 `#000` 是遮罩 alpha，不是主题颜色，脚本会跳过整个声明；其他刻意的固定色用 `/* hardcoded-ok */` 标注。
-- 每套 family × mode 用 Playwright 截关键页，人工验收对比度。
+- 至少用 Playwright 截默认家族两套模式，以及新增或改动家族的 light / dark 关键页，人工验收对比度。
 
 ### UI 改动的验证底线
 

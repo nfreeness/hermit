@@ -129,7 +129,7 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 
 网页通过 `window.hermitMobile` 能力检测；没有桥时所有适配都是 no-op，浏览器/PWA 行为不变。
 
-桥方法：`loadToken`、`saveToken`、`clearToken`、`listServers`、`setActiveServer`、`removeServer`、`openConnect`、`openExternal`、`scanPairingCode`、`setTheme`、`pageReady`、`onResume`、`ping`。`setTheme(dark, background)` 的 `background` 是页面当前的 `--bg` 解析色，Android 壳用它绘制 WebView 背后的底色；iOS 只使用 `dark`。
+桥方法：`loadToken`、`saveToken`、`clearToken`、`listServers`、`setActiveServer`、`removeServer`、`openConnect`、`openExternal`、`scanPairingCode`、`setTheme`、`pageReady`、`onResume`、`ping`。`setTheme(dark, background)` 的 `dark` 取实际表面基调 `data-theme-tone`（不是 light/dark 模式），`background` 是页面当前的 `--bg` 解析色；Android 壳用它绘制 WebView 背后的底色，iOS 只使用 `dark`。契约在家族 CSS 就位后随 `hermit:appearance` 再次同步。
 
 安全边界：
 
