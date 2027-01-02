@@ -576,7 +576,8 @@ function cancelRun(runId) {
 }
 
 function waitForCi(branch, known) {
-  const head = git(['rev-parse', 'HEAD']);
+  // 用分支 tip 而不是当前 HEAD：在主工作区带分支参数运行时 HEAD 是 main，会永远匹配不到分支的 run。
+  const head = git(['rev-parse', `${branch}^{commit}`]);
   const startedAt = Date.now();
   let seen = null;
   while (Date.now() - startedAt < CI_TIMEOUT_MS) {

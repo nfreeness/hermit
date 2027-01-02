@@ -216,6 +216,60 @@ test('merge:ci passes local main SHA as CI base and follows e2e routing instead 
   }
 });
 
+test('merge:ci run from the main worktree with a branch argument matches the branch CI run', () => {
+  const repo = tempRepo({ 'web/src/components/costs/CostsView.tsx': 'export {};\n' }, 'feat: costs view');
+  const remote = path.join(repo.root, 'remote.git');
+  const bin = path.join(repo.root, 'bin');
+  try {
+    git(repo.root, ['init', '--bare', remote]);
+    git(repo.main, ['remote', 'add', 'origin', remote]);
+    const branchSha = git(repo.work, ['rev-parse', 'HEAD']);
+    const stateFile = path.join(repo.root, 'gh-dispatched');
+    fs.mkdirSync(bin);
+    const fakeGh = path.join(bin, 'gh');
+    fs.writeFileSync(
+      fakeGh,
+      `#!/bin/sh
+if [ "$1" = "workflow" ] && [ "$2" = "run" ]; then
+  : > "$FAKE_GH_STATE"
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "list" ]; then
+  if [ -f "$FAKE_GH_STATE" ]; then
+    printf '%s\\n' '[{"databaseId":1,"headSha":"'"$FAKE_HEAD_SHA"'","status":"completed","conclusion":"success","createdAt":"2027-01-01T00:00:00Z","url":"https://example.invalid/run/1"}]'
+  else
+    printf '%s\\n' '[]'
+  fi
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "view" ]; then
+  printf '%s\\n' '{"jobs":[]}'
+  exit 0
+fi
+exit 0
+`,
+    );
+    fs.chmodSync(fakeGh, 0o755);
+    const result = spawnSync(process.execPath, [mergeScript, 'fix/demo', '--ci'], {
+      cwd: repo.main,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        FAKE_HEAD_SHA: branchSha,
+        FAKE_GH_STATE: stateFile,
+      },
+      timeout: 15000,
+      killSignal: 'SIGKILL',
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /CI 通过/);
+    assert.equal(git(repo.main, ['rev-parse', 'main']), branchSha);
+  } finally {
+    fs.rmSync(repo.root, { recursive: true, force: true });
+  }
+});
+
 test('merge gate refuses a branch that is behind the latest local main', () => {
   const repo = tempRepo({ 'web/src/components/costs/CostsView.tsx': 'export {};\n' }, 'feat: costs view');
   try {
