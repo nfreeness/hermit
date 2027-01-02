@@ -6,8 +6,9 @@ import type {
   TermClientMsg,
 } from '@hermit/protocol';
 import {
+  BASELINE_PROTOCOL_EPOCH,
   CAPABILITIES_LEGACY_MAX,
-  CLIENT_CAPABILITIES,
+  clientNegotiableCapabilitiesAtEpoch,
   isEffortLevel,
   isOrder,
   normalizeClientCapabilitiesV2,
@@ -46,7 +47,9 @@ const ANSWERS_MAX = 64;
  * 1009.
  */
 export const WS_MAX_PAYLOAD_BYTES = CLIENT_TEXT_MAX * 6 + 4 * 1024 * 1024;
-const CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(CLIENT_CAPABILITIES);
+const CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(
+  clientNegotiableCapabilitiesAtEpoch(BASELINE_PROTOCOL_EPOCH),
+);
 
 export interface ParseClientMessageOptions {
   /**

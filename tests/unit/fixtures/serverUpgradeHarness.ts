@@ -180,8 +180,8 @@ function makeLegacyNoStop(layout: RuntimeLayout): void {
   replaceSource(api, '      activeTerminals: deps.activeTerminals?.() ?? 0,\n', '');
   replaceSource(
     api,
-    '        capabilities: [...serverCapabilitiesAtEpoch(protocolEpoch())],',
-    "        capabilities: [...serverCapabilitiesAtEpoch(protocolEpoch())].filter((cap) => cap !== 'server_stop'),",
+    '        capabilities: [...serverAdvertisedCapabilities(protocolEpoch())],',
+    "        capabilities: [...serverAdvertisedCapabilities(protocolEpoch())].filter((cap) => cap !== 'server_stop'),",
   );
 }
 

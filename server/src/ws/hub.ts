@@ -27,8 +27,8 @@ import {
   RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION,
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
-  clientCapabilitiesAtEpoch,
-  serverCapabilitiesAtEpoch,
+  clientNegotiableCapabilitiesAtEpoch,
+  serverAdvertisedCapabilities,
   type ClientCapabilitiesIssue,
   type RunResyncErrorCode,
 } from '@hermit/protocol';
@@ -46,6 +46,8 @@ import {
   buildStateFrameFrom,
   currentDetailEpoch,
   fetchSessionTail,
+  retryAfterMsFor,
+  skipScopeFor,
   stateFrameMessage,
   tailFrameMessage,
   tailSkipMessage,
@@ -133,8 +135,11 @@ const PERMISSION_MODES = new Set<PermissionMode>([
   'dontAsk',
   'auto',
 ]);
-const CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(CLIENT_CAPABILITIES);
-const CLIENT_CAPABILITY_SET_V2: ReadonlySet<string> = new Set(clientCapabilitiesAtEpoch(PROTOCOL_EPOCH));
+const BASELINE_CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(CLIENT_CAPABILITIES);
+const CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(
+  clientNegotiableCapabilitiesAtEpoch(BASELINE_PROTOCOL_EPOCH),
+);
+const CLIENT_CAPABILITY_SET_V2: ReadonlySet<string> = new Set(clientNegotiableCapabilitiesAtEpoch(PROTOCOL_EPOCH));
 
 function queryCapabilities(req: IncomingMessage): string[] {
   let raw: string | null = null;
@@ -147,7 +152,7 @@ function queryCapabilities(req: IncomingMessage): string[] {
   const recognized = new Set<string>();
   for (const part of raw.split(',')) {
     const capability = part.trim();
-    if (CLIENT_CAPABILITY_SET.has(capability)) recognized.add(capability);
+    if (BASELINE_CLIENT_CAPABILITY_SET.has(capability)) recognized.add(capability);
   }
   return [...recognized];
 }
@@ -1337,7 +1342,7 @@ export class Hub {
       interrupted: this.interrupted,
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
-      capabilities: [...serverCapabilitiesAtEpoch(this.protocolV2 ? PROTOCOL_EPOCH : BASELINE_PROTOCOL_EPOCH)],
+      capabilities: [...serverAdvertisedCapabilities(this.protocolV2 ? PROTOCOL_EPOCH : BASELINE_PROTOCOL_EPOCH)],
       ...(this.protocolV2 ? { protocolEpoch: PROTOCOL_EPOCH } : {}),
       connectionId: record.id,
       ...(orderEpoch ? { orderEpoch } : {}),
@@ -1952,6 +1957,8 @@ export class Hub {
         id,
         status: 'skipped',
         reason: skip.reason,
+        scope: 'transient',
+        retryAfterMs: retryAfterMsFor(skip.reason) ?? 250,
         stateOrder: skip.stateOrder,
         releaseOrder: skip.releaseOrder,
       };
@@ -1962,6 +1969,12 @@ export class Hub {
       ...(result.metaVersion ? { metaVersion: result.metaVersion } : {}),
       ...(result.contentOrder ? { contentOrder: result.contentOrder } : {}),
       reason: result.reason,
+      scope: result.scope ?? skipScopeFor(result.reason, result.detail),
+      ...(result.retryAfterMs !== undefined
+        ? { retryAfterMs: result.retryAfterMs }
+        : retryAfterMsFor(result.reason) !== undefined
+          ? { retryAfterMs: retryAfterMsFor(result.reason) }
+          : {}),
       stateOrder: result.stateOrder,
       releaseOrder: result.releaseOrder,
     };

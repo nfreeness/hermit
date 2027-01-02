@@ -188,6 +188,15 @@ test('client_state validates capabilities against the whitelist and length cap',
     capabilities: ['resync'],
   };
   assert.deepEqual(parseClientMessage(JSON.stringify(state)), state);
+  // Additive capabilities advertised by a current server are accepted on the
+  // legacy path after hello; epoch-2 extension names stay rejected.
+  const additive: ClientMsg = {
+    type: 'client_state',
+    visible: true,
+    viewingOnly: true,
+    capabilities: ['resync', 'session_bounded_detail'],
+  };
+  assert.deepEqual(parseClientMessage(JSON.stringify(additive)), additive);
   const fragmented: ClientMsg = {
     type: 'client_state',
     visible: true,

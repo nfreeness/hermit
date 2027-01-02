@@ -10,9 +10,10 @@ import type { RunResyncSink } from '../agent/run-spool.js';
 import type { ServerMsg } from '@hermit/protocol';
 import {
   PROTOCOL_EPOCH,
-  SERVER_CAPABILITIES,
+  SESSION_BOUNDED_DETAIL_CAPABILITY,
   clientCapabilitiesAtEpoch,
-  serverCapabilitiesAtEpoch,
+  clientCapabilitiesForServer,
+  serverAdvertisedCapabilities,
 } from '@hermit/protocol';
 
 /**
@@ -217,7 +218,7 @@ async function withHub(
   }
 }
 
-test('protocol v2 hello advertises epoch capabilities; default off hello stays 0.2.4', async () => {
+test('protocol v2 hello advertises epoch capabilities; default off advertises baseline plus additive', async () => {
   await withHub(true, async ({ connect }) => {
     const client = await connect();
     const hello = (await client.waitFor((message) => message.type === 'hello')) as Extract<
@@ -225,10 +226,11 @@ test('protocol v2 hello advertises epoch capabilities; default off hello stays 0
       { type: 'hello' }
     >;
     assert.equal(hello.protocolEpoch, PROTOCOL_EPOCH);
-    assert.deepEqual(hello.capabilities, [...serverCapabilitiesAtEpoch(PROTOCOL_EPOCH)]);
+    assert.deepEqual(hello.capabilities, [...serverAdvertisedCapabilities(PROTOCOL_EPOCH)]);
     assert.ok(hello.capabilities?.includes('capability_table_v2'));
     assert.ok(hello.capabilities?.includes('protocol_epoch'));
     assert.ok(hello.capabilities?.includes('run_cursor_v2'));
+    assert.ok(hello.capabilities?.includes(SESSION_BOUNDED_DETAIL_CAPABILITY));
     assert.equal(
       hello.capabilities?.includes('api_rollout'),
       false,
@@ -244,8 +246,21 @@ test('protocol v2 hello advertises epoch capabilities; default off hello stays 0
       { type: 'hello' }
     >;
     assert.equal('protocolEpoch' in hello, false);
-    assert.deepEqual(hello.capabilities, [...SERVER_CAPABILITIES]);
+    assert.deepEqual(hello.capabilities, [...serverAdvertisedCapabilities(1)]);
+    assert.ok(hello.capabilities?.includes(SESSION_BOUNDED_DETAIL_CAPABILITY));
     assert.equal(hello.capabilities?.includes('capability_table_v2'), false);
+    // After hello advertises additive names, the client may declare them on the
+    // legacy path; pre-hello frames remain limited to the baseline.
+    const negotiated = clientCapabilitiesForServer(hello.capabilities);
+    assert.deepEqual(negotiated, [...clientCapabilitiesAtEpoch(1), SESSION_BOUNDED_DETAIL_CAPABILITY]);
+    client.send({ type: 'client_state', visible: true, viewingOnly: false, capabilities: negotiated });
+    const subscribed = await waitForLine(
+      logFile,
+      (line) =>
+        line.msg === 'ws_subscription' &&
+        JSON.stringify(line.data?.capabilities) === JSON.stringify([...negotiated].sort()),
+    );
+    assert.deepEqual(subscribed.data?.capabilities, [...negotiated].sort());
     // Legacy parser keeps rejecting unknown capabilities (no v2 truncation/rejection log path).
     client.send({ type: 'client_state', visible: true, capabilities: ['resync', 'run_cursor_v2'] });
     await client.ping(1);

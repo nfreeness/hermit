@@ -11,6 +11,7 @@ import type {
   ServerMsg,
   SessionSummary,
   SessionTailData,
+  SessionTailSkipClass,
   SessionTailSkipReason,
   StateOrder,
 } from '@hermit/protocol';
@@ -97,11 +98,44 @@ export type TailFetchResult =
       kind: 'skip';
       reason: SessionTailSkipReason;
       detail?: string;
+      scope?: SessionTailSkipClass;
+      retryAfterMs?: number;
       metaVersion?: string;
       contentOrder?: ContentOrder;
       stateOrder: StateOrder;
       releaseOrder: Order;
     };
+
+/** Client-actionable skip class; old servers omit it, new clients map the reason. */
+export function skipScopeFor(reason: SessionTailSkipReason, _detail?: string): SessionTailSkipClass {
+  switch (reason) {
+    case 'hidden':
+    case 'budget':
+    case 'timeout':
+      return 'transient';
+    case 'oversized':
+    case 'incomplete':
+    case 'uncertified':
+    case 'parse-failed':
+      return 'session';
+    case 'none':
+    default:
+      return 'capability';
+  }
+}
+
+export function retryAfterMsFor(reason: SessionTailSkipReason): number | undefined {
+  switch (reason) {
+    case 'hidden':
+      return 1000;
+    case 'budget':
+      return 250;
+    case 'timeout':
+      return 1000;
+    default:
+      return undefined;
+  }
+}
 
 /** Longest an active open with partial metadata acceptance waits for full metadata. */
 export const TAIL_ACTIVE_META_GRACE_MS = 150;
@@ -134,11 +168,21 @@ function isHiddenSession(id: string): boolean {
 function skip(
   reason: SessionTailSkipReason,
   order: StateOrder,
-  extra: { detail?: string; metaVersion?: string; contentOrder?: ContentOrder } = {},
+  extra: {
+    detail?: string;
+    scope?: SessionTailSkipClass;
+    retryAfterMs?: number;
+    metaVersion?: string;
+    contentOrder?: ContentOrder;
+  } = {},
 ): TailFetchResult {
+  const scope = extra.scope ?? skipScopeFor(reason, extra.detail);
+  const retryAfterMs = extra.retryAfterMs ?? retryAfterMsFor(reason);
   return {
     kind: 'skip',
     reason,
+    scope,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(extra.detail ? { detail: extra.detail } : {}),
     ...(extra.metaVersion ? { metaVersion: extra.metaVersion } : {}),
     ...(extra.contentOrder ? { contentOrder: extra.contentOrder } : {}),
@@ -631,11 +675,15 @@ export function tailSkipMessage(
   result: Extract<TailFetchResult, { kind: 'skip' }>,
 ): Extract<ServerMsg, { type: 'session_tail_skip' }> {
   const epoch = currentDetailEpoch() ?? (result.releaseOrder.epoch || '');
+  const scope = result.scope ?? skipScopeFor(result.reason, result.detail);
+  const retryAfterMs = result.retryAfterMs ?? retryAfterMsFor(result.reason);
   return {
     type: 'session_tail_skip',
     sessionId,
     epoch,
     reason: result.reason,
+    scope,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(result.detail ? { detail: result.detail } : {}),
     ...(result.metaVersion ? { metaVersion: result.metaVersion } : {}),
     ...(result.contentOrder ? { contentOrder: result.contentOrder } : {}),

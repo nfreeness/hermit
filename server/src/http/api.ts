@@ -9,8 +9,10 @@ import type {
   BackendSelection,
   BackgroundTaskInfo,
   Capabilities,
+  ContentOrder,
   ClientLogResponse,
   DiagnosticsStatus,
+  Item,
   Preferences,
   ServerLogLevel,
   ServerLogsResponse,
@@ -21,6 +23,7 @@ import type {
   SessionDetail,
   SessionDetailDelta,
   SessionSummary,
+  SessionTailSkipReason,
   ServerErrorCode,
   SetLogLevelRequest,
   SidebarCommand,
@@ -29,12 +32,13 @@ import type {
 import {
   AGENT_BACKENDS,
   BASELINE_PROTOCOL_EPOCH,
+  isOrder,
   isEffortLevel,
   isKnownEffortLevel,
   LOG_SCOPES,
   PROTOCOL_EPOCH,
   SERVER_LOG_SOURCES,
-  serverCapabilitiesAtEpoch,
+  serverAdvertisedCapabilities,
 } from '@hermit/protocol';
 import { MAX_SEARCH_PAGE_SIZE } from '@hermit/protocol/search';
 import { SIDEBAR_LIMITS } from '@hermit/protocol';
@@ -222,8 +226,14 @@ import {
 import { resolveCodexTitleForSession } from '../codex/rollout/display-title.js';
 import { refreshCodexNames } from '../codex/rollout/names.js';
 import { projectGroupPathsAsync } from '../read-model/model.js';
-import { currentDetailEpoch, fetchSessionTail } from '../transcript/tail-service.js';
+import { currentDetailEpoch, fetchSessionTail, skipScopeFor, retryAfterMsFor } from '../transcript/tail-service.js';
 import { normalizeTailWindowRequest } from '../transcript/tail-window.js';
+import {
+  boundSelectedItem,
+  fitBoundedSelection,
+  selectBoundedItems,
+  type BoundedSelection,
+} from '../transcript/bounded-detail.js';
 import {
   buildDetailResponse,
   transformDetailItem,
@@ -1358,7 +1368,7 @@ export function apiRouter(deps: ApiDeps): Router {
         port: deps.runtime.port,
         ...(agentSdkVersion ? { agentSdkVersion } : {}),
         ...(protocolV2On() ? { protocolEpoch: PROTOCOL_EPOCH } : {}),
-        capabilities: [...serverCapabilitiesAtEpoch(protocolEpoch())],
+        capabilities: [...serverAdvertisedCapabilities(protocolEpoch())],
         serverTime: serverNow(),
         timeZone: SERVER_TIME_ZONE,
       });
@@ -3382,7 +3392,25 @@ export function apiRouter(deps: ApiDeps): Router {
     if (!explicitTail && maxBytes === null) return next();
     if (!explicitTail && maxBytes !== null && maxBytes !== TAIL_MAX_BYTES) return next();
     const acceptMetadataPartial = explicitTail && req.query.acceptMetadataPartial === '1';
+    const boundedRequested = explicitTail && req.query.bounded === '1';
     const window = normalizeTailWindowRequest({ limit, maxBytes });
+    // Explicit bounded requests may carry the client's known version so the
+    // server can answer the deterministic `current` shape without a payload.
+    let boundedKnown: { metaVersion: string; contentOrder: ContentOrder } | undefined;
+    if (boundedRequested) {
+      const knownMeta = typeof req.query.metaVersion === 'string' ? req.query.metaVersion : null;
+      const rawContentOrder = typeof req.query.contentOrder === 'string' ? req.query.contentOrder : null;
+      if (knownMeta && rawContentOrder) {
+        try {
+          const parsed = JSON.parse(rawContentOrder) as unknown;
+          if (isOrder(parsed) && typeof (parsed as { epoch?: unknown }).epoch === 'string') {
+            boundedKnown = { metaVersion: knownMeta, contentOrder: parsed as ContentOrder };
+          }
+        } catch {
+          /* malformed known version is ignored */
+        }
+      }
+    }
     void (async () => {
       await refreshTurnDurations();
       const state = getSessionState(id);
@@ -3392,12 +3420,404 @@ export function apiRouter(deps: ApiDeps): Router {
       let result;
       const capture = () =>
         captureDynamicSnapshotWithOrder(id, deps.runManager, prompts, listed, { state }, deps.controls);
+      const logBounded = (
+        outcome: string,
+        reason: string,
+        detail: string | undefined,
+        bytes: number,
+        itemCount: number,
+        truncatedCount: number,
+        partialTurn: boolean,
+        hasMoreBefore: boolean,
+      ): void => {
+        try {
+          diagnosticsLog.info('session_detail_bounded', {
+            sessionId: id,
+            outcome,
+            reason,
+            ...(detail ? { detail } : {}),
+            bytes,
+            itemCount,
+            truncatedItems: truncatedCount,
+            partialTurn,
+            hasMoreBefore,
+          });
+        } catch {
+          /* diagnostics only */
+        }
+      };
+      const sendUnavailable = async (
+        status: 422 | 503,
+        outcome: 'transient' | 'unavailable',
+        reason: SessionTailSkipReason,
+        extra: { detail?: string; retryAfterMs?: number } = {},
+      ): Promise<void> => {
+        if (res.headersSent || res.writableEnded) return;
+        const epoch = currentDetailEpoch() ?? '';
+        const stateOrder = getDetailVersions().nextStateOrder();
+        const bounded = {
+          outcome,
+          reason,
+          ...(extra.detail ? { detail: extra.detail } : {}),
+          ...(extra.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
+          stateOrder,
+          epoch,
+        };
+        const payload = { code: 'session_detail_unavailable', bounded };
+        const bytes = Buffer.byteLength(JSON.stringify(payload));
+        if (extra.retryAfterMs !== undefined) {
+          res.setHeader('Retry-After', String(Math.max(1, Math.ceil(extra.retryAfterMs / 1000))));
+        }
+        res.status(status);
+        logBounded(outcome, reason, extra.detail, bytes, 0, 0, false, false);
+        await sendJson(req, res, payload);
+      };
+      const sendBoundedProjection = async (
+        reason: SessionTailSkipReason,
+        detail: string | undefined,
+      ): Promise<boolean> => {
+        const captured = capture();
+        const snapshot = captured.snapshot;
+        const view = readModelTail(id) ?? (await loadModelTail(id));
+        let sourceItems: Item[];
+        let baseSummary: SessionSummary;
+        let sourceTurns: SessionDetail['turns'];
+        let sourceBranches: SessionDetail['branches'];
+        let sourceTasks: SessionDetail['tasks'];
+        let historyTruncated = false;
+        let metadataComplete = false;
+        let metadataPartial = false;
+        let metadataOmitted: { turns?: number; branches?: number; tasks?: number } | undefined;
+        let metaVersion: string;
+        let contentOrder: ContentOrder;
+        if (view) {
+          sourceItems = view.tail.items;
+          baseSummary = view.tail.summary ?? listedTranscript(id) ?? sessionOriginSummary(id, snapshot.state)!;
+          sourceTurns = view.tail.turns;
+          sourceBranches = view.tail.branches;
+          sourceTasks = view.tail.tasks;
+          historyTruncated = view.tail.historyTruncated === true;
+          metadataComplete = view.tail.metadataComplete === true;
+          metadataPartial = view.tail.metadataPartial === true;
+          metadataOmitted = view.tail.metadataOmitted;
+          metaVersion = view.metaVersion;
+          contentOrder = view.contentOrder;
+        } else {
+          // The read-model tail projection is unavailable for this session
+          // (e.g. a single newest row over the 512 KiB tail window cap). Parse
+          // in the interactive worker (never on the main thread) and build the
+          // bounded newest turn from the parsed detail instead of falling back
+          // to the old 384 KiB page.
+          const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
+          const originNotListed = !listed && state.origin === 'run';
+          const originSummary = originNotListed ? sessionOriginSummary(id, state) : null;
+          let parsed: SessionDetail | null = null;
+          let registered: { metaVersion: string; contentOrder: ContentOrder } | null = null;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const attemptDurations = readTurnDurations(id);
+              const beforeInputs =
+                !originNotListed && file
+                  ? await transcriptVersionInputsAsync({
+                      file,
+                      sessionId: id,
+                      parserVersion: parserVersionFor(backend),
+                      turnDurations: attemptDurations,
+                    })
+                  : null;
+              const candidate = (await pool.detail({
+                sessionId: id,
+                file: originNotListed ? null : file,
+                backend: snapshot.recordedBackend ?? backend,
+                snapshot,
+                query: {},
+                ...(originNotListed && originSummary
+                  ? { emptyBase: { summary: originSummary, items: [], turns: [] } }
+                  : {}),
+                includeSubagents: !originNotListed && backend === 'claude-code',
+                turnDurations: attemptDurations,
+                ...(beforeInputs
+                  ? {
+                      versionInputs: {
+                        fileIdentity: beforeInputs.fileIdentity,
+                        subagentsDigest: beforeInputs.subagentsDigest ?? '',
+                      },
+                    }
+                  : {}),
+              })) as SessionDetail | null;
+              if (!candidate) {
+                parsed = null;
+                break;
+              }
+              if (beforeInputs) {
+                const afterInputs = await transcriptVersionInputsAsync({
+                  file: file!,
+                  sessionId: id,
+                  parserVersion: parserVersionFor(backend),
+                  turnDurations: readTurnDurations(id),
+                });
+                if (
+                  afterInputs.fileIdentity !== beforeInputs.fileIdentity ||
+                  afterInputs.subagentsDigest !== beforeInputs.subagentsDigest ||
+                  afterInputs.turnDurationsDigest !== beforeInputs.turnDurationsDigest
+                ) {
+                  if (attempt === 0) continue;
+                  return false;
+                }
+                const version = getDetailVersions().registerCurrent(id, beforeInputs);
+                registered = { metaVersion: version.metaVersion, contentOrder: version.contentOrder };
+              }
+              parsed = candidate;
+              break;
+            } catch {
+              return false;
+            }
+          }
+          if (!parsed || parsed.items.length === 0) return false;
+          sourceItems = parsed.items;
+          baseSummary = parsed.summary ?? listedTranscript(id) ?? sessionOriginSummary(id, snapshot.state) ?? null!;
+          if (!baseSummary) return false;
+          sourceTurns = parsed.turns;
+          sourceBranches = parsed.branches;
+          sourceTasks = parsed.tasks;
+          historyTruncated = parsed.historyTruncated === true;
+          metadataComplete = true;
+          metaVersion = registered?.metaVersion ?? `bounded:${captured.stateOrder.epoch}:${captured.stateOrder.seq}`;
+          contentOrder = registered?.contentOrder ?? captured.stateOrder;
+        }
+        const selection = selectBoundedItems(sourceItems, {
+          ...(historyTruncated ? { hasMoreBefore: true } : {}),
+          before: sourceItems[0]?.id ?? null,
+        });
+        if (!selection) return false;
+        const baseFor = {
+          summary: baseSummary,
+          ...(sourceTurns ? { turns: sourceTurns } : {}),
+          ...(sourceBranches ? { branches: sourceBranches } : {}),
+          ...(sourceTasks ? { tasks: sourceTasks } : {}),
+        };
+        const built = buildDetailResponse(
+          {
+            ...baseFor,
+            items: selection.items,
+          },
+          snapshot,
+          {},
+        ) as Extract<ReturnType<typeof buildDetailResponse>, { summary: unknown }>;
+        const epoch = captured.stateOrder.epoch || contentOrder.epoch;
+        const boundedFor = (
+          fitted: BoundedSelection,
+          outcome: 'bounded',
+          hasMoreBefore: boolean,
+          before: string | null,
+          partialTurn: boolean,
+        ) => ({
+          outcome,
+          reason,
+          ...(detail ? { detail } : {}),
+          ...(fitted.truncatedItems.length > 0 ? { truncatedItems: fitted.truncatedItems } : {}),
+          partialTurn,
+          hasMoreBefore,
+          before,
+          contentOrder,
+          metaVersion,
+          stateOrder: captured.stateOrder,
+          epoch,
+        });
+        const initialBounded = boundedFor(
+          selection,
+          'bounded',
+          selection.hasMoreBefore,
+          selection.before,
+          selection.partialTurn,
+        );
+        const basePayload = (
+          items: typeof built.items,
+          hasMoreBefore: boolean,
+          before: string | null,
+          partialTurn: boolean,
+        ) => ({
+          summary: built.summary,
+          items,
+          ...(sourceTurns ? { turns: sourceTurns } : {}),
+          ...(sourceBranches ? { branches: sourceBranches } : {}),
+          ...(built.tasks !== undefined ? { tasks: built.tasks } : {}),
+          ...(built.tasksStale ? { tasksStale: true } : {}),
+          tasksComplete: false,
+          hasMoreBefore,
+          before,
+          ...(historyTruncated || partialTurn ? { historyTruncated: true } : {}),
+          metaVersion,
+          contentOrder,
+          stateOrder: captured.stateOrder,
+          metadataComplete,
+          ...(metadataPartial ? { metadataPartial: true } : {}),
+          ...(metadataOmitted ? { metadataOmitted } : {}),
+          bounded: initialBounded,
+        });
+        const fitted = fitBoundedSelection(
+          selection,
+          (items) => {
+            const meta = {
+              ...initialBounded,
+              truncatedItems: selection.truncatedItems.filter((entry) =>
+                items.some((item) => item.id === entry.itemId),
+              ),
+              before: items[0]?.id ?? null,
+            };
+            return Buffer.byteLength(
+              JSON.stringify({
+                ...basePayload(items, true, items[0]?.id ?? null, true),
+                bounded: meta,
+              }),
+            );
+          },
+          TAIL_FRAME_MAX_BYTES,
+        );
+        if (!fitted) {
+          // Single newest item still too large with the summary: bound it
+          // further to half the frame cap before giving up.
+          const last = built.items[built.items.length - 1];
+          if (!last) return false;
+          const slim = boundSelectedItem(last, Math.floor(TAIL_FRAME_MAX_BYTES / 2));
+          if (!slim) return false;
+          const items = [slim.item];
+          const truncatedItems = [
+            ...selection.truncatedItems.filter((entry) => entry.itemId === slim.item.id),
+            ...(slim.truncated ? [slim.truncated] : []),
+          ].filter((entry, index, all) => all.findIndex((other) => other.itemId === entry.itemId) === index);
+          const bounded = {
+            ...initialBounded,
+            truncatedItems,
+            hasMoreBefore: true,
+            before: slim.item.id,
+            partialTurn: true,
+          };
+          const payload = {
+            ...basePayload(items, true, slim.item.id, true),
+            bounded,
+          };
+          const bytes = Buffer.byteLength(JSON.stringify(payload));
+          if (bytes > TAIL_FRAME_MAX_BYTES) return false;
+          logBounded('bounded', reason, detail, bytes, items.length, truncatedItems.length, true, true);
+          if (res.headersSent || res.writableEnded) return true;
+          await sendJson(req, res, payload);
+          return true;
+        }
+        const bounded = {
+          ...initialBounded,
+          truncatedItems: fitted.truncatedItems,
+          hasMoreBefore: fitted.hasMoreBefore,
+          before: fitted.before,
+          partialTurn: fitted.partialTurn,
+        };
+        const finalBuilt = buildDetailResponse(
+          {
+            ...baseFor,
+            items: fitted.items as typeof built.items,
+          },
+          snapshot,
+          {},
+        ) as Extract<ReturnType<typeof buildDetailResponse>, { summary: unknown }>;
+        const payload = {
+          ...basePayload(finalBuilt.items, fitted.hasMoreBefore, fitted.before, fitted.partialTurn),
+          summary: finalBuilt.summary,
+          ...(finalBuilt.tasks !== undefined ? { tasks: finalBuilt.tasks } : {}),
+          ...(finalBuilt.tasksStale ? { tasksStale: true } : {}),
+          bounded,
+        };
+        const bytes = Buffer.byteLength(JSON.stringify(payload));
+        if (bytes > TAIL_FRAME_MAX_BYTES) return false;
+        logBounded(
+          'bounded',
+          reason,
+          detail,
+          bytes,
+          fitted.items.length,
+          fitted.truncatedItems.length,
+          fitted.partialTurn,
+          fitted.hasMoreBefore,
+        );
+        if (res.headersSent || res.writableEnded) return true;
+        await sendJson(req, res, payload);
+        return true;
+      };
       try {
-        result = await fetchSessionTail(id, { acceptMetadataPartial, capture, window, priority: true });
+        result = await fetchSessionTail(id, {
+          acceptMetadataPartial,
+          capture,
+          window,
+          priority: true,
+          ...(boundedKnown ? { known: boundedKnown } : {}),
+        });
       } catch {
-        return next();
+        if (!boundedRequested) return next();
+        await sendUnavailable(422, 'unavailable', 'parse-failed', { detail: 'fetch-failed' });
+        return;
       }
-      if (result.kind !== 'tail') return next();
+      if (result.kind !== 'tail') {
+        if (!boundedRequested) return next();
+        if (result.kind === 'busy') {
+          await sendUnavailable(503, 'transient', 'budget', { detail: 'tail-lane-busy', retryAfterMs: 250 });
+          return;
+        }
+        if (result.kind === 'current') {
+          const payload = {
+            sessionId: id,
+            epoch: result.contentOrder.epoch,
+            stateOrder: result.stateOrder,
+            contentOrder: result.contentOrder,
+            metaVersion: result.metaVersion,
+            unchanged: true,
+            bounded: {
+              outcome: 'current',
+              reason: 'none',
+              stateOrder: result.stateOrder,
+              epoch: result.contentOrder.epoch,
+            },
+          };
+          const bytes = Buffer.byteLength(JSON.stringify(payload));
+          logBounded('current', 'none', undefined, bytes, 0, 0, false, false);
+          if (res.headersSent || res.writableEnded) return;
+          await sendJson(req, res, payload);
+          return;
+        }
+        const scope = result.scope ?? skipScopeFor(result.reason, result.detail);
+        const epoch = result.releaseOrder.epoch || currentDetailEpoch() || '';
+        if (result.reason === 'hidden') {
+          const payload = {
+            sessionId: id,
+            epoch,
+            stateOrder: result.stateOrder,
+            unchanged: true,
+            bounded: {
+              outcome: 'hidden',
+              reason: 'hidden',
+              ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
+              stateOrder: result.stateOrder,
+              epoch,
+            },
+          };
+          const bytes = Buffer.byteLength(JSON.stringify(payload));
+          logBounded('hidden', 'hidden', result.detail, bytes, 0, 0, false, false);
+          if (res.headersSent || res.writableEnded) return;
+          await sendJson(req, res, payload);
+          return;
+        }
+        if (scope === 'transient') {
+          await sendUnavailable(503, 'transient', result.reason, {
+            ...(result.detail ? { detail: result.detail } : {}),
+            retryAfterMs: result.retryAfterMs ?? retryAfterMsFor(result.reason) ?? 250,
+          });
+          return;
+        }
+        if (scope === 'session' && (await sendBoundedProjection(result.reason, result.detail))) return;
+        await sendUnavailable(422, 'unavailable', result.reason, {
+          ...(result.detail ? { detail: result.detail } : {}),
+          ...(result.retryAfterMs !== undefined ? { retryAfterMs: result.retryAfterMs } : {}),
+        });
+        return;
+      }
       const frame = result.frame;
       const snapshot = frame.snapshot ?? capture().snapshot;
       const base = {
@@ -3456,11 +3876,135 @@ export function apiRouter(deps: ApiDeps): Router {
         ...(frame.metadataPartial ? { metadataPartial: true } : {}),
         ...(frame.metadataOmitted ? { metadataOmitted: frame.metadataOmitted } : {}),
       };
-      if (Buffer.byteLength(JSON.stringify(payload)) > TAIL_FRAME_MAX_BYTES) return next();
+      if (boundedRequested) {
+        payload.bounded = {
+          outcome: 'bounded',
+          reason: 'none',
+          hasMoreBefore: frame.tail.hasMoreBefore === true,
+          before: frame.tail.before ?? null,
+          contentOrder: frame.contentOrder,
+          metaVersion: frame.metaVersion,
+          stateOrder: frame.stateOrder,
+          epoch: frame.contentOrder.epoch,
+        };
+      }
+      const payloadBytes = Buffer.byteLength(JSON.stringify(payload));
+      if (payloadBytes > TAIL_FRAME_MAX_BYTES) {
+        if (!boundedRequested) return next();
+        // A normal tail that crossed the cap once bounded metadata was added:
+        // fall through to the bounded projection instead of the old page.
+        if (await sendBoundedProjection('oversized', 'frame-bytes')) return;
+        await sendUnavailable(422, 'unavailable', 'oversized', { detail: 'frame-bytes' });
+        return;
+      }
+      if (boundedRequested) {
+        logBounded(
+          'bounded',
+          'none',
+          undefined,
+          payloadBytes,
+          built.items.length,
+          0,
+          false,
+          frame.tail.hasMoreBefore === true,
+        );
+      }
       if (res.headersSent || res.writableEnded) return;
       await sendJson(req, res, payload);
     })();
   });
+
+  /**
+   * Bounded slice reader for one item's full content (used by the truncated
+   * item "load full content" action). Returns sequential chunks of the item's
+   * serialized JSON so one response never exceeds the frame cap; the client
+   * reassembles and parses them.
+   */
+  router.get(
+    '/sessions/:id/items/:itemId',
+    asyncRoute(async (req, res) => {
+      const id = req.params.id;
+      const itemId = req.params.itemId;
+      const view = readModelTail(id) ?? (await loadModelTail(id));
+      let item: unknown = view?.tail.items.find((entry) => entry.id === itemId) ?? null;
+      if (!item) {
+        const pool = deps.interactivePool;
+        if (pool) {
+          const state = getSessionState(id);
+          const listed = listedTranscript(id) !== null;
+          const file = deps.transcript.transcriptFile?.(id) ?? null;
+          if (file || state.origin === 'run') {
+            const captured = captureDynamicSnapshotWithOrder(
+              id,
+              deps.runManager,
+              prompts,
+              listed,
+              { state },
+              deps.controls,
+            );
+            const backend = captured.snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
+            const originNotListed = !listed && state.origin === 'run';
+            const originSummary = originNotListed ? sessionOriginSummary(id, state) : null;
+            const detail = (await pool.detail({
+              sessionId: id,
+              file: originNotListed ? null : file,
+              backend,
+              snapshot: captured.snapshot,
+              query: {},
+              ...(originNotListed && originSummary
+                ? { emptyBase: { summary: originSummary, items: [], turns: [] } }
+                : {}),
+              includeSubagents: !originNotListed && backend === 'claude-code',
+              turnDurations: readTurnDurations(id),
+            })) as SessionDetail | null;
+            item = detail?.items.find((entry) => entry.id === itemId) ?? null;
+          }
+        } else {
+          const detail = deps.transcript.getSession(id);
+          item = detail?.items.find((entry) => entry.id === itemId) ?? null;
+        }
+      }
+      if (!item) return sendError(res, 404, 'session_missing', 'item not found');
+      const serialized = JSON.stringify(item);
+      if (Buffer.byteLength(serialized) > 32 * 1024 * 1024) {
+        return sendError(res, 413, 'session_item_too_large', 'item exceeds the bounded slice limit');
+      }
+      const rawOffset = typeof req.query.slice === 'string' ? Number(req.query.slice) : 0;
+      const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+      const maxBytesRaw = typeof req.query.maxBytes === 'string' ? Number(req.query.maxBytes) : null;
+      const maxBytes =
+        maxBytesRaw !== null && Number.isFinite(maxBytesRaw)
+          ? Math.min(TAIL_FRAME_MAX_BYTES - 512, Math.max(1024, Math.trunc(maxBytesRaw)))
+          : TAIL_FRAME_MAX_BYTES - 512;
+      if (offset > serialized.length) {
+        return sendError(res, 400, 'request_malformed', 'slice offset out of range');
+      }
+      const overhead = 256;
+      let end = Math.min(serialized.length, offset + Math.max(1, maxBytes - overhead));
+      // Avoid cutting a surrogate pair in half.
+      if (end < serialized.length) {
+        const code = serialized.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff && end > offset) end -= 1;
+      }
+      // Shrink the chunk until the response fits the byte cap (multi-byte text).
+      let chunk = serialized.slice(offset, end);
+      const build = (text: string) => ({
+        itemId,
+        offset,
+        nextOffset: offset + text.length,
+        totalChars: serialized.length,
+        done: offset + text.length >= serialized.length,
+        chunk: text,
+      });
+      while (Buffer.byteLength(JSON.stringify(build(chunk))) > maxBytes && chunk.length > 1) {
+        chunk = chunk.slice(0, Math.max(1, Math.floor(chunk.length * 0.8)));
+      }
+      if (Buffer.byteLength(JSON.stringify(build(chunk))) > maxBytes) {
+        return sendError(res, 413, 'session_item_too_large', 'item slice exceeds the response cap');
+      }
+      await sendJson(req, res, build(chunk));
+    }),
+  );
 
   /**
    * Production detail path: the request-start dynamic snapshot and query go to

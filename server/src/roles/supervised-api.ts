@@ -6,7 +6,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ApiRuntimeMarker } from '@hermit/runtime/manifest';
-import { BASELINE_PROTOCOL_EPOCH, PROTOCOL_EPOCH, serverCapabilitiesAtEpoch } from '@hermit/protocol';
+import { BASELINE_PROTOCOL_EPOCH, PROTOCOL_EPOCH, serverAdvertisedCapabilities } from '@hermit/protocol';
 import { STATE_DIR, ensureStateDir } from '../config.js';
 import { roleLayoutOn } from '../feature-flags.js';
 import { IpcClient } from '../ipc/client.js';
@@ -849,7 +849,7 @@ export async function runSupervisedApi(options: SupervisedApiOptions = {}): Prom
   const apiSocket = selectIpcSocketCandidate({ kind: 'api', apiBootId: BOOT_ID }, { stateDir });
   const protocolV2 = protocolV2Enabled(log);
   const epoch = protocolV2 ? PROTOCOL_EPOCH : BASELINE_PROTOCOL_EPOCH;
-  const capabilities = [...serverCapabilitiesAtEpoch(epoch)];
+  const capabilities = [...serverAdvertisedCapabilities(epoch)];
   const processStart = processIdentityOf(process.pid)?.startToken;
   const trial = options.trial === true || process.env.HERMIT_API_MODE === 'trial';
   installWriterGate(BOOT_ID);

@@ -13,6 +13,13 @@
  * breaking semantic change increments the epoch. Missing `protocolEpoch`
  * means 1. Capabilities introduced in a later epoch are never advertised to,
  * or sent by, a peer that did not declare the newer table.
+ *
+ * Additive capabilities (`additive: true`) are optional features that may be
+ * negotiated by name on any epoch, including the default protocol v1 path:
+ * current servers advertise them in `hello` and `/api/meta`, and a client only
+ * declares them after seeing the advertisement. They never enter the frozen
+ * 0.2.4 baseline exports or the epoch lists, so a 0.2.4 peer never receives
+ * a capability name it does not know.
  */
 
 export const FRAME_CHUNKS_CAPABILITY = 'frame_chunks';
@@ -20,6 +27,7 @@ export const SESSION_TAIL_CAPABILITY = 'session_tail';
 export const VIEW_SUBSCRIPTION_CAPABILITY = 'view_subscription';
 export const SESSION_ORIGIN_RUN_CAPABILITY = 'session_origin_run';
 export const SERVER_STOP_CAPABILITY = 'server_stop';
+export const SESSION_BOUNDED_DETAIL_CAPABILITY = 'session_bounded_detail';
 
 export const PROTOCOL_EPOCH_CAPABILITY = 'protocol_epoch';
 export const CAPABILITY_TABLE_V2_CAPABILITY = 'capability_table_v2';
@@ -35,6 +43,12 @@ export interface CapabilityDefinition {
   directions: readonly CapabilityDirection[];
   /** Protocol epoch that first defined this capability (1 = 0.2.4 baseline). */
   sinceEpoch: number;
+  /**
+   * Optional additive capability: advertised by current servers and negotiated
+   * by name after hello on every epoch, without entering the frozen epoch
+   * tables or the 0.2.4 baseline exports.
+   */
+  additive?: boolean;
   description: string;
 }
 
@@ -128,6 +142,13 @@ export const CAPABILITY_TABLE = [
     sinceEpoch: 3,
     description: 'Runner generation ids carried by hello and run events (P3/P4).',
   },
+  {
+    name: SESSION_BOUNDED_DETAIL_CAPABILITY,
+    directions: ['client', 'server'],
+    sinceEpoch: 1,
+    additive: true,
+    description: 'Explicit bounded detail contract (bounded=1): latest-first projection, truncation and skip scope.',
+  },
 ] as const satisfies readonly CapabilityDefinition[];
 
 type CapabilityEntry = (typeof CAPABILITY_TABLE)[number];
@@ -144,21 +165,58 @@ type NameWithDirection<E, D extends CapabilityDirection> = E extends {
 export type ClientCapability = NameWithDirection<CapabilityEntry, 'client'>;
 export type ServerCapability = NameWithDirection<CapabilityEntry, 'server'>;
 
+function isAdditive(entry: CapabilityEntry): boolean {
+  return 'additive' in entry && entry.additive === true;
+}
+
 function entriesFor(direction: CapabilityDirection, maxEpoch: number): readonly CapabilityEntry[] {
   return CAPABILITY_TABLE.filter(
-    (entry) => (entry.directions as readonly CapabilityDirection[]).includes(direction) && entry.sinceEpoch <= maxEpoch,
+    (entry) =>
+      (entry.directions as readonly CapabilityDirection[]).includes(direction) &&
+      !isAdditive(entry) &&
+      entry.sinceEpoch <= maxEpoch,
   );
 }
 
-/** Client capabilities at a protocol epoch, in registry order. */
+function advertisedEntriesFor(direction: CapabilityDirection, maxEpoch: number): readonly CapabilityEntry[] {
+  return CAPABILITY_TABLE.filter(
+    (entry) =>
+      (entry.directions as readonly CapabilityDirection[]).includes(direction) &&
+      (isAdditive(entry) || entry.sinceEpoch <= maxEpoch),
+  );
+}
+
+/** Client capabilities at a protocol epoch, in registry order (frozen epoch table). */
 export function clientCapabilitiesAtEpoch(epoch: number): readonly ClientCapability[] {
   return entriesFor('client', epoch).map((entry) => entry.name as ClientCapability);
 }
 
-/** Server capabilities at a protocol epoch, in registry order. */
+/** Server capabilities at a protocol epoch, in registry order (frozen epoch table). */
 export function serverCapabilitiesAtEpoch(epoch: number): readonly ServerCapability[] {
   return entriesFor('server', epoch)
     .map((entry) => entry.name as ServerCapability)
+    .slice(0, CAPABILITIES_MAX);
+}
+
+/**
+ * Server capabilities advertised in `hello` and `/api/meta` at an epoch:
+ * the epoch table plus additive capabilities, which are available on every
+ * epoch and only sent by a client after seeing them here.
+ */
+export function serverAdvertisedCapabilities(epoch: number): readonly ServerCapability[] {
+  return advertisedEntriesFor('server', epoch)
+    .map((entry) => entry.name as ServerCapability)
+    .slice(0, CAPABILITIES_MAX);
+}
+
+/**
+ * Client capabilities negotiable at an epoch: the epoch table plus additive
+ * capabilities, which a current client may declare once the server has
+ * advertised them.
+ */
+export function clientNegotiableCapabilitiesAtEpoch(epoch: number): readonly ClientCapability[] {
+  return advertisedEntriesFor('client', epoch)
+    .map((entry) => entry.name as ClientCapability)
     .slice(0, CAPABILITIES_MAX);
 }
 
@@ -199,7 +257,7 @@ export function clientCapabilitiesForServer(
   const serverEpoch = protocolEpochOf(protocolEpoch);
   const tableV2 = advertised.has(CAPABILITY_TABLE_V2_CAPABILITY) && serverEpoch >= 2;
   const maxEpoch = tableV2 ? Math.min(PROTOCOL_EPOCH, serverEpoch) : BASELINE_PROTOCOL_EPOCH;
-  return entriesFor('client', maxEpoch)
+  return advertisedEntriesFor('client', maxEpoch)
     .filter((entry) => advertised.has(entry.name))
     .map((entry) => entry.name as ClientCapability)
     .slice(0, CAPABILITIES_MAX);
@@ -239,7 +297,7 @@ export function normalizeClientCapabilitiesV2(
     }
   }
   const requested = new Set<string>(value);
-  const known = entriesFor('client', maxEpoch)
+  const known = advertisedEntriesFor('client', maxEpoch)
     .filter((entry) => requested.has(entry.name))
     .map((entry) => entry.name as ClientCapability);
   const kept = known.slice(0, CAPABILITIES_MAX);

@@ -809,7 +809,18 @@ export type WrapUpAction = { label: string; action?: undefined } | { action: str
  */
 export type AssistantPhase = 'commentary' | 'final_answer';
 
-export type Item =
+export interface ItemTruncation {
+  /**
+   * Server-side bounded detail cut this item to fit the display budget. The
+   * item still holds the newest content (middle omitted with the shared
+   * omission marker); `originalBytes` is the full serialized size.
+   */
+  truncated?: true;
+  originalBytes?: number;
+  previewBytes?: number;
+}
+
+export type Item = (
   | {
       kind: 'user';
       id: string;
@@ -950,7 +961,9 @@ export type Item =
        */
       raw?: string;
       turnId?: string;
-    };
+    }
+) &
+  ItemTruncation;
 
 export interface SessionDetail {
   summary: SessionSummary;
@@ -1015,6 +1028,36 @@ export interface SessionDetail {
   updatedItems?: Item[];
   /** False when the projection could not prove `updatedItems`; absence is not "no change". */
   updatedItemsComplete?: boolean;
+  /** Present only on `bounded=1` responses; deterministic outcome marker. */
+  bounded?: BoundedDetail;
+}
+
+export type SessionTailSkipClass = 'capability' | 'transient' | 'session';
+
+export interface BoundedTruncatedItem {
+  itemId: string;
+  originalBytes: number;
+  previewBytes: number;
+}
+
+export interface BoundedDetail {
+  outcome: 'bounded' | 'current' | 'transient' | 'hidden' | 'unavailable';
+  reason: SessionTailSkipReason;
+  detail?: string;
+  retryAfterMs?: number;
+  truncatedItems?: BoundedTruncatedItem[];
+  partialTurn?: boolean;
+  hasMoreBefore?: boolean;
+  before?: string | null;
+  contentOrder?: ContentOrder;
+  metaVersion?: string;
+  stateOrder: StateOrder;
+  epoch: string;
+}
+
+export interface BoundedUnavailableResponse {
+  code: 'session_detail_unavailable';
+  bounded: BoundedDetail;
 }
 
 /** A terminal branch that diverged from the selected chain. */
@@ -1174,6 +1217,8 @@ export interface SessionTailAckEntry {
   /** Current content order (or state order when none) used to release gating. */
   releaseOrder: Order;
   reason?: SessionTailSkipReason;
+  scope?: SessionTailSkipClass;
+  retryAfterMs?: number;
 }
 
 export interface SessionWatchKnown {
@@ -2842,6 +2887,10 @@ export type ServerMsg =
       contentOrder?: ContentOrder;
       stateOrder: StateOrder;
       releaseOrder: Order;
+      /** Client-actionable skip class; absent on old servers (client maps reason). */
+      scope?: SessionTailSkipClass;
+      /** Suggested retry delay for transient skips. */
+      retryAfterMs?: number;
     }
   | RunResyncStartMsg
   | RunResyncChunkMsg
@@ -3299,6 +3348,8 @@ export type ServerErrorCode =
   | 'transcript_job_failed'
   | 'transcript_changed'
   | 'transcript_read_failed'
+  | 'session_detail_unavailable'
+  | 'session_item_too_large'
   | 'export_format_invalid'
   | 'export_failed'
   | 'session_title_required'
