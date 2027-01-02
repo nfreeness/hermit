@@ -54,7 +54,7 @@
 
 监督模式（`HERMIT_SUPERVISOR` 启用）下这几条语义不变，但作用对象是整个监督栈：打包壳仍经 `launchCommand` 以 `--role=supervisor` 拉起，默认未设 `HERMIT_SUPERVISOR` 时仍回退旧单进程；新壳附着、健康检查与停止标记核对都以 Supervisor 的 `server.json`/`/api/health` 为准，退出、应用内更新与 SIGTERM 仍只 `detach`，Supervisor 与 API 及其中的会话/任务继续运行。整栈停止（显式停止、升级切换 stop、信号回退）由 Supervisor 协调：先排空并停止 API 子进程，再退出自身并写停止标记与 `server.stop.json`；壳看到匹配标记进入停止态，不自动重启。旧壳 0.2.4 不识别 Supervisor 角色，只把它当普通 server 附着与停止；当确认没有已附着的 0.2.4 旧壳在线时，升级切换路径可用 `intent:'switch'` 停止旧栈，随后新壳以自身运行时为锚点拉起 Supervisor，锚点引导与旧壳在线时的普通停止边界见 [DESKTOP-REMOTE.md](DESKTOP-REMOTE.md#进程生命周期) 与 [OPERATIONS.md](OPERATIONS.md#监督模式supervisor-与-api)。P2a 只验证 Supervisor 入口、附着、停止与旧壳边界，完整的自动更新切换流程与旧壳锚点引导归后续阶段（P3）。
 
-角色布局开关（`HERMIT_ROLE_LAYOUT`，F4a）打开时，stage/归档/安装/升级会写出发布锚点（旧布局 + `.hermit-release.json`）与 `runtime/api|web|runner`、`runtime/roles/{deps,node}`；`upgrade.json` 仍只写单段锚点 `runtimeDir` 与既有字段（`buildKey=releaseBuildKey`），schema 不增，Supervisor/协调器切换与角色目录采用归后续阶段；旧版壳读写这些已知字段保持兼容。
+角色布局开关（`HERMIT_ROLE_LAYOUT`，F4a）打开时，stage/归档/安装/升级会写出发布锚点（旧布局 + `.hermit-release.json`）与 `runtime/api|web|runner`、`runtime/roles/{deps,node}`；`upgrade.json` 仍只写单段锚点 `runtimeDir` 与既有字段（`buildKey=releaseBuildKey`），schema 不增，Supervisor/协调器切换与角色目录采用归后续阶段；旧版壳读写这些已知字段保持兼容。角色目录不写入 `upgrade.json`（只保留单段 `runtimeDir` 锚点与既有字段）；`upgrade.json` 仍由桌面/CLI 协调器写、Supervisor 只读，`activeRelease`/`rollbackTarget` 只从上一轮 `runtime/supervisor.json` 沿用、不写新字段，P2b 的 `api.rollbackTarget` 不写入、清空或切流（归 P3）。回滚配对保护依赖 `runtime/.locks/gc.lock`：目标有效且 F4a 开时 Supervisor 启动即长期持有该锁，防止 F4a 角色布局 GC 回收回滚锚点；该保护只对新 GC 生效，旧 0.2.4 GC 不识别 `rollbackTarget`，活锁时跳过，Supervisor 被 SIGKILL 留下死锁或正常释放锁后会回收并删除仅由 `rollbackTarget` 保护的锚点（残余窗口见 [OPERATIONS.md](OPERATIONS.md#旧运行时回收gc)）。升级/回滚前确认没有 0.2.4 旧壳或旧 CLI 在线。
 
 ## 更新内容
 
