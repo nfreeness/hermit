@@ -1932,6 +1932,10 @@ msgid "会话状态已变化，请确认后再分叉。"
 msgstr "The session state changed. Review it and try forking again."
 
 #: src/i18n/server-errors.ts
+msgid "会话状态暂时不可用，请稍后重试。"
+msgstr "Session state is temporarily unavailable. Please try again later."
+
+#: src/i18n/server-errors.ts
 msgid "会话的提示词文本不存在"
 msgstr "The conversation's prompt text is missing"
 

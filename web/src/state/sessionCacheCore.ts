@@ -56,7 +56,9 @@ export const MAX_SESSION_VIEWS = 200;
 // (which made a 304 paint without spinners) to "live state kept while the
 // snapshot is fresh, then stripped together with the ETag". A dedicated
 // version invalidates only list rows, not the transcript cache.
-const LIST_VERSION = 1;
+// 2: rows carry the per-row dynamic `stateOrder` captured with the summary so
+// clients can CAS state observations against list refreshes.
+const LIST_VERSION = 2;
 /** After this, a cached list is a cold-start hint, not a live status. */
 const LIST_LIVE_TTL_MS = 60_000;
 const STORE_TRANSCRIPTS = 'transcripts';

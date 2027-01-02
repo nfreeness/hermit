@@ -53,7 +53,7 @@ export function staticAtLeast(
   obs: DynamicObservation,
   base: { metaVersion?: string; contentOrder?: ContentOrder },
 ): boolean {
-  if (!staticKnown(base) || !base.contentOrder) return false;
+  if (!staticKnown(base) || !base.contentOrder || !obs.contentOrder) return false;
   const cmp = compareOrder(obs.contentOrder, base.contentOrder);
   if (cmp === null) return false;
   if (obs.metaVersion === base.metaVersion) return cmp >= 0;
@@ -75,26 +75,28 @@ function timestampOf(value: unknown): number | null {
  */
 export function applyDynamicObservation<T extends OverlayBase>(base: T, obs: DynamicObservation): T {
   const summaryRecord = { ...base.summary } as unknown as Record<string, unknown>;
-  const obsRecord = obs.summary as unknown as Record<string, unknown>;
-  for (const key of OVERLAY_STATE_SUMMARY_KEYS) {
-    const value = obsRecord[key];
-    if (value === undefined) delete summaryRecord[key];
-    else summaryRecord[key] = value;
+  const obsRecord = (obs.summary ?? {}) as unknown as Record<string, unknown>;
+  if (obs.summary) {
+    for (const key of OVERLAY_STATE_SUMMARY_KEYS) {
+      const value = obsRecord[key];
+      if (value === undefined) delete summaryRecord[key];
+      else summaryRecord[key] = value;
+    }
   }
   const atLeast = staticAtLeast(obs, base);
-  if (atLeast) {
+  if (atLeast && obs.summary) {
     for (const key of OVERLAY_STATIC_SUMMARY_KEYS) {
       const value = obsRecord[key];
       if (value === undefined) delete summaryRecord[key];
       else summaryRecord[key] = value;
     }
     for (const key of ['goal', 'lastTurnId'] as const) {
-      if (Object.prototype.hasOwnProperty.call(obsRecord, key) && obsRecord[key] !== undefined) {
+      if (Object.hasOwn(obsRecord, key) && obsRecord[key] !== undefined) {
         summaryRecord[key] = obsRecord[key];
       }
     }
   }
-  if (Object.prototype.hasOwnProperty.call(obsRecord, 'context')) {
+  if (obs.summary && Object.hasOwn(obsRecord, 'context')) {
     const obsContext = obsRecord.context;
     if (obsContext !== undefined) {
       const baseContext = summaryRecord.context;
@@ -110,9 +112,10 @@ export function applyDynamicObservation<T extends OverlayBase>(base: T, obs: Dyn
   }
 
   let nextTasks = base.tasks;
-  const obsHasTasksView = obs.tasks !== undefined || obs.tasksComplete === true;
+  const obsHasTasksView =
+    obs.tasks !== undefined || obs.tasksComplete === true || obs.stateStale === true || obs.stateGap === true;
   if (obs.tasksComplete === true) {
-    if (atLeast || !staticKnown(base)) nextTasks = obs.tasks ?? [];
+    if (atLeast || !staticKnown(base) || !obs.contentOrder) nextTasks = obs.tasks ?? [];
     else nextTasks = mergeTasks(obs.tasks, base.tasks);
   } else if (obs.tasks !== undefined) {
     nextTasks = mergeTasks(obs.tasks, base.tasks);

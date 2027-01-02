@@ -1932,6 +1932,10 @@ msgid "会话状态已变化，请确认后再分叉。"
 msgstr "工作階段狀態已變更，請確認後再分岔。"
 
 #: src/i18n/server-errors.ts
+msgid "会话状态暂时不可用，请稍后重试。"
+msgstr "工作階段狀態暫時無法使用，請稍後再試。"
+
+#: src/i18n/server-errors.ts
 msgid "会话的提示词文本不存在"
 msgstr "工作階段的提示詞文字不存在"
 

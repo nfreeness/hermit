@@ -48,6 +48,7 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   session_state_unknown: () => t`暂时无法确认会话状态，请稍后再试。`,
   session_detail_unavailable: () => t`会话详情暂时不可用，请稍后重试。`,
   session_item_too_large: () => t`这条内容过大，无法完整加载。`,
+  session_state_unavailable: () => t`会话状态暂时不可用，请稍后重试。`,
   session_fork_unavailable: () => t`当前没有可分叉的已完成对话。`,
   session_fork_changed: () => t`会话状态已变化，请确认后再分叉。`,
   session_job_state_changed: () => t`任务状态已变化，请查看最新状态后重试。`,

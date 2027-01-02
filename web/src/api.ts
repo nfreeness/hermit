@@ -46,6 +46,7 @@ import type {
   StateOrder,
   Order,
   BoundedDetail,
+  SessionStateSnapshot,
   BackgroundTaskInfo,
   Branch,
   TurnInfo,
@@ -618,6 +619,15 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}?${params.toString()}`,
       { signal: options.signal },
       options.timeoutMs ?? DETAIL_REQUEST_TIMEOUT_MS,
+    );
+  },
+  /** Independent state snapshot; `since` at/after current answers unchanged. */
+  sessionState: (id: string, since?: Order | null, signal?: AbortSignal) => {
+    const query = since ? `?since=${encodeURIComponent(JSON.stringify(since))}` : '';
+    return request<SessionStateSnapshot>(
+      `/api/sessions/${encodeURIComponent(id)}/state${query}`,
+      { signal },
+      DETAIL_REQUEST_TIMEOUT_MS,
     );
   },
   /** Bounded slice of one item's serialized JSON for "load full content". */

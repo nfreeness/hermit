@@ -5,7 +5,9 @@ import type {
   Order,
   SessionDetail,
   SessionDetailDelta,
+  SessionStateSnapshot,
   SessionSummary,
+  SessionTurnState,
   SessionTailAckEntry,
   SessionTailData,
   SessionTailSkipClass,
@@ -15,6 +17,7 @@ import type {
 import {
   CLIENT_CAPABILITIES,
   SESSION_BOUNDED_DETAIL_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
   clientCapabilitiesForServer,
@@ -23,6 +26,7 @@ import {
 } from '@hermit/protocol';
 import { weighValue } from '@hermit/protocol/weigh';
 import { TAIL_RECORD_SCHEMA, type CachedTailRecord, type TailSegmentInput } from './sessionCacheCore';
+import { applySessionPatch } from './sessionListSync';
 
 export const TAIL_GATE_TIMEOUT_MS = 2000;
 export const TAIL_WATCH_MAX_IDS = 60;
@@ -37,6 +41,7 @@ const PRE_NEGOTIATION_ONLY_CAPABILITIES: ReadonlySet<string> = new Set([
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
   SESSION_BOUNDED_DETAIL_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
 ]);
 export const BASE_CLIENT_CAPABILITIES: (typeof CLIENT_CAPABILITIES)[number][] = CLIENT_CAPABILITIES.filter(
   (capability) => !PRE_NEGOTIATION_ONLY_CAPABILITIES.has(capability),
@@ -182,24 +187,32 @@ export interface TailStateMessage {
   type: 'session_tail_state';
   sessionId: string;
   epoch: string;
-  metaVersion: string;
-  contentOrder: ContentOrder;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
   stateOrder: Order;
-  summary: SessionSummary;
+  summary?: SessionSummary;
   tasks?: BackgroundTaskInfo[];
   tasksStale?: boolean;
   tasksComplete: boolean;
+  turnState?: SessionTurnState;
+  stateGap?: true;
+  stateStale?: true;
+  runtimeState?: Record<string, unknown>;
 }
 
 export interface DynamicObservation {
   epoch: string;
   stateOrder: Order;
-  metaVersion: string;
-  contentOrder: ContentOrder;
-  summary: SessionSummary;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+  summary?: SessionSummary;
   tasks?: BackgroundTaskInfo[];
   tasksStale: boolean;
   tasksComplete: boolean;
+  turnState?: SessionTurnState;
+  stateGap?: boolean;
+  stateStale?: boolean;
+  runtimeState?: Record<string, unknown>;
 }
 
 export type AcceptDetailResult =
@@ -232,6 +245,18 @@ function isValidOrder(value: unknown): value is Order {
     typeof order.seq === 'number' &&
     Number.isFinite(order.seq)
   );
+}
+
+function isValidTurnState(value: unknown): value is SessionTurnState {
+  if (!value || typeof value !== 'object') return false;
+  const turn = value as { turnId?: unknown; phase?: unknown; workedMs?: unknown; updatedAt?: unknown };
+  if (typeof turn.turnId !== 'string' || !turn.turnId) return false;
+  if (turn.phase !== 'working' && turn.phase !== 'waiting' && turn.phase !== 'completed' && turn.phase !== 'failed') {
+    return false;
+  }
+  if (typeof turn.workedMs !== 'number' || !Number.isFinite(turn.workedMs) || turn.workedMs < 0) return false;
+  if (typeof turn.updatedAt !== 'number' || !Number.isFinite(turn.updatedAt)) return false;
+  return true;
 }
 
 export interface TailSnapshotSummary {
@@ -382,6 +407,7 @@ export class SessionTailRuntime {
   private readonly releases = new Map<string, Order>();
   private readonly gateSeen = new Map<string, { key: string; since: number }>();
   private readonly observations = new Map<string, DynamicObservation>();
+  private readonly listStateOrders = new Map<string, Order>();
   private fallbackAttempts = new Set<string>();
   /**
    * Sessions whose tail lane is unavailable on this connection (an explicit
@@ -393,6 +419,7 @@ export class SessionTailRuntime {
   private readonly versionFloors = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
   /** Negotiated capabilities on this connection's hello. */
   boundedDetailSupported = false;
+  stateWatchSupported = false;
   private readonly sessionSkips = new Map<
     string,
     { fingerprint: string; attempts: number; lastEventKey?: string; notified: boolean }
@@ -409,6 +436,7 @@ export class SessionTailRuntime {
     online: boolean;
     connGen?: number;
     boundedDetail?: boolean;
+    stateWatch?: boolean;
   }): {
     changed: boolean;
     epochChanged: boolean;
@@ -418,7 +446,8 @@ export class SessionTailRuntime {
     const nextConnGen = next.connGen ?? this.connGen;
     const connGenChanged = nextConnGen !== this.connGen;
     const nextBounded = next.online && next.supported ? next.boundedDetail === true : false;
-    const capChanged = nextBounded !== this.boundedDetailSupported;
+    const nextStateWatch = next.online && next.supported ? next.stateWatch === true : false;
+    const capChanged = nextBounded !== this.boundedDetailSupported || nextStateWatch !== this.stateWatchSupported;
     const changed =
       epochChanged || connGenChanged || capChanged || next.supported !== this.supported || next.online !== this.online;
     if (!next.online) {
@@ -429,6 +458,7 @@ export class SessionTailRuntime {
       this.fallbackAttempts.clear();
       this.fallbackSessions.clear();
       this.observations.clear();
+      this.listStateOrders.clear();
       this.clearSkipBookkeeping();
     }
     if (epochChanged || connGenChanged) {
@@ -443,6 +473,7 @@ export class SessionTailRuntime {
       this.gateSeen.clear();
       this.versionFloors.clear();
       this.observations.clear();
+      this.listStateOrders.clear();
       this.clearSkipBookkeeping();
     } else if (next.epoch === null && this.epoch !== null) {
       this.epoch = null;
@@ -450,6 +481,7 @@ export class SessionTailRuntime {
     this.supported = next.supported;
     this.online = next.online;
     this.boundedDetailSupported = nextBounded;
+    this.stateWatchSupported = nextStateWatch;
     if (next.online) this.helloSeen = true;
     return { changed, epochChanged, connGenChanged };
   }
@@ -479,11 +511,13 @@ export class SessionTailRuntime {
     this.fallbackSessions.clear();
     this.versionFloors.clear();
     this.observations.clear();
+    this.listStateOrders.clear();
     this.clearSkipBookkeeping();
     this.epoch = null;
     this.supported = false;
     this.online = false;
     this.boundedDetailSupported = false;
+    this.stateWatchSupported = false;
     this.helloSeen = false;
   }
 
@@ -495,6 +529,7 @@ export class SessionTailRuntime {
     this.gateSeen.delete(id);
     this.versionFloors.delete(id);
     this.observations.delete(id);
+    this.listStateOrders.delete(id);
     this.fallbackSessions.delete(id);
     this.clearFallback(id);
     this.clearSkipState(id);
@@ -1009,23 +1044,68 @@ export class SessionTailRuntime {
   /** Apply a dynamic state frame to the in-memory observation overlay. */
   acceptState(message: TailStateMessage): boolean {
     if (!this.active || !this.epoch) return false;
-    if (message.epoch !== this.epoch || message.contentOrder.epoch !== this.epoch) return false;
+    if (message.epoch !== this.epoch) return false;
+    if (message.metaVersion !== undefined && (typeof message.metaVersion !== 'string' || !message.metaVersion)) {
+      return false;
+    }
+    if (message.contentOrder !== undefined && message.contentOrder.epoch !== this.epoch) return false;
     if (!isValidOrder(message.stateOrder) || message.stateOrder.epoch !== this.epoch) return false;
-    if (typeof message.metaVersion !== 'string' || !message.metaVersion) return false;
-    if (!message.summary || typeof message.summary !== 'object') return false;
+    if (message.summary === null || (message.summary !== undefined && typeof message.summary !== 'object'))
+      return false;
+    if (!message.summary && message.stateStale !== true && message.stateGap !== true) return false;
     if (typeof message.tasksComplete !== 'boolean') return false;
     if (message.tasks !== undefined && !Array.isArray(message.tasks)) return false;
+    if (message.turnState !== undefined && !isValidTurnState(message.turnState)) return false;
     const candidate: DynamicObservation = {
       epoch: this.epoch,
       stateOrder: message.stateOrder,
-      metaVersion: message.metaVersion,
-      contentOrder: message.contentOrder,
-      summary: message.summary,
+      ...(message.metaVersion !== undefined ? { metaVersion: message.metaVersion } : {}),
+      ...(message.contentOrder !== undefined ? { contentOrder: message.contentOrder } : {}),
+      ...(message.summary !== undefined ? { summary: message.summary } : {}),
       ...(message.tasks !== undefined ? { tasks: message.tasks } : {}),
       tasksStale: message.tasksStale === true,
       tasksComplete: message.tasksComplete,
+      ...(message.turnState !== undefined ? { turnState: message.turnState } : {}),
+      ...(message.stateGap === true ? { stateGap: true } : {}),
+      ...(message.stateStale === true ? { stateStale: true } : {}),
+      ...(message.runtimeState !== undefined ? { runtimeState: message.runtimeState } : {}),
     };
     return this.applyObservation(message.sessionId, candidate);
+  }
+
+  /** Apply an authoritative `/state` snapshot; clears any pending stateGap. */
+  acceptStateSnapshot(snapshot: SessionStateSnapshot): boolean {
+    if (!this.active || !this.epoch) return false;
+    if (snapshot.epoch !== this.epoch) return false;
+    if (!isValidOrder(snapshot.stateOrder) || snapshot.stateOrder.epoch !== this.epoch) return false;
+    if (snapshot.summary !== undefined && (snapshot.summary === null || typeof snapshot.summary !== 'object')) {
+      return false;
+    }
+    if (snapshot.tasks !== undefined && !Array.isArray(snapshot.tasks)) return false;
+    if (snapshot.turnState !== undefined && !isValidTurnState(snapshot.turnState)) return false;
+    if (snapshot.metaVersion !== undefined && (typeof snapshot.metaVersion !== 'string' || !snapshot.metaVersion)) {
+      return false;
+    }
+    if (snapshot.contentOrder !== undefined && snapshot.contentOrder.epoch !== this.epoch) return false;
+    const candidate: DynamicObservation = {
+      epoch: this.epoch,
+      stateOrder: snapshot.stateOrder,
+      tasksStale: snapshot.tasksStale === true,
+      tasksComplete: snapshot.tasksComplete === true,
+      ...(snapshot.summary !== undefined ? { summary: snapshot.summary } : {}),
+      ...(snapshot.tasks !== undefined ? { tasks: snapshot.tasks } : {}),
+      ...(snapshot.turnState !== undefined ? { turnState: snapshot.turnState } : {}),
+      ...(snapshot.metaVersion !== undefined ? { metaVersion: snapshot.metaVersion } : {}),
+      ...(snapshot.contentOrder !== undefined ? { contentOrder: snapshot.contentOrder } : {}),
+      ...(snapshot.stateStale === true ? { stateStale: true } : {}),
+      ...(snapshot.runtimeState !== undefined ? { runtimeState: snapshot.runtimeState } : {}),
+    };
+    return this.applyObservation(snapshot.sessionId, candidate);
+  }
+
+  /** Whether an unread row may show its marker from state observation alone. */
+  hasStateGap(id: string): boolean {
+    return this.observations.get(id)?.stateGap === true;
   }
 
   /**
@@ -1092,12 +1172,99 @@ export class SessionTailRuntime {
       return true;
     }
     if (cmp < 0) return false;
-    const staticCmp = compareOrder(candidate.contentOrder, existing.contentOrder);
+    if (candidate.stateGap === true && existing.stateGap !== true) {
+      // An explicit gap marker is delivered once even when a same-order state
+      // frame carries no other new payload; the snapshot refetch clears it.
+      this.observations.set(id, { ...existing, stateGap: true });
+      return true;
+    }
+    const staticCmp =
+      candidate.contentOrder && existing.contentOrder
+        ? compareOrder(candidate.contentOrder, existing.contentOrder)
+        : null;
     if (staticCmp !== null && staticCmp > 0) {
       this.observations.set(id, candidate);
       return true;
     }
     return false;
+  }
+
+  /**
+   * List rows carry an optional snapshot `stateOrder`. Only a strictly newer
+   * list snapshot may replace an already applied list state for the session.
+   */
+  noteListStateOrder(id: string, stateOrder: Order | undefined): boolean {
+    if (!stateOrder || !isValidOrder(stateOrder)) return false;
+    if (!this.epoch || stateOrder.epoch !== this.epoch) return false;
+    if (!this.online) return false;
+    const existing = this.listStateOrders.get(id);
+    if (existing) {
+      const cmp = compareOrder(existing, stateOrder);
+      if (cmp === null || cmp >= 0) return false;
+    }
+    this.listStateOrders.set(id, stateOrder);
+    return true;
+  }
+
+  listStateOrder(id: string): Order | null {
+    return this.listStateOrders.get(id) ?? null;
+  }
+
+  /** Apply a local optimistic patch to an observation summary so it never reverts it. */
+  patchObservationSummary(id: string, patch: Partial<SessionSummary>): void {
+    const existing = this.observations.get(id);
+    if (!existing?.summary) return;
+    this.observations.set(id, { ...existing, summary: applySessionPatch(existing.summary, patch) });
+  }
+
+  /** Replace an observation summary after a confirmed local mutation. */
+  setObservationSummary(id: string, summary: SessionSummary): void {
+    const existing = this.observations.get(id);
+    if (!existing) return;
+    this.observations.set(id, { ...existing, summary });
+  }
+
+  /**
+   * A list row carries a state snapshot order. Later-wins: only a strictly
+   * newer list order may update the state observation/dynamic summary; an
+   * older or equal list row never overwrites a newer observation.
+   */
+  applyListState(id: string, summary: SessionSummary, stateOrder: Order | undefined): boolean {
+    if (!this.active || !this.epoch || !stateOrder || !isValidOrder(stateOrder)) return false;
+    if (stateOrder.epoch !== this.epoch) return false;
+    const existing = this.observations.get(id);
+    if (existing) {
+      const cmp = compareOrder(stateOrder, existing.stateOrder);
+      if (cmp === null || cmp <= 0) return false;
+    }
+    if (!this.noteListStateOrder(id, stateOrder)) return false;
+    if (existing) {
+      this.observations.set(id, { ...existing, stateOrder, summary });
+      return true;
+    }
+    this.observations.set(id, {
+      epoch: this.epoch,
+      stateOrder,
+      summary,
+      tasksStale: false,
+      tasksComplete: false,
+    });
+    return true;
+  }
+
+  /** Clear a pending state-gap flag after a snapshot proved the state current. */
+  clearStateGapFlag(id: string, stateOrder?: Order): boolean {
+    const existing = this.observations.get(id);
+    if (!existing) return false;
+    if (!existing.stateGap && !stateOrder) return false;
+    const { stateGap: _gap, ...rest } = existing;
+    const next: DynamicObservation = { ...rest };
+    if (stateOrder && isValidOrder(stateOrder) && this.epoch && stateOrder.epoch === this.epoch) {
+      const cmp = compareOrder(stateOrder, existing.stateOrder);
+      if (cmp !== null && cmp > 0) next.stateOrder = stateOrder;
+    }
+    this.observations.set(id, next);
+    return true;
   }
 
   private noteRelease(id: string, order: Order): void {

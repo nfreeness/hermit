@@ -14,9 +14,10 @@ import type {
   SessionOutlinePage,
   SessionSummary,
   ContentOrder,
+  Order,
   BoundedDetail,
 } from '@hermit/protocol';
-import { compareOrder } from '@hermit/protocol';
+import { compareOrder, SESSION_STATE_WATCH_MAX } from '@hermit/protocol';
 import { api, ApiError, RequestTimeoutError, UnauthorizedError } from '../api';
 import type { ConnectionStatus } from '../connectionController';
 import {
@@ -134,6 +135,7 @@ import {
   type TailFrameMessage,
   type TailSkipMessage,
   type TailStateMessage,
+  type DynamicObservation,
 } from './sessionTail';
 import {
   INITIAL_SESSION_OPEN,
@@ -486,6 +488,7 @@ interface SessionsData {
     online: boolean;
     connGen?: number;
     boundedDetail?: boolean;
+    stateWatch?: boolean;
   }) => void;
   /** Run the generation-bound reconcile for a recovery reason. */
   reconcile: (reason: ReconcileReason) => Promise<void>;
@@ -497,10 +500,14 @@ interface SessionsData {
   tailDataError: boolean;
   /** Bumped when a transient skip schedules a watch retry. */
   tailRetryVersion: number;
+  /** Latest dynamic state observation for the active session. */
+  tailObservation: DynamicObservation | null;
   applyTailAck: (message: TailAckMessage) => void;
   applyTailFrame: (message: TailFrameMessage) => void;
   applyTailSkip: (message: TailSkipMessage) => void;
   applyTailState: (message: TailStateMessage) => void;
+  /** Apply `session_state_watch_ack`; truncated ids fall back to list state. */
+  applyStateWatchAck: (message: { subscribed: string[]; truncated: string[] }) => void;
   /** Replace one item in the active transcript window (full content hydration). */
   replaceActiveItem: (item: Item) => boolean;
   /** Ids + known versions for the next `session_watch` request. */
@@ -509,6 +516,12 @@ interface SessionsData {
     known: Array<{ id: string; metaVersion?: string; contentOrder?: ContentOrder }>;
     limit: number;
     maxBytes: number;
+  };
+  /** Ids + known state orders for the next `session_state_watch` request. */
+  buildStateWatch: (activeId: string | null) => {
+    ids: string[];
+    known: Array<{ id: string; stateOrder: Order }>;
+    max: number;
   };
   /** Explicit open state for the active conversation. */
   openState: SessionOpenState;
@@ -900,6 +913,8 @@ export function useSessionsData(
   const boundedFlightsRef = useRef(new Map<string, Promise<void>>());
   const boundedRetryTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const boundedTransientAttemptsRef = useRef(new Map<string, number>());
+  const stateGapFlightsRef = useRef(new Set<string>());
+  const lastOpenedSessionRef = useRef<string | null>(null);
   const queueRef = useRef<OptimisticSessionQueue | null>(null);
   const mutationErrorRef = useRef(mutationError);
   mutationErrorRef.current = mutationError;
@@ -923,7 +938,36 @@ export function useSessionsData(
   // Subscribe by epoch and read the array fresh during render. The external
   // store value is a primitive, so React's hook state never holds the array.
   const structureVersion = useSyncExternalStore(subscribeStructure, store.getStructureEpoch, store.getStructureEpoch);
-  const sessions = store.getStructureSnapshot();
+  const rawSessions = store.getStructureSnapshot();
+  // Sidebar rows consume the independent state observation when it is later
+  // than the row's own list state snapshot; an older/equal list row never
+  // overrides a newer observation. Structure membership/order stay list-owned.
+  const sessions = useMemo(() => {
+    const runtime = tailRuntimeRef.current;
+    if (!runtime?.active || rawSessions.length === 0) return rawSessions;
+    let changed = false;
+    const next = rawSessions.map((row) => {
+      const obs = runtime.getObservation(row.id);
+      if (!obs) return row;
+      if (row.stateOrder) {
+        const cmp = compareOrder(row.stateOrder, obs.stateOrder);
+        if (cmp === null || cmp >= 0) return row;
+      }
+      changed = true;
+      const base: { summary: SessionSummary } = { summary: row };
+      return applyDynamicObservation(base, obs).summary;
+    });
+    return changed ? next : rawSessions;
+  }, [rawSessions, structureVersion, tailStateVersion, tailConnection]);
+  useEffect(() => {
+    const runtime = tailRuntimeRef.current;
+    if (!runtime?.active || !runtime.stateWatchSupported) return;
+    let applied = false;
+    for (const row of rawSessions) {
+      if (row.stateOrder && runtime.applyListState(row.id, row, row.stateOrder)) applied = true;
+    }
+    if (applied) setTailStateVersion((value) => value + 1);
+  }, [rawSessions, tailConnection]);
   const detail = useSyncExternalStore(subscribeMeta, getMetaSnapshot, getMetaSnapshot);
   const structureSnapshot = useSyncExternalStore(
     subscribeTranscriptStructure,
@@ -1626,6 +1670,7 @@ export function useSessionsData(
       },
       showSticky: (id, base, patch) => {
         if (!store.has(id)) return;
+        tailRuntimeRef.current?.patchObservationSummary(id, patch);
         const epoch = store.beginLocalEpoch();
         store.overlays.set(id, { kind: 'patch', epoch, patch, sticky: true });
         if (!base) return;
@@ -1641,6 +1686,7 @@ export function useSessionsData(
       },
       confirmRow: (id, row) => {
         store.serverRows.set(id, row);
+        tailRuntimeRef.current?.setObservationSummary(id, row);
         const epoch = store.beginLocalEpoch();
         if (store.has(id)) {
           store.overlays.set(id, { kind: 'replace', epoch, session: row });
@@ -1662,6 +1708,7 @@ export function useSessionsData(
       confirmServerPatch: (id, patch) => {
         const server = store.serverRows.get(id);
         if (server) store.serverRows.set(id, applySessionPatch(server, patch));
+        tailRuntimeRef.current?.patchObservationSummary(id, patch);
         const epoch = store.beginLocalEpoch();
         if (store.has(id)) {
           store.overlays.set(id, { kind: 'patch', epoch, patch });
@@ -1672,6 +1719,7 @@ export function useSessionsData(
         if (cached) rememberSummary(id, applySessionPatch(cached.summary, patch));
       },
       confirmLocalPatch: (id, patch) => {
+        tailRuntimeRef.current?.patchObservationSummary(id, patch);
         const epoch = store.beginLocalEpoch();
         if (store.has(id)) {
           store.overlays.set(id, { kind: 'patch', epoch, patch });
@@ -1682,6 +1730,7 @@ export function useSessionsData(
         if (cached) rememberSummary(id, applySessionPatch(cached.summary, patch));
       },
       rollback: (id, restore) => {
+        tailRuntimeRef.current?.patchObservationSummary(id, restore);
         const epoch = store.beginLocalEpoch();
         if (store.has(id)) {
           store.overlays.set(id, { kind: 'patch', epoch, patch: restore });
@@ -3790,6 +3839,67 @@ export function useSessionsData(
   boundedFallbackRef.current = boundedFallback;
   const handleTailUnavailableRef = useRef<((id: string, reason: string) => void) | null>(null);
 
+  const refreshState = useCallback(async (id: string, options?: { gap?: boolean }): Promise<void> => {
+    const runtime = tailRuntimeRef.current;
+    if (!runtime?.active || !runtime.epoch || !runtime.stateWatchSupported) return;
+    const gen = runtime.connGen;
+    const epoch = runtime.epoch;
+    const since = runtime.getObservation(id)?.stateOrder ?? null;
+    try {
+      const snapshot = await api.sessionState(id, since);
+      if (!runtime.active || runtime.connGen !== gen || runtime.epoch !== epoch) return;
+      if (snapshot.epoch !== runtime.epoch) return;
+      if (snapshot.unchanged) {
+        if (snapshot.stateGap === true && runtime.hasStateGap(id)) {
+          runtime.clearStateGapFlag(id, snapshot.stateOrder);
+          setTailStateVersion((value) => value + 1);
+        }
+        return;
+      }
+      const applied = runtime.acceptStateSnapshot(snapshot);
+      if (snapshot.metaVersion && snapshot.contentOrder) {
+        runtime.observeDetailVersion(id, snapshot.metaVersion, snapshot.contentOrder);
+      }
+      if (applied) {
+        setTailStateVersion((value) => value + 1);
+        setUnreadGateVersion((value) => value + 1);
+      }
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 404 || error.status === 503 || error.status === 501)) return;
+      if (options?.gap) return;
+      const failure = new Error('session state reconcile failed') as Error & {
+        classification?: FailureClassification;
+      };
+      failure.classification = classifyRequestFailure({
+        connStatus: connectionRef.current.status,
+        kind: error instanceof RequestTimeoutError ? 'timeout' : error instanceof ApiError ? 'http' : 'network',
+        ...(error instanceof ApiError ? { httpStatus: error.status } : {}),
+      });
+      throw failure;
+    }
+  }, []);
+
+  const triggerStateGap = useCallback(
+    (id: string, localOrder: Order | null, remoteOrder: Order) => {
+      const runtime = tailRuntimeRef.current;
+      if (!runtime?.active || !runtime.stateWatchSupported) return;
+      if (stateGapFlightsRef.current.has(id)) return;
+      const localKey = localOrder ? `${localOrder.epoch}:${localOrder.ms}:${localOrder.seq}` : null;
+      const remoteKey = `${remoteOrder.epoch}:${remoteOrder.ms}:${remoteOrder.seq}`;
+      logClientEvent('warn', 'session_state_gap', {
+        sessionId: id,
+        localOrder: localKey ?? remoteKey,
+        remoteOrder: remoteKey,
+        action: 'snapshot',
+      });
+      stateGapFlightsRef.current.add(id);
+      void refreshState(id, { gap: true }).finally(() => {
+        stateGapFlightsRef.current.delete(id);
+      });
+    },
+    [refreshState],
+  );
+
   const triggerTailFallback = useCallback(
     (id: string, reason: string) => {
       if (id !== activeRef.current) return;
@@ -3898,6 +4008,7 @@ export function useSessionsData(
       online: boolean;
       connGen?: number;
       boundedDetail?: boolean;
+      stateWatch?: boolean;
     }) => {
       const runtime = tailRuntimeRef.current;
       if (!runtime) return;
@@ -3907,6 +4018,7 @@ export function useSessionsData(
         online: next.online,
         ...(next.connGen !== undefined ? { connGen: next.connGen } : {}),
         ...(next.boundedDetail !== undefined ? { boundedDetail: next.boundedDetail } : {}),
+        ...(next.stateWatch !== undefined ? { stateWatch: next.stateWatch } : {}),
       });
       const coordinator = coordinatorRef.current;
       if (!next.online) {
@@ -3915,6 +4027,7 @@ export function useSessionsData(
         setTailDataError(false);
         for (const key of [...boundedRetryTimersRef.current.keys()]) clearRetryTimer(key);
         boundedTransientAttemptsRef.current.clear();
+        stateGapFlightsRef.current.clear();
       } else if (coordinator) {
         coordinator.setConnection({ status: 'online', connGen: runtime.connGen, epoch: runtime.epoch });
       }
@@ -3951,6 +4064,14 @@ export function useSessionsData(
       const handlers: Partial<Record<ReconcileScope, ReconcileHandler>> = {
         list: async () => {
           await refreshList({ throwOnError: true });
+        },
+        listState: async () => {
+          await refreshList({ throwOnError: true });
+        },
+        activeState: async () => {
+          const id = activeRef.current;
+          if (!id) return;
+          await refreshState(id);
         },
         activeContent: async () => {
           const id = activeRef.current;
@@ -4014,7 +4135,7 @@ export function useSessionsData(
         setReconcileVersion((value) => value + 1);
       }
     },
-    [refreshDetail, refreshList, refreshOutline],
+    [refreshDetail, refreshList, refreshOutline, refreshState],
   );
 
   const applyTailAck = useCallback(
@@ -4137,10 +4258,33 @@ export function useSessionsData(
     [boundedFallback, handleTailUnavailable, scheduleRetry],
   );
 
+  const triggerStateGapRef = useRef(triggerStateGap);
+  triggerStateGapRef.current = triggerStateGap;
   const applyTailState = useCallback((message: TailStateMessage) => {
     const runtime = tailRuntimeRef.current;
     if (!runtime) return;
-    if (runtime.acceptState(message)) setTailStateVersion((value) => value + 1);
+    const previousOrder = runtime.getObservation(message.sessionId)?.stateOrder ?? null;
+    if (runtime.acceptState(message)) {
+      setTailStateVersion((value) => value + 1);
+      setUnreadGateVersion((value) => value + 1);
+      if (message.stateGap === true) {
+        triggerStateGapRef.current(message.sessionId, previousOrder, message.stateOrder);
+      }
+    }
+  }, []);
+
+  const applyStateWatchAck = useCallback((message: { subscribed: string[]; truncated: string[] }) => {
+    const runtime = tailRuntimeRef.current;
+    if (!runtime?.active || message.truncated.length === 0) return;
+    logClientEvent('info', 'state_watch_truncated', {
+      connGen: runtime.connGen,
+      requested: message.subscribed.length + message.truncated.length,
+      subscribed: message.subscribed.length,
+      truncated: message.truncated.length,
+    });
+    // Overflow sessions are not dropped silently: the list refresh carries
+    // their authoritative summary/stateOrder through the listState fallback.
+    void refreshListRef.current();
   }, []);
 
   const replaceActiveItem = useCallback(
@@ -4177,6 +4321,38 @@ export function useSessionsData(
       rows.sort((a, b) => rank(a) - rank(b));
       for (const row of rows) push(row.id);
       return { ids, known: runtime.knownEntries(ids), ...window };
+    },
+    [store],
+  );
+
+  const buildStateWatch = useCallback(
+    (activeId: string | null) => {
+      const runtime = tailRuntimeRef.current;
+      if (!runtime?.active || !runtime.stateWatchSupported) {
+        return { ids: [] as string[], known: [], max: SESSION_STATE_WATCH_MAX };
+      }
+      const ids: string[] = [];
+      const push = (id: string) => {
+        if (ids.length >= SESSION_STATE_WATCH_MAX || ids.includes(id)) return;
+        ids.push(id);
+      };
+      if (activeId) push(activeId);
+      // State watch priority mirrors tail watch: active, unread, pinned, then
+      // the list's recent order. Overflow ids fall back through list stateOrder.
+      const rows = store.getListSnapshot().filter((row) => row.id !== activeId && !row.archivedAt);
+      const rank = (row: (typeof rows)[number]): number => {
+        if (row.unreadAt) return 0;
+        if (row.pinnedAt) return 1;
+        return 2;
+      };
+      rows.sort((a, b) => rank(a) - rank(b));
+      for (const row of rows) push(row.id);
+      const known: Array<{ id: string; stateOrder: Order }> = [];
+      for (const id of ids) {
+        const stateOrder = runtime.getObservation(id)?.stateOrder ?? runtime.listStateOrder(id);
+        if (stateOrder) known.push({ id, stateOrder });
+      }
+      return { ids, known, max: SESSION_STATE_WATCH_MAX };
     },
     [store],
   );
@@ -4289,6 +4465,13 @@ export function useSessionsData(
       if (remembered && openStateRef.current.phase === 'offline') {
         dispatchOpen({ type: 'online', sessionId: id });
       }
+    }
+    const previousOpened = lastOpenedSessionRef.current;
+    lastOpenedSessionRef.current = activeSessionId;
+    if (runtime?.active && previousOpened !== activeSessionId) {
+      // Opening/switching pulls authoritative state in parallel with content;
+      // the state plane does not wait for (or depend on) the content window.
+      void reconcile(previousOpened ? 'switch' : 'open');
     }
     if (runtime?.active) {
       // Tail mode: an unconfirmed persisted record paints first, then watch
@@ -4467,6 +4650,7 @@ export function useSessionsData(
     clearTailWait,
     dispatchOpen,
     hydrateCachedHistory,
+    reconcile,
     refreshDetail,
     reloadDetail,
     remember,
@@ -4537,6 +4721,7 @@ export function useSessionsData(
 
   const updateSessionLocal = useCallback(
     (session: SessionSummary) => {
+      tailRuntimeRef.current?.setObservationSummary(session.id, session);
       const epoch = store.beginLocalEpoch();
       const inList = store.has(session.id);
       const existing = store.overlays.get(session.id);
@@ -4583,6 +4768,7 @@ export function useSessionsData(
 
   const patchSessionLocal = useCallback(
     (sessionId: string, patch: Partial<SessionSummary>) => {
+      tailRuntimeRef.current?.patchObservationSummary(sessionId, patch);
       const epoch = store.beginLocalEpoch();
       const inList = store.has(sessionId);
       if (inList) {
@@ -4718,12 +4904,15 @@ export function useSessionsData(
     dataErrorScopes,
     tailDataError,
     tailRetryVersion,
+    tailObservation: activeSessionId ? (tailRuntimeRef.current?.getObservation(activeSessionId) ?? null) : null,
     applyTailAck,
     applyTailFrame,
     applyTailSkip,
     applyTailState,
+    applyStateWatchAck,
     replaceActiveItem,
     buildTailWatch,
+    buildStateWatch,
     openState: effectiveOpenState,
     markLiveContent,
     retryOpen,

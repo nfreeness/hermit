@@ -1,4 +1,4 @@
-import type { Item } from '@hermit/protocol';
+import type { Item, SessionTurnState } from '@hermit/protocol';
 import { t } from '@lingui/core/macro';
 import { formatDuration } from './duration.ts';
 import { waitingActivityLabel } from './tools.ts';
@@ -64,6 +64,60 @@ export function frozenTurnForRun(run: FrozenTurnSource | null | undefined): Froz
     workedMs: run.turnActiveMs ?? 0,
     aborted: run.aborted === true,
   };
+}
+
+export interface StateTurnLiveView {
+  turnActiveMs?: number;
+  turnActiveAt?: number;
+  frozen?: FrozenTurn;
+}
+
+/**
+ * Map a server state-plane turn clock onto TurnView's live inputs.
+ *
+ * `working` advances only while the page is visible: the server's `updatedAt`
+ * is converted onto the local clock so the elapsed time is `workedMs + (now -
+ * updatedAt)` without relying on a local clock while hidden. `waiting` freezes
+ * at the server's banked value, matching a paused run. Completed/failed turns
+ * have no live view; their final duration comes from `finalStateTurnWorkedMs`.
+ */
+export function stateTurnLiveView(
+  turnState: SessionTurnState | null | undefined,
+  options: { visible: boolean; aborted?: boolean; serverNowMs: () => number; nowMs?: number },
+): StateTurnLiveView | null {
+  if (!turnState) return null;
+  if (turnState.phase === 'working') {
+    const nowMs = options.nowMs ?? Date.now();
+    const localUpdatedAt = turnState.updatedAt - (options.serverNowMs() - nowMs);
+    return {
+      turnActiveMs: turnState.workedMs,
+      ...(options.visible ? { turnActiveAt: localUpdatedAt } : {}),
+    };
+  }
+  if (turnState.phase === 'waiting') {
+    return {
+      frozen: {
+        workedMs: turnState.workedMs,
+        ...(turnState.backgroundRunning ? { backgroundTasks: 1 } : {}),
+        aborted: options.aborted === true,
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * The authoritative worked time for a finished turn. Once the state plane
+ * reports completed/failed, this replaces any older content-derived duration.
+ */
+export function finalStateTurnWorkedMs(
+  turnState: SessionTurnState | null | undefined,
+  turnId: string | null | undefined,
+): number | undefined {
+  if (!turnState || !turnId) return undefined;
+  if (turnState.phase !== 'completed' && turnState.phase !== 'failed') return undefined;
+  if (turnState.turnId !== turnId) return undefined;
+  return turnState.workedMs;
 }
 
 export interface TurnHeaderInput {

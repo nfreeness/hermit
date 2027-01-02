@@ -19,6 +19,7 @@ import {
   SIDEBAR_BLOCK_PROJECTS,
   SESSION_BOUNDED_DETAIL_CAPABILITY,
   SESSION_ORIGIN_RUN_CAPABILITY,
+  SESSION_STATE_WATCH_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
   VIEW_SUBSCRIPTION_CAPABILITY,
   applyShortcutPatch,
@@ -406,7 +407,7 @@ import {
 } from './utils/planHandoff';
 import { resolvePermissionMode } from './utils/permissionModes';
 import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } from './utils/composerTyping';
-import { frozenTurnForRun, liveTurnStartedAt } from './utils/turns';
+import { finalStateTurnWorkedMs, frozenTurnForRun, liveTurnStartedAt, stateTurnLiveView } from './utils/turns';
 import { isOpenQuestion } from './utils/questions';
 import { logClientEvent, setClientSessionId } from './diagnostics/clientLog';
 import {
@@ -1203,6 +1204,18 @@ export default function App() {
    * store would leak choices between them.
    */
   const [turnViewStores] = useState(() => new Map<string, ReturnType<typeof createTurnViewStore>>());
+  // Live digest clocks only advance while the page is visible; hidden/background
+  // time must not be extrapolated from the local clock.
+  const [pageVisible, setPageVisible] = useState(() => !isPageHidden());
+  useEffect(() => {
+    const onVisibility = () => setPageVisible(!isPageHidden());
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onVisibility);
+    };
+  }, []);
   const turnViewScope = activeSessionId ?? DRAFT_SESSION_KEY;
   const turnViewStore = useMemo(
     () => turnViewStoreForScope(turnViewStores, turnViewScope),
@@ -2002,12 +2015,15 @@ export default function App() {
     dataErrorScopes,
     tailDataError,
     tailRetryVersion,
+    tailObservation,
     applyTailAck,
     applyTailFrame,
     applyTailSkip,
     applyTailState,
+    applyStateWatchAck,
     replaceActiveItem,
     buildTailWatch,
+    buildStateWatch,
     openState,
     markLiveContent,
     retryOpen,
@@ -5424,8 +5440,14 @@ export default function App() {
         source: known?.source ?? 'span',
       });
     }
+    // The state plane's final worked time wins over any content-derived digest.
+    const stateTurn = tailObservation?.turnState;
+    if (stateTurn && (stateTurn.phase === 'completed' || stateTurn.phase === 'failed')) {
+      const known = map.get(stateTurn.turnId);
+      if (known) map.set(stateTurn.turnId, { ...known, durationMs: stateTurn.workedMs });
+    }
     return map;
-  }, [detail, viewRun, runLiveRows]);
+  }, [detail, viewRun, runLiveRows, tailObservation]);
   useLayoutEffect(() => {
     // A conversation the reader has already been in returns to where they
     // left it; one opened for the first time starts at its newest row. The
@@ -6371,6 +6393,19 @@ export default function App() {
   // cancelled/interrupted) state with the frozen activity, and resumes from
   // that value when the first model frame arrives.
   const frozen = useMemo(() => frozenTurnForRun(viewRun), [viewRun]);
+  // The state plane's turn clock is the digest source of truth: working
+  // advances from the server's workedMs while visible, waiting freezes, and
+  // the final workedMs replaces the content-derived duration once finished.
+  const stateTurn = tailObservation?.turnState ?? null;
+  const stateTurnView = useMemo(
+    () =>
+      stateTurnLiveView(stateTurn, {
+        visible: pageVisible,
+        aborted: viewRun?.aborted === true,
+        serverNowMs,
+      }),
+    [stateTurn, pageVisible, viewRun?.aborted],
+  );
   const turnLive = running || externalHeld;
   // The rendered row of the turn in progress, and the turns the reader
   // stopped. Find uses them to give unmounted turn rows the same fold default
@@ -7901,7 +7936,8 @@ export default function App() {
           message.type === 'session_tail_ack' ||
           message.type === 'session_tail' ||
           message.type === 'session_tail_skip' ||
-          message.type === 'session_tail_state'
+          message.type === 'session_tail_state' ||
+          message.type === 'session_state_watch_ack'
         ) {
           return;
         }
@@ -7931,6 +7967,10 @@ export default function App() {
       }
       if (message.type === 'session_tail_state') {
         applyTailState(message);
+        return;
+      }
+      if (message.type === 'session_state_watch_ack') {
+        applyStateWatchAck(message);
         return;
       }
       if (isRunResyncServerFrame(message)) {
@@ -7997,6 +8037,8 @@ export default function App() {
           Array.isArray(message.capabilities) && message.capabilities.includes(SESSION_ORIGIN_RUN_CAPABILITY);
         const boundedDetailSupported =
           Array.isArray(message.capabilities) && message.capabilities.includes(SESSION_BOUNDED_DETAIL_CAPABILITY);
+        const stateWatchSupported =
+          Array.isArray(message.capabilities) && message.capabilities.includes(SESSION_STATE_WATCH_CAPABILITY);
         lastHelloRevisionRef.current = message.revision;
         clientCapabilitiesRef.current = negotiatedClientCapabilities(message.capabilities);
         setTailConnection({
@@ -8005,6 +8047,7 @@ export default function App() {
           online: true,
           connGen: connectionRef.current.connGen,
           boundedDetail: boundedDetailSupported,
+          stateWatch: stateWatchSupported,
         });
         setTailHelloVersion((value) => value + 1);
         syncServerClock(message.serverTime, message.timeZone);
@@ -8571,7 +8614,7 @@ export default function App() {
     if (socket.connected) return;
     serverSupportsTailRef.current = false;
     clientCapabilitiesRef.current = BASE_CLIENT_CAPABILITIES;
-    setTailConnection({ supported: false, online: false, boundedDetail: false });
+    setTailConnection({ supported: false, online: false, boundedDetail: false, stateWatch: false });
   }, [socket.connected, setTailConnection]);
 
   const tailWatchMembership = `${activeSessionId ?? ''}|${sessions
@@ -8585,15 +8628,25 @@ export default function App() {
     const sendWatch = () => {
       if (!serverSupportsTailRef.current) return;
       const watch = buildTailWatch(activeSessionRef.current);
-      if (watch.ids.length === 0) return;
-      socket.send({
-        type: 'session_watch',
-        ids: watch.ids,
-        ...(watch.known.length > 0 ? { known: watch.known } : {}),
-        acceptMetadataPartial: true,
-        limit: watch.limit,
-        maxBytes: watch.maxBytes,
-      });
+      if (watch.ids.length > 0) {
+        socket.send({
+          type: 'session_watch',
+          ids: watch.ids,
+          ...(watch.known.length > 0 ? { known: watch.known } : {}),
+          acceptMetadataPartial: true,
+          limit: watch.limit,
+          maxBytes: watch.maxBytes,
+        });
+      }
+      const stateWatch = buildStateWatch(activeSessionRef.current);
+      if (stateWatch.ids.length > 0) {
+        socket.send({
+          type: 'session_state_watch',
+          ids: stateWatch.ids,
+          ...(stateWatch.known.length > 0 ? { known: stateWatch.known } : {}),
+          max: stateWatch.max,
+        });
+      }
     };
     const timer = window.setTimeout(sendWatch, 50);
     const onResume = () => {
@@ -8613,7 +8666,15 @@ export default function App() {
       window.removeEventListener('hermit:resume', onResume);
       window.removeEventListener('pageshow', onResume);
     };
-  }, [socket.connected, socket.send, tailWatchMembership, tailHelloVersion, tailRetryVersion, buildTailWatch]);
+  }, [
+    socket.connected,
+    socket.send,
+    tailWatchMembership,
+    tailHelloVersion,
+    tailRetryVersion,
+    buildTailWatch,
+    buildStateWatch,
+  ]);
 
   // `/api/backends` may fail while the server is still starting, and the first
   // request is the only one that ever runs otherwise. The socket coming back
@@ -12926,9 +12987,13 @@ export default function App() {
                             rowKey={row.key}
                             parts={EMPTY_TURN_PARTS}
                             startedAt={runningStartedAt}
-                            turnActiveMs={viewRun?.turnActiveMs}
-                            turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
-                            frozen={frozen}
+                            turnActiveMs={stateTurnView?.turnActiveMs ?? viewRun?.turnActiveMs}
+                            turnActiveAt={
+                              stateTurnView?.frozen
+                                ? undefined
+                                : (stateTurnView?.turnActiveAt ?? (paused ? undefined : viewRun?.turnActiveAt))
+                            }
+                            frozen={stateTurnView?.frozen ?? frozen}
                             active
                             streaming={working}
                             stage={viewRun?.stage}
@@ -12971,6 +13036,7 @@ export default function App() {
                       const isLiveTurn = isCurrentTurn && turnLive;
                       if (entry.kind === 'turn') {
                         const turn = entry.turnId ? turnsById.get(entry.turnId) : undefined;
+                        const finalWorkedMs = finalStateTurnWorkedMs(stateTurn, entry.turnId);
                         const turnProps: TurnViewDataProps = {
                           startedAt: entry.startedAt,
                           timeline,
@@ -12986,10 +13052,14 @@ export default function App() {
                           externalWaiting,
                           externalBusy,
                           pendingQuestionId: isLiveTurn ? pendingQuestionId : null,
-                          durationMs: turn?.durationMs,
-                          turnActiveMs: isLiveTurn ? viewRun?.turnActiveMs : undefined,
-                          turnActiveAt: isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined,
-                          frozen: isLiveTurn ? frozen : undefined,
+                          durationMs: finalWorkedMs ?? turn?.durationMs,
+                          turnActiveMs: isLiveTurn ? (stateTurnView?.turnActiveMs ?? viewRun?.turnActiveMs) : undefined,
+                          turnActiveAt: isLiveTurn
+                            ? stateTurnView?.frozen
+                              ? undefined
+                              : (stateTurnView?.turnActiveAt ?? (paused ? undefined : viewRun?.turnActiveAt))
+                            : undefined,
+                          frozen: isLiveTurn ? (stateTurnView?.frozen ?? frozen) : undefined,
                           aborted: turn?.aborted,
                           shutdown: turn?.shutdown,
                           messageId: entry.id,
