@@ -122,11 +122,11 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 CI 按行为契约拆成 DAG 并汇总到单一必需检查 `required`（`scripts/ci-required.mjs` 按 `changes` 的范围核对每个 job 的结果，应跑的必须成功、跳过的允许 skipped）：
 
-- `changes`：运行 `scripts/ci-scope.mjs`，输出 `run_typecheck` / `run_unit` / `run_server_tests` / `run_web_build` / `run_e2e` 与 e2e 路由（`e2e-scope.mjs`：`full` 2 片、`affected` 1 片、`none`）；`workflow_dispatch` 可传 `base` 指定比对基线（合并门禁传本地 main SHA）。
+- `changes`：运行 `scripts/ci-scope.mjs`，输出 `run_typecheck` / `run_unit` / `run_server_tests` / `run_web_build` / `run_e2e` 与 e2e 路由（`e2e-scope.mjs`：`full` 默认 2 片（仓库变量 `E2E_SHARDS` 可调，1–8）、`affected` 1 片、`none`）；`workflow_dispatch` 可传 `base` 指定比对基线（合并门禁传本地 main SHA）。
 - `static`：只在 Ubuntu 跑一次 `pnpm check`、`pnpm check:docs`，以及按范围的 `check:css`、`deadcode`、`typecheck`。
 - `tests`：`test:unit`、`test:server` 在 Ubuntu、macOS 两个平台跑（都使用 `.node-version` 的 Node 24）；任一平台失败会取消同矩阵其余平台。
 - `build`：只在 Ubuntu 跑一次 `lingui extract --clean` catalog 校验、`pnpm -C web run build` 与发布构建剥离检查。
-- `e2e`：在 macOS 上等前三个 job 通过后启动；全量按 2 片并行（`playwright test --shard k/2`，给账号级 macOS 并发下的并行分支留余量），PR 与合并门禁按同一套路由只跑受影响 spec，`--grep-invert @quarantine`，失败分片各自上传 `e2e-test-results-<k>`。Playwright 浏览器按 lockfile 缓存。单 spec 调试走独立的 `e2e (single spec)` job，不参与 `required`。
+- `e2e`：在 macOS 上等前三个 job 通过后启动；全量按 `E2E_SHARDS` 片并行（默认 2，仓库变量可调 1–8；`playwright test --shard k/N`，给账号级 macOS 并发下的并行分支留余量），PR 与合并门禁按同一套路由只跑受影响 spec，`--grep-invert @quarantine`，失败分片各自上传 `e2e-test-results-<k>`。Playwright 浏览器按 lockfile 缓存。单 spec 调试走独立的 `e2e (single spec)` job，不参与 `required`。
 - `pr-title`：PR 标题前缀校验。
 - `required`：唯一稳定必需检查；`merge:ci` / `merge:main` 的显式 dispatch 传本地 main SHA 作为 `base`、按同一套路由决定范围，轮询时一旦发现已完成的失败 job，会立即取消该 run 并报失败退出。
 

@@ -126,3 +126,36 @@ test('CLI prints key=value lines for the workflow', () => {
   assert.ok(lines.e2e_specs.includes('tests/e2e/diagnostics-ui.spec.ts'));
   assert.ok(JSON.parse(lines.e2e_matrix).include.length === 1);
 });
+
+test('E2E_SHARDS env overrides full shard count and rejects invalid values', () => {
+  const full = spawnSync(process.execPath, [script], {
+    input: 'server/src/agent/run.ts\n',
+    encoding: 'utf8',
+    env: { ...process.env, E2E_SHARDS: '3' },
+  });
+  assert.equal(full.status, 0, full.stderr);
+  const lines = Object.fromEntries(
+    full.stdout
+      .trim()
+      .split('\n')
+      .map((line) => line.split('=')),
+  );
+  const matrix = JSON.parse(lines.e2e_matrix);
+  assert.equal(matrix.include.length, 3);
+  assert.deepEqual(
+    matrix.include.map((entry: { shard: number; total: number }) => [entry.shard, entry.total]),
+    [
+      [1, 3],
+      [2, 3],
+      [3, 3],
+    ],
+  );
+
+  const invalid = spawnSync(process.execPath, [script], {
+    input: 'server/src/agent/run.ts\n',
+    encoding: 'utf8',
+    env: { ...process.env, E2E_SHARDS: '0' },
+  });
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /E2E_SHARDS/);
+});

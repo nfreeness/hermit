@@ -56,6 +56,7 @@ test('合并门禁可传 base SHA 作比对基线，并校验它是 HEAD 的祖�
   const changes = jobBlock(ci, 'changes');
   assert.match(ci, /^ {6}base:\n {8}description:.*\n {8}required: false\n {8}type: string/m);
   assert.match(changes, /BASE_SHA: \$\{\{ inputs\.base \}\}/);
+  assert.match(changes, /E2E_SHARDS: \$\{\{ vars\.E2E_SHARDS \|\| '2' \}\}/);
   assert.match(changes, /git cat-file -e "\$\{BASE_SHA\}\^\{commit\}"/);
   assert.match(changes, /git merge-base --is-ancestor "\$BASE_SHA" HEAD/);
   assert.match(changes, /diff_base="\$BASE_SHA"/);

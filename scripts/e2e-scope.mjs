@@ -22,10 +22,22 @@ import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 /**
- * 全量分片数：GitHub 托管 macOS runner 的并发按账号共享（最多 5 台），
- * 取 2 片给并行开发的分支留出余量；本地 `pnpm test:e2e:sharded` 默认仍为 4 片。
+ * 全量分片数：默认 2 片，CI 可用仓库变量 E2E_SHARDS 覆盖（1–8）；本地
+ * `pnpm test:e2e:sharded` 默认仍为 4 片。
  */
-export const E2E_SHARDS = 2;
+const DEFAULT_E2E_SHARDS = 2;
+const MIN_E2E_SHARDS = 1;
+const MAX_E2E_SHARDS = 8;
+export const E2E_SHARDS = resolveE2eShards(process.env.E2E_SHARDS);
+
+function resolveE2eShards(raw) {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_E2E_SHARDS;
+  const shards = Number(raw);
+  if (!Number.isInteger(shards) || shards < MIN_E2E_SHARDS || shards > MAX_E2E_SHARDS) {
+    fail(`E2E_SHARDS 需要 ${MIN_E2E_SHARDS}–${MAX_E2E_SHARDS} 的整数：${raw}`);
+  }
+  return shards;
+}
 
 /**
  * 每次受影响运行都带上的横切 spec：壳与基础布局、主要交互集合、侧栏导航、

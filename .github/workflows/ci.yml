@@ -82,6 +82,7 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref || 'main' }}
           BASE_SHA: ${{ inputs.base }}
+          E2E_SHARDS: ${{ vars.E2E_SHARDS || '2' }}
         run: |
           forced="${{ inputs.scope }}"
           e2e_arg="${{ inputs.e2e }}"
