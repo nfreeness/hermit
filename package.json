@@ -55,6 +55,7 @@
     "test:server": "pnpm -C server test",
     "check:i18n": "pnpm -C web check:i18n",
     "test:e2e": "playwright test",
+    "test:e2e:changed": "node scripts/e2e-changed.mjs",
     "test:e2e:sharded": "node scripts/e2e-sharded.mjs",
     "typecheck:tests": "tsc -p tests/tsconfig.json",
     "desktop:dev": "pnpm -C desktop dev",

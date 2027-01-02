@@ -138,6 +138,7 @@ node --import ./tests/unit/lingui-setup.mjs --test tests/unit/<file>.test.ts   #
 pnpm test:server        # server 内的 *.test.ts
 pnpm typecheck:tests    # tests/ 的类型检查（单测与 e2e 不在子包 tsconfig 里）
 pnpm test:e2e           # e2e；自带隔离的 server :8898 + Vite :5174
+pnpm test:e2e:changed   # 本地预检：按 main...HEAD 路由跑受影响 spec（full 默认只跑基础 spec，--full 才全量分片；--base 可换基线；--dry-run 只看计划）
 pnpm test:e2e:sharded   # 阻塞档全量 e2e 分片并行（默认 4 片，每片独立端口/沙箱/产物目录）
 pnpm perf:entry-bytes   # 构建后测量 web 入口/关键 chunk 字节（基线见 tests/perf/perf-entry-baseline.json）
 ```
@@ -164,7 +165,7 @@ pnpm test:e2e tests/e2e/scroll-position.spec.ts   # 只调一条用例：独立�
 
 分片各起一套 server/Vite/Chromium，必须单独占用端口；不要和 `pnpm dev` 或其他分片跑撞同一组端口，脚本拒绝带 `HERMIT_URL` 运行。需要在托管 runner 上复核单 spec 时仍可 `gh workflow run CI --ref <branch> -f spec=tests/e2e/scroll-position.spec.ts`（`spec` 非空时静态/平台测试/构建跳过，job 名为 `e2e (single spec)`，不受 `required` 汇总影响）。
 
-e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，本地和 CI 用同一构建）、`timezoneId: 'UTC'`、`deviceScaleFactor: 1`、`reducedMotion: 'reduce'`。reduced motion 会把 `--motion-fast/base/enter` 归零、把跳转改成瞬时写入，动画窗口不再参与断言；专门验证平滑滚动分支的用例自己切到 `no-preference`。本地预检直接 `pnpm test:e2e`（不重试，比 CI 更严格）；要连重试行为一起复现 CI 才用 `CI=1 pnpm test:e2e`（合并门禁的分片 e2e 置 `CI=1`，与 CI 同档）。
+e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，本地和 CI 用同一构建）、`timezoneId: 'UTC'`、`deviceScaleFactor: 1`、`reducedMotion: 'reduce'`。reduced motion 会把 `--motion-fast/base/enter` 归零、把跳转改成瞬时写入，动画窗口不再参与断言；专门验证平滑滚动分支的用例自己切到 `no-preference`。本地预检直接 `pnpm test:e2e`（不重试，比 CI 更严格）；要连重试行为一起复现 CI 才用 `CI=1 pnpm test:e2e`（合并门禁的分片 e2e 置 `CI=1`，与 CI 同档）。合并前想先按路由筛一遍用 `pnpm test:e2e:changed`（复用 `e2e-scope` 路由；`affected` 跑受影响 spec + 基础 spec，共享层/未知路径默认只跑基础 spec，`--full` 才走全量分片）；它不挂进 `merge:ci`，避免每次合并重复跑 e2e。
 
 快车道合并到本地 main 走本地快检，不推远端：
 
