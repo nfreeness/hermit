@@ -82,13 +82,55 @@ export interface HandoffRecord {
   [key: string]: unknown;
 }
 
+export type SupervisorRunnerState = 'trial' | 'active' | 'draining' | 'unresponsive' | 'retired' | 'dead';
+
+export const SUPERVISOR_RUNNER_STATES: readonly SupervisorRunnerState[] = [
+  'trial',
+  'active',
+  'draining',
+  'unresponsive',
+  'retired',
+  'dead',
+];
+
+/** Cross-process proof that the active API consumed a generation's outbox to EOF. */
+export interface RunnerOutboxDrained {
+  observedThroughSeq: number;
+  appliedCriticalSeq: number;
+  drainedAt: string;
+  apiBootId: string;
+}
+
+export interface SupervisorRunnerRecord {
+  generation: number;
+  buildKey: string;
+  pid: number;
+  processStart?: string;
+  socketPath: string;
+  startedAt: string;
+  state: SupervisorRunnerState;
+  lastEventSeq?: number;
+  lastHeartbeatAt?: string;
+  retiredAt?: string;
+  deadAt?: string;
+  deathReason?: string;
+  outboxDrained?: RunnerOutboxDrained;
+}
+
+/** Receipt returned with heartbeat responses/control acknowledgements once active exports are persisted. */
+export interface ActiveExportsReceipt {
+  activeExports: (string | number)[];
+  activeExportsVersion: number;
+  persisted: true;
+}
+
 export interface SupervisorState {
   version: 1;
   owner: SupervisorOwner;
   supervisorBuildKey: string;
   activeRelease: ActiveRelease;
   api: SupervisorApiRecord | null;
-  runners: unknown[];
+  runners: SupervisorRunnerRecord[];
   nextGeneration: number;
   writeLease: WriteLease;
   attempt: Record<string, unknown> | null;
@@ -97,6 +139,14 @@ export interface SupervisorState {
   lastRollback: Record<string, unknown> | null;
   ipcSocketPath: string;
   apiSocketPath: string | null;
+  /** Generations whose outbox was left with unacked critical events after retirement/death. */
+  outboxPendingReplay: number[];
+  /** Generations the holder API reports as actively exporting (persisted whenever the set changes). */
+  activeExports: (string | number)[];
+  /** Monotonic version incremented on every persisted activeExports change; 0 for old files. */
+  activeExportsVersion: number;
+  /** True when the active export set is unknown (heartbeat timeout/no holder/startup); GC protects all. */
+  activeExportsUnknown: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -326,6 +376,87 @@ function parseHandoff(raw: unknown): HandoffRecord | null {
   return raw as HandoffRecord;
 }
 
+function parseRunnerState(raw: unknown): SupervisorRunnerState | null {
+  return typeof raw === 'string' && (SUPERVISOR_RUNNER_STATES as readonly string[]).includes(raw)
+    ? (raw as SupervisorRunnerState)
+    : null;
+}
+
+function parseOutboxDrained(raw: unknown): RunnerOutboxDrained | null {
+  if (!isRecord(raw)) return null;
+  if (!isNonNegativeInt(raw.observedThroughSeq) || !isNonNegativeInt(raw.appliedCriticalSeq)) return null;
+  if (!isNonEmptyString(raw.drainedAt) || !isNonEmptyString(raw.apiBootId)) return null;
+  return {
+    observedThroughSeq: raw.observedThroughSeq,
+    appliedCriticalSeq: raw.appliedCriticalSeq,
+    drainedAt: raw.drainedAt,
+    apiBootId: raw.apiBootId,
+  };
+}
+
+/** Strict per-item parsing of a `runners[]` entry; unknown extra fields are ignored. */
+export function parseSupervisorRunnerRecord(raw: unknown): SupervisorRunnerRecord | null {
+  if (!isRecord(raw)) return null;
+  const state = parseRunnerState(raw.state);
+  if (
+    !isPositiveInt(raw.generation) ||
+    !Number.isSafeInteger(raw.generation) ||
+    !isNonEmptyString(raw.buildKey) ||
+    !isPositiveInt(raw.pid) ||
+    !isNonEmptyString(raw.socketPath) ||
+    !isNonEmptyString(raw.startedAt) ||
+    !state
+  ) {
+    return null;
+  }
+  for (const field of ['processStart', 'lastHeartbeatAt', 'retiredAt', 'deadAt', 'deathReason'] as const) {
+    if (raw[field] !== undefined && !isNonEmptyString(raw[field])) return null;
+  }
+  if (raw.lastEventSeq !== undefined && !isNonNegativeInt(raw.lastEventSeq)) return null;
+  let outboxDrained: RunnerOutboxDrained | undefined;
+  if (raw.outboxDrained !== undefined) {
+    const parsed = parseOutboxDrained(raw.outboxDrained);
+    if (!parsed) return null;
+    outboxDrained = parsed;
+  }
+  return {
+    generation: raw.generation,
+    buildKey: raw.buildKey,
+    pid: raw.pid,
+    socketPath: raw.socketPath,
+    startedAt: raw.startedAt,
+    state,
+    ...(typeof raw.processStart === 'string' ? { processStart: raw.processStart } : {}),
+    ...(typeof raw.lastEventSeq === 'number' ? { lastEventSeq: raw.lastEventSeq } : {}),
+    ...(typeof raw.lastHeartbeatAt === 'string' ? { lastHeartbeatAt: raw.lastHeartbeatAt } : {}),
+    ...(typeof raw.retiredAt === 'string' ? { retiredAt: raw.retiredAt } : {}),
+    ...(typeof raw.deadAt === 'string' ? { deadAt: raw.deadAt } : {}),
+    ...(typeof raw.deathReason === 'string' ? { deathReason: raw.deathReason } : {}),
+    ...(outboxDrained ? { outboxDrained } : {}),
+  };
+}
+
+function parseGenerationList(raw: unknown): number[] | null {
+  if (!Array.isArray(raw)) return null;
+  const generations: number[] = [];
+  for (const item of raw) {
+    if (!isPositiveInt(item) || !Number.isSafeInteger(item)) return null;
+    generations.push(item);
+  }
+  return generations;
+}
+
+function parseActiveExports(raw: unknown): (string | number)[] | null {
+  if (!Array.isArray(raw)) return null;
+  const exports: (string | number)[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string') exports.push(item);
+    else if (typeof item === 'number' && Number.isFinite(item)) exports.push(item);
+    else return null;
+  }
+  return exports;
+}
+
 /** Return a normalized state when structurally valid; null otherwise. */
 export function parseSupervisorState(raw: unknown): SupervisorState | null {
   if (!isRecord(raw)) return null;
@@ -341,6 +472,12 @@ export function parseSupervisorState(raw: unknown): SupervisorState | null {
     if (!api) return null;
   }
   if (!Array.isArray(raw.runners)) return null;
+  const runners: SupervisorRunnerRecord[] = [];
+  for (const item of raw.runners) {
+    const record = parseSupervisorRunnerRecord(item);
+    if (!record) return null;
+    runners.push(record);
+  }
   if (!isNonNegativeInt(raw.nextGeneration)) return null;
   const writeLease = parseLease(raw.writeLease);
   if (!writeLease) return null;
@@ -351,13 +488,35 @@ export function parseSupervisorState(raw: unknown): SupervisorState | null {
   if (raw.lastRollback !== null && raw.lastRollback !== undefined && !isRecord(raw.lastRollback)) return null;
   if (!isNonEmptyString(raw.ipcSocketPath)) return null;
   if (raw.apiSocketPath !== null && raw.apiSocketPath !== undefined && !isString(raw.apiSocketPath)) return null;
+  let outboxPendingReplay: number[] = [];
+  if (raw.outboxPendingReplay !== undefined) {
+    const parsed = parseGenerationList(raw.outboxPendingReplay);
+    if (!parsed) return null;
+    outboxPendingReplay = parsed;
+  }
+  let activeExports: (string | number)[] = [];
+  if (raw.activeExports !== undefined) {
+    const parsed = parseActiveExports(raw.activeExports);
+    if (!parsed) return null;
+    activeExports = parsed;
+  }
+  let activeExportsVersion = 0;
+  if (raw.activeExportsVersion !== undefined) {
+    if (!isNonNegativeInt(raw.activeExportsVersion)) return null;
+    activeExportsVersion = raw.activeExportsVersion;
+  }
+  let activeExportsUnknown = false;
+  if (raw.activeExportsUnknown !== undefined) {
+    if (typeof raw.activeExportsUnknown !== 'boolean') return null;
+    activeExportsUnknown = raw.activeExportsUnknown;
+  }
   return {
     version: SUPERVISOR_STATE_VERSION,
     owner,
     supervisorBuildKey: raw.supervisorBuildKey,
     activeRelease,
     api,
-    runners: raw.runners,
+    runners,
     nextGeneration: raw.nextGeneration,
     writeLease,
     attempt: isRecord(raw.attempt) ? raw.attempt : null,
@@ -366,6 +525,10 @@ export function parseSupervisorState(raw: unknown): SupervisorState | null {
     lastRollback: isRecord(raw.lastRollback) ? raw.lastRollback : null,
     ipcSocketPath: raw.ipcSocketPath,
     apiSocketPath: typeof raw.apiSocketPath === 'string' ? raw.apiSocketPath : null,
+    outboxPendingReplay,
+    activeExports,
+    activeExportsVersion,
+    activeExportsUnknown,
   };
 }
 

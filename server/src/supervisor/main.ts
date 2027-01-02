@@ -702,7 +702,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     supervisorBuildKey,
     activeRelease,
     api: initialApi,
-    runners: [],
+    runners: previous?.runners ?? [],
     nextGeneration,
     writeLease: recoveryLease,
     attempt: previous?.attempt ?? null,
@@ -711,6 +711,10 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     lastRollback: null,
     ipcSocketPath: '',
     apiSocketPath: initialApi?.socketPath ?? null,
+    outboxPendingReplay: previous?.outboxPendingReplay ?? [],
+    activeExports: previous?.activeExports ?? [],
+    activeExportsVersion: previous?.activeExportsVersion ?? 0,
+    activeExportsUnknown: previous?.activeExportsUnknown ?? false,
   };
 
   function currentRuntime(): ServerRuntime {

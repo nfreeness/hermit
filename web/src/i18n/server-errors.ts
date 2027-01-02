@@ -240,7 +240,7 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   config_revision_limit_reached: () => t`配置修订版本已达上限，已拒绝写入`,
 };
 
-const terminalErrors: Record<TermErrorCode, Translate> = {
+const terminalErrors: Partial<Record<TermErrorCode, Translate>> = {
   terminal_forbidden: () => t`终端不存在或无权访问`,
   terminal_missing: () => t`终端不存在或无权访问`,
   terminal_limit: () => t`终端数量已达上限`,
@@ -268,7 +268,8 @@ export function errorText(code: unknown, fallback: string, detail?: string): str
     return serverErrors[code as ServerErrorCode](detail);
   }
   if (Object.hasOwn(terminalErrors, code)) {
-    return terminalErrors[code as TermErrorCode](detail);
+    const translate = terminalErrors[code as TermErrorCode];
+    if (translate) return translate(detail);
   }
   if (Object.hasOwn(noticeText, code)) {
     return noticeText[code as NoticeCode](detail);

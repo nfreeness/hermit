@@ -3831,7 +3831,8 @@ export type TermErrorCode =
   | 'terminal_not_attached'
   | 'terminal_start_failed'
   | 'terminal_server_closing'
-  | 'input_too_large';
+  | 'input_too_large'
+  | 'terminal_unavailable';
 
 export type TermServerMsg =
   /** Terminals owned by this window; another window's list never appears. */

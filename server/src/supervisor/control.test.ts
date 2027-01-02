@@ -105,6 +105,10 @@ function previousState(overrides: Partial<SupervisorState> = {}): SupervisorStat
     lastRollback: null,
     ipcSocketPath: 'run/ipc-old.sock',
     apiSocketPath: null,
+    outboxPendingReplay: [],
+    activeExports: [],
+    activeExportsVersion: 0,
+    activeExportsUnknown: false,
     ...overrides,
   };
 }

@@ -158,6 +158,10 @@ async function startHarness(stateDir: string, port: number): Promise<FakeHarness
     lastRollback: null,
     ipcSocketPath: ipc.recordedPath,
     apiSocketPath: null,
+    outboxPendingReplay: [],
+    activeExports: [],
+    activeExportsVersion: 0,
+    activeExportsUnknown: false,
   };
   await writeSupervisorState(stateDir, state);
 

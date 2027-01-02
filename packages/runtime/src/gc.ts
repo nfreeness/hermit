@@ -2231,7 +2231,21 @@ type SupervisorShape =
       runners: unknown[];
       activeExportsPresent: boolean;
       activeExportsRaw: unknown;
+      activeExportsUnknown: boolean;
     };
+
+/**
+ * Cross-process record `supervisor.json.runners[].outboxDrained`, written by
+ * the Supervisor only after it verified the API's ack `closed` cursor against
+ * the outbox file. GC re-verifies the claim read-only (see
+ * `verifyOutboxDrained`) and never writes supervisor/ack/outbox files.
+ */
+interface OutboxDrainedClaim {
+  observedThroughSeq: number;
+  appliedCriticalSeq: number;
+  drainedAt: string;
+  apiBootId: string;
+}
 
 interface GcRollbackTarget {
   releaseAnchorSeg: string;
@@ -2248,6 +2262,8 @@ interface AnalyzedRunnerRecord {
   buildKey: string;
   unresponsive: boolean;
   matchedRunnerRels: string[];
+  /** Only set for `retired`/`dead` records with a syntactically valid claim. */
+  outboxDrained: OutboxDrainedClaim | null;
 }
 
 interface SupervisorAnalysis {
@@ -3196,6 +3212,7 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
       { anchorsByName: buildEntriesByName, rolesByRel },
       runtimeRoot,
       rootReal,
+      home,
     );
     if (analysis.status !== 'valid') supervisorUnverified = true;
 
@@ -3240,6 +3257,24 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
     // ---- Generation decisions ----
     const runnerRecordsByGeneration = new Map<number, AnalyzedRunnerRecord>();
     for (const record of analysis.runners) runnerRecordsByGeneration.set(record.generation, record);
+    const outboxAckFile = path.join(home, 'runner-outbox-ack.json');
+    const rejectedDrainedLogged = new Set<string>();
+    const protectionContextFor = (record: AnalyzedRunnerRecord): GenerationProtectionContext => ({
+      ackFile: outboxAckFile,
+      outboxDrained: record.state === 'retired' || record.state === 'dead' ? record.outboxDrained : null,
+      onOutboxDrainedRejected: (reason) => {
+        const key = `${record.generation}:${reason}`;
+        if (dryRun || rejectedDrainedLogged.has(key)) return;
+        rejectedDrainedLogged.add(key);
+        log('runtime_gc_outbox_drained_rejected', {
+          kind: 'generation',
+          name: `runner/${record.generation}`,
+          role: 'runner',
+          generation: record.generation,
+          reason,
+        });
+      },
+    });
     const generationEntries = new Map<number, RuntimeGcEntry>();
     const generationRemoveCandidates: GenerationCandidate[] = [];
     for (const candidate of generations) {
@@ -3280,6 +3315,7 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
         analysis.activeExportsUnknown,
         graceMs,
         now(),
+        protectionContextFor(record),
       );
       if (reasons.length > 0) {
         entry.action = 'protected';
@@ -3493,6 +3529,7 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
           { anchorsByName: buildEntriesByName, rolesByRel },
           runtimeRoot,
           rootReal,
+          home,
         );
         const freshReasons: string[] = [];
         if (freshAnalysis.status !== 'valid') {
@@ -3517,6 +3554,7 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
               freshAnalysis.activeExportsUnknown,
               graceMs,
               now(),
+              protectionContextFor(freshRecord),
             );
             for (const reason of reasons) addUniqueReason(freshReasons, reason);
           }
@@ -3624,6 +3662,7 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
             { anchorsByName: buildEntriesByName, rolesByRel },
             runtimeRoot,
             rootReal,
+            home,
           );
           if (freshAnalysis.status !== 'valid') {
             freshReasons.push('runtime_instance_unverified');
@@ -3758,6 +3797,7 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
           { anchorsByName: buildEntriesByName, rolesByRel: freshContextRolesByRel },
           runtimeRoot,
           rootReal,
+          home,
         );
         currentSupervisorValid = freshAnalysis.status === 'valid';
         if (freshAnalysis.status !== 'valid') {
@@ -3855,6 +3895,7 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
         { anchorsByName: buildEntriesByName, rolesByRel },
         runtimeRoot,
         rootReal,
+        home,
       );
       if (freshAnalysis.status !== 'valid') {
         reasons.push('runtime_instance_unverified');
@@ -4151,6 +4192,7 @@ async function runRoleLayoutGc(options: RuntimeGcOptions): Promise<RuntimeGcSumm
         { anchorsByName: buildEntriesByName, rolesByRel },
         runtimeRoot,
         rootReal,
+        home,
       );
       if (freshAnalysis.status !== 'valid') {
         reasons.push('runtime_instance_unverified');
@@ -4526,6 +4568,7 @@ function parseGcSupervisorShape(raw: unknown): SupervisorShape {
   let rollbackTarget: GcRollbackTarget | null = null;
   let apiActiveExportsPresent = false;
   let apiActiveExportsRaw: unknown;
+  let apiActiveExportsUnknown = false;
   if (raw.api !== null && raw.api !== undefined) {
     if (!isPlainRecord(raw.api)) return { state: 'invalid' };
     const api = raw.api;
@@ -4543,6 +4586,7 @@ function parseGcSupervisorShape(raw: unknown): SupervisorShape {
     }
     apiActiveExportsPresent = Object.hasOwn(api, 'activeExports') && api.activeExports !== undefined;
     apiActiveExportsRaw = api.activeExports;
+    apiActiveExportsUnknown = api.activeExportsUnknown === true;
   }
   if (!Array.isArray(raw.runners)) return { state: 'invalid' };
   if (!isNonNegIntValue(raw.nextGeneration)) return { state: 'invalid' };
@@ -4575,6 +4619,13 @@ function parseGcSupervisorShape(raw: unknown): SupervisorShape {
     return { state: 'invalid' };
   }
   const topActiveExportsPresent = Object.hasOwn(raw, 'activeExports') && raw.activeExports !== undefined;
+  // `activeExportsUnknown` is the P2c conservative flag: top-level wins; a
+  // malformed value is treated as unknown (protect every generation) instead
+  // of loosening protection. Legacy files without the field keep the old
+  // `api.activeExports` fallback semantics.
+  const topActiveExportsUnknownRaw = Object.hasOwn(raw, 'activeExportsUnknown') ? raw.activeExportsUnknown : undefined;
+  const activeExportsUnknown =
+    topActiveExportsUnknownRaw !== undefined ? topActiveExportsUnknownRaw !== false : apiActiveExportsUnknown;
   return {
     state: 'valid',
     ownerPid: owner.pid,
@@ -4591,6 +4642,7 @@ function parseGcSupervisorShape(raw: unknown): SupervisorShape {
     runners: raw.runners,
     activeExportsPresent: topActiveExportsPresent || apiActiveExportsPresent,
     activeExportsRaw: topActiveExportsPresent ? raw.activeExports : apiActiveExportsRaw,
+    activeExportsUnknown,
   };
 }
 
@@ -4792,13 +4844,190 @@ function liveRunnerReason(record: AnalyzedRunnerRecord): string {
   return `runner_${record.state}`;
 }
 
-async function readGenerationConditions(dir: string): Promise<{
+type OutboxDrainedRejectReason =
+  | 'ack_unreadable'
+  | 'ack_closed_missing'
+  | 'ack_observed_short'
+  | 'ack_critical_short'
+  | 'outbox_tail_unreadable'
+  | 'meta_unreadable';
+
+function isSafeNonNegInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parseGcOutboxDrained(raw: unknown): OutboxDrainedClaim | null {
+  if (!isPlainRecord(raw)) return null;
+  if (!isSafeNonNegInt(raw.observedThroughSeq) || !isSafeNonNegInt(raw.appliedCriticalSeq)) return null;
+  if (!nonEmptyStr(raw.drainedAt) || !nonEmptyStr(raw.apiBootId)) return null;
+  return {
+    observedThroughSeq: raw.observedThroughSeq,
+    appliedCriticalSeq: raw.appliedCriticalSeq,
+    drainedAt: raw.drainedAt,
+    apiBootId: raw.apiBootId,
+  };
+}
+
+function parseJsonRecordText(text: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(text);
+    return isPlainRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read-only scan of `outbox.jsonl` for the seq of its last *complete* line.
+ *
+ * The trailing fragment after the final newline (crash mid-append) is ignored;
+ * seq is allocated before the append, so a complete line is the only evidence
+ * that the event is durably in the file. Any malformed complete line makes the
+ * tail unreadable (conservative: the drained claim is rejected).
+ */
+async function readOutboxTailSeq(
+  outboxPath: string,
+  stats: Stats,
+): Promise<{ ok: true; tailSeq: number } | { ok: false }> {
+  if (stats.isSymbolicLink() || !stats.isFile()) return { ok: false };
+  if (stats.size === 0) return { ok: true, tailSeq: 0 };
+  let text: string;
+  try {
+    text = await readFile(outboxPath, 'utf8');
+  } catch {
+    return { ok: false };
+  }
+  const lastNewline = text.lastIndexOf('\n');
+  if (lastNewline < 0) return { ok: true, tailSeq: 0 };
+  let tailSeq = 0;
+  for (const line of text.slice(0, lastNewline).split('\n')) {
+    if (line.length === 0) continue;
+    const record = parseJsonRecordText(line);
+    if (!record || !isPosIntValue(record.seq) || !Number.isSafeInteger(record.seq)) return { ok: false };
+    tailSeq = record.seq;
+  }
+  return { ok: true, tailSeq };
+}
+
+async function readOutboxMetaLastSeq(
+  metaPath: string,
+): Promise<{ readable: true; lastSeq: number } | { readable: false }> {
+  const stats = await lstatOrNull(metaPath).catch(() => null);
+  if (!stats || stats.isSymbolicLink() || !stats.isFile()) return { readable: false };
+  try {
+    const root = parseJsonRecordText(await readFile(metaPath, 'utf8'));
+    if (!root || root.v !== 1 || !isSafeNonNegInt(root.lastSeq)) return { readable: false };
+    return { readable: true, lastSeq: root.lastSeq };
+  } catch {
+    return { readable: false };
+  }
+}
+
+async function readAckClosed(
+  ackFile: string,
+  generation: number,
+): Promise<
+  | { ok: true; appliedSeq: number; appliedCriticalSeq: number; observedThroughSeq: number }
+  | { ok: false; reason: 'ack_unreadable' | 'ack_closed_missing' }
+> {
+  const stats = await lstatOrNull(ackFile).catch(() => null);
+  if (!stats || stats.isSymbolicLink() || !stats.isFile()) return { ok: false, reason: 'ack_unreadable' };
+  let root: Record<string, unknown> | null;
+  try {
+    root = parseJsonRecordText(await readFile(ackFile, 'utf8'));
+  } catch {
+    return { ok: false, reason: 'ack_unreadable' };
+  }
+  if (!root || root.v !== 1 || !isPlainRecord(root.generations)) return { ok: false, reason: 'ack_unreadable' };
+  const entry = root.generations[String(generation)];
+  if (!isPlainRecord(entry) || !isPlainRecord(entry.closed)) return { ok: false, reason: 'ack_closed_missing' };
+  if (!isSafeNonNegInt(entry.closed.observedThroughSeq)) return { ok: false, reason: 'ack_closed_missing' };
+  if (!isSafeNonNegInt(entry.appliedSeq) || !isSafeNonNegInt(entry.appliedCriticalSeq)) {
+    return { ok: false, reason: 'ack_unreadable' };
+  }
+  return {
+    ok: true,
+    appliedSeq: entry.appliedSeq,
+    appliedCriticalSeq: entry.appliedCriticalSeq,
+    observedThroughSeq: entry.closed.observedThroughSeq,
+  };
+}
+
+/**
+ * Re-verify a Supervisor `outboxDrained` claim read-only against
+ * `runner/<generation>/outbox.{jsonl,meta.json}` and `<home>/runner-outbox-ack.json`.
+ *
+ * - `outboxDrained` never clears on its own: the ack must have `closed`, the
+ *   last complete outbox line's seq must be <= `closed.observedThroughSeq`, and
+ *   the ack's `appliedCriticalSeq` must cover the claim.
+ * - `outbox.meta.json` can lag behind the outbox tail when the Runner crashed
+ *   between append and meta write, so `meta.lastSeq` is only a necessary lower
+ *   bound, never sufficient; when the outbox is non-empty and meta is
+ *   unreadable/corrupt the claim is rejected.
+ * - When the outbox was compacted empty, the baseline falls back to
+ *   `meta.lastSeq` / ack `appliedSeq`.
+ * - Any mismatch rejects the claim and the generation stays protected (plus a
+ *   structured `runtime_gc_outbox_drained_rejected` log), so even a 0-byte
+ *   outbox is not cleared while a stale claim fails verification.
+ */
+async function verifyOutboxDrained(
+  dir: string,
+  generation: number,
+  ackFile: string,
+  claim: OutboxDrainedClaim,
+  outboxStats: Stats | null,
+): Promise<{ cleared: true } | { cleared: false; reason: OutboxDrainedRejectReason }> {
+  let tailSeq = 0;
+  let hasOutboxContent = false;
+  if (outboxStats) {
+    if (outboxStats.isSymbolicLink() || !outboxStats.isFile()) {
+      return { cleared: false, reason: 'outbox_tail_unreadable' };
+    }
+    hasOutboxContent = outboxStats.size > 0;
+    const tail = await readOutboxTailSeq(path.join(dir, 'outbox.jsonl'), outboxStats);
+    if (!tail.ok) return { cleared: false, reason: 'outbox_tail_unreadable' };
+    tailSeq = tail.tailSeq;
+  }
+  const meta = await readOutboxMetaLastSeq(path.join(dir, 'outbox.meta.json'));
+  if (!meta.readable && hasOutboxContent) return { cleared: false, reason: 'meta_unreadable' };
+  const ack = await readAckClosed(ackFile, generation);
+  if (!ack.ok) return { cleared: false, reason: ack.reason };
+  const requiredObserved = Math.max(
+    claim.observedThroughSeq,
+    tailSeq,
+    ack.appliedSeq,
+    meta.readable ? meta.lastSeq : 0,
+  );
+  if (ack.observedThroughSeq < requiredObserved) return { cleared: false, reason: 'ack_observed_short' };
+  if (ack.appliedCriticalSeq < claim.appliedCriticalSeq) return { cleared: false, reason: 'ack_critical_short' };
+  return { cleared: true };
+}
+
+async function readGenerationConditions(
+  dir: string,
+  generation: number,
+  drained?: { claim: OutboxDrainedClaim; ackFile: string },
+): Promise<{
   outbox: 'cleared' | 'pending';
+  outboxDrainedRejectReason?: OutboxDrainedRejectReason;
   interrupted: 'cleared' | 'unacked' | 'unreadable';
 }> {
   let outbox: 'cleared' | 'pending' = 'cleared';
-  const outboxStats = await lstatOrNull(path.join(dir, 'outbox.jsonl')).catch(() => null);
-  if (outboxStats) {
+  let outboxDrainedRejectReason: OutboxDrainedRejectReason | undefined;
+  // undefined = lstat failed (unreadable); null = file absent.
+  const outboxStats = await lstatOrNull(path.join(dir, 'outbox.jsonl')).catch(() => undefined);
+  if (drained) {
+    const check =
+      outboxStats === undefined
+        ? ({ cleared: false, reason: 'outbox_tail_unreadable' } as const)
+        : await verifyOutboxDrained(dir, generation, drained.ackFile, drained.claim, outboxStats);
+    if (!check.cleared) {
+      outbox = 'pending';
+      outboxDrainedRejectReason = check.reason;
+    }
+  } else if (outboxStats === undefined) {
+    outbox = 'pending';
+  } else if (outboxStats) {
     if (outboxStats.isSymbolicLink() || !outboxStats.isFile() || outboxStats.size > 0) outbox = 'pending';
   }
   let interrupted: 'cleared' | 'unacked' | 'unreadable' = 'cleared';
@@ -4828,7 +5057,13 @@ async function readGenerationConditions(dir: string): Promise<{
       }
     }
   }
-  return { outbox, interrupted };
+  return { outbox, ...(outboxDrainedRejectReason ? { outboxDrainedRejectReason } : {}), interrupted };
+}
+
+interface GenerationProtectionContext {
+  ackFile: string;
+  outboxDrained: OutboxDrainedClaim | null;
+  onOutboxDrainedRejected?: (reason: OutboxDrainedRejectReason) => void;
 }
 
 async function generationProtectionReasons(
@@ -4839,9 +5074,15 @@ async function generationProtectionReasons(
   activeExportsUnknown: boolean,
   graceMs: number,
   nowMs: number,
+  context?: GenerationProtectionContext,
 ): Promise<string[]> {
   const reasons: string[] = [];
-  const conditions = await readGenerationConditions(dir);
+  const conditions = await readGenerationConditions(
+    dir,
+    generation,
+    context?.outboxDrained ? { claim: context.outboxDrained, ackFile: context.ackFile } : undefined,
+  );
+  if (conditions.outboxDrainedRejectReason) context?.onOutboxDrainedRejected?.(conditions.outboxDrainedRejectReason);
   if (conditions.outbox !== 'cleared') reasons.push('runner_outbox_pending');
   if (conditions.interrupted === 'unacked') reasons.push('runner_interrupted_unacked');
   else if (conditions.interrupted === 'unreadable') reasons.push('runner_interrupted_unreadable');
@@ -4856,6 +5097,7 @@ async function analyzeSupervisorShape(
   context: SupervisorCandidateContext,
   runtimeRoot: string,
   rootReal: string,
+  stateDir: string,
 ): Promise<SupervisorAnalysis> {
   const empty: SupervisorAnalysis = {
     status: 'unverified',
@@ -5012,8 +5254,25 @@ async function analyzeSupervisorShape(
       if (role.marker.runnerBuildKey === buildKey) matchedRunnerRels.push(role.relName);
     }
     if (matchedRunnerRels.length === 0) {
+      // A retired/dead record whose generation dir is already gone is a
+      // swept historical record (the Supervisor keeps the most recent 32 and
+      // would otherwise keep `runner_unmapped` sticky forever): ignore it. A
+      // live record, or one whose generation dir still exists without a
+      // matching runner role, stays conservative.
+      const historical = raw.state === 'retired' || raw.state === 'dead';
+      if (historical) {
+        const generationDir = path.join(stateDir, 'runner', String(raw.generation));
+        const genStats = await lstatOrNull(generationDir).catch(() => null);
+        if (!genStats) continue;
+      }
       problem('runner_unmapped');
       continue;
+    }
+    let outboxDrained: OutboxDrainedClaim | null = null;
+    if (raw.outboxDrained !== undefined && raw.outboxDrained !== null) {
+      // A malformed claim never clears anything: fall back to the outbox file
+      // size rule (and the claim is re-verified read-only before honouring it).
+      outboxDrained = parseGcOutboxDrained(raw.outboxDrained);
     }
     result.runners.push({
       generation: raw.generation,
@@ -5021,6 +5280,7 @@ async function analyzeSupervisorShape(
       buildKey,
       unresponsive: raw.unresponsive === true,
       matchedRunnerRels,
+      outboxDrained,
     });
   }
   if (shape.activeExportsPresent) {
@@ -5034,6 +5294,9 @@ async function analyzeSupervisorShape(
       result.activeExportsUnknown = true;
     }
   }
+  // Top-level `activeExportsUnknown: true` (heartbeat timeout / API
+  // unreachable / no holder / Supervisor startup) protects every generation.
+  if (shape.activeExportsUnknown) result.activeExportsUnknown = true;
   if (result.problems.length > 0) result.status = 'unverified';
   return result;
 }

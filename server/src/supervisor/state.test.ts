@@ -50,6 +50,10 @@ function makeState(overrides: Partial<SupervisorState> = {}): SupervisorState {
     lastRollback: null,
     ipcSocketPath: 'run/ipc-abc.sock',
     apiSocketPath: 'run/api-api-boot.sock',
+    outboxPendingReplay: [],
+    activeExports: [],
+    activeExportsVersion: 0,
+    activeExportsUnknown: false,
     ...overrides,
   };
 }

@@ -63,6 +63,10 @@ function makeState(rollbackTarget: RollbackTarget | null): SupervisorState {
     lastRollback: null,
     ipcSocketPath: 'run/ipc-abc.sock',
     apiSocketPath: null,
+    outboxPendingReplay: [],
+    activeExports: [],
+    activeExportsVersion: 0,
+    activeExportsUnknown: false,
   };
 }
 
