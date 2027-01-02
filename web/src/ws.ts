@@ -75,8 +75,10 @@ export function useSocket(
   onMessage: (message: ServerMsg) => void,
   onAuthFailure?: () => void,
   onOffline?: (recovering: boolean) => void,
+  onHello?: (connectionGeneration: number) => void,
 ) {
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
+  const [connectionGen, setConnectionGen] = useState(0);
   const controllerRef = useRef<ConnectionController | null>(null);
   const handlerRef = useRef(onMessage);
   handlerRef.current = onMessage;
@@ -84,6 +86,8 @@ export function useSocket(
   authFailureRef.current = onAuthFailure;
   const offlineRef = useRef(onOffline);
   offlineRef.current = onOffline;
+  const helloRef = useRef(onHello);
+  helloRef.current = onHello;
 
   useEffect(() => {
     let helloCount = 0;
@@ -91,8 +95,10 @@ export function useSocket(
       createTicket: (signal) => createWsTicket(signal, clientDescriptor()),
       createSocket: (url) => new WebSocket(url),
       onMessage: (message) => handlerRef.current(message),
-      onHello: () => {
+      onHello: (connectionGeneration) => {
         helloCount += 1;
+        setConnectionGen(connectionGeneration);
+        helloRef.current?.(connectionGeneration);
         void refreshServerCapabilitiesAfterHello(helloCount > 1);
       },
       onStatus: (next) => setStatus(next),
@@ -179,6 +185,7 @@ export function useSocket(
   return {
     status,
     connected: status === 'online',
+    connectionGen,
     send,
     sendProtocol,
     reconnect,

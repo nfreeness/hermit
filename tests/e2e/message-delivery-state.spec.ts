@@ -718,10 +718,10 @@ test('offline keeps the composer editable, shows the reconnect row, and gates se
   const status = page.locator('.connection-status');
   await expect(status).toBeVisible();
   await expect(page.locator('.transcript-notices .connection-status')).toBeVisible();
-  await expect(status).toContainText('网络已断开，恢复后自动重连');
+  await expect(status).toContainText('连接已断开，正在重连…');
   await expect(status).toHaveAttribute('role', 'status');
   await expect(status).toHaveAttribute('aria-live', 'polite');
-  await expect(status.locator('button')).toHaveCount(0);
+  await expect(status.getByRole('button', { name: '重试' })).toBeVisible();
 
   const input = page.locator('.composer-input');
   const text = '离线保留的草稿';

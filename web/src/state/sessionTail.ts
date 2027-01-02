@@ -286,7 +286,12 @@ export class SessionTailRuntime {
    */
   private helloSeen = false;
   private readonly records = new Map<string, CachedTailRecord>();
-  private readonly confirmations = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
+  /** Connection generation bound to each confirmation. */
+  connGen = 0;
+  private readonly confirmations = new Map<
+    string,
+    { connGen: number; metaVersion: string; contentOrder: ContentOrder }
+  >();
   private readonly releases = new Map<string, Order>();
   private readonly gateSeen = new Map<string, { key: string; since: number }>();
   private readonly observations = new Map<string, DynamicObservation>();
@@ -300,12 +305,15 @@ export class SessionTailRuntime {
   /** Highest content version observed from any current-epoch response/HTTP body. */
   private readonly versionFloors = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
 
-  setConnection(next: { epoch?: string | null; supported: boolean; online: boolean }): {
+  setConnection(next: { epoch?: string | null; supported: boolean; online: boolean; connGen?: number }): {
     changed: boolean;
     epochChanged: boolean;
+    connGenChanged: boolean;
   } {
     const epochChanged = next.epoch !== undefined && next.epoch !== this.epoch;
-    const changed = epochChanged || next.supported !== this.supported || next.online !== this.online;
+    const nextConnGen = next.connGen ?? this.connGen;
+    const connGenChanged = nextConnGen !== this.connGen;
+    const changed = epochChanged || connGenChanged || next.supported !== this.supported || next.online !== this.online;
     if (!next.online) {
       // Confirmations/releases are per connection: after a drop the client
       // must get a fresh ack/frame/skip before gating or painting a tail again.
@@ -315,9 +323,11 @@ export class SessionTailRuntime {
       this.fallbackSessions.clear();
       this.observations.clear();
     }
-    if (epochChanged) {
-      this.epoch = next.epoch ?? null;
-      // Old-epoch confirmations and skip releases cannot validate the new epoch.
+    if (epochChanged || connGenChanged) {
+      if (epochChanged) this.epoch = next.epoch ?? null;
+      this.connGen = nextConnGen;
+      // Old-epoch/old-generation confirmations and skip releases cannot
+      // validate the new connection or epoch.
       this.confirmations.clear();
       this.releases.clear();
       this.fallbackAttempts.clear();
@@ -331,7 +341,7 @@ export class SessionTailRuntime {
     this.supported = next.supported;
     this.online = next.online;
     if (next.online) this.helloSeen = true;
-    return { changed, epochChanged };
+    return { changed, epochChanged, connGenChanged };
   }
 
   get active(): boolean {
@@ -400,9 +410,18 @@ export class SessionTailRuntime {
     const confirmed = this.confirmations.get(id);
     return (
       confirmed !== undefined &&
+      confirmed.connGen === this.connGen &&
       confirmed.metaVersion === record.metaVersion &&
       orderEquals(confirmed.contentOrder, record.contentOrder)
     );
+  }
+
+  /**
+   * Drop one session's confirmation so the next view revalidates it with the
+   * server. The cached record stays paintable as unconfirmed.
+   */
+  invalidateConfirmation(id: string): void {
+    this.confirmations.delete(id);
   }
 
   getConfirmedRecord(id: string): CachedTailRecord | null {
@@ -459,6 +478,7 @@ export class SessionTailRuntime {
           record.contentOrder.epoch === this.epoch
         ) {
           this.confirmations.set(entry.id, {
+            connGen: this.connGen,
             metaVersion: entry.metaVersion,
             contentOrder: entry.contentOrder,
           });
@@ -539,6 +559,7 @@ export class SessionTailRuntime {
           const record = orderAdvanced ? { ...existing, contentOrder: candidate.contentOrder } : existing;
           if (orderAdvanced) this.records.set(message.sessionId, record);
           this.confirmations.set(message.sessionId, {
+            connGen: this.connGen,
             metaVersion: existing.metaVersion,
             contentOrder: record.contentOrder,
           });
@@ -559,6 +580,7 @@ export class SessionTailRuntime {
       contentOrder: candidate.contentOrder,
     });
     this.confirmations.set(message.sessionId, {
+      connGen: this.connGen,
       metaVersion: candidate.metaVersion,
       contentOrder: candidate.contentOrder,
     });

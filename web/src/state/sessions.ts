@@ -17,6 +17,16 @@ import type {
 } from '@hermit/protocol';
 import { compareOrder } from '@hermit/protocol';
 import { api, ApiError, RequestTimeoutError, UnauthorizedError } from '../api';
+import type { ConnectionStatus } from '../connectionController';
+import {
+  ReconcileCoordinator,
+  classifyRequestFailure,
+  planReconcileScopes,
+  type FailureClassification,
+  type ReconcileHandler,
+  type ReconcileReason,
+  type ReconcileScope,
+} from './connectionRecovery';
 import { logClientEvent } from '../diagnostics/clientLog';
 import { adoptServerDefaults, isDeviceDisplayReady, subscribeDevicePrefs } from '../prefs/store';
 import { isPhoneLayout } from '../utils/media';
@@ -243,6 +253,8 @@ export type ListResult = { projects: ProjectInfo[]; sessions: SessionSummary[]; 
  * late response does not touch the store and is not returned.
  */
 export interface ListRefreshOptions {
+  /** Propagate an API failure to a reconcile handler instead of swallowing it. */
+  throwOnError?: boolean;
   revision?: number;
   fresh?: boolean;
 }
@@ -467,7 +479,13 @@ interface SessionsData {
   /** Server tail capability/connection state for the current hello. */
   tailConnection: { epoch: string | null; supported: boolean; online: boolean };
   /** Advertise connection capability/epoch from hello; disconnect sets online=false. */
-  setTailConnection: (next: { epoch?: string | null; supported: boolean; online: boolean }) => void;
+  setTailConnection: (next: { epoch?: string | null; supported: boolean; online: boolean; connGen?: number }) => void;
+  /** Run the generation-bound reconcile for a recovery reason. */
+  reconcile: (reason: ReconcileReason) => Promise<void>;
+  /** True while any reconcile scope is running; data errors stay suppressed. */
+  reconciling: boolean;
+  reconcileVersion: number;
+  dataErrorScopes: ReconcileScope[];
   applyTailAck: (message: TailAckMessage) => void;
   applyTailFrame: (message: TailFrameMessage) => void;
   applyTailSkip: (message: TailSkipMessage) => void;
@@ -572,6 +590,8 @@ export function useSessionsData(
   mutationError?: (error: unknown, sessionId: string, kind: SessionMutationKind) => void,
   /** Surface a preference write failure (toast). */
   preferenceError?: (message: string) => void,
+  /** Live connection status/generation, updated by the socket owner each render. */
+  connection?: { current: { status: ConnectionStatus; connGen: number } },
 ): SessionsData {
   // The Provider owns one store set per window; nothing here is module-global.
   const stores = useClientStores();
@@ -579,6 +599,20 @@ export function useSessionsData(
   const transcript = stores.transcript;
   const tailRuntimeRef = useRef<SessionTailRuntime | null>(null);
   if (!tailRuntimeRef.current) tailRuntimeRef.current = new SessionTailRuntime();
+  const fallbackConnectionRef = useRef<{ status: ConnectionStatus; connGen: number }>({
+    status: 'connecting',
+    connGen: 0,
+  });
+  const connectionRef = connection ?? fallbackConnectionRef;
+  const coordinatorRef = useRef<ReconcileCoordinator | null>(null);
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = new ReconcileCoordinator({
+      log: (level, msg, data) => logClientEvent(level, msg, data),
+    });
+  }
+  const [reconciling, setReconciling] = useState(false);
+  const [reconcileVersion, setReconcileVersion] = useState(0);
+  const [dataErrorScopes, setDataErrorScopes] = useState<ReconcileScope[]>([]);
   const [tailConnection, setTailConnectionState] = useState<{
     epoch: string | null;
     supported: boolean;
@@ -732,18 +766,28 @@ export function useSessionsData(
         handleOpen404(id);
         return;
       }
-      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      const connStatus = connectionRef.current.status;
+      const classification: FailureClassification = classifyRequestFailure({
+        connStatus,
+        kind: error instanceof RequestTimeoutError ? 'timeout' : error instanceof ApiError ? 'http' : 'network',
+        ...(error instanceof ApiError ? { httpStatus: error.status } : {}),
+      });
+      const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
       const visibleOnScreen =
         previous.sessionId === id &&
         hasVisibleOpenContent(previous) &&
         (previous.phase === 'paintable' || previous.phase === 'empty-session');
-      if (offline) {
+      if (classification === 'transport') {
         if (!visibleOnScreen) abortOutlineFlight(id);
         if (visibleOnScreen) {
           dispatchOpen({ type: 'degraded', sessionId: id, kind: 'offline' });
           const next = openStateRef.current;
           if (next.sessionId === id && next.degraded?.kind === 'offline' && previous.degraded?.kind !== 'offline') {
-            logClientEvent('warn', 'session_open_offline', { source: 'http' });
+            logClientEvent('warn', 'session_open_failed', {
+              source: 'http',
+              classification: 'transport',
+              ...(browserOffline ? { browserOffline: true } : {}),
+            });
           }
         } else {
           dispatchOpen({ type: 'offline', sessionId: id });
@@ -753,7 +797,11 @@ export function useSessionsData(
             next.phase === 'offline' &&
             (previous.phase !== 'offline' || previous.sessionId !== id)
           ) {
-            logClientEvent('warn', 'session_open_offline', { source: 'http' });
+            logClientEvent('warn', 'session_open_failed', {
+              source: 'http',
+              classification: 'transport',
+              ...(browserOffline ? { browserOffline: true } : {}),
+            });
           }
         }
         return;
@@ -777,7 +825,12 @@ export function useSessionsData(
           next.degraded.code === code &&
           (previous.degraded?.kind !== 'failed' || previous.degraded.code !== code)
         ) {
-          logClientEvent('warn', 'session_open_failed', { code, source: 'http' });
+          logClientEvent('warn', 'session_open_failed', {
+            code,
+            source: 'http',
+            classification: 'data',
+            ...(browserOffline ? { browserOffline: true } : {}),
+          });
         }
         return;
       }
@@ -816,7 +869,12 @@ export function useSessionsData(
         next.phase === 'failed' &&
         (previous.phase !== 'failed' || previous.sessionId !== id)
       ) {
-        logClientEvent('warn', 'session_open_failed', { code, source: 'http' });
+        logClientEvent('warn', 'session_open_failed', {
+          code,
+          source: 'http',
+          classification: 'data',
+          ...(browserOffline ? { browserOffline: true } : {}),
+        });
       }
     },
     [abortOutlineFlight, clearOpenRetry, dispatchOpen, handleOpen404],
@@ -1329,11 +1387,16 @@ export function useSessionsData(
             indexBuilding: false,
           };
         } catch (error) {
-          if (!isCurrent() || isPageHidden()) return null;
+          if (!isCurrent()) return null;
+          if (isPageHidden()) {
+            if (options?.throwOnError) throw error;
+            return null;
+          }
           if (error instanceof UnauthorizedError) setUnauthorized(true);
           // A failed refresh must not leave the app on the loading screen forever;
           // the next broadcast or reconnect retries.
           setLoading(false);
+          if (options?.throwOnError) throw error;
           return null;
         }
       })();
@@ -1656,7 +1719,12 @@ export function useSessionsData(
         return;
       }
       for (const id of ids) {
-        if (typeof id === 'string' && id && id.length <= 200) store.pendingChangeIds.add(id);
+        if (typeof id === 'string' && id && id.length <= 200) {
+          store.pendingChangeIds.add(id);
+          // Content advanced elsewhere on the same long-lived connection: an
+          // old confirmation no longer proves the cached window is current.
+          if (id !== activeRef.current) tailRuntimeRef.current?.invalidateConfirmation(id);
+        }
       }
       if (store.pendingChangeIds.size > 400) {
         store.pendingChangeIds.clear();
@@ -3558,16 +3626,24 @@ export function useSessionsData(
   );
 
   const setTailConnection = useCallback(
-    (next: { epoch?: string | null; supported: boolean; online: boolean }) => {
+    (next: { epoch?: string | null; supported: boolean; online: boolean; connGen?: number }) => {
       const runtime = tailRuntimeRef.current;
       if (!runtime) return;
-      const { changed, epochChanged } = runtime.setConnection({
+      const { changed, epochChanged, connGenChanged } = runtime.setConnection({
         ...(next.epoch !== undefined ? { epoch: next.epoch } : {}),
         supported: next.supported,
         online: next.online,
+        ...(next.connGen !== undefined ? { connGen: next.connGen } : {}),
       });
+      const coordinator = coordinatorRef.current;
+      if (!next.online) {
+        coordinator?.noteOffline();
+        setDataErrorScopes([]);
+      } else if (coordinator) {
+        coordinator.setConnection({ status: 'online', connGen: runtime.connGen, epoch: runtime.epoch });
+      }
       if (!changed) return;
-      if (epochChanged || !next.online || !next.supported) {
+      if (epochChanged || connGenChanged || !next.online || !next.supported) {
         clearTailWait();
         appliedTailKeyRef.current.clear();
         metadataGateRef.current.clear();
@@ -3578,6 +3654,75 @@ export function useSessionsData(
       setTailStateVersion((value) => value + 1);
     },
     [clearTailWait],
+  );
+
+  const reconcile = useCallback(
+    async (reason: ReconcileReason): Promise<void> => {
+      const coordinator = coordinatorRef.current;
+      if (!coordinator) return;
+      const runtime = tailRuntimeRef.current;
+      const status: ConnectionStatus = runtime?.online ? 'online' : connectionRef.current.status;
+      coordinator.setConnection({
+        status,
+        connGen: runtime?.connGen ?? connectionRef.current.connGen,
+        epoch: runtime?.epoch ?? null,
+      });
+      if (status !== 'online') return;
+      const scopes = planReconcileScopes(reason, {
+        visible: !isPageHidden(),
+        activeSessionId: activeRef.current,
+      });
+      const handlers: Partial<Record<ReconcileScope, ReconcileHandler>> = {
+        list: async () => {
+          await refreshList({ throwOnError: true });
+        },
+        activeContent: async () => {
+          const id = activeRef.current;
+          if (!id) return;
+          await refreshDetail(id, true);
+          const state = openStateRef.current;
+          if (state.sessionId === id && (state.phase === 'failed' || state.phase === 'offline' || state.degraded)) {
+            const error = new Error('session content reconcile failed') as Error & {
+              classification?: FailureClassification;
+            };
+            error.classification =
+              state.phase === 'offline' || state.degraded?.kind === 'offline' ? 'transport' : 'data';
+            throw error;
+          }
+        },
+        outline: async () => {
+          const id = activeRef.current;
+          if (!id) return;
+          await refreshOutline(id);
+          const outline = outlineStateRef.current;
+          if (outline.sessionId === id && outline.status === 'error') {
+            const error = new Error('outline reconcile failed') as Error & { classification?: FailureClassification };
+            error.classification = 'data';
+            throw error;
+          }
+        },
+      };
+      const runnable = scopes.filter((scope) => handlers[scope]);
+      if (runnable.length === 0) return;
+      setReconciling(true);
+      try {
+        await coordinator.reconcileScopes(reason, runnable, handlers);
+      } finally {
+        const allScopes: ReconcileScope[] = [
+          'list',
+          'activeContent',
+          'activeState',
+          'outline',
+          'subagents',
+          'systemPrompts',
+          'listState',
+        ];
+        setDataErrorScopes(allScopes.filter((scope) => coordinator.scopeError(scope) === 'data'));
+        setReconciling(coordinator.isReconciling());
+        setReconcileVersion((value) => value + 1);
+      }
+    },
+    [refreshDetail, refreshList, refreshOutline],
   );
 
   const applyTailAck = useCallback(
@@ -4209,6 +4354,10 @@ export function useSessionsData(
     loadFull,
     tailConnection,
     setTailConnection,
+    reconcile,
+    reconciling,
+    reconcileVersion,
+    dataErrorScopes,
     applyTailAck,
     applyTailFrame,
     applyTailSkip,

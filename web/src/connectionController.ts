@@ -70,7 +70,7 @@ export interface ConnectionControllerDeps {
    * Called once per connection attempt when its first `hello` completes, so
    * HTTP capability state can refresh after a server switch / reconnect.
    */
-  onHello?(): void;
+  onHello?(connectionGeneration: number): void;
   onStatus?(status: ConnectionStatus, previous: ConnectionStatus, reason: string): void;
   /**
    * Called synchronously when an online connection stops being online.
@@ -138,6 +138,8 @@ export class ConnectionController {
   private attempt: Attempt | null = null;
   private socket: SocketLike | null = null;
   private generation = 0;
+  /** Monotonic connection generation: increments on each complete `hello`. */
+  private connectionGeneration = 0;
   private retry = 0;
   private retryAt: number | null = null;
   private retryTimer: number | null = null;
@@ -173,6 +175,11 @@ export class ConnectionController {
 
   get isProtocolReady(): boolean {
     return this.protocolReady;
+  }
+
+  /** Generation of complete `hello` handshakes seen by this controller. */
+  get connectionGen(): number {
+    return this.connectionGeneration;
   }
 
   /** Last inbound activity; any frame refreshes it, but only a matching pong proves liveness. */
@@ -216,18 +223,26 @@ export class ConnectionController {
    */
   resume(reason = 'resume'): void {
     if (this.disposed || this.revoked || this.status === 'unauthorized') return;
-    if (this.probe) return;
     const now = this.now();
     const attempt = this.attempt;
     if (attempt) {
       if (!attempt.helloReceived) {
-        if (attempt.deadline !== null && now >= attempt.deadline) {
-          this.cancelAttempt(reason);
-          this.retry = 0;
-          this.startAttempt(reason, true);
+        // A resumed page must not wait out the hello deadline on a socket that
+        // never completed the handshake (half-open TCP): replace it now.
+        const halfOpen = attempt.phase === 'awaiting-hello' && reason !== 'heartbeat';
+        if (halfOpen || (attempt.deadline !== null && now >= attempt.deadline)) {
+          this.replaceAttempt(reason);
         }
         return;
       }
+      // A recovery trigger on an online socket silent for a whole heartbeat
+      // period replaces it immediately instead of probing a dead link.
+      // Heartbeat ticks still probe first so a live socket is not churned.
+      if (reason !== 'heartbeat' && now - this.lastInboundAt > HEARTBEAT_MS && !this.probe) {
+        this.replaceAttempt(reason);
+        return;
+      }
+      if (this.probe) return;
       const socket = attempt.socket;
       if (!socket) return;
       if (socket.readyState === SOCKET_CLOSING) return;
@@ -502,7 +517,35 @@ export class ConnectionController {
     this.clearProbe();
     const attempt = this.attempt;
     if (!attempt?.socket || attempt.socket.readyState !== SOCKET_OPEN) return;
-    this.startAttempt('probe_timeout', true);
+    this.replaceAttempt('probe_timeout');
+  }
+
+  /** Drop the current attempt and start a fresh one immediately, logging the swap. */
+  private replaceAttempt(reason: string): void {
+    const attempt = this.attempt;
+    if (attempt) {
+      const now = this.now();
+      const phaseWindowMs =
+        attempt.phase === 'ticket'
+          ? WS_TICKET_TIMEOUT_MS
+          : attempt.phase === 'connecting'
+            ? WS_CONNECT_TIMEOUT_MS
+            : HELLO_TIMEOUT_MS;
+      const ageMs = attempt.socketOpened
+        ? Math.max(0, now - this.lastInboundAt)
+        : attempt.deadline !== null
+          ? Math.max(0, now - (attempt.deadline - phaseWindowMs))
+          : 0;
+      this.log('info', 'conn_attempt_replaced', {
+        connGen: this.connectionGeneration,
+        phase: attempt.phase,
+        reason,
+        ageMs,
+      });
+    }
+    this.retry = 0;
+    this.clearProbe();
+    this.startAttempt(reason, true);
   }
 
   private startAttempt(reason: string, force = false): boolean {
@@ -721,8 +764,9 @@ export class ConnectionController {
           attempt.deadline = null;
           this.clearAttemptDeadline();
           this.protocolReady = true;
+          this.connectionGeneration += 1;
           try {
-            this.deps.onHello?.();
+            this.deps.onHello?.(this.connectionGeneration);
           } catch {
             /* a refresh hook must never fail the hello handshake */
           }

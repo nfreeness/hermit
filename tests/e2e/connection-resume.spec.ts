@@ -111,6 +111,9 @@ test('a locked-page socket is replaced as soon as the page resumes', async ({ pa
       timeout: 10_000,
     })
     .toBeGreaterThan(0);
+  // A slow cold start may have shown the delayed connecting notice; wait for
+  // the online transition to clear it before sampling the resume window.
+  await expect(page.locator('.connection-status')).toHaveCount(0);
 
   // Keep the socket OPEN from the browser's point of view, but stop delivering
   // its frames to the app — the state a phone wakes up in when the TCP

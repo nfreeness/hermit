@@ -3623,6 +3623,13 @@ export const CLIENT_LOG_EVENT_LEVELS = {
   server_base_invalid: 'warn',
   server_meta_invalid: 'warn',
   server_capability_missing: 'warn',
+  conn_reconcile: 'info',
+  conn_attempt_replaced: 'info',
+  conn_notice: 'info',
+  session_tail_skip: 'warn',
+  session_bounded_unverified: 'warn',
+  session_state_gap: 'warn',
+  state_watch_truncated: 'info',
 } as const satisfies Record<string, ServerLogLevel>;
 
 export type ClientLogMsg = keyof typeof CLIENT_LOG_EVENT_LEVELS;

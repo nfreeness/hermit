@@ -6453,10 +6453,6 @@ msgstr "暂无项目数据"
 msgid "暂时不能在这里续聊"
 msgstr "暂时不能在这里续聊"
 
-#: src/App.tsx
-msgid "暂时无法确认会话更新，已显示的内容仍可阅读"
-msgstr "暂时无法确认会话更新，已显示的内容仍可阅读"
-
 #: src/i18n/server-errors.ts
 msgid "暂时无法确认会话状态，请稍后再试。"
 msgstr "暂时无法确认会话状态，请稍后再试。"
@@ -7696,10 +7692,6 @@ msgstr "消息不能为空"
 msgid "消息导航"
 msgstr "消息导航"
 
-#: src/App.tsx
-msgid "消息导航加载失败"
-msgstr "消息导航加载失败"
-
 #: src/components/costs/charts.tsx
 #: src/components/mobile/MobileCostsView.tsx
 msgid "消息数"
@@ -8692,10 +8684,6 @@ msgstr "缺少项目"
 #: src/components/settings/claude-code/schema.ts
 msgid "网络与登录"
 msgstr "网络与登录"
-
-#: src/components/ConnectionStatusBar.tsx
-msgid "网络已断开，恢复后自动重连"
-msgstr "网络已断开，恢复后自动重连"
 
 #: src/components/remote/NetworkPanel.tsx
 msgid "网络详情"

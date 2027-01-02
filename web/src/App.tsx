@@ -83,7 +83,8 @@ import { errorText } from './i18n/server-errors';
 import type { ExportFormat } from './export/session-export';
 import { ApprovalCards, PlanHandoffCard } from './components/ApprovalCards';
 import { Composer, type ChatMode, type ComposerGoalActions } from './components/Composer';
-import { ConnectionStatusBar } from './components/ConnectionStatusBar';
+import { ConnectionStatusBar, useConnectionNoticeVisible } from './components/ConnectionStatusBar';
+import { activeNoticeSlot, dataNoticeVisible } from './state/connectionRecovery';
 import { SessionHoldDock } from './components/SessionHoldDock';
 import { QueueReadOnlyStrip } from './components/QueuePanel';
 import { ConfirmDialog } from './components/ConfirmDialog';
@@ -1925,6 +1926,10 @@ export default function App() {
    */
   const liveRowIdsRef = useRef<() => ReadonlySet<string>>(() => new Set<string>());
   const detailGoalRef = useRef<DetailGoalPolicy | null>(null);
+  const connectionRef = useRef<{ status: ConnectionStatus; connGen: number }>({
+    status: 'connecting',
+    connGen: 0,
+  });
   const sessionsData = useSessionsData(
     activeSessionId,
     stickRef,
@@ -1932,6 +1937,7 @@ export default function App() {
     detailGoalRef,
     (error) => setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' }),
     (message) => setToast({ message, tone: 'error' }),
+    connectionRef,
   );
   const {
     projects,
@@ -1990,6 +1996,9 @@ export default function App() {
     setUnauthorized,
     tailConnection,
     setTailConnection,
+    reconcile,
+    reconciling,
+    dataErrorScopes,
     applyTailAck,
     applyTailFrame,
     applyTailSkip,
@@ -6962,13 +6971,14 @@ export default function App() {
       hiddenHelloDetailRef.current = true;
       return;
     }
-    if (!activeSessionRef.current) return;
-    void refreshDetail(undefined, true);
+    // One generation-bound reconcile covers the list, active content, state
+    // and outline together; old-generation results cannot apply.
+    void reconcile('hello');
     // The detail carries the transcript and task records, not the subagent
     // list. That list refreshes on SDK events, and every one of them was
     // missed while the socket was down.
     setSubagentVersion((value) => value + 1);
-  }, [runsState.helloSeq, refreshDetail]);
+  }, [runsState.helloSeq, reconcile]);
   useEffect(() => {
     if (isPageHidden()) return;
     if (!activeSessionId || goalControlFor(backends, capabilitiesBackend) !== 'native') return;
@@ -7979,7 +7989,12 @@ export default function App() {
           Array.isArray(message.capabilities) && message.capabilities.includes(SESSION_ORIGIN_RUN_CAPABILITY);
         lastHelloRevisionRef.current = message.revision;
         clientCapabilitiesRef.current = negotiatedClientCapabilities(message.capabilities);
-        setTailConnection({ epoch: tailEpoch, supported: tailSupported, online: true });
+        setTailConnection({
+          epoch: tailEpoch,
+          supported: tailSupported,
+          online: true,
+          connGen: connectionRef.current.connGen,
+        });
         setTailHelloVersion((value) => value + 1);
         syncServerClock(message.serverTime, message.timeZone);
         const draftAtHello = draftRef.current;
@@ -8523,11 +8538,21 @@ export default function App() {
   // one, instead of reconnecting forever with a token that will never work.
   // The offline callback runs synchronously before any new attempt, so
   // unconfirmed sends are restored before a fast reconnect's `hello` clears them.
-  const socket = useSocket(handleServerMessage, () => setUnauthorized(true), recoverInFlightSends);
+  const socket = useSocket(
+    handleServerMessage,
+    () => setUnauthorized(true),
+    recoverInFlightSends,
+    (connectionGeneration) => {
+      connectionRef.current.connGen = connectionGeneration;
+    },
+  );
   sendRef.current = socket.send;
   sendProtocolRef.current = socket.sendProtocol;
   onlineRef.current = socket.connected;
   connectionStatusRef.current = socket.status;
+  connectionRef.current.status = socket.status;
+  connectionRef.current.connGen = socket.connectionGen || connectionRef.current.connGen;
+  const connectionNoticeOpen = useConnectionNoticeVisible(socket.status);
 
   // Tail capability is tied to one connection's hello epoch. A dropped socket
   // clears confirmations and returns the open view to the legacy cache path.
@@ -8663,7 +8688,7 @@ export default function App() {
     if (isPageHidden() || !socket.connected) return;
     catchUpNeededRef.current = false;
     const active = activeSessionRef.current;
-    void refreshList();
+    void reconcile('visible');
     if (hiddenHelloFetchRef.current) {
       hiddenHelloFetchRef.current = false;
       void refreshSystemPrompts();
@@ -8713,8 +8738,8 @@ export default function App() {
     isTailActive,
     isTailConfirmed,
     refreshDetail,
-    refreshList,
     refreshOutline,
+    reconcile,
     refreshSystemPrompts,
     retryMissingDetail,
     socket.connected,
@@ -8780,6 +8805,19 @@ export default function App() {
     if (!socket.connected || isPageHidden()) return;
     if (catchUpNeededRef.current) scheduleVisibleCatchUp();
   }, [socket.connected, scheduleVisibleCatchUp]);
+
+  // The browser's online event is only a recovery input: when the socket is
+  // already healthy it triggers one reconcile; a dead or half-open socket is
+  // replaced by the controller and reconciles on its new hello.
+  useEffect(() => {
+    if (!socket.connected) return;
+    const onOnline = () => {
+      if (isPageHidden()) return;
+      void reconcile('online');
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [reconcile, socket.connected]);
 
   // Tell the server which conversation this page is subscribed to and whether
   // it is actually being read. With `view_subscription`, a visible unfocused
@@ -12520,10 +12558,17 @@ export default function App() {
     (openState.degraded !== undefined || openState.phase === 'failed' || openState.phase === 'missing') &&
     openState.phase !== 'offline' &&
     openState.degraded?.kind !== 'offline';
-  const openStatusText =
-    openState.phase === 'missing'
-      ? t`暂时无法确认会话更新，已显示的内容仍可阅读`
-      : t`会话更新失败，已显示的内容仍可阅读`;
+  const dataNoticeOpen = dataNoticeVisible(
+    socket.status,
+    reconciling,
+    showOpenStatus || outlineShowError || dataErrorScopes.length > 0,
+  );
+  const noticeSlot = activeNoticeSlot({
+    connection: connectionNoticeOpen,
+    data: dataNoticeOpen,
+    restorePrompt: Boolean(restorePrompt && restorePrompt.sessionId === activeSessionId),
+    jumpNotice: Boolean(jumpNotice && jumpNotice.sessionId === activeSessionId),
+  });
   const chatPane = (
     <CommandCatalogProvider entries={commandEntries}>
       <ProseLinkProvider
@@ -12957,19 +13002,34 @@ export default function App() {
           {/* Overlays above the transcript without taking layout space. All
           transient rows share one stack so they never need absolute offsets. */}
           <div className="transcript-notices" ref={setTopNoticesNode}>
-            <ConnectionStatusBar status={socket.status} onRetry={socket.reconnect} />
-            {showOpenStatus && (
+            <ConnectionStatusBar
+              status={socket.status}
+              onRetry={() => {
+                socket.reconnect();
+                void reconcile('manual');
+              }}
+            />
+            {noticeSlot === 'data' && (
               <Notice
                 className="transcript-status"
                 tone="warning"
-                data-open-status={openState.degraded?.kind ?? openState.phase}
-                actions={[{ label: t`重试`, onClick: retryOpen }]}
+                {...(showOpenStatus ? { 'data-open-status': openState.degraded?.kind ?? openState.phase } : {})}
+                {...(outlineShowError && activeSessionId ? { 'data-outline-status': 'error' } : {})}
+                actions={[
+                  {
+                    label: t`重试`,
+                    onClick: () => {
+                      retryOpen();
+                      void reconcile('manual');
+                    },
+                  },
+                ]}
               >
-                {openStatusText}
+                {t`会话更新失败，已显示的内容仍可阅读`}
               </Notice>
             )}
 
-            {restorePrompt && restorePrompt.sessionId === activeSessionId && (
+            {noticeSlot === 'restorePrompt' && restorePrompt && restorePrompt.sessionId === activeSessionId && (
               <Notice
                 className="transcript-status"
                 tone="warning"
@@ -12980,18 +13040,7 @@ export default function App() {
               </Notice>
             )}
 
-            {outlineShowError && activeSessionId && (
-              <Notice
-                className="transcript-status"
-                tone="warning"
-                data-outline-status="error"
-                actions={[{ label: t`重试`, onClick: () => void refreshOutline(activeSessionId) }]}
-              >
-                {t`消息导航加载失败`}
-              </Notice>
-            )}
-
-            {jumpNotice && jumpNotice.sessionId === activeSessionId && (
+            {noticeSlot === 'jumpNotice' && jumpNotice && jumpNotice.sessionId === activeSessionId && (
               <Notice
                 className="transcript-status"
                 tone={jumpNotice.reason === 'exhausted' ? 'neutral' : 'warning'}

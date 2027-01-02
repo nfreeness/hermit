@@ -1128,3 +1128,29 @@ test('a same-branch tail gap is classified for automatic delta repair', () => {
   assert.equal(merged.kind, 'merged');
   assert.equal(tailGapReason(bridged, incoming, merged), null);
 });
+
+test('confirmations are bound to connection generation and invalidate on content advance', () => {
+  const runtime = new SessionTailRuntime();
+  runtime.setConnection({ epoch: 'E1', supported: true, online: true, connGen: 1 });
+  const accepted = runtime.acceptFrame(frame('s1', order(10), 'm1'));
+  assert.equal(accepted.accepted, true);
+  assert.equal(runtime.isConfirmed('s1'), true);
+
+  // A new hello generation on the same epoch drops old-generation confirmations.
+  runtime.setConnection({ epoch: 'E1', supported: true, online: true, connGen: 2 });
+  assert.equal(runtime.isConfirmed('s1'), false);
+  const replay = runtime.acceptFrame(frame('s1', order(10), 'm1'));
+  assert.equal(replay.accepted, true);
+  assert.equal(runtime.isConfirmed('s1'), true);
+
+  // A same-generation content advance invalidates the old confirmation.
+  runtime.invalidateConfirmation('s1');
+  assert.equal(runtime.isConfirmed('s1'), false);
+  const advanced = runtime.acceptFrame(frame('s1', order(20), 'm2'));
+  assert.equal(advanced.accepted, true);
+  assert.equal(runtime.isConfirmed('s1'), true);
+  // A stale version is rejected and cannot confirm the newer record.
+  const stale = runtime.acceptFrame(frame('s1', order(10), 'm1'));
+  assert.equal(stale.accepted, false);
+  assert.equal(runtime.isConfirmed('s1'), true);
+});

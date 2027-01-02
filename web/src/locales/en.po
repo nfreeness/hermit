@@ -6453,10 +6453,6 @@ msgstr "No project data"
 msgid "暂时不能在这里续聊"
 msgstr "Can't continue here right now"
 
-#: src/App.tsx
-msgid "暂时无法确认会话更新，已显示的内容仍可阅读"
-msgstr "Can't confirm the session update right now. The displayed content is still readable."
-
 #: src/i18n/server-errors.ts
 msgid "暂时无法确认会话状态，请稍后再试。"
 msgstr "Can't confirm the session state right now. Try again later."
@@ -7696,10 +7692,6 @@ msgstr "The message cannot be empty"
 msgid "消息导航"
 msgstr "Message navigation"
 
-#: src/App.tsx
-msgid "消息导航加载失败"
-msgstr "Failed to load message navigation"
-
 #: src/components/costs/charts.tsx
 #: src/components/mobile/MobileCostsView.tsx
 msgid "消息数"
@@ -8692,10 +8684,6 @@ msgstr "Project is required"
 #: src/components/settings/claude-code/schema.ts
 msgid "网络与登录"
 msgstr "Network and login"
-
-#: src/components/ConnectionStatusBar.tsx
-msgid "网络已断开，恢复后自动重连"
-msgstr "Network offline; reconnects automatically when it returns"
 
 #: src/components/remote/NetworkPanel.tsx
 msgid "网络详情"

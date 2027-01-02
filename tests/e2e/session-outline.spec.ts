@@ -411,14 +411,14 @@ test.describe('session outline navigation', () => {
     await withCompact(page, false);
     await openOutlineSession(page);
     const error = page.locator('[data-outline-status="error"]');
-    await expect(error).toContainText('消息导航加载失败');
+    await expect(error).toContainText('会话更新失败，已显示的内容仍可阅读');
     await expect(page.locator('.messages')).toBeVisible();
     await expect(page.locator('.head-title')).toHaveText(OUTLINE_PROMPT);
     await error.getByRole('button', { name: '重试' }).click();
     await expect.poll(() => outlineRequests).toBe(2);
     await expect(error).toHaveCount(0);
     releaseSecondFailure();
-    await expect(error).toContainText('消息导航加载失败');
+    await expect(error).toContainText('会话更新失败，已显示的内容仍可阅读');
     await expect(page.locator('.messages')).toBeVisible();
     await error.getByRole('button', { name: '重试' }).click();
     const nav = page.locator('.message-nav');
@@ -736,7 +736,7 @@ test.describe('session outline navigation', () => {
     const error = page.locator('[data-outline-status="error"]');
     const more = page.locator('[data-outline-more]');
     await expect(nav).toHaveAttribute('data-outline-total', String(total), { timeout: 20_000 });
-    await expect(error).toContainText('消息导航加载失败', { timeout: 10_000 });
+    await expect(error).toContainText('会话更新失败，已显示的内容仍可阅读', { timeout: 10_000 });
     await expect(nav).toHaveAttribute('data-outline-loaded', '200');
     await expect(more).toBeVisible();
     await expect(more).toHaveAttribute('aria-label', '加载更早用户消息（还有 3810 条）');

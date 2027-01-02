@@ -715,3 +715,54 @@ test('the connection socket URL resolves through the configured server base', as
     resetServerBaseForTests();
   }
 });
+
+test('a resume reaching an awaiting-hello half-open socket replaces it immediately', async () => {
+  const harness = createHarness();
+  harness.controller.start();
+  await flush();
+  const silent = harness.sockets[0]!;
+  silent.open();
+  harness.clock.advance(100);
+  harness.controller.resume('visibility');
+  await flush();
+  assert.equal(silent.closed, true, 'the half-open socket is dropped before the hello deadline');
+  assert.equal(harness.sockets.length, 2, 'a fresh ticket/socket starts at once');
+  assert.equal(harness.controller.currentStatus, 'connecting');
+  assert.ok(
+    harness.events.some(
+      (event) => event.startsWith('log:info:conn_attempt_replaced:') && event.includes('"phase":"awaiting-hello"'),
+    ),
+  );
+});
+
+test('a recovery trigger on a silent online socket replaces it without a probe', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  harness.clock.jump(HEARTBEAT_MS + 1);
+  harness.controller.resume('visibility');
+  await flush();
+  assert.equal(socket.closed, true);
+  assert.equal(socket.sent.filter((frame) => frame.type === 'ping').length, 0);
+  assert.equal(harness.sockets.length, 2);
+  assert.ok(
+    harness.events.some(
+      (event) => event.startsWith('log:info:conn_attempt_replaced:') && event.includes('"phase":"online"'),
+    ),
+  );
+});
+
+test('connection generation increments only when a complete hello lands', async () => {
+  const harness = createHarness();
+  assert.equal(harness.controller.connectionGen, 0);
+  const socket = await bringOnline(harness);
+  assert.equal(harness.controller.connectionGen, 1);
+  socket.serverClose(1006);
+  assert.equal(harness.controller.connectionGen, 1, 'a drop does not increment the generation');
+  harness.controller.retryNow('manual');
+  await flush();
+  const second = harness.sockets.at(-1)!;
+  second.open();
+  second.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.connectionGen, 2);
+});
