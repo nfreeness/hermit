@@ -14,6 +14,8 @@ import { readdir } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { RuntimeGcOptions, RuntimeGcSummary } from '@hermit/runtime/gc';
+import { createHostPaths } from '@hermit/runtime/paths';
 import { DATA_DIR, HOST, LOG_FILE, PORT, STATE_DIR, STOP_MARKER_FILE, ensureStateDir, getToken } from '../config.js';
 import { roleLayoutOn } from '../feature-flags.js';
 import { removeIpcKey } from '../ipc/auth.js';
@@ -39,6 +41,7 @@ import { resolveActiveRelease, validateRollbackTarget } from './active-release.j
 import { WriteLeaseManager, fenceHolderControlRequest, type LeaseCommandResult } from './api-lifecycle.js';
 import { spawnApiWorker, type SpawnedApi } from './api-spawn.js';
 import { SupervisorGcLock } from './gc-lock.js';
+import { SupervisorRuntimeGc } from './gc.js';
 import { ApiStatsTracker, buildHealthPayload, parseApiStats } from './health.js';
 import { attachPublicUpgrade, createPublicRequestHandler } from './public-server.js';
 import { SupervisorSecurity, waitForInitialSecurityRefresh } from './security.js';
@@ -80,8 +83,18 @@ import {
   type WriteLeasePush,
 } from './write-lease.js';
 
+export interface SupervisorGcSchedulingOptions {
+  startupDelayMs?: number;
+  intervalMs?: number;
+  now?: () => number;
+  graceMs?: () => number;
+  run?: (options: RuntimeGcOptions) => Promise<RuntimeGcSummary>;
+}
+
 export interface RunSupervisorOptions {
   bootstrapReason: 'legacy_entry_bootstrap' | 'role_supervisor';
+  /** Test seam for Supervisor-hosted GC scheduling (F4a only). */
+  gc?: SupervisorGcSchedulingOptions;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -595,6 +608,7 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
   let stopping = false;
   let cleaningUp = false;
   let startupPhase = true;
+  let runtimeGc: SupervisorRuntimeGc | null = null;
   let childExitReason: 'requested' | 'unexpected' | 'start_failed' = 'unexpected';
   let stateWritesClosed = false;
   let stateOps: Promise<void> = Promise.resolve();
@@ -1347,6 +1361,11 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     if (cleaningUp) return;
     cleaningUp = true;
     draining = true;
+    if (runtimeGc) {
+      const currentRuntimeGc = runtimeGc;
+      runtimeGc = null;
+      await currentRuntimeGc.stop(2_000).catch(() => undefined);
+    }
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
@@ -2508,6 +2527,20 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     }, heartbeatCheckMs);
     heartbeatTimer.unref?.();
     startupPhase = false;
+    if (roleLayout) {
+      runtimeGc = new SupervisorRuntimeGc({
+        paths: createHostPaths({
+          home: STATE_DIR,
+          port: PORT,
+          stageServerDir: path.join(STATE_DIR, 'runtime', 'current', 'server'),
+        }),
+        host,
+        log: (level, msg, data) => log.logAlways(level, msg, data),
+        heldGcLockNonce: () => gcLock?.nonce ?? null,
+        ...(options.gc ?? {}),
+      });
+      runtimeGc.start();
+    }
   } catch (error) {
     if (stopping || cleaningUp) return;
     stopping = true;

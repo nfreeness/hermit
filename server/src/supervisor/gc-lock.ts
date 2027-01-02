@@ -42,6 +42,11 @@ export class SupervisorGcLock {
     return this.handle !== null;
   }
 
+  /** Nonce of the currently held gc.lock, or null when not held. */
+  get nonce(): string | null {
+    return this.handle?.nonce ?? null;
+  }
+
   /** Try once; on a busy lock start background retries without blocking startup. */
   async start(): Promise<void> {
     if (this.closed) return;
