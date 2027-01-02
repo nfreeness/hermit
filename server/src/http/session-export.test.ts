@@ -196,6 +196,52 @@ test('shared renderer localizes three locales without vite or a global Lingui in
   assert.equal(en.includes(TOKEN as string), false);
 });
 
+test('export renders peer messages with sender and source in markdown and HTML', () => {
+  const detail: SessionDetail = {
+    summary: summary('s-peer-export'),
+    turns: [],
+    items: [
+      {
+        kind: 'agent_message',
+        id: 'm1',
+        timestamp: '2026-01-01T00:00:03.000Z',
+        text: '找到 **两个** 问题 <script>x</script>',
+        fromName: 'hermit-34',
+        source: 'session',
+        fromAddress: 'uds:/tmp/c.sock',
+        fromMode: 'bypass',
+      },
+      {
+        kind: 'agent_message',
+        id: 'm2',
+        timestamp: null,
+        text: '子代理汇报',
+        fromName: '',
+        source: 'subagent',
+      },
+    ],
+  };
+  const markdown = buildSessionMarkdown(detail, options('en'));
+  assert.match(markdown, /\*\*From another session · hermit-34\*\* · \d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+  assert.match(markdown, /找到 \*\*两个\*\* 问题 <script>x<\/script>/);
+  assert.match(markdown, /\*\*From subagent · Unknown\*\*/);
+  assert.match(markdown, /子代理汇报/);
+  assert.equal(markdown.includes('uds:/tmp/c.sock'), false);
+
+  const zh = buildSessionMarkdown(detail, options('zh-CN'));
+  assert.match(zh, /\*\*来自其他会话 · hermit-34\*\*/);
+  assert.match(zh, /\*\*来自子代理 · 未知\*\*/);
+
+  const html = buildSessionHtml(detail, options('en'));
+  assert.match(html, /agent-message-stack/);
+  assert.match(html, /agent-message-bubble/);
+  assert.match(html, /From another session/);
+  assert.match(html, /hermit-34/);
+  assert.match(html, /From subagent/);
+  assert.match(html, /&lt;script&gt;x&lt;\/script&gt;/);
+  assert.equal(html.includes('<script>x</script>'), false);
+});
+
 test('HTML renderer carries locale, theme family x mode and user font scaling', () => {
   const detail = sampleDetail();
   const images = new Map(collectImageUrls(detail).map((url) => [url, 'data:image/png;base64,AAAA']));

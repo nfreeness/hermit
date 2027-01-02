@@ -140,6 +140,14 @@ msgid "未选择选项"
 msgstr "未選擇選項"
 
 #: src/copy.ts
+msgid "来自其他会话"
+msgstr "來自其他會話"
+
+#: src/copy.ts
+msgid "来自子代理"
+msgstr "來自子代理"
+
+#: src/copy.ts
 msgid "查找"
 msgstr "尋找"
 

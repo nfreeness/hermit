@@ -49,6 +49,18 @@ export const copy = {
     id: "_6RpC6",
     message: "\u7528\u6237"
   },
+  agentMessageSession:
+  /** i18n */
+  {
+    id: "aZvp3G",
+    message: "\u6765\u81EA\u5176\u4ED6\u4F1A\u8BDD"
+  },
+  agentMessageSubagent:
+  /** i18n */
+  {
+    id: "kzR0I_",
+    message: "\u6765\u81EA\u5B50\u4EE3\u7406"
+  },
   thinking:
   /** i18n */
   {

@@ -15,6 +15,8 @@ export const copy = {
   output: msg`输出`,
   empty: msg`（空）`,
   user: msg`用户`,
+  agentMessageSession: msg`来自其他会话`,
+  agentMessageSubagent: msg`来自子代理`,
   thinking: msg`思考`,
   noContent: msg`（无内容）`,
   cancelledQuestion: msg`已取消提问`,

@@ -146,6 +146,12 @@ export function markdownItem(item: Item, rawOptions: ExportRenderOptions, transl
       if (actions.length > 0) parts.push(actions.join('\n'));
       return parts.join('\n\n');
     }
+    case 'agent_message': {
+      const source = item.source === 'subagent' ? tr.t('agentMessageSubagent') : tr.t('agentMessageSession');
+      const sender = item.fromName.trim() || tr.t('unknown');
+      const head = `**${source} · ${sender}**${time ? ` · ${time}` : ''}`;
+      return [head, closeUnclosedFence(sessionReferencePlainText(item.text))].join('\n\n');
+    }
     case 'notice':
       return '';
     default:

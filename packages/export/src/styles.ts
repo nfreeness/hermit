@@ -53,7 +53,7 @@ body {
 
 export const EXPORT_NOSCRIPT_CSS = `
 [hidden] { display: block !important; }
-.user-bubble-content { max-height: none !important; overflow: visible !important; }
+.user-bubble-content, .agent-message-content { max-height: none !important; overflow: visible !important; }
 `;
 
 export function buildExportScript(tr: ExportTranslator): string {
@@ -115,7 +115,7 @@ export function buildExportScript(tr: ExportTranslator): string {
   }
 
   function measureBubbles() {
-    document.querySelectorAll('.user-bubble-content').forEach(function (content) {
+    document.querySelectorAll('.user-bubble-content, .agent-message-content').forEach(function (content) {
       var expanded = content.classList.contains('expanded');
       if (expanded) return;
       if (content.scrollHeight > 401) {

@@ -121,6 +121,9 @@ export const LOCALE_MESSAGES: Record<AppLocale, Messages> = {
     "_6RpC6": [
       "用户"
     ],
+    "aZvp3G": [
+      "来自其他会话"
+    ],
     "br5Kek": [
       "退出码"
     ],
@@ -135,6 +138,9 @@ export const LOCALE_MESSAGES: Record<AppLocale, Messages> = {
     ],
     "hKFPmX": [
       "失败"
+    ],
+    "kzR0I_": [
+      "来自子代理"
     ],
     "oJHdXi": [
       "（运行中）"
@@ -294,6 +300,9 @@ export const LOCALE_MESSAGES: Record<AppLocale, Messages> = {
     "_6RpC6": [
       "User"
     ],
+    "aZvp3G": [
+      "From another session"
+    ],
     "br5Kek": [
       "Exit code"
     ],
@@ -308,6 +317,9 @@ export const LOCALE_MESSAGES: Record<AppLocale, Messages> = {
     ],
     "hKFPmX": [
       "Failed"
+    ],
+    "kzR0I_": [
+      "From subagent"
     ],
     "oJHdXi": [
       " (running)"
@@ -467,6 +479,9 @@ export const LOCALE_MESSAGES: Record<AppLocale, Messages> = {
     "_6RpC6": [
       "使用者"
     ],
+    "aZvp3G": [
+      "來自其他會話"
+    ],
     "br5Kek": [
       "退出碼"
     ],
@@ -481,6 +496,9 @@ export const LOCALE_MESSAGES: Record<AppLocale, Messages> = {
     ],
     "hKFPmX": [
       "失敗"
+    ],
+    "kzR0I_": [
+      "來自子代理"
     ],
     "oJHdXi": [
       "（執行中）"

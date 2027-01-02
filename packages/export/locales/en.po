@@ -140,6 +140,14 @@ msgid "未选择选项"
 msgstr "No option selected"
 
 #: src/copy.ts
+msgid "来自其他会话"
+msgstr "From another session"
+
+#: src/copy.ts
+msgid "来自子代理"
+msgstr "From subagent"
+
+#: src/copy.ts
 msgid "查找"
 msgstr "Find"
 

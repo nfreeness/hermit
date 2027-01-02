@@ -507,6 +507,46 @@ function ExportUser({
   );
 }
 
+function ExportAgentMessage({
+  item,
+  options,
+  tr,
+}: {
+  item: Extract<Item, { kind: 'agent_message' }>;
+  options: ExportRenderOptions;
+  tr: ExportTranslator;
+}) {
+  const time = formatExportTime(item.timestamp);
+  const source = item.source === 'subagent' ? tr.t('agentMessageSubagent') : tr.t('agentMessageSession');
+  return (
+    <div className="message message-agent-message">
+      <div className="agent-message-stack">
+        <div className="agent-message-head">
+          <span className="agent-message-source">{source}</span>
+          <span className="agent-message-dot" aria-hidden>
+            ·
+          </span>
+          <span className="agent-message-name">{item.fromName.trim() || tr.t('unknown')}</span>
+        </div>
+        {item.text && (
+          <div className="bubble agent-message-bubble">
+            <div className="agent-message-content collapsed">
+              <ExportMarkdown text={item.text} locale={options.locale} />
+            </div>
+          </div>
+        )}
+        {time && (
+          <div className="message-footer">
+            <time className="message-time" dateTime={item.timestamp ?? undefined}>
+              {time}
+            </time>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ExportAssistant({
   item,
   options,
@@ -546,6 +586,8 @@ export function ExportItem({ item, options, tr }: { item: Item; options: ExportR
   switch (item.kind) {
     case 'user':
       return <ExportUser item={item} options={options} tr={tr} />;
+    case 'agent_message':
+      return <ExportAgentMessage item={item} options={options} tr={tr} />;
     case 'assistant':
       return <ExportAssistant item={item} options={options} tr={tr} />;
     case 'question':
