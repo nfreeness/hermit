@@ -6,9 +6,9 @@
  * module keeps the process-local once-per-value warning helper and re-exports
  * the decision API for existing server callers.
  */
-import { ROLE_LAYOUT_ENV, SUPERVISOR_ENV } from '../feature-flags.js';
+import { ROLE_LAYOUT_ENV, RUNNER_PROCESS_ENV, SUPERVISOR_ENV } from '../feature-flags.js';
 
-export { ROLE_LAYOUT_ENV, SUPERVISOR_ENV };
+export { ROLE_LAYOUT_ENV, RUNNER_PROCESS_ENV, SUPERVISOR_ENV };
 export {
   featureFlagsInvalidMessage,
   parseSupervisorFlag,
@@ -24,6 +24,7 @@ export interface SupervisorFlagLogger {
 
 let warnedValue: string | null = null;
 let warnedRoleLayoutValue: string | null = null;
+let warnedRunnerProcessValue: string | null = null;
 
 /** Log `feature_flag_invalid` once per distinct invalid value. */
 export function warnInvalidSupervisorFlag(log: SupervisorFlagLogger, rawValue: string): void {
@@ -47,8 +48,20 @@ export function warnInvalidRoleLayoutFlag(log: SupervisorFlagLogger, rawValue: s
   }
 }
 
+/** Log `feature_flag_invalid` for `HERMIT_RUNNER_PROCESS` once per distinct invalid value. */
+export function warnInvalidRunnerProcessFlag(log: SupervisorFlagLogger, rawValue: string): void {
+  if (warnedRunnerProcessValue === rawValue) return;
+  warnedRunnerProcessValue = rawValue;
+  try {
+    log.warn('feature_flag_invalid', { flag: RUNNER_PROCESS_ENV, value: rawValue.slice(0, 64) });
+  } catch {
+    /* logging must never fail startup */
+  }
+}
+
 /** Test seam: let a later invalid value log again in the same process. */
 export function resetSupervisorFlagForTests(): void {
   warnedValue = null;
   warnedRoleLayoutValue = null;
+  warnedRunnerProcessValue = null;
 }

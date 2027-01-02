@@ -105,6 +105,7 @@ function childEnv(
   delete env.HERMIT_SUPERVISOR;
   delete env.HERMIT_RUNNER_STORAGE;
   delete env.HERMIT_ROLE_LAYOUT;
+  delete env.HERMIT_RUNNER_PROCESS;
   delete env.HERMIT_PROTOCOL_V2;
   for (const [key, value] of Object.entries(extra)) {
     if (value === undefined) delete env[key];
@@ -277,7 +278,8 @@ test('role/arg validation rejects unknown roles and unsupervised role entries', 
   const runner = spawnServer(['--role=runner'], stateDir, null, { HERMIT_SUPERVISED: '1' });
   const runnerResult = await waitExit(runner, 15_000);
   assert.equal(runnerResult.code, 1);
-  assert.match(runnerResult.stderr, /role_not_implemented/);
+  assert.match(runnerResult.stderr, /runner_role_not_enabled/);
+  assert.equal(fs.existsSync(stateDir), false);
 
   const apiMainWrongRole = spawnServer(['--role=runner'], stateDir, null, {}, apiMainEntry);
   const wrongRoleResult = await waitExit(apiMainWrongRole, 15_000);
@@ -318,6 +320,69 @@ test('F2a explicit on with F1 off refuses startup and writes no state files', { 
   assert.match(result.stderr, /feature_flags_invalid/);
   assert.match(result.stderr, /HERMIT_SUPERVISOR,HERMIT_RUNNER_STORAGE/);
   assert.equal(fs.existsSync(stateDir), false);
+});
+
+test('F2b explicit on without Supervisor, F4a or F1 refuses startup with stable reasons and no state', {
+  timeout: 30_000,
+}, async () => {
+  const cases: Array<{
+    name: string;
+    prepare?: (dir: string) => void;
+    extra: Record<string, string | undefined>;
+    flags: string;
+    reason: string;
+  }> = [
+    {
+      name: 'missing-supervisor',
+      extra: { HERMIT_RUNNER_PROCESS: '1' },
+      flags: 'HERMIT_RUNNER_PROCESS,HERMIT_SUPERVISOR',
+      reason: 'runner_process_requires_supervisor',
+    },
+    {
+      name: 'missing-role-layout',
+      extra: { HERMIT_RUNNER_PROCESS: '1', HERMIT_SUPERVISOR: '1', HERMIT_RUNNER_STORAGE: '1' },
+      flags: 'HERMIT_RUNNER_PROCESS,HERMIT_ROLE_LAYOUT',
+      reason: 'runner_process_requires_role_layout',
+    },
+    {
+      name: 'missing-runner-storage',
+      prepare: (dir) => writeValidSupervisorState(dir),
+      extra: { HERMIT_RUNNER_PROCESS: '1', HERMIT_ROLE_LAYOUT: '1', HERMIT_RUNNER_STORAGE: undefined },
+      flags: 'HERMIT_RUNNER_PROCESS,HERMIT_RUNNER_STORAGE',
+      reason: 'runner_process_requires_runner_storage',
+    },
+  ];
+  for (const testCase of cases) {
+    const stateDir = tempStateDir(`f2b-${testCase.name}`);
+    testCase.prepare?.(stateDir);
+    const result = await waitExit(spawnServer([], stateDir, await freePort(), testCase.extra), 15_000);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /feature_flags_invalid/);
+    assert.ok(result.stderr.includes(testCase.flags), result.stderr);
+    assert.match(result.stderr, new RegExp(testCase.reason));
+    if (!testCase.prepare) assert.equal(fs.existsSync(stateDir), false);
+  }
+});
+
+test('F2b invalid value warns once and runs legacy; F2b off keeps the legacy single process', {
+  timeout: 60_000,
+}, async () => {
+  const invalidDir = tempStateDir('f2b-invalid-legacy');
+  writeLegacy(invalidDir);
+  await withHealthy(
+    invalidDir,
+    { HERMIT_RUNNER_PROCESS: 'bogus', HERMIT_SUPERVISOR: '0', HERMIT_RUNNER_STORAGE: '1' },
+    [],
+    async ({ spawned, port, health }) => {
+      assert.equal(health.pid, spawned.child.pid);
+      const serverLog = fs.readFileSync(path.join(invalidDir, 'logs', 'server.jsonl'), 'utf8');
+      const lines = serverLog.split('\n').filter((line) => line.includes('"msg":"feature_flag_invalid"'));
+      assert.equal(lines.length, 1, serverLog);
+      assert.match(lines[0] ?? '', /"flag":"HERMIT_RUNNER_PROCESS"/);
+      assert.match(lines[0] ?? '', /"value":"bogus"/);
+      await stopHealthy(spawned, port);
+    },
+  );
 });
 
 test('F4a explicit on with F2a off/unset refuses startup and writes no state files', { timeout: 30_000 }, async () => {

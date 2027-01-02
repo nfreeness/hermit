@@ -9,6 +9,8 @@ export const RUNNER_STORAGE_ENV = 'HERMIT_RUNNER_STORAGE';
 export const PROTOCOL_V2_ENV = 'HERMIT_PROTOCOL_V2';
 export const SUPERVISOR_ENV = 'HERMIT_SUPERVISOR';
 export const ROLE_LAYOUT_ENV = 'HERMIT_ROLE_LAYOUT';
+/** F2b: out-of-process Runner role. Default off. */
+export const RUNNER_PROCESS_ENV = 'HERMIT_RUNNER_PROCESS';
 
 export interface BooleanFlagParse {
   enabled: boolean;
@@ -55,7 +57,18 @@ export function roleLayoutOn(env: NodeJS.ProcessEnv = process.env): boolean {
   return parsed.enabled && parsed.invalidValue === undefined;
 }
 
-export type SupervisorRejectReason = 'supervisor_requires_runner_storage' | 'role_layout_requires_supervisor';
+/** Whether F2b (out-of-process Runner) is explicitly on; invalid values read as off. */
+export function runnerProcessOn(env: NodeJS.ProcessEnv = process.env): boolean {
+  const parsed = parseBooleanFlag(env[RUNNER_PROCESS_ENV]);
+  return parsed.enabled && parsed.invalidValue === undefined;
+}
+
+export type SupervisorRejectReason =
+  | 'supervisor_requires_runner_storage'
+  | 'role_layout_requires_supervisor'
+  | 'runner_process_requires_supervisor'
+  | 'runner_process_requires_role_layout'
+  | 'runner_process_requires_runner_storage';
 
 export interface SupervisorFlagState {
   migrationCommitted: boolean;
@@ -109,6 +122,55 @@ export function validateRoleLayoutFlags(
   };
 }
 
+export type RunnerProcessComboValidation =
+  | { ok: true }
+  | {
+      ok: false;
+      reason:
+        | 'runner_process_requires_supervisor'
+        | 'runner_process_requires_role_layout'
+        | 'runner_process_requires_runner_storage';
+      flags: string[];
+    };
+
+/**
+ * F2b combination rules. An explicit on requires the same launch to resolve to
+ * Supervisor (explicit on or auto hit), F4a on and F1 on; otherwise startup is
+ * refused with a stable reason instead of falling back silently.
+ *
+ * A rejected upstream decision is left to that decision: callers chain this
+ * check after F2a/F4a so the first invalid combination keeps reporting itself.
+ */
+export function validateRunnerProcessFlags(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { supervisorDecision: SupervisorDecision },
+): RunnerProcessComboValidation {
+  if (!runnerProcessOn(env)) return { ok: true };
+  if (options.supervisorDecision.kind === 'reject') return { ok: true };
+  if (options.supervisorDecision.kind !== 'supervisor') {
+    return {
+      ok: false,
+      reason: 'runner_process_requires_supervisor',
+      flags: [RUNNER_PROCESS_ENV, SUPERVISOR_ENV],
+    };
+  }
+  if (!roleLayoutOn(env)) {
+    return {
+      ok: false,
+      reason: 'runner_process_requires_role_layout',
+      flags: [RUNNER_PROCESS_ENV, ROLE_LAYOUT_ENV],
+    };
+  }
+  if (!runnerStorageOn(env)) {
+    return {
+      ok: false,
+      reason: 'runner_process_requires_runner_storage',
+      flags: [RUNNER_PROCESS_ENV, RUNNER_STORAGE_ENV],
+    };
+  }
+  return { ok: true };
+}
+
 export interface SupervisorResolution {
   decision: SupervisorDecision;
   /** Raw invalid `HERMIT_SUPERVISOR` value, when present (decision is legacy). */
@@ -138,6 +200,17 @@ export function resolveSupervisorDecision(env: NodeJS.ProcessEnv, state: Supervi
         code: 'feature_flags_invalid',
         reason: roleCombo.reason,
         flags: roleCombo.flags,
+      };
+    }
+  }
+  if (decision.kind !== 'reject') {
+    const runnerCombo = validateRunnerProcessFlags(env, { supervisorDecision: decision });
+    if (!runnerCombo.ok) {
+      decision = {
+        kind: 'reject',
+        code: 'feature_flags_invalid',
+        reason: runnerCombo.reason,
+        flags: runnerCombo.flags,
       };
     }
   }

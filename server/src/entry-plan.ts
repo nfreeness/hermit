@@ -14,7 +14,9 @@ import {
   parseBooleanFlag,
   parseSupervisorFlag,
   ROLE_LAYOUT_ENV,
+  RUNNER_PROCESS_ENV,
   resolveSupervisorDecision,
+  runnerProcessOn,
   SUPERVISOR_ENV,
 } from './feature-flags.js';
 import { isValidSupervisorState, supervisorStatePath } from './supervisor/schema.js';
@@ -94,18 +96,25 @@ export async function readEntryRuntimeState(stateDir: string): Promise<EntryRunt
 }
 
 export type EntryPlan =
-  | { kind: 'legacy'; invalidSupervisorValue?: string; invalidRoleLayoutValue?: string }
+  | {
+      kind: 'legacy';
+      invalidSupervisorValue?: string;
+      invalidRoleLayoutValue?: string;
+      invalidRunnerProcessValue?: string;
+    }
   | {
       kind: 'supervisor';
       bootstrapReason: 'legacy_entry_bootstrap' | 'role_supervisor';
       roleExplicit: boolean;
       invalidRoleLayoutValue?: string;
+      invalidRunnerProcessValue?: string;
     }
   | { kind: 'handoff-candidate' }
   | { kind: 'api' }
+  | { kind: 'runner'; invalidRunnerProcessValue?: string }
   | {
       kind: 'reject';
-      code: 'unknown_role' | 'role_requires_supervised' | 'role_not_implemented' | 'feature_flags_invalid';
+      code: 'unknown_role' | 'role_requires_supervised' | 'feature_flags_invalid';
       message: string;
     };
 
@@ -116,10 +125,22 @@ function defaultStateDir(env: NodeJS.ProcessEnv): string {
 }
 
 function rejection(
-  code: 'unknown_role' | 'role_requires_supervised' | 'role_not_implemented' | 'feature_flags_invalid',
+  code: 'unknown_role' | 'role_requires_supervised' | 'feature_flags_invalid',
   message: string,
 ): EntryPlan {
   return { kind: 'reject', code, message };
+}
+
+async function resolveFlagsForEnv(
+  env: NodeJS.ProcessEnv,
+  stateDir: string,
+): Promise<ReturnType<typeof resolveSupervisorDecision>> {
+  const parsed = parseSupervisorFlag(env[SUPERVISOR_ENV]);
+  const flags =
+    parsed.invalidValue === undefined && parsed.mode === 'auto'
+      ? await readEntryRuntimeState(stateDir)
+      : { migrationCommitted: false, supervisorStateValid: false };
+  return resolveSupervisorDecision(env, flags);
 }
 
 /** Resolve the launch plan for this process. */
@@ -138,37 +159,43 @@ export async function planEntry(
         `[hermit] role_requires_supervised: 角色 ${role} 需要 HERMIT_SUPERVISED=1`,
       );
     }
-    if (role === 'runner') {
-      return rejection('role_not_implemented', '[hermit] role_not_implemented: 角色 runner 尚未实现');
+    if (role === 'api') return { kind: 'api' };
+    const invalidRunnerProcessValue = parseBooleanFlag(env[RUNNER_PROCESS_ENV]).invalidValue;
+    if (runnerProcessOn(env)) {
+      const { decision } = await resolveFlagsForEnv(env, stateDir);
+      if (decision.kind === 'reject') {
+        return rejection('feature_flags_invalid', featureFlagsInvalidMessage(decision));
+      }
     }
-    return { kind: 'api' };
+    return {
+      kind: 'runner',
+      ...(invalidRunnerProcessValue !== undefined ? { invalidRunnerProcessValue } : {}),
+    };
   }
   if (role !== undefined && role !== 'supervisor') {
     return rejection('unknown_role', `[hermit] unknown_role: 未知角色 ${role || '(空)'}`);
   }
   if (args.handoffCandidate) return { kind: 'handoff-candidate' };
 
-  const parsed = parseSupervisorFlag(env[SUPERVISOR_ENV]);
-  const flags =
-    parsed.invalidValue === undefined && parsed.mode === 'auto'
-      ? await readEntryRuntimeState(stateDir)
-      : { migrationCommitted: false, supervisorStateValid: false };
-  const { decision, invalidValue: invalidSupervisorValue } = resolveSupervisorDecision(env, flags);
+  const { decision, invalidValue: invalidSupervisorValue } = await resolveFlagsForEnv(env, stateDir);
   if (decision.kind === 'reject') {
     return rejection('feature_flags_invalid', featureFlagsInvalidMessage(decision));
   }
   const invalidRoleLayoutValue = parseBooleanFlag(env[ROLE_LAYOUT_ENV]).invalidValue;
+  const invalidRunnerProcessValue = parseBooleanFlag(env[RUNNER_PROCESS_ENV]).invalidValue;
   if (decision.kind === 'supervisor') {
     return {
       kind: 'supervisor',
       bootstrapReason: role === 'supervisor' ? 'role_supervisor' : 'legacy_entry_bootstrap',
       roleExplicit: role === 'supervisor',
       ...(invalidRoleLayoutValue !== undefined ? { invalidRoleLayoutValue } : {}),
+      ...(invalidRunnerProcessValue !== undefined ? { invalidRunnerProcessValue } : {}),
     };
   }
   return {
     kind: 'legacy',
     ...(invalidSupervisorValue !== undefined ? { invalidSupervisorValue } : {}),
     ...(invalidRoleLayoutValue !== undefined ? { invalidRoleLayoutValue } : {}),
+    ...(invalidRunnerProcessValue !== undefined ? { invalidRunnerProcessValue } : {}),
   };
 }

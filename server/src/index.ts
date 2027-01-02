@@ -1,7 +1,11 @@
 import './bootstrap.js';
 import { setProcessLogRole } from './logging/role.js';
 import { planEntry } from './entry-plan.js';
-import { warnInvalidRoleLayoutFlag, warnInvalidSupervisorFlag } from './supervisor/flag.js';
+import {
+  warnInvalidRoleLayoutFlag,
+  warnInvalidRunnerProcessFlag,
+  warnInvalidSupervisorFlag,
+} from './supervisor/flag.js';
 
 /**
  * Server anchor entry: resolve the role/switch plan first, choose the per-role
@@ -26,13 +30,23 @@ switch (plan.kind) {
     await import('./roles/api-main.js');
     break;
   }
+  case 'runner': {
+    await import('./roles/runner-main.js');
+    break;
+  }
   case 'supervisor': {
     setProcessLogRole('supervisor');
-    if (plan.invalidRoleLayoutValue !== undefined) {
+    if (plan.invalidRoleLayoutValue !== undefined || plan.invalidRunnerProcessValue !== undefined) {
       const { ensureStateDir } = await import('./config.js');
       ensureStateDir();
       const { createLogger } = await import('./logging/index.js');
-      warnInvalidRoleLayoutFlag(createLogger({}, 'server'), plan.invalidRoleLayoutValue);
+      const log = createLogger({}, 'server');
+      if (plan.invalidRoleLayoutValue !== undefined) {
+        warnInvalidRoleLayoutFlag(log, plan.invalidRoleLayoutValue);
+      }
+      if (plan.invalidRunnerProcessValue !== undefined) {
+        warnInvalidRunnerProcessFlag(log, plan.invalidRunnerProcessValue);
+      }
     }
     const { runSupervisor } = await import('./supervisor/main.js');
     await runSupervisor({ bootstrapReason: plan.bootstrapReason });
@@ -40,7 +54,11 @@ switch (plan.kind) {
   }
   case 'legacy': {
     setProcessLogRole('legacy');
-    if (plan.invalidSupervisorValue !== undefined || plan.invalidRoleLayoutValue !== undefined) {
+    if (
+      plan.invalidSupervisorValue !== undefined ||
+      plan.invalidRoleLayoutValue !== undefined ||
+      plan.invalidRunnerProcessValue !== undefined
+    ) {
       const { ensureStateDir } = await import('./config.js');
       ensureStateDir();
       const { createLogger } = await import('./logging/index.js');
@@ -50,6 +68,9 @@ switch (plan.kind) {
       }
       if (plan.invalidRoleLayoutValue !== undefined) {
         warnInvalidRoleLayoutFlag(log, plan.invalidRoleLayoutValue);
+      }
+      if (plan.invalidRunnerProcessValue !== undefined) {
+        warnInvalidRunnerProcessFlag(log, plan.invalidRunnerProcessValue);
       }
     }
     await import('./server-boot.js');
