@@ -2475,13 +2475,13 @@ export function useSessionsData(
             // knows must still exist in the server's turn list; a normal append
             // keeps it, so only a switch pays for the reload. A window cached
             // before the summary carried `lastTurnId` falls back to its own last
-            // user row, so an upgrade does not keep the old branch on screen.
+            // turn opener, so an upgrade does not keep the old branch on screen.
             const baseRows = transcript.getStructure()?.rows ?? structure.rows;
             let baseLastTurn = typeof base.summary.lastTurnId === 'string' ? base.summary.lastTurnId : undefined;
             if (baseLastTurn === undefined) {
               for (let i = baseRows.length - 1; i >= 0; i -= 1) {
                 const row = baseRows[i];
-                if (row?.kind === 'user') {
+                if (row?.kind === 'user' || row?.kind === 'agent_message') {
                   baseLastTurn = row.id;
                   break;
                 }

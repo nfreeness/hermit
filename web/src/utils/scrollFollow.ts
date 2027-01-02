@@ -193,8 +193,8 @@ export function tailAnchorOf(items: ReadonlyArray<ContentRow>): TailAnchor | nul
 }
 
 /**
- * Conversation rows added after the anchor. Only user and assistant rows are
- * messages; notices, plans and process bookkeeping are not. A missing anchor
+ * Conversation rows added after the anchor. Only user, assistant and peer
+ * message rows are messages; notices, plans and process bookkeeping are not. A missing anchor
  * (window replacement, session switch) reports zero so the caller falls back to
  * the plain return arrow instead of inventing a count.
  */
@@ -229,7 +229,7 @@ export function countNewContent(items: ReadonlyArray<ContentRow>, anchor: TailAn
   let count = 0;
   for (let index = at + 1; index < items.length; index += 1) {
     const kind = items[index]?.kind;
-    if (kind === 'user' || kind === 'assistant') count += 1;
+    if (kind === 'user' || kind === 'assistant' || kind === 'agent_message') count += 1;
   }
   return count;
 }

@@ -34,6 +34,18 @@ function notice(id: string, turnId?: string): Item {
   };
 }
 
+function agentMessage(id: string, turnId?: string): Item {
+  return {
+    kind: 'agent_message',
+    id,
+    timestamp: null,
+    text: id,
+    fromName: 'peer',
+    source: 'session',
+    ...(turnId ? { turnId } : {}),
+  };
+}
+
 function internal(id: string): Item {
   return {
     kind: 'internal',
@@ -65,6 +77,36 @@ test('a steered message stays inside the running turn', () => {
   const turn = entries[1];
   assert.equal(turn.kind === 'turn' && turn.parts.length, 3);
   assert.equal(turn.kind === 'turn' && turn.parts[1].kind, 'divider');
+});
+
+test('an idle peer message opens its own turn and a queued one stays inside the turn', () => {
+  const idle = groupTurns([
+    agentMessage('peer1', 't1'),
+    assistant('a1', 't1'),
+    user('u2', 't2'),
+    assistant('a2', 't2'),
+  ]);
+  assert.deepEqual(
+    idle.map((entry) => entry.kind),
+    ['single', 'turn', 'single', 'turn'],
+  );
+  assert.equal(idle[0]?.kind === 'single' && idle[0].item.id, 'peer1');
+  assert.equal(idle[1]?.kind === 'turn' && idle[1].turnId, 't1');
+
+  const queued = groupTurns([
+    user('u1', 't1'),
+    assistant('a1', 't1'),
+    agentMessage('peer2', 't1'),
+    assistant('a2', 't1'),
+  ]);
+  assert.deepEqual(
+    queued.map((entry) => entry.kind),
+    ['single', 'turn'],
+  );
+  const turn = queued[1];
+  assert.equal(turn?.kind === 'turn' && turn.parts.length, 3);
+  assert.equal(turn?.kind === 'turn' && turn.parts[1].kind, 'divider');
+  assert.equal(turn?.kind === 'turn' && turn.parts[1].kind === 'divider' ? turn.parts[1].item.id : '', 'peer2');
 });
 
 test('assistant rows without a turn id stay with the current turn', () => {

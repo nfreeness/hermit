@@ -383,7 +383,7 @@ function lastTurnIdOf(detail: SessionDetail): string | undefined {
   if (typeof detail.summary.lastTurnId === 'string' && detail.summary.lastTurnId) return detail.summary.lastTurnId;
   for (let index = detail.items.length - 1; index >= 0; index -= 1) {
     const item = detail.items[index];
-    if (item?.kind === 'user') return item.id;
+    if (item?.kind === 'user' || item?.kind === 'agent_message') return item.id;
   }
   return undefined;
 }

@@ -95,10 +95,10 @@ function groupRow(group: SessionSearchGroup): Row {
     titleRanges: group.titleRanges,
     snippet: hit?.snippet ?? null,
     snippetRanges: hit?.ranges ?? [],
-    // Only the opening prompt is anchored in the transcript. An assistant
-    // row from a legacy transcript has no turn id and no anchor; passing its
-    // item id would make jumpToItem scroll to nothing.
-    itemId: hit ? (hit.turnId ?? (hit.role === 'user' ? hit.itemId : null)) : null,
+    // Only the opening prompt (or peer message) is anchored in the transcript.
+    // An assistant row from a legacy transcript has no turn id and no anchor;
+    // passing its item id would make jumpToItem scroll to nothing.
+    itemId: hit ? (hit.turnId ?? (hit.role === 'user' || hit.role === 'agent' ? hit.itemId : null)) : null,
   };
 }
 

@@ -2642,6 +2642,26 @@ msgstr "其他："
 msgid "其他会话发来的消息：直接送达、暂存待审或拒绝"
 msgstr "其他会话发来的消息：直接送达、暂存待审或拒绝"
 
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息因发送方未声明权限模式被暂存，尚未送达"
+msgstr "其他会话的消息因发送方未声明权限模式被暂存，尚未送达"
+
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息因权限模式不同被暂存，尚未送达"
+msgstr "其他会话的消息因权限模式不同被暂存，尚未送达"
+
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息因跨会话消息设置被暂存，尚未送达"
+msgstr "其他会话的消息因跨会话消息设置被暂存，尚未送达"
+
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息已被暂存，尚未送达"
+msgstr "其他会话的消息已被暂存，尚未送达"
+
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息已过期，未送达"
+msgstr "其他会话的消息已过期，未送达"
+
 #: src/components/remote/ReachabilityStrip.tsx
 msgid "其他设备可以打开"
 msgstr "其他设备可以打开"
@@ -3265,6 +3285,11 @@ msgstr "发送侧边问题"
 #: src/components/settings/NotificationsSection.tsx
 msgid "发送测试通知"
 msgstr "发送测试通知"
+
+#. placeholder {0}: item.fromMode
+#: src/components/Message.tsx
+msgid "发送者权限 {0}"
+msgstr "发送者权限 {0}"
 
 #: src/components/ConfirmDialog.tsx
 #: src/components/extensions/CodexMcpDialog.tsx
@@ -6712,6 +6737,10 @@ msgstr "未知"
 msgid "未知传输"
 msgstr "未知传输"
 
+#: src/components/Message.tsx
+msgid "未知来源"
+msgstr "未知来源"
+
 #: src/i18n/server-errors.ts
 msgid "未知的扩展类型"
 msgstr "未知的扩展类型"
@@ -6906,6 +6935,11 @@ msgstr "权限请求、计划确认和提问。"
 msgid "权限请求或提问挂起时推送到手机"
 msgstr "权限请求或提问挂起时推送到手机"
 
+#. placeholder {0}: item.fromAddress
+#: src/components/Message.tsx
+msgid "来源 {0}"
+msgstr "来源 {0}"
+
 #: src/components/remote/connection-state.ts
 msgid "来源不在白名单"
 msgstr "来源不在白名单"
@@ -6915,9 +6949,37 @@ msgstr "来源不在白名单"
 msgid "来源筛选"
 msgstr "来源筛选"
 
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息因发送方未声明权限模式被暂存，尚未送达"
+msgstr "来自 {detail} 的消息因发送方未声明权限模式被暂存，尚未送达"
+
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息因权限模式不同被暂存，尚未送达"
+msgstr "来自 {detail} 的消息因权限模式不同被暂存，尚未送达"
+
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息因跨会话消息设置被暂存，尚未送达"
+msgstr "来自 {detail} 的消息因跨会话消息设置被暂存，尚未送达"
+
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息已被暂存，尚未送达"
+msgstr "来自 {detail} 的消息已被暂存，尚未送达"
+
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息已过期，未送达"
+msgstr "来自 {detail} 的消息已过期，未送达"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "来自{sourceLabel}"
 msgstr "来自{sourceLabel}"
+
+#: src/components/Message.tsx
+msgid "来自其他会话"
+msgstr "来自其他会话"
+
+#: src/components/Message.tsx
+msgid "来自子代理"
+msgstr "来自子代理"
 
 #: src/components/extensions/shared.tsx
 msgid "来自插件"

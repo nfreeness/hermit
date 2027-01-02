@@ -276,7 +276,7 @@ export function mergeViewRows(
   const anchorFor = (desc: RowDesc): { anchor: number; zone: AnchorZone } => {
     const turnId = desc.turnId;
     if (!turnId) return { anchor: detailCount, zone: 'untagged' };
-    const opener = desc.kind === 'user' && desc.id === turnId;
+    const opener = (desc.kind === 'user' || desc.kind === 'agent_message') && desc.id === turnId;
     if (turnId === current) {
       const range = detailRange.get(turnId);
       // Current prompt not on disk yet while rows of its turn are.
@@ -510,7 +510,8 @@ export function groupRowTurns(rows: readonly ViewRow[], turnsById?: TurnLookup):
       desc.kind === 'question' ||
       desc.kind === 'plan' ||
       desc.kind === 'wrap_up' ||
-      desc.kind === 'user';
+      desc.kind === 'user' ||
+      desc.kind === 'agent_message';
     const unownedNotice = desc.kind === 'notice' && desc.turnId == null && turnId === null;
     if (
       insideTurn &&
@@ -520,7 +521,7 @@ export function groupRowTurns(rows: readonly ViewRow[], turnsById?: TurnLookup):
       continue;
     }
     flush();
-    if (desc.kind === 'user') turnId = desc.turnId ?? turnId;
+    if (desc.kind === 'user' || desc.kind === 'agent_message') turnId = desc.turnId ?? turnId;
     out.push({ kind: 'single', row });
   }
   flush();

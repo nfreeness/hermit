@@ -729,6 +729,54 @@ export function UserBubble({ text, onOpenSession }: { text: string; onOpenSessio
   );
 }
 
+/**
+ * A peer message body: same bubble geometry and collapse behavior as a user
+ * prompt, rendered as Markdown because its sender is another agent and does
+ * not type plain text.
+ */
+export function AgentMessageBubble({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const element = contentRef.current;
+    if (!element) return;
+    const update = () => {
+      setOverflowing(element.scrollHeight > USER_BUBBLE_MAX_HEIGHT + 1);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [text]);
+
+  return (
+    <div className="bubble agent-message-bubble">
+      <div
+        ref={contentRef}
+        className={`agent-message-content ${expanded ? 'expanded' : 'collapsed'}${
+          overflowing && !expanded ? ' is-clipped' : ''
+        }`}
+      >
+        <Markdown copyBlocks text={text} />
+      </div>
+      {overflowing && (
+        <button
+          type="button"
+          className="bubble-more"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <span>{expanded ? t`收起` : t`显示更多`}</span>
+          {expanded ? <ChevronUpIcon size={14} /> : <ChevronDown size={14} />}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** One assistant content block, without any message chrome around it. */
 export function AssistantBlock({
   block,

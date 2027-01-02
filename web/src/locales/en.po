@@ -2642,6 +2642,26 @@ msgstr "Other: "
 msgid "其他会话发来的消息：直接送达、暂存待审或拒绝"
 msgstr "Messages from other sessions: deliver directly, hold for review, or refuse"
 
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息因发送方未声明权限模式被暂存，尚未送达"
+msgstr "A message from another session was held because the sender did not declare a permission mode and has not been delivered"
+
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息因权限模式不同被暂存，尚未送达"
+msgstr "A message from another session was held because permission modes differ and has not been delivered"
+
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息因跨会话消息设置被暂存，尚未送达"
+msgstr "A message from another session was held by the cross-session message setting and has not been delivered"
+
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息已被暂存，尚未送达"
+msgstr "A message from another session was held and has not been delivered"
+
+#: src/i18n/server-errors.ts
+msgid "其他会话的消息已过期，未送达"
+msgstr "A message from another session expired and was not delivered"
+
 #: src/components/remote/ReachabilityStrip.tsx
 msgid "其他设备可以打开"
 msgstr "Other devices can open it"
@@ -3265,6 +3285,11 @@ msgstr "Send side question"
 #: src/components/settings/NotificationsSection.tsx
 msgid "发送测试通知"
 msgstr "Send test notification"
+
+#. placeholder {0}: item.fromMode
+#: src/components/Message.tsx
+msgid "发送者权限 {0}"
+msgstr "Sender permission {0}"
 
 #: src/components/ConfirmDialog.tsx
 #: src/components/extensions/CodexMcpDialog.tsx
@@ -6712,6 +6737,10 @@ msgstr "Unknown"
 msgid "未知传输"
 msgstr "Unknown transport"
 
+#: src/components/Message.tsx
+msgid "未知来源"
+msgstr "Unknown source"
+
 #: src/i18n/server-errors.ts
 msgid "未知的扩展类型"
 msgstr "Unknown extension type"
@@ -6906,6 +6935,11 @@ msgstr "Permission requests, plan confirmations, and questions."
 msgid "权限请求或提问挂起时推送到手机"
 msgstr "Push to your phone when a permission request or question is pending."
 
+#. placeholder {0}: item.fromAddress
+#: src/components/Message.tsx
+msgid "来源 {0}"
+msgstr "From {0}"
+
 #: src/components/remote/connection-state.ts
 msgid "来源不在白名单"
 msgstr "Source not in allowlist"
@@ -6915,9 +6949,37 @@ msgstr "Source not in allowlist"
 msgid "来源筛选"
 msgstr "Source filter"
 
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息因发送方未声明权限模式被暂存，尚未送达"
+msgstr "A message from {detail} was held because the sender did not declare a permission mode and has not been delivered"
+
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息因权限模式不同被暂存，尚未送达"
+msgstr "A message from {detail} was held because permission modes differ and has not been delivered"
+
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息因跨会话消息设置被暂存，尚未送达"
+msgstr "A message from {detail} was held by the cross-session message setting and has not been delivered"
+
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息已被暂存，尚未送达"
+msgstr "A message from {detail} was held and has not been delivered"
+
+#: src/i18n/server-errors.ts
+msgid "来自 {detail} 的消息已过期，未送达"
+msgstr "A message from {detail} expired and was not delivered"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "来自{sourceLabel}"
 msgstr "From {sourceLabel}"
+
+#: src/components/Message.tsx
+msgid "来自其他会话"
+msgstr "From another session"
+
+#: src/components/Message.tsx
+msgid "来自子代理"
+msgstr "From subagent"
 
 #: src/components/extensions/shared.tsx
 msgid "来自插件"

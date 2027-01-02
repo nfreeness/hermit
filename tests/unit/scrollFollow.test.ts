@@ -249,6 +249,7 @@ test('new content counts rows after the turn the reader left, not ids that merge
     { id: 'u1', kind: 'user', turnId: 't1' },
     { id: 'a1-live', kind: 'assistant', turnId: 't1', messageId: 'm1' },
     { id: 'u2', kind: 'user', turnId: 't2' },
+    { id: 'p1', kind: 'agent_message', turnId: 't2' },
     { id: 'n1', kind: 'notice', turnId: 't2' },
     { id: 'a2', kind: 'assistant', turnId: 't2', messageId: 'm2' },
   ];
@@ -259,10 +260,11 @@ test('new content counts rows after the turn the reader left, not ids that merge
     { id: 'u1', kind: 'user', turnId: 't1' },
     { id: 'a1-disk', kind: 'assistant', turnId: 't1', messageId: 'm1' },
     { id: 'u2', kind: 'user', turnId: 't2' },
+    { id: 'p1', kind: 'agent_message', turnId: 't2' },
     { id: 'n1', kind: 'notice', turnId: 't2' },
     { id: 'a2', kind: 'assistant', turnId: 't2', messageId: 'm2' },
   ];
-  assert.equal(countNewContent(afterMerge, anchor), 2);
+  assert.equal(countNewContent(afterMerge, anchor), 3);
   // Growth inside the same turn is the same answer, not new content.
   const growing = [
     { id: 'u1', kind: 'user', turnId: 't1' },

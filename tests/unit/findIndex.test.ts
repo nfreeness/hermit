@@ -81,6 +81,17 @@ test('searchableBlocks derives user prompts, notices and cards as rendered', () 
 
 test('searchableBlocks returns visible text with default closed disclosures', () => {
   assert.deepEqual(searchableBlocks(user('hello')), ['hello']);
+  assert.deepEqual(
+    searchableBlocks({
+      id: 'peer1',
+      kind: 'agent_message',
+      text: '**peer** 汇报',
+      fromName: 'scout',
+      source: 'subagent',
+      timestamp: null,
+    }),
+    ['peer 汇报'],
+  );
   assert.deepEqual(searchableBlocks(user('')), []);
   // Thinking and tool bodies are closed by default; rendered Markdown text is kept.
   assert.deepEqual(
@@ -365,6 +376,28 @@ test('turnSearchBlocks includes TodoWrite rows only when the process body is ope
   assert.equal(collectFindIndexMatches([{ rowKey: 'turn:t', blocks: folded }], 'todo').length, 0);
   const live = turnSearchBlocks(items, { active: true, timeline: 'standard', foldedReplies: 'final' });
   assert.equal(collectFindIndexMatches([{ rowKey: 'turn:t', blocks: live }], 'todo').length, 1);
+});
+
+test('turnSearchBlocks indexes peer messages inside a turn as markdown text', () => {
+  const items = [
+    { itemId: 'a1', item: assistant([{ kind: 'text', text: '开头' }], 'a1') },
+    {
+      itemId: 'peer1',
+      item: {
+        id: 'peer1',
+        kind: 'agent_message',
+        text: '**子代理** 汇报 PEERNEEDLE',
+        fromName: 'scout',
+        source: 'subagent',
+        timestamp: null,
+        turnId: 't1',
+      } as Item,
+    },
+    { itemId: 'a2', item: assistant([{ kind: 'text', text: '结尾' }], 'a2') },
+  ];
+  const blocks = turnSearchBlocks(items, { active: false, timeline: 'standard', foldedReplies: 'final' });
+  assert.ok(blocks.some((entry) => entry.text === '子代理 汇报 PEERNEEDLE'));
+  assert.equal(collectFindIndexMatches([{ rowKey: 'turn:t1', blocks }], 'peerneedle').length, 1);
 });
 
 test('turnSearchBlocks indexes card content but not card titles, matching the DOM collector', () => {

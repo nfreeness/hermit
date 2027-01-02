@@ -12911,6 +12911,7 @@ export default function App() {
                         onOpenTurnReview: openTurnReview,
                         onPreviewTurnDiff: previewTurnDiff,
                         revealed: revealedMessage === entry.id,
+                        revealedId: revealedMessage,
                         onOpenActivity: openActivity,
                         sessionId: activeSessionId,
                         forkCut: forkCutFor(backends, capabilitiesBackend),

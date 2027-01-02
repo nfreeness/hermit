@@ -260,6 +260,19 @@ const terminalErrors: Partial<Record<TermErrorCode, Translate>> = {
 const noticeText: Record<NoticeCode, Translate> = {
   goal_met: (detail) => (detail ? t`目标已达成：${detail}` : t`目标已达成`),
   goal_failed: (detail) => (detail ? t`目标未达成：${detail}` : t`目标未达成`),
+  peer_message_expired: (detail) => (detail ? t`来自 ${detail} 的消息已过期，未送达` : t`其他会话的消息已过期，未送达`),
+  peer_message_held: (detail) =>
+    detail ? t`来自 ${detail} 的消息已被暂存，尚未送达` : t`其他会话的消息已被暂存，尚未送达`,
+  peer_message_held_mode: (detail) =>
+    detail ? t`来自 ${detail} 的消息因权限模式不同被暂存，尚未送达` : t`其他会话的消息因权限模式不同被暂存，尚未送达`,
+  peer_message_held_no_mode: (detail) =>
+    detail
+      ? t`来自 ${detail} 的消息因发送方未声明权限模式被暂存，尚未送达`
+      : t`其他会话的消息因发送方未声明权限模式被暂存，尚未送达`,
+  peer_message_held_setting: (detail) =>
+    detail
+      ? t`来自 ${detail} 的消息因跨会话消息设置被暂存，尚未送达`
+      : t`其他会话的消息因跨会话消息设置被暂存，尚未送达`,
 };
 
 export function errorText(code: unknown, fallback: string, detail?: string): string {

@@ -159,6 +159,8 @@ export function itemSearchBlocks(item: Item): FindBlock[] {
       return noticeBlocks(item);
     case 'recap':
       return markdownPlainBlocks(item.text).map((text) => block(item.id, text));
+    case 'agent_message':
+      return markdownPlainBlocks(item.text).map((text) => block(item.id, text));
     case 'compact':
       // The compact summary is only mounted once the reader opens the card.
       return [];
@@ -328,6 +330,8 @@ function dividerBlocks(item: Item): FindBlock[] {
     case 'notice':
       return noticeBlocks(item);
     case 'recap':
+      return markdownPlainBlocks(item.text).map((text) => block(item.id, text));
+    case 'agent_message':
       return markdownPlainBlocks(item.text).map((text) => block(item.id, text));
     case 'plan':
       return planBlocks(item.id, item.plan);

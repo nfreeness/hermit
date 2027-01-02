@@ -238,7 +238,8 @@ export function groupTurns(items: Item[], turnsById?: TurnLookup): RenderEntry[]
       item.kind === 'question' ||
       item.kind === 'plan' ||
       item.kind === 'wrap_up' ||
-      item.kind === 'user';
+      item.kind === 'user' ||
+      item.kind === 'agent_message';
     const unownedNotice = item.kind === 'notice' && item.turnId == null && turnId === null;
     if (
       insideTurn &&
@@ -252,7 +253,7 @@ export function groupTurns(items: Item[], turnsById?: TurnLookup): RenderEntry[]
     // Items written before turn ids existed carry none; keep tracking the
     // current turn rather than resetting to null and splitting the next run
     // of assistant rows off as a second group.
-    if (item.kind === 'user') turnId = item.turnId ?? turnId;
+    if (item.kind === 'user' || item.kind === 'agent_message') turnId = item.turnId ?? turnId;
     out.push({ kind: 'single', item });
   }
 

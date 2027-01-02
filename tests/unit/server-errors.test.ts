@@ -76,6 +76,18 @@ test('server-worded notices translate from their code', () => {
   assert.equal(errorText('goal_failed', 'fallback', '测试失败 · 缺少依赖'), '目标未达成：测试失败 · 缺少依赖');
   // The detail is optional; the sentence stays complete without it.
   assert.equal(errorText('goal_met', 'fallback'), '目标已达成');
+  assert.equal(errorText('peer_message_expired', 'fallback'), '其他会话的消息已过期，未送达');
+  assert.equal(errorText('peer_message_expired', 'fallback', 'hermit-34'), '来自 hermit-34 的消息已过期，未送达');
+  assert.equal(
+    errorText('peer_message_held_mode', 'fallback', 'hermit-34'),
+    '来自 hermit-34 的消息因权限模式不同被暂存，尚未送达',
+  );
+  assert.equal(
+    errorText('peer_message_held_no_mode', 'fallback', 'hermit-34'),
+    '来自 hermit-34 的消息因发送方未声明权限模式被暂存，尚未送达',
+  );
+  assert.equal(errorText('peer_message_held_setting', 'fallback'), '其他会话的消息因跨会话消息设置被暂存，尚未送达');
+  assert.equal(errorText('peer_message_held', 'fallback', 'hermit-34'), '来自 hermit-34 的消息已被暂存，尚未送达');
 });
 
 test('file_search_busy is a known code and follows the active locale', () => {

@@ -311,6 +311,10 @@
   justify-content: flex-end;
 }
 
+.agent-message-stack .message-footer {
+  justify-content: flex-end;
+}
+
 .focus-group {
   display: flex;
   flex-direction: column;
@@ -536,7 +540,8 @@
 .turn-divider > .recap-item,
 .turn-divider > .plan-card,
 .turn-divider > .wrapup-card,
-.turn-divider > .message-user {
+.turn-divider > .message-user,
+.turn-divider > .message-agent-message {
   margin: 0;
 }
 
@@ -767,6 +772,66 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.55;
+}
+
+/* A message from another agent session or subagent keeps the user bubble's
+   geometry and width, with a sender line and a hairline surface so it never
+   reads as something the reader typed. */
+.agent-message-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: 88%;
+}
+
+.agent-message-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
+.agent-message-head svg {
+  flex: none;
+}
+
+.agent-message-source {
+  flex: none;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.agent-message-dot {
+  flex: none;
+  opacity: 0.6;
+}
+
+.agent-message-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-message-bubble {
+  max-width: 100%;
+  padding: var(--bubble-padding, 9px 13px);
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--bubble-radius);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.agent-message-bubble .markdown {
+  font-size: var(--text-base);
+  line-height: 1.6;
 }
 
 .assistant-body {
@@ -3032,6 +3097,11 @@ button.model-picker-prompt:hover {
   justify-content: flex-end;
 }
 
+.message-agent-message {
+  display: flex;
+  justify-content: flex-end;
+}
+
 /* A reference reads as a link in both the composer and a sent bubble: one
    icon plus the name, no chip chrome. The icon names the kind (session, file,
    folder); only the sent session reference is a button. */
@@ -3094,7 +3164,8 @@ button.message-session-ref:hover .ref-label {
   text-underline-offset: 0.3em;
 }
 
-.user-bubble-content.collapsed {
+.user-bubble-content.collapsed,
+.agent-message-content.collapsed {
   max-height: 400px;
   overflow: hidden;
 }
@@ -3102,7 +3173,8 @@ button.message-session-ref:hover .ref-label {
 /* Only a bubble that actually got cut fades out; short messages stay solid.
    Masking by alpha reveals whatever background sits behind, so both themes
    stay correct and no interpolation band shows up over the bubble color. */
-.user-bubble-content.is-clipped {
+.user-bubble-content.is-clipped,
+.agent-message-content.is-clipped {
   -webkit-mask-image: linear-gradient(
     to bottom,
     #000 calc(100% - 28px),

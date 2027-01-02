@@ -140,11 +140,13 @@
     max-width: none;
   }
 
-  .user-stack {
+  .user-stack,
+  .agent-message-stack {
     max-width: 94%;
   }
 
-  .user-bubble {
+  .user-bubble,
+  .agent-message-bubble {
     max-width: 100%;
   }
 

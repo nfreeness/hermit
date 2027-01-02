@@ -16,7 +16,17 @@ import { imageUrl } from '../api';
 import { supportsFeature } from '../utils/backend';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { sessionReferencePlainText } from '@hermit/protocol/session-reference';
-import { CheckIcon, ChevronDown, ChevronRight, CopyIcon, PencilIcon, QuestionIcon, SplitIcon, XIcon } from './Icons';
+import {
+  CheckIcon,
+  ChevronDown,
+  ChevronRight,
+  CopyIcon,
+  DownloadIcon,
+  PencilIcon,
+  QuestionIcon,
+  SplitIcon,
+  XIcon,
+} from './Icons';
 import { Markdown } from './Markdown';
 import { Tip } from './ui/Tooltip';
 import { TipGroup, TipItem } from './ui/TooltipGroup';
@@ -70,6 +80,7 @@ import { distanceFromBottom, selectionTouches, viewportMetrics } from '../utils/
 
 import type { AssistantItem, MessagePreviewHandlers, ThinkingBlockData, ToolBlockData } from './message/types';
 import {
+  AgentMessageBubble,
   AssistantBlock,
   CompactItem,
   InternalItem,
@@ -361,6 +372,73 @@ export const MessageItem = memo(function MessageItem({
                         setEditing(true);
                       }}
                     >
+                      <PencilIcon size={14} />
+                    </button>
+                  </TipItem>
+                )}
+              </TipGroup>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (item.kind === 'agent_message') {
+    const senderName = item.fromName.trim() || t`未知来源`;
+    const senderDetail = [
+      item.fromAddress ? t`来源 ${item.fromAddress}` : null,
+      item.fromMode ? t`发送者权限 ${item.fromMode}` : null,
+    ]
+      .filter((value): value is string => Boolean(value))
+      .join(' · ');
+    return (
+      <div
+        className={`message message-agent-message${revealed ? ' revealed' : ''}`}
+        data-message-id={hideMeta ? undefined : item.id}
+      >
+        <div className="agent-message-stack">
+          <Tip text={senderDetail} side="top" wide disabled={!senderDetail}>
+            <div className="agent-message-head">
+              <DownloadIcon size={14} aria-hidden />
+              <span className="agent-message-source">
+                {item.source === 'subagent' ? t`来自子代理` : t`来自其他会话`}
+              </span>
+              <span className="agent-message-dot" aria-hidden>
+                ·
+              </span>
+              <span className="agent-message-name">{senderName}</span>
+            </div>
+          </Tip>
+          {item.text && <AgentMessageBubble text={item.text} />}
+          {!hideMeta && (time || item.text || canEditResend) && (
+            <div className="message-footer">
+              {time && (
+                <time className="message-time" dateTime={item.timestamp ?? undefined}>
+                  {time}
+                </time>
+              )}
+              <TipGroup>
+                {item.text && (
+                  <TipItem text={copied ? t`已复制` : t`复制`} side="top">
+                    <button
+                      className="message-action"
+                      aria-label={t`复制`}
+                      onClick={() => {
+                        void copyTextToClipboard(item.text).then((ok) => {
+                          if (!ok) return;
+                          setCopied(true);
+                          window.setTimeout(() => setCopied(false), 1500);
+                        });
+                      }}
+                    >
+                      {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                    </button>
+                  </TipItem>
+                )}
+                {canEditResend && (
+                  <TipItem text={t`编辑`} side="top">
+                    <button className="message-action" aria-label={t`编辑`} disabled>
                       <PencilIcon size={14} />
                     </button>
                   </TipItem>
@@ -758,6 +836,7 @@ function TimelineNodeView({
   sessionId = null,
   pendingQuestionId = null,
   onOpenSession,
+  revealed = false,
 }: {
   node: TimelineNode;
   /** This row first appeared during the live feed. */
@@ -775,6 +854,8 @@ function TimelineNodeView({
   /** The external CLI's pending question, when this divider is it. */
   pendingQuestionId?: string | null;
   onOpenSession?: SessionOpenHandler;
+  /** Touch screens reveal this divider's own footer after a tap. */
+  revealed?: boolean;
 } & MessagePreviewHandlers) {
   const enterClass = enter ? ' turn-enter' : '';
   if (node.kind === 'divider') {
@@ -790,7 +871,10 @@ function TimelineNodeView({
           onPreviewImage={onPreviewImage}
           onUsePrompt={onUsePrompt}
           onOpenSession={onOpenSession}
-          hideMeta
+          // A queued peer message keeps its footer, like the bubble it is;
+          // the other dividers are process markers whose metadata stays hidden.
+          hideMeta={node.item.kind !== 'agent_message'}
+          revealed={revealed}
           pendingQuestionId={pendingQuestionId}
         />
       </div>
@@ -1255,6 +1339,7 @@ function TurnViewImpl({
   onOpenTurnReview,
   onPreviewTurnDiff,
   revealed = false,
+  revealedId = null,
   activities,
   onOpenActivity,
   sessionId = null,
@@ -1333,6 +1418,8 @@ function TurnViewImpl({
   onPreviewTurnDiff?: (turnId: string, filePath: string) => Promise<TurnFileDiff | null>;
   /** Touch screens open the footer with a tap; see `.revealed` in workspace.css. */
   revealed?: boolean;
+  /** The row whose footer a touch tap revealed, including dividers inside the turn. */
+  revealedId?: string | null;
   /** Tool calls backed by a subagent or background task, keyed by tool use id. */
   activities?: Map<string, TurnActivity>;
   /** Open the right panel's view of a subagent or task. */
@@ -1929,6 +2016,7 @@ function TurnViewImpl({
           onOpenActivity={onOpenActivity}
           sessionId={sessionId}
           pendingQuestionId={pendingQuestionId}
+          revealed={revealedId !== null && group.node.kind === 'divider' && group.node.item.id === revealedId}
         />
       );
     },
@@ -1959,6 +2047,7 @@ function TurnViewImpl({
       onUsePrompt,
       onOpenSession,
       pendingQuestionId,
+      revealedId,
     ],
   );
 
