@@ -68,8 +68,9 @@ export interface DiagnosticsExportOptions {
   files: Record<ServerLogSource, string>;
   /**
    * Directory holding supervised per-role logs (`api-*.jsonl`,
-   * `supervisor-*.jsonl`); when set they are folded into the `server` source
-   * under the same byte budget and rotation policy as its legacy file.
+   * `supervisor-*.jsonl`, `runner-*.jsonl`); when set they are folded into the
+   * `server` source under the same byte budget and rotation policy as its
+   * legacy file.
    */
   serverRoleLogDir?: string;
   /** Rotated generations next to the active file (`.1` is the newest). */
@@ -215,7 +216,7 @@ async function discoverRoleLogBases(dir: string): Promise<string[]> {
     return [];
   }
   return names
-    .filter((name) => /^(api|supervisor)-.*\.jsonl$/.test(name))
+    .filter((name) => /^(api|supervisor|runner)-.*\.jsonl$/.test(name))
     .sort()
     .map((name) => path.join(dir, name));
 }

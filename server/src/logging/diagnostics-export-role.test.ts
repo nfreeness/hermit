@@ -68,7 +68,7 @@ function writeRoleFixtures(): { logsDir: string; files: Record<'server' | 'clien
     path.join(logsDir, 'supervisor-sup1.jsonl'),
     line('2026-01-01T00:00:04.000Z', 'supervisor_four', 'supervisor'),
   );
-  writeFileSync(path.join(logsDir, 'runner-run1.jsonl'), line('2026-01-01T00:00:02.000Z', 'runner_ignored', 'runner'));
+  writeFileSync(path.join(logsDir, 'runner-run1.jsonl'), line('2026-01-01T00:00:02.000Z', 'runner_two', 'runner'));
   writeFileSync(
     files.server,
     line('2026-01-01T00:00:01.000Z', 'legacy_one') + line('2026-01-01T00:00:05.000Z', 'legacy_two'),
@@ -76,7 +76,7 @@ function writeRoleFixtures(): { logsDir: string; files: Record<'server' | 'clien
   return { logsDir, files };
 }
 
-test('legacy export reads only server.jsonl; supervised export adds api/supervisor role logs and rotations', async () => {
+test('legacy export reads only server.jsonl; supervised export adds api/supervisor/runner role logs and rotations', async () => {
   const { logsDir, files } = writeRoleFixtures();
 
   const legacy = await exportEntries({ sources: ['server'], files, keep: 1 });
@@ -89,10 +89,10 @@ test('legacy export reads only server.jsonl; supervised export adds api/supervis
   const supervised = await exportEntries({ sources: ['server'], files, keep: 1, serverRoleLogDir: logsDir });
   assert.deepEqual(
     supervised.entries.map((entry) => entry.msg),
-    ['api_old', 'legacy_one', 'api_three', 'supervisor_four', 'legacy_two'],
+    ['api_old', 'legacy_one', 'runner_two', 'api_three', 'supervisor_four', 'legacy_two'],
   );
   assert.ok(supervised.entries.every((entry) => entry.source === 'server'));
-  assert.equal(supervised.manifest.sources.server.entries, 5);
+  assert.equal(supervised.manifest.sources.server.entries, 6);
   assert.equal(supervised.manifest.sources.server.truncated, false);
   assert.equal(supervised.manifest.sources.server.available, true);
   assert.equal(supervised.manifest.sources.client.available, false);
@@ -100,7 +100,7 @@ test('legacy export reads only server.jsonl; supervised export adds api/supervis
 
 test('supervised role logs share the server byte cap and keep the newest bytes', async () => {
   const { logsDir, files } = writeRoleFixtures();
-  // Each line is ~110 bytes; a 260-byte budget cannot hold all five entries.
+  // Each line is ~110 bytes; a 260-byte budget cannot hold all six entries.
   const capped = await exportEntries({
     sources: ['server'],
     files,
@@ -111,7 +111,7 @@ test('supervised role logs share the server byte cap and keep the newest bytes',
   });
   assert.equal(capped.manifest.sources.server.truncated, true);
   assert.ok(capped.manifest.sources.server.entries > 0);
-  assert.ok(capped.manifest.sources.server.entries < 5);
+  assert.ok(capped.manifest.sources.server.entries < 6);
   const msgs = capped.entries.map((entry) => entry.msg);
   assert.ok(msgs.includes('legacy_two'));
   assert.equal(msgs.includes('api_old'), false);
@@ -122,7 +122,7 @@ test('supervised role logs share the server byte cap and keep the newest bytes',
   );
 });
 
-test('role log discovery tolerates a missing, empty or unrelated directory and keeps legacy export intact', async () => {
+test('role log discovery tolerates a missing directory, picks runner logs and ignores unrelated files', async () => {
   const dir = mkdtempSync(path.join(root, 'role-discovery-'));
   const files = emptyLogFiles(dir);
   writeLog(files.server, line('2026-01-01T00:00:01.000Z', 'legacy_only'), 1_000);
@@ -138,14 +138,14 @@ test('role log discovery tolerates a missing, empty or unrelated directory and k
 
   const emptyDir = path.join(dir, 'logs-empty');
   mkdirSync(emptyDir);
-  writeFileSync(path.join(emptyDir, 'runner-run1.jsonl'), line('2026-01-01T00:00:02.000Z', 'runner_ignored'));
+  writeFileSync(path.join(emptyDir, 'runner-run1.jsonl'), line('2026-01-01T00:00:02.000Z', 'runner_two'));
   writeFileSync(path.join(emptyDir, 'notes.txt'), 'not a log');
   const withEmpty = await exportEntries({ sources: ['server'], files, serverRoleLogDir: emptyDir });
   assert.deepEqual(
     withEmpty.entries.map((entry) => entry.msg),
-    ['legacy_only'],
+    ['legacy_only', 'runner_two'],
   );
-  assert.equal(withEmpty.manifest.sources.server.entries, 1);
+  assert.equal(withEmpty.manifest.sources.server.entries, 2);
   assert.equal(withEmpty.manifest.sources.server.available, true);
 });
 
@@ -302,4 +302,36 @@ test('a rotated role segment newer by mtime still reads in append order', async 
     ['api_cur_rotated_a', 'api_cur_rotated_b', 'api_cur_active'],
   );
   assert.equal(result.manifest.sources.server.truncated, false);
+});
+
+test('runner role logs are folded with rotation and keep append order within budget', async () => {
+  const dir = mkdtempSync(path.join(root, 'runner-rotation-'));
+  const files = emptyLogFiles(dir);
+  const logsDir = path.dirname(files.server);
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const rotated = line('2026-01-01T00:00:01.000Z', 'runner_gen1', 'runner');
+  const active = line('2026-01-01T00:00:02.000Z', 'runner_gen2', 'runner');
+  writeLog(path.join(logsDir, 'runner-7.jsonl.1'), rotated, now - 60_000);
+  writeLog(path.join(logsDir, 'runner-7.jsonl'), active, now);
+
+  const full = await exportEntries({ sources: ['server'], files, keep: 1, serverRoleLogDir: logsDir });
+  assert.deepEqual(
+    full.entries.map((entry) => entry.msg),
+    ['runner_gen1', 'runner_gen2'],
+  );
+  assert.equal(full.entries[0]?.bindings.role, 'runner');
+
+  const capped = await exportEntries({
+    sources: ['server'],
+    files,
+    keep: 1,
+    serverRoleLogDir: logsDir,
+    maxBytesPerSource: Buffer.byteLength(active),
+    maxTotalBytes: 10_000,
+  });
+  assert.deepEqual(
+    capped.entries.map((entry) => entry.msg),
+    ['runner_gen2'],
+  );
+  assert.equal(capped.manifest.sources.server.truncated, true);
 });
